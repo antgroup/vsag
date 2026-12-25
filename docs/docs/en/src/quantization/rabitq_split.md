@@ -262,6 +262,8 @@ HGraph uses PCA to score neighbors in the bottom graph. Graph construction and R
 
 With Ginger PCA and a 4+4 split, HGraph projects and encodes each query once. Upper-layer routing and bottom-layer traversal share the TQ4 query code. This can change the entry point and recall at a given `ef_search`. Other split widths, SQ8 Local PCA and requests with `hgraph.timeout_ms` keep full-dimensional upper-layer routing.
 
+On AVX-512 VNNI machines with the D²Graph projection kernel enabled, HGraph also uses that kernel for Ginger PCA when the input dimension is a multiple of 64 up to 2,048 and the output has at least 64 dimensions. At training or load time, HGraph expands the TQ4 axes into tiles of 64 axes each. The tiles and scales take 257 KiB per index for a 1,024-to-240 projection and are omitted from snapshots. This optimization works without `use_d2graph` or `d2_rerank`. Other configurations keep the packed TQ4 projection. The two kernels can round the scale multiplications differently. AVX-512 builds also vectorize the int8 query quantization before projection on CPUs with AVX-512F for input dimensions of at least 64 divisible by 16.
+
 This HGraph build configuration enables Ginger's automatic dimension selection with a 4+4 split. PCA requires `float32` vectors, `l2`, PiPNN Alpha-CNG and external supplements. Use `"fp32"` or `"sq8_local"` for `pipnn_build_quantization_type`. Keep `rabitq_pca_dim` at `0` so the split codes retain all input dimensions.
 
 ```json

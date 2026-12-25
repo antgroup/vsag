@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -629,15 +630,15 @@ public:
 private:
     [[nodiscard]] uint64_t
     binary_search(float distance) const {
-        uint64_t lo = 0;
+        const auto* first = data_.data();
         uint64_t length = size_;
-        // Advance by a conditionally selected half to keep this hot search branchless.
         while (length > 1) {
             const auto half = length >> 1U;
+            const auto* next = first + half;
+            first = next[-1].distance < distance ? next : first;
             length -= half;
-            lo += static_cast<uint64_t>(data_[lo + half - 1].distance < distance) * half;
         }
-        return lo < size_ and data_[lo].distance < distance ? lo + 1 : lo;
+        return (first - data_.data()) + (length != 0 and first->distance < distance);
     }
 
     Vector<SearchBufferRecord> data_;
@@ -1248,7 +1249,10 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
 
     // Preserve the order of candidate insertion, including ties. For CSR, wait
     // for all four scores before resolving an offset and prefetching the row.
-    const auto score_pca_candidates = [&](const InnerIdType* ids, uint32_t count, bool compressed) {
+    const auto score_pca_candidates = [&](const InnerIdType* ids,
+                                          uint32_t count,
+                                          bool compressed,
+                                          const uint8_t* const* cached = nullptr) {
         distance_computations += count;
         uint64_t i = 0;
         if (pca_codec != nullptr) {
@@ -1256,31 +1260,40 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                 const uint8_t* codes[4];
                 float distances[4];
                 for (uint32_t j = 0; j < 4; ++j) {
-                    codes[j] = graph->PcaCode(ids[i + j]);
+                    codes[j] = cached != nullptr ? cached[i + j] : graph->PcaCode(ids[i + j]);
                 }
                 pca_codec->DistanceBatch4(packed_query.data(), codes, distances);
-                // A rejected group leaves the frontier unchanged. Keep ties eligible
-                // and preserve the insertion order within all other groups.
-                if (compressed and candidate_set.IsFull(distances[0]) and
-                    candidate_set.IsFull(distances[1]) and candidate_set.IsFull(distances[2]) and
-                    candidate_set.IsFull(distances[3])) {
-                    continue;
-                }
-                for (uint32_t j = 0; j < 4; ++j) {
-                    candidate_set.Insert(ids[i + j], distances[j], true);
-                    if (not compressed) {
+                if (compressed) {
+                    // The cutoff can only tighten while inserting this group.
+                    // Discard definite misses now and recheck survivors in lane order.
+                    uint32_t lanes = 0;
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        lanes |= static_cast<uint32_t>(not candidate_set.IsFull(distances[j])) << j;
+                    }
+                    if (lanes == 0) {
+                        continue;
+                    }
+                    do {
+                        const auto j = std::countr_zero(lanes);
+                        candidate_set.Insert(ids[i + j], distances[j], true);
+                        lanes &= lanes - 1;
+                    } while (lanes != 0);
+                    prefetch_next_candidate();
+                } else {
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        candidate_set.Insert(ids[i + j], distances[j], true);
                         prefetch_next_candidate();
                     }
-                }
-                // Only the best remaining candidate needs a CSR row.
-                if (compressed) {
-                    prefetch_next_candidate();
                 }
             }
         }
         for (; i < count; ++i) {
             const auto id = ids[i];
-            candidate_set.Insert(id, pca_distance(id), true);
+            candidate_set.Insert(id,
+                                 cached != nullptr
+                                     ? pca_codec->Distance(packed_query.data(), cached[i])
+                                     : pca_distance(id),
+                                 true);
             prefetch_next_candidate();
         }
     };
@@ -1367,14 +1380,32 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                     valid = std::lower_bound(neighbors, neighbors + valid, total) - neighbors;
                 }
                 uint32_t kept = 0;
-                for (uint32_t i = 0; i < valid; ++i) {
-                    const auto id = neighbors[i];
-                    if (not visited_list->TestAndSet(id)) {
-                        graph->PrefetchPca(id);
-                        csr_neighbors[kept++] = id;
+                const uint8_t* rows[64];
+                const bool cache = pca_codec != nullptr and
+                                   GingerPcaCodec::CodeSize(graph->PcaDim()) == 128 and
+                                   valid <= std::size(rows);
+                if (cache) {
+                    // Issue both cache-line requests independently of the visited bits.
+                    // An already-seen id has a published, usually hot code as well.
+                    for (uint32_t i = 0; i < valid; ++i) {
+                        const auto id = neighbors[i];
+                        const auto* code = graph->PcaCode(id);
+                        __builtin_prefetch(code, 0, 3);
+                        __builtin_prefetch(code + 64, 0, 3);
+                        rows[kept] = code;
+                        csr_neighbors[kept] = id;
+                        kept += static_cast<uint32_t>(not visited_list->TestAndSet(id));
+                    }
+                } else {
+                    for (uint32_t i = 0; i < valid; ++i) {
+                        const auto id = neighbors[i];
+                        if (not visited_list->TestAndSet(id)) {
+                            graph->PrefetchPca(id);
+                            csr_neighbors[kept++] = id;
+                        }
                     }
                 }
-                score_pca_candidates(csr_neighbors.data(), kept, true);
+                score_pca_candidates(csr_neighbors.data(), kept, true, cache ? rows : nullptr);
                 continue;
             }
         }

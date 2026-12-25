@@ -43,6 +43,10 @@ add_library (datacell OBJECT ${DATACELL_SRCS})
 if (DIST_CONTAINS_AVX512)
     set_property (SOURCE ginger_pca_codec.cpp APPEND PROPERTY COMPILE_DEFINITIONS
                   VSAG_GINGER_PCA_AVX512=1)
+    if (PIPNN_COMPILER_AVX512_VNNI_SUPPORTED)
+        set_property (SOURCE ginger_pca_codec.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                      VSAG_GINGER_PCA_AVX512_VNNI=1)
+    endif ()
 endif ()
 target_link_libraries (datacell PRIVATE transform quantizer io attr coverage_config vsag_src_common)
 if (NOT VSAG_DATACELL_COMPILE_JOBS STREQUAL "0")

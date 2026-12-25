@@ -56,13 +56,22 @@ public:
     uint64_t
     GetMemoryUsage() const;
 
+    static uint64_t
+    TileBytes(uint64_t input_dim, uint64_t output_dim);
+
 private:
+    void
+    PackTiles();
+
     void
     Init(uint64_t output_dim);
 
     Allocator* allocator_;
     uint64_t input_dim_;
     Vector<uint8_t> axes_;
+    // Derived D2 tiles are never serialized. The original TQ4 axes stay authoritative.
+    Vector<uint8_t> tiles_{allocator_};
+    Vector<float> steps_{allocator_};
     std::unique_ptr<GingerPcaCodec> projection_;
     std::unique_ptr<GingerPcaCodec> navigation_;
 };

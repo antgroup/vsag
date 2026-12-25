@@ -22,6 +22,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <future>
 #include <limits>
 #include <numeric>
@@ -1989,6 +1990,86 @@ TEST_CASE("D2Graph static KNN handles small expansion budgets", "[ut][hgraph][d2
     REQUIRE_FALSE(idx->Add(data).has_value());
     REQUIRE_FALSE(idx->Remove(ids[0]).has_value());
     REQUIRE(idx->GetNumElements() == n);
+}
+
+TEST_CASE("D2Graph reranks external in-memory 4+4 codes by label",
+          "[ut][hgraph][d2graph][external_supplement]") {
+    constexpr int n = 256, d = 128;
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 41000);
+    std::mt19937 rng(439);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    std::vector<float> vectors(n * d);
+    std::uniform_real_distribution<float> sample(-1, 1);
+    std::generate(vectors.begin(), vectors.end(), [&] { return sample(rng); });
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(n)
+                    ->Dim(d)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Owner(false);
+    auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(d)->Float32Vectors(vectors.data())->Owner(false);
+    auto config = vsag::JsonType::Parse(R"({
+        "dtype":"float32","metric_type":"l2","dim":128,"index_param":{
+            "graph_type":"pipnn","graph_storage_type":"flat","max_degree":32,
+            "ef_construction":160,"build_thread_count":2,"use_d2graph":true,
+            "pipnn_cng_reverse":true,"use_mci":false,"base_io_type":"memory_io",
+            "base_supplement_io_type":"memory_io","base_quantization_type":"rabitq",
+            "precise_quantization_type":"rabitq","rabitq_use_fht":true,"fast_encode_rabitq":true,
+            "use_reorder":true,"reorder_source":"base","rabitq_fused_datacell":true,
+            "rabitq_fused_layout":"external_supplement","rabitq_bits_per_dim_base":4,
+            "rabitq_bits_per_dim_precise":4,"support_duplicate":false,"store_raw_vector":false
+        }})");
+    auto options = config["index_param"];
+    fixtures::TempDir dir("d2_external");
+    std::string rejection;
+    SECTION("compressed graph with independent Ginger PCA") {
+        options["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        options["rabitq_fused_pca_type"].SetString("ginger");
+        options["rabitq_fused_pca_dim"].SetInt(48);
+    }
+    SECTION("flat graph without additional PCA") {
+    }
+    SECTION("external 3+5 remains unsupported") {
+        options["rabitq_bits_per_dim_base"].SetInt(3);
+        options["rabitq_bits_per_dim_precise"].SetInt(5);
+        rejection = "fused 4+4";
+    }
+    SECTION("disk supplement remains unsupported") {
+        options["base_io_type"].SetString("block_memory_io");
+        options["base_supplement_io_type"].SetString("async_io");
+        options["base_supplement_file_path"].SetString(dir.GenerateRandomFile(false));
+        rejection = "in-memory external";
+    }
+    auto created = vsag::Factory::CreateIndex("hgraph", config.Dump());
+    REQUIRE(created.has_value());
+    const auto& index = created.value();
+    REQUIRE(index->Build(data).has_value());
+    const std::string search = R"({"hgraph":{"ef_search":128,"d2_rerank":192}})";
+    auto hits = index->KnnSearch(query, 10, search);
+    if (!rejection.empty()) {
+        REQUIRE_FALSE(hits.has_value());
+        CHECK(hits.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        CHECK(hits.error().message.find(rejection) != std::string::npos);
+        return;
+    }
+    REQUIRE(hits.has_value());
+    REQUIRE(hits.value()->GetDim() == 10);
+    CHECK(hits.value()->GetIds()[0] == ids.front());
+    for (int j = 0; j < 10; ++j) {
+        auto score = index->CalcDistanceById(query, hits.value()->GetIds()[j], true);
+        REQUIRE(score.has_value());
+        CHECK(hits.value()->GetDistances()[j] == Catch::Approx(score.value()).margin(1e-5F));
+    }
+    const std::function<bool(int64_t)> exclude = [&](int64_t id) { return id == ids.front(); };
+    CHECK_FALSE(index->KnnSearch(query, 10, search, exclude).has_value());
+    auto ordinary = index->KnnSearch(query, 10, R"({"hgraph":{"ef_search":128}})", exclude);
+    REQUIRE(ordinary.has_value());
+    REQUIRE(ordinary.value()->GetDim() == 10);
+    const auto* labels = ordinary.value()->GetIds();
+    CHECK(std::find(labels, labels + 10, ids.front()) == labels + 10);
+    CHECK_FALSE(index->Remove(ids.front()).has_value());
 }
 
 TEST_CASE("D2Graph compact navigation supports short and long prefixes", "[ut][hgraph][d2graph]") {

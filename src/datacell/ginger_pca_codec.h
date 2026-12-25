@@ -63,6 +63,10 @@ public:
     static void
     EncodeAxis(const float* axis, uint64_t dim, uint8_t* dst);
 
+    // Expand one axis into its lane in a D2 tile and return its scale.
+    static float
+    PackAxisLane(const uint8_t* axis, uint64_t dim, uint8_t* lane);
+
     static void
     EncodeProjectionQuery(const float* input, uint64_t dim, uint8_t* dst);
 

@@ -421,6 +421,7 @@ HGraphRaBitQFusedDataCell::EstimatedPcaModelBytes() const {
         const auto axes =
             requested_pca_dim_ != 0 ? requested_pca_dim_ : max_automatic_pca_dim(dim_);
         return sizeof(GingerPcaProjection) + axes * GingerPcaCodec::CodeSize(dim_) +
+               GingerPcaProjection::TileBytes(dim_, axes) +
                (axes == 0 ? 0
                           : GingerPcaCodec::EstimateMemoryUsage(dim_) +
                                 GingerPcaCodec::EstimateMemoryUsage(axes));

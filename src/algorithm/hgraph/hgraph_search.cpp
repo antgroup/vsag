@@ -1238,7 +1238,8 @@ HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters 
         rabitq_fused_datacell_ != nullptr and rabitq_fused_datacell_->HasExternalSupplement();
     const bool conjugate_enhancement = use_conjugate_graph_ and params.use_conjugate_graph_search;
     if (params.d2_rerank != 0) {
-        CHECK_ARGUMENT(!external, "d2_rerank does not support external_supplement");
+        CHECK_ARGUMENT(!external || rabitq_fused_datacell_->HasMemorySupplement(),
+                       "d2_rerank requires in-memory external supplements");
         CHECK_ARGUMENT(!conjugate_enhancement,
                        "d2_rerank requires use_conjugate_graph_search=false when a conjugate graph "
                        "is enabled");
@@ -1339,6 +1340,16 @@ HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters 
             !request.threshold_ && request.expected_labels_.empty() && params.d2_rerank >= k &&
             params.ef_search > 0 && params.ef_search <= 10000000;
         CHECK_ARGUMENT(supported_request, "unsupported D2 request");
+        if (external) {
+            // D2 owns the shortlist. Only the fused base scorer can read both
+            // halves through VisitScoringViews without a second reorder stage.
+            const bool fused_44 = use_reorder_ && reorder_by_base_ && rabitq_split_codes_ &&
+                                  rabitq_split_codes_->FusedFilterBits() == 4 &&
+                                  rabitq_split_codes_->FusedSupplementBits() == 4;
+            CHECK_ARGUMENT(fused_44,
+                           "d2_rerank requires fused 4+4 with base reranking for "
+                           "external_supplement");
+        }
         return search_d2(*d2, query->GetFloat32Vectors(), params, k, ctx);
     }
     if (!is_range && query_count > 1 && k == 0) {

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <cmath>
 #include <cstring>
 #include <future>
@@ -24,9 +25,12 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <vector>
 
+#include "ginger_pca_projection.h"
 #include "impl/allocator/safe_allocator.h"
+#include "simd/d2_simd.h"
 #include "unittest.h"
 #include "vsag_exception.h"
 
@@ -200,7 +204,8 @@ TEST_CASE("Ginger navigation dot and L2 agree with unpacked coordinates for unal
 TEST_CASE("Ginger projection uses unrotated axes and full signed dot products",
           "[ut][datacell][ginger_pca_codec]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
-    for (const uint64_t dim : {5, 63, 65, 240, 368, 960, 1024, 133200}) {
+    constexpr int MAX_INT32_DIM = std::numeric_limits<int32_t>::max() / (127 * 127);
+    for (const uint64_t dim : {5, 63, 65, 240, 368, 960, 1024, MAX_INT32_DIM, MAX_INT32_DIM + 1}) {
         CAPTURE(dim);
         GingerPcaCodec codec(allocator.get(), dim);
         std::vector<float> input(dim, 127);
@@ -226,6 +231,17 @@ TEST_CASE("Ginger projection uses unrotated axes and full signed dot products",
         CHECK(dots[2] == 0);
         const double sum = std::accumulate(input.begin(), input.end(), 0.0);
         CHECK(dots[3] == static_cast<float>(sum * 127));
+
+        // Flip both nibble signs at maximum magnitude, including the last safe
+        // int32 dot product and the first dimension requiring a wider sum.
+        std::fill(input.begin(), input.end(), -127.0F);
+        codec.EncodeProjectionQuery(input.data(), dim, query.data());
+        codec.DotBatch4(query.data(), bases, dots);
+        CHECK(dots[0] == -upper);
+        CHECK(dots[1] == upper);
+        CHECK(codec.Dot(query.data(), bases[0]) == -upper);
+        CHECK(codec.Dot(query.data(), bases[1]) == upper);
+
         std::fill(input.begin(), input.end(), 0);
         codec.EncodeProjectionQuery(input.data(), dim, query.data());
         CHECK(codec.Dot(query.data(), bases[0]) == 0);
@@ -240,6 +256,87 @@ TEST_CASE("Ginger projection uses unrotated axes and full signed dot products",
     CHECK(GingerPcaCodec(allocator.get(), 5).Dot(query, packed) == 1246);
     const float invalid[] = {1.0F, std::numeric_limits<float>::quiet_NaN()};
     REQUIRE_THROWS_AS(GingerPcaCodec::EncodeProjectionQuery(invalid, 2, query), VsagException);
+}
+
+TEST_CASE("Projection quantization preserves rounding and rejects nonfinite coordinates",
+          "[ut][datacell][ginger_pca_codec]") {
+    for (uint64_t dim : {63, 64, 80, 240, 1024, 1025}) {
+        CAPTURE(dim);
+        std::vector<float> x(dim + 1);
+        auto* input = x.data() + 1;
+        std::vector<uint8_t> q(GingerPcaCodec::QuerySize(dim) + 2, 0xBA);
+        for (uint64_t i = 0; i < dim; ++i) {
+            input[i] = static_cast<float>(i % 252) - 125.5F;
+        }
+        input[dim - 1] = -127;
+        GingerPcaCodec::EncodeProjectionQuery(input, dim, q.data() + 1);
+        CHECK(q.front() == 0xBA);
+        CHECK(q.back() == 0xBA);
+        for (uint64_t i = 0; i < dim; ++i) {
+            CHECK(static_cast<int8_t>(q[9 + i]) == std::nearbyint(input[i]));
+        }
+        for (auto bad : {std::numeric_limits<float>::quiet_NaN(),
+                         std::numeric_limits<float>::infinity(),
+                         -std::numeric_limits<float>::infinity()}) {
+            input[dim / 2] = bad;
+            REQUIRE_THROWS_AS(GingerPcaCodec::EncodeProjectionQuery(input, dim, q.data() + 1),
+                              VsagException);
+        }
+    }
+}
+
+TEST_CASE("Ginger projection tiles preserve packed axes, signed dots and output width",
+          "[ut][datacell][ginger_pca_codec]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t DIM = 1024;
+    constexpr auto STRIDE = GingerPcaCodec::CodeSize(DIM);
+    GingerPcaCodec codec(allocator.get(), DIM);
+    GingerPcaProjection model(allocator.get(), DIM);
+    std::mt19937 rng(42);
+    std::vector<float> input(DIM);
+    std::vector<uint8_t> query(codec.QuerySize(DIM));
+    for (uint64_t width : {64, 240, 128, 63}) {
+        const bool fractional = width == 128;
+        CAPTURE(width);
+        std::vector<uint8_t> axes(width * STRIDE);
+        for (uint64_t i = 0; i < width; ++i) {
+            for (auto& v : input) {
+                v = static_cast<int>(rng() % 255) - 127;
+            }
+            input[i] = fractional ? 128.1F + i * 0.7F : 127.0F;
+            codec.EncodeAxis(input.data(), DIM, axes.data() + i * STRIDE);
+        }
+        std::stringstream stream;
+        stream.write(reinterpret_cast<const char*>(axes.data()), axes.size());
+        IOStreamReader reader(stream);
+        model.Load(reader, width);
+        REQUIRE(model.Axes().size() == axes.size());
+        CHECK(std::equal(axes.begin(), axes.end(), model.Axes().begin()));
+        for (float scale : {0.0F, 0.5F, -1.0F}) {
+            for (auto& v : input) {
+                v = scale * (static_cast<int>(rng() % 255) - 127);
+            }
+            input[DIM - 1] = scale * (fractional ? 131.3F : 127.0F);
+            codec.EncodeProjectionQuery(input.data(), DIM, query.data());
+            std::vector<float> projected(width + 1, -1);
+            model.Project(input.data(), projected.data());
+            CHECK(projected.back() == -1);
+            for (uint64_t i = 0; i < width; ++i) {
+                const float expected = codec.Dot(query.data(), axes.data() + i * STRIDE);
+                if (fractional) {
+                    // D2 combines the scales before multiplying the integer dot.
+                    REQUIRE_THAT(projected[i], Catch::Matchers::WithinULP(expected, 2));
+                } else {
+                    REQUIRE(projected[i] == expected);
+                }
+            }
+        }
+    }
+    CHECK(GingerPcaProjection::TileBytes(1023, 240) == 0);
+    CHECK(GingerPcaProjection::TileBytes(DIM, 63) == 0);
+    const bool accelerated = d2::GetKernels().project != d2::ScalarKernels().project;
+    CHECK(GingerPcaProjection::TileBytes(DIM, 240) ==
+          (accelerated ? 256 * (DIM + sizeof(float)) : 0));
 }
 
 TEST_CASE("Ginger PCA navigation encodes deterministically across simultaneous readers",

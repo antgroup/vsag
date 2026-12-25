@@ -262,6 +262,8 @@ HGraph 在底层图中使用 PCA 计算邻居距离。建图和 RaBitQ 精排仍
 
 同时使用 Ginger PCA 和 4+4 拆分时，HGraph 对每条查询只做一次投影和编码，上层路由与底层遍历共用同一份 TQ4 查询码。这可能改变底层入口点和相同 `ef_search` 下的召回率。其他拆分位宽、SQ8 Local PCA 和设置了 `hgraph.timeout_ms` 的请求仍在上层使用全维路由。
 
+如果机器支持 AVX-512 VNNI 且编译时启用了 D²Graph 投影内核，当输入维度是 64 的倍数且不超过 2048、输出维度至少为 64 时，Ginger PCA 也会复用该内核。HGraph 在训练或加载时将 TQ4 主轴按每组 64 条展开。以 1024 维投影到 240 维为例，展开的主轴和缩放系数每个索引占用 257 KiB，不写入快照。此优化无需设置 `use_d2graph` 或 `d2_rerank`。其他配置仍直接使用紧凑的 TQ4 主轴计算投影。两个内核的缩放乘法顺序可能不同，投影结果末位可能有舍入差异。启用 AVX-512 的构建还会在支持 AVX-512F 的机器上向量化查询投影前的 int8 量化，要求输入维度至少为 64 且是 16 的倍数。
+
 下面的 HGraph 建索引配置采用 4+4 拆分，并启用 Ginger 自动选维。PCA 导航要求使用 `float32` 向量、`l2`、PiPNN Alpha-CNG 和外置补充码。`pipnn_build_quantization_type` 可选 `"fp32"` 或 `"sq8_local"`。保留 `rabitq_pca_dim: 0`，让拆分码覆盖全部输入维度。
 
 ```json

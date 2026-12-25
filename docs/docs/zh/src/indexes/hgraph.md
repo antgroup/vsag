@@ -390,6 +390,8 @@ D²Graph 要求训练向量与查询向量均为有限值。为 FP32 协方差�
 
 自动模式对至少 1024 条训练样本、原始维度不低于 384 且采样范数近似恒定的数据使用 384 槽 INT4 记录，其他情况和显式 `d2_dim` 使用 INT8。记录的前 8 字节保存缩放系数和原空间范数，因此有效维度比槽位数少 16（INT4）或 8（INT8）。投影矩阵使用 INT8。紧凑模式下，低预算查询可能只读取 256 槽前缀，Top10 还可按距离间隔提前停止。`ef_search` 是上限而非保证扩展次数；请在目标查询集上验证召回。
 
-设置 `d2_rerank` 后，`hgraph` 内只允许同时指定 `ef_search`、`search_no_lock` 和 `use_conjugate_graph_search: false`。启用共轭图的索引必须显式关闭共轭搜索。不支持外置补充码和普通 HGraph 调优参数。结果按返回顺序携带已存储的附加信息。
+设置 `d2_rerank` 后，`hgraph` 内只允许同时指定 `ef_search`、`search_no_lock` 和 `use_conjugate_graph_search: false`。启用共轭图的索引必须显式关闭共轭搜索。不支持普通 HGraph 调优参数。结果按返回顺序携带已存储的附加信息。
+
+融合 RaBitQ 使用 `rabitq_fused_layout: "external_supplement"` 时，D²Graph 要求 4+4 拆分、`use_reorder: true` 和 `reorder_source: "base"`，且两部分编码均在内存中。将 `base_io_type` 与 `base_supplement_io_type` 同时设为 `memory_io` 或同时设为 `block_memory_io`。D²Graph 使用自己的导航码生成候选，再读取前后两组 4 位编码精排。补充码落盘时不能使用 `d2_rerank`。只有调用 `SetImmutable()` 后才能设 `search_no_lock: true`。
 
 仅支持 FP32、L2、64 的倍数维度（64–2048）、出度不超过 64、唯一标签、最多一千万条、无构建缓存、单查询无过滤 KNN。训练后仅支持静态索引。序列化不保存 D²Graph 编码；加载后要使用 `d2_rerank`，须用原始向量重新建库。

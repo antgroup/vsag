@@ -20,6 +20,7 @@
 
 #include "common.h"
 #include "impl/transform/pca_transformer.h"
+#include "simd/d2_simd.h"
 
 namespace vsag {
 namespace {
@@ -29,11 +30,44 @@ valid_shape(uint64_t input_dim, uint64_t output_dim) {
     return output_dim < input_dim and input_dim <= std::numeric_limits<int32_t>::max();
 }
 
+constexpr uint64_t MAX_TILE_DIM = 2048;
+
+uint64_t
+tiled_dim(uint64_t input_dim, uint64_t output_dim) {
+    if (input_dim > MAX_TILE_DIM or input_dim % 64 != 0 or output_dim < 64 or
+        d2::GetKernels().project == d2::ScalarKernels().project) {
+        return 0;
+    }
+    return (output_dim + 63) / 64 * 64;
+}
+
 }  // namespace
+
+uint64_t
+GingerPcaProjection::TileBytes(uint64_t input_dim, uint64_t output_dim) {
+    return tiled_dim(input_dim, output_dim) * (input_dim + sizeof(float));
+}
+
+void
+GingerPcaProjection::PackTiles() {
+    const auto padded = tiled_dim(input_dim_, Dim());
+    if (padded == 0) {
+        return;
+    }
+    tiles_.resize(padded * input_dim_);
+    steps_.resize(padded);
+    for (uint64_t i = 0; i < Dim(); ++i) {
+        const auto* axis = axes_.data() + i * GingerPcaCodec::CodeSize(input_dim_);
+        auto* lane = tiles_.data() + (i / 64) * 64 * input_dim_ + (i % 64) * 4;
+        steps_[i] = GingerPcaCodec::PackAxisLane(axis, input_dim_, lane);
+    }
+}
 
 void
 GingerPcaProjection::Init(uint64_t output_dim) {
     CHECK_ARGUMENT(valid_shape(input_dim_, output_dim), "invalid Ginger PCA projection shape");
+    tiles_.clear();
+    steps_.clear();
     axes_.resize(output_dim * GingerPcaCodec::CodeSize(input_dim_));
     if (output_dim == 0) {
         projection_.reset();
@@ -56,6 +90,7 @@ GingerPcaProjection::Train(const float* data, uint64_t count, uint64_t requested
                                    input_dim_,
                                    axes_.data() + i * GingerPcaCodec::CodeSize(input_dim_));
     }
+    PackTiles();
 }
 
 void
@@ -75,6 +110,7 @@ GingerPcaProjection::Load(StreamReader& reader, uint64_t output_dim) {
         const bool valid_scale = std::isfinite(meta[0]) and std::isfinite(meta[1]) and meta[1] > 0;
         CHECK_ARGUMENT(valid_scale, "invalid Ginger PCA axis scale");
     }
+    PackTiles();
 }
 
 void
@@ -83,6 +119,27 @@ GingerPcaProjection::Project(const float* input, float* projected) const {
     GingerPcaCodec::EncodeProjectionQuery(input, input_dim_, query.data());
     const auto stride = GingerPcaCodec::CodeSize(input_dim_);
     const auto dim = Dim();
+    if (not tiles_.empty()) {
+        float scale;
+        std::memcpy(&scale, query.data() + sizeof(float), sizeof(float));
+        const auto* q = reinterpret_cast<const int8_t*>(query.data() + 2 * sizeof(float));
+        int sum = 0;
+        for (uint64_t i = 0; i < input_dim_; ++i) {
+            sum += q[i];
+        }
+        // D2 writes full 64-axis tiles. Only copy the logical width to the caller.
+        alignas(64) float scratch[MAX_TILE_DIM];
+        d2::GetKernels().project(tiles_.data(),
+                                 q,
+                                 steps_.data(),
+                                 scale,
+                                 128 * sum,
+                                 scratch,
+                                 static_cast<int>(input_dim_),
+                                 static_cast<int>(steps_.size()));
+        std::memcpy(projected, scratch, dim * sizeof(float));
+        return;
+    }
     uint64_t i = 0;
     for (; i + 4 <= dim; i += 4) {
         const uint8_t* axis = axes_.data() + i * stride;
@@ -96,7 +153,8 @@ GingerPcaProjection::Project(const float* input, float* projected) const {
 
 uint64_t
 GingerPcaProjection::GetMemoryUsage() const {
-    return sizeof(*this) + axes_.capacity() +
+    return sizeof(*this) + axes_.capacity() + tiles_.capacity() +
+           steps_.capacity() * sizeof(float) +
            (projection_ ? 2 * sizeof(GingerPcaCodec) + projection_->GetMemoryUsage() +
                               navigation_->GetMemoryUsage()
                         : 0);

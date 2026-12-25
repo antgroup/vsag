@@ -191,6 +191,39 @@ bucket(float value) {
     return idx | (value > 0 ? 0 : 8);
 }
 
+#ifdef VSAG_GINGER_PCA_AVX512
+// The absolute IEEE-754 bit patterns are ordered as unsigned integers.
+// NaN and infinity both sort above all finite values.
+__attribute__((target("avx512f"))) void
+encode_projection_avx512(const float* input, uint64_t dim, uint8_t* dst) {
+    auto peak = _mm512_setzero_si512();
+    const auto magnitude = _mm512_set1_epi32(0x7fffffff);
+    for (uint64_t i = 0; i < dim; i += 16) {
+        const auto bits = _mm512_castps_si512(_mm512_loadu_ps(input + i));
+        peak = _mm512_max_epu32(peak, _mm512_and_si512(bits, magnitude));
+    }
+    const auto abs_bits = _mm512_reduce_max_epu32(peak);
+    CHECK_ARGUMENT(abs_bits < 0x7f800000U, "nonfinite Ginger PCA coordinate");
+    float max_abs;
+    std::memcpy(&max_abs, &abs_bits, sizeof(float));
+    if (max_abs <= 1e-12F) {
+        std::memset(dst, 0, GingerPcaCodec::QuerySize(dim));
+        return;
+    }
+    write_header(dst, {0, max_abs / 127.0F});
+    const auto scale = _mm512_set1_ps(127.0F / max_abs);
+    const auto lower = _mm512_set1_ps(-127.0F);
+    const auto upper = _mm512_set1_ps(127.0F);
+    for (uint64_t i = 0; i < dim; i += 16) {
+        const auto f = _mm512_mul_ps(_mm512_loadu_ps(input + i), scale);
+        const auto bounded = _mm512_min_ps(upper, _mm512_max_ps(lower, f));
+        const auto q = _mm512_roundscale_ps(bounded, _MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC);
+        const auto bytes = _mm512_cvtepi32_epi8(_mm512_cvttps_epi32(q));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + sizeof(Header) + i), bytes);
+    }
+}
+#endif
+
 float
 max_abs_value(const float* input, uint64_t dim) {
     float max_abs = 0;
@@ -235,45 +268,23 @@ pack_navigation(const float* values, uint64_t dim, float squared_norm, bool quer
 
 #ifdef VSAG_GINGER_PCA_AVX2
 #ifdef VSAG_GINGER_PCA_AVX512
-// The sign bit of each 4-bit index negates its centroid. Fold both query signs
-// into the packed indices in one XOR, then use unsigned magnitudes for maddubs.
-// Each adjacent pair is bounded by 2 * 127 * 127, so no int16 saturation occurs.
-template <uint64_t count, bool two_lines = false>
-__attribute__((target("avx512f,avx512bw"))) void
-dot_avx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
-    const auto lut =
-        _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(CENTROIDS)));
-    const auto mask = _mm512_set1_epi8(15);
-    const auto ones = _mm512_set1_epi16(1);
-    __m512i sums[count]{};
-    // A 128-byte row fits in two cache lines. Mask out the header in the
-    // first dot product so neither base load straddles the two lines.
-    if constexpr (two_lines) {
-        pairs = 128 - sizeof(Header);
-    }
-    for (uint64_t i = 0; i < pairs; i += 64) {
-        const auto start = two_lines ? i : sizeof(Header) + std::min(i, pairs - 64);
-        const auto skip = two_lines ? (i == 0 ? sizeof(Header) : 0) : i + sizeof(Header) - start;
-        const __mmask64 active = ~uint64_t{0} << skip;
-        const auto* row = query - sizeof(Header) + start;
-        const auto q0 = _mm512_maskz_loadu_epi8(active, row);
-        const auto q1 = _mm512_maskz_loadu_epi8(active, row + pairs);
-        const auto flip =
-            _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(q0, 4), _mm512_set1_epi8(8)),
-                            _mm512_and_si512(q1, _mm512_set1_epi8(-128)));
-        const auto mag0 = _mm512_abs_epi8(q0);
-        const auto mag1 = _mm512_abs_epi8(q1);
-        for (uint64_t b = 0; b < count; ++b) {
-            const auto code = _mm512_loadu_si512(bases[b] + start);
-            const auto bits = _mm512_xor_si512(code, flip);
-            const auto lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(bits, mask));
-            const auto hi =
-                _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(bits, 4), mask));
-            const auto even = _mm512_madd_epi16(_mm512_maddubs_epi16(mag0, lo), ones);
-            const auto odd = _mm512_madd_epi16(_mm512_maddubs_epi16(mag1, hi), ones);
-            sums[b] = _mm512_add_epi32(sums[b], _mm512_add_epi32(even, odd));
-        }
-    }
+// Mask the header of a two-cache-line row, or the overlap of a short
+// final block. Neither the query nor the packed codes need read padding.
+template <bool two_lines>
+__attribute__((target("avx512f,avx512bw"))) inline uint64_t
+load_query_block(const uint8_t* query, uint64_t pairs, uint64_t i, __m512i& q0, __m512i& q1) {
+    const auto start = two_lines ? i : sizeof(Header) + std::min(i, pairs - 64);
+    const auto skip = two_lines ? (i == 0 ? sizeof(Header) : 0) : i + sizeof(Header) - start;
+    const __mmask64 active = ~uint64_t{0} << skip;
+    const auto* row = query - sizeof(Header) + start;
+    q0 = _mm512_maskz_loadu_epi8(active, row);
+    q1 = _mm512_maskz_loadu_epi8(active, row + pairs);
+    return start;
+}
+
+template <uint64_t count>
+__attribute__((target("avx512f,avx512bw"))) inline void
+reduce_avx512(const __m512i* sums, float* out) {
     if constexpr (count == 4) {
         // Each 128-bit lane holds one partial sum per base. Fold the four
         // lanes together once, keeping the same integer accumulation.
@@ -291,6 +302,92 @@ dot_avx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, fl
     } else {
         out[0] = static_cast<float>(_mm512_reduce_add_epi32(sums[0]));
     }
+}
+
+// Fold the query signs into the centroid indices for unsigned magnitudes.
+// Each adjacent pair is bounded by 2 * 127 * 127, so maddubs never saturates.
+template <uint64_t count, bool two_lines>
+__attribute__((target("avx512f,avx512bw"))) void
+dot_avx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
+    const auto lut =
+        _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(CENTROIDS)));
+    const auto mask = _mm512_set1_epi8(15);
+    const auto ones = _mm512_set1_epi16(1);
+    __m512i sums[count]{};
+    if constexpr (two_lines) {
+        pairs = 128 - sizeof(Header);
+    }
+    for (uint64_t i = 0; i < pairs; i += 64) {
+        __m512i q0, q1;
+        const auto start = load_query_block<two_lines>(query, pairs, i, q0, q1);
+        const auto flip =
+            _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(q0, 4), _mm512_set1_epi8(8)),
+                            _mm512_and_si512(q1, _mm512_set1_epi8(-128)));
+        const auto mag0 = _mm512_abs_epi8(q0);
+        const auto mag1 = _mm512_abs_epi8(q1);
+        for (uint64_t b = 0; b < count; ++b) {
+            const auto code = _mm512_loadu_si512(bases[b] + start);
+            const auto bits = _mm512_xor_si512(code, flip);
+            const auto lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(bits, mask));
+            const auto hi =
+                _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(bits, 4), mask));
+            const auto even = _mm512_madd_epi16(_mm512_maddubs_epi16(mag0, lo), ones);
+            const auto odd = _mm512_madd_epi16(_mm512_maddubs_epi16(mag1, hi), ones);
+            sums[b] = _mm512_add_epi32(sums[b], _mm512_add_epi32(even, odd));
+        }
+    }
+    reduce_avx512<count>(sums, out);
+}
+
+#ifdef VSAG_GINGER_PCA_AVX512_VNNI
+// VPDPBUSD takes unsigned bytes times signed bytes. Bias the centroid table
+// by 128, then subtract 128 * sum(query) once per result. All bases share
+// the correction, and the masked lanes contribute zero to both terms.
+template <uint64_t count, bool two_lines>
+__attribute__((target("avx512f,avx512bw,avx512vnni"))) void
+dot_avx512_vnni(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
+    const auto lut =
+        _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(CENTROIDS)));
+    const auto offset = _mm512_set1_epi8(-128);
+    const auto biased_lut = _mm512_xor_si512(lut, offset);
+    auto correction = _mm512_setzero_si512();
+    const auto mask = _mm512_set1_epi8(15);
+    __m512i sums[count]{};
+    if constexpr (two_lines) {
+        pairs = 128 - sizeof(Header);
+    }
+    for (uint64_t i = 0; i < pairs; i += 64) {
+        __m512i q0, q1;
+        const auto start = load_query_block<two_lines>(query, pairs, i, q0, q1);
+        correction = _mm512_dpbusd_epi32(correction, offset, q0);
+        correction = _mm512_dpbusd_epi32(correction, offset, q1);
+        for (uint64_t b = 0; b < count; ++b) {
+            const auto bits = _mm512_loadu_si512(bases[b] + start);
+            const auto lo = _mm512_shuffle_epi8(biased_lut, _mm512_and_si512(bits, mask));
+            const auto hi =
+                _mm512_shuffle_epi8(biased_lut, _mm512_and_si512(_mm512_srli_epi16(bits, 4), mask));
+            sums[b] = _mm512_dpbusd_epi32(sums[b], lo, q0);
+            sums[b] = _mm512_dpbusd_epi32(sums[b], hi, q1);
+        }
+    }
+    // Remove the bias before reducing. Each int32 lane holds only a
+    // sixteenth of the products, so even the biased sums fit at max_dim.
+    for (uint64_t b = 0; b < count; ++b) {
+        sums[b] = _mm512_sub_epi32(sums[b], correction);
+    }
+    reduce_avx512<count>(sums, out);
+}
+#endif
+
+template <uint64_t count, bool two_lines>
+void
+dispatch_avx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
+#ifdef VSAG_GINGER_PCA_AVX512_VNNI
+    if (__builtin_cpu_supports("avx512vnni")) {
+        return dot_avx512_vnni<count, two_lines>(query, bases, pairs, out);
+    }
+#endif
+    dot_avx512<count, two_lines>(query, bases, pairs, out);
 }
 #endif
 
@@ -359,9 +456,9 @@ score(const uint8_t* query, const uint8_t* const* bases, uint64_t dim, float* ou
         if (pairs >= 64 && __builtin_cpu_supports("avx512f") &&
             __builtin_cpu_supports("avx512bw")) {
             if (pairs == 128 - sizeof(Header)) {
-                dot_avx512<count, true>(q, bases, pairs, out);
+                dispatch_avx512<count, true>(q, bases, pairs, out);
             } else {
-                dot_avx512<count>(q, bases, pairs, out);
+                dispatch_avx512<count, false>(q, bases, pairs, out);
             }
         } else
 #endif
@@ -507,8 +604,25 @@ GingerPcaCodec::EncodeAxis(const float* axis, uint64_t dim, uint8_t* dst) {
     }
 }
 
+float
+GingerPcaCodec::PackAxisLane(const uint8_t* axis, uint64_t dim, uint8_t* lane) {
+    // Projection nibbles encode the first and second halves, not adjacent coordinates.
+    const auto* codes = axis + sizeof(Header);
+    for (uint64_t i = 0; i < dim / 2; ++i) {
+        const auto pos = (i / 4) * 256 + i % 4;
+        lane[pos] = static_cast<uint8_t>(128 + CENTROIDS[codes[i] & 15]);
+        lane[pos + (dim / 2) * 64] = static_cast<uint8_t>(128 + CENTROIDS[codes[i] >> 4]);
+    }
+    return read_header(axis).scale;
+}
+
 void
 GingerPcaCodec::EncodeProjectionQuery(const float* input, uint64_t dim, uint8_t* dst) {
+#ifdef VSAG_GINGER_PCA_AVX512
+    if (dim >= 64 && dim % 16 == 0 && __builtin_cpu_supports("avx512f")) {
+        return encode_projection_avx512(input, dim, dst);
+    }
+#endif
     const float max_abs = max_abs_value(input, dim);
     if (max_abs <= 1e-12F) {
         std::memset(dst, 0, QuerySize(dim));
