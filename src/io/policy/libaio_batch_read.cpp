@@ -23,10 +23,30 @@
 #include <string>
 #include <vector>
 
+#include "fmt/format.h"
 #include "io/policy/direct_single_read.h"
 #include "vsag_exception.h"
 
 namespace vsag {
+
+void
+LibAioBatchRead::CompleteRead(const io_event& event,
+                              const DirectReadBuffer& buffer,
+                              uint8_t* destination) {
+    // libaio stores negative errno values in an unsigned long.
+    const auto result = static_cast<long>(event.res);
+    if (result < 0 or event.res2 != 0 or event.res < buffer.MinimumResultSize() or
+        event.res > buffer.SubmitSize()) {
+        throw VsagException(
+            ErrorType::INTERNAL_ERROR,
+            fmt::format("libaio read failed: result={}, res2={}, offset={}, size={}",
+                        result,
+                        event.res2,
+                        buffer.SubmitOffset(),
+                        buffer.SubmitSize()));
+    }
+    std::memcpy(destination, buffer.Data(), buffer.RequestedSize());
+}
 
 namespace {
 
@@ -146,13 +166,7 @@ execute(IOContextPool* pool, const PosixFile& file, uint64_t count, Destination&
             for (int64_t i = 0; i < submitted; ++i) {
                 const struct io_event& event = context->events_[i];
                 auto* pending = static_cast<PendingRead*>(event.data);
-                if (event.res < 0 or event.res2 != 0 or
-                    static_cast<uint64_t>(event.res) < pending->buffer.MinimumResultSize()) {
-                    throw VsagException(ErrorType::INTERNAL_ERROR,
-                                        "libaio read completed with short or failed result");
-                }
-                std::memcpy(
-                    pending->destination, pending->buffer.Data(), pending->buffer.RequestedSize());
+                LibAioBatchRead::CompleteRead(event, pending->buffer, pending->destination);
             }
             submitted_total += submitted;
         }
