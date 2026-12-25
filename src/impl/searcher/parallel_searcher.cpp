@@ -317,11 +317,29 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
         operator=(const WorkerDrainGuard&) = delete;
 
         void
-        Drain(bool rethrow_first) {
-            if (not rethrow_first) {
+        Finish() {
+            drain_impl(true, false);
+        }
+
+        void
+        AbortAndRethrow() {
+            drain_impl(true, true);
+        }
+
+        ~WorkerDrainGuard() noexcept {
+            try {
+                drain_impl(false, true);
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
+        }
+
+    private:
+        void
+        drain_impl(bool rethrow_first, bool abort_workers) {
+            if (abort_workers or not rethrow_first) {
                 stop_flag.store(true, std::memory_order_release);
             }
-            const bool aborting = stop_flag.load(std::memory_order_acquire);
+            const bool aborting = abort_workers or not rethrow_first;
             const uint64_t submitted = worker_futures.size();
             for (uint64_t i = 0; i < submitted; ++i) {
                 while (not exited_flags[i].load(std::memory_order_acquire) and
@@ -350,13 +368,6 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
             worker_futures.clear();
             if (rethrow_first and first_error != nullptr) {
                 std::rethrow_exception(first_error);
-            }
-        }
-
-        ~WorkerDrainGuard() noexcept {
-            try {
-                Drain(false);
-            } catch (...) {  // NOLINT(bugprone-empty-catch)
             }
         }
     } worker_drain_guard(queues, futures, worker_exited.get(), stop_workers);
@@ -463,8 +474,7 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
                                     lower_bounds,
                                     to_be_visited_id.data() + offset,
                                     assigned})) {
-                stop_workers.store(true, std::memory_order_release);
-                worker_drain_guard.Drain(true);
+                worker_drain_guard.AbortAndRethrow();
                 throw std::runtime_error("ParallelSearcher task queue overflow");
             }
             offset += assigned;
@@ -475,8 +485,7 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
         while (num_points.load(std::memory_order_acquire) < count_no_visited) {
             if (offset >= count_no_visited) {
                 if (worker_failed.load(std::memory_order_acquire)) {
-                    stop_workers.store(true, std::memory_order_release);
-                    worker_drain_guard.Drain(true);
+                    worker_drain_guard.AbortAndRethrow();
                     throw std::runtime_error("ParallelSearcher helper exited unexpectedly");
                 }
                 CpuRelax();
@@ -592,7 +601,7 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
         }
     }
 
-    worker_drain_guard.Drain(true);
+    worker_drain_guard.Finish();
 
     if (ctx != nullptr and ctx->stats != nullptr) {
         ctx->stats->dist_cmp.fetch_add(dist_cmp, std::memory_order_relaxed);

@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <limits>
 #include <memory>
@@ -60,6 +61,61 @@ arm_thread_exit_probe(std::atomic<uint64_t>& counter,
     probe.notify_mutex = notify_mutex;
     probe.notify_cv = notify_cv;
 }
+
+// Constructed during dynamic initialization before main() (and before DeferredWorkerReaper is
+// initialized), in exact TU definition order:
+//   1. g_early_static_exit_verifier  -> destroyed LAST, verifies late workers finished TLS exit
+//   2. g_early_static_pool_holder    -> destroyed AFTER initial reaper atexit flush, triggers
+//                                       worker-side ~DefaultThreadPool() during static teardown
+struct EarlyStaticExitVerifier {
+    std::atomic<bool> armed{false};
+    std::atomic<uint64_t> expected_exits{0};
+    std::atomic<uint64_t> tls_exited{0};
+
+    EarlyStaticExitVerifier() noexcept {
+        armed.store(false, std::memory_order_relaxed);
+    }
+
+    ~EarlyStaticExitVerifier() noexcept {
+        if (armed.load(std::memory_order_acquire) &&
+            tls_exited.load(std::memory_order_acquire) !=
+                expected_exits.load(std::memory_order_acquire)) {
+            std::_Exit(99);
+        }
+    }
+};
+
+struct EarlyStaticPoolHolder {
+    struct ArmedPool {
+        std::shared_ptr<DefaultThreadPool> pool;
+        std::promise<void> allow_reset;
+        std::future<void> owner_future;
+    };
+
+    std::unique_ptr<ArmedPool> armed_pool;
+
+    EarlyStaticPoolHolder() noexcept : armed_pool(nullptr) {
+    }
+
+    ~EarlyStaticPoolHolder() noexcept {
+        if (!armed_pool || !armed_pool->pool) {
+            return;
+        }
+        // Force reaper thread startup to fail during late static teardown so the re-registered
+        // atexit flush hook itself must drain and join the preserved worker handles before
+        // ~EarlyStaticExitVerifier() runs.
+        DefaultThreadPool::FailNextReaperThreadStartForTesting();
+        armed_pool->pool.reset();
+        armed_pool->allow_reset.set_value();
+        if (armed_pool->owner_future.valid()) {
+            armed_pool->owner_future.wait();
+        }
+        armed_pool.reset();
+    }
+};
+
+EarlyStaticExitVerifier g_early_static_exit_verifier;
+EarlyStaticPoolHolder g_early_static_pool_holder;
 
 }  // namespace
 
@@ -452,6 +508,81 @@ TEST_CASE("DefaultThreadPool Worker Releasing Last Shared Owner Avoids Self-And-
 
         run_failed_reaper_case();
         REQUIRE(warmup_exited.load(std::memory_order_acquire) == 1);
+    }
+
+    SECTION("Late worker-side pool destruction after atexit flush re-arms and joins cleanly") {
+        // Simulate the initial atexit flush running before an earlier-constructed static service
+        // releases its pool's final shared_ptr on a worker thread.
+        DefaultThreadPool::SimulateAtExitFlushForTesting();
+
+        std::atomic<uint64_t> late_tls_exited{0};
+        std::atomic<bool> late_trailing_ran{false};
+        {
+            auto pool = std::make_shared<DefaultThreadPool>(1);
+            // Simulate initial atexit flush occurring after pool creation as well.
+            DefaultThreadPool::SimulateAtExitFlushForTesting();
+
+            std::promise<void> started;
+            std::promise<void> allow_reset;
+            auto reset_gate = allow_reset.get_future();
+            auto owner_future =
+                pool->Enqueue([pool, &late_tls_exited, &started, &reset_gate]() mutable {
+                    arm_thread_exit_probe(late_tls_exited);
+                    started.set_value();
+                    reset_gate.wait();
+                    pool.reset();
+                });
+            started.get_future().wait();
+
+            auto trailing_future = pool->Enqueue([&late_trailing_ran]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                late_trailing_ran.store(true, std::memory_order_release);
+            });
+
+            DefaultThreadPool::FailNextReaperThreadStartForTesting();
+            pool.reset();
+            allow_reset.set_value();
+
+            owner_future.get();
+            DefaultThreadPool::SimulateAtExitFlushForTesting();
+            REQUIRE(late_trailing_ran.load(std::memory_order_acquire));
+            REQUIRE(late_tls_exited.load(std::memory_order_acquire) == 1);
+            trailing_future.get();
+        }
+
+        // Also arm the real pre-main static service probe once so process exit exercises actual
+        // __cxa_finalize reverse destruction ordering under ASan.
+        if (!g_early_static_exit_verifier.armed.exchange(true, std::memory_order_acq_rel)) {
+            auto entry = std::make_unique<EarlyStaticPoolHolder::ArmedPool>();
+            entry->pool = std::make_shared<DefaultThreadPool>(2);
+
+            std::promise<void> peer_ready;
+            std::promise<void> hold_peer;
+            auto hold_peer_gate = hold_peer.get_future();
+            auto peer_future = entry->pool->Enqueue([&peer_ready, &hold_peer_gate]() {
+                arm_thread_exit_probe(g_early_static_exit_verifier.tls_exited);
+                peer_ready.set_value();
+                hold_peer_gate.wait();
+            });
+            peer_ready.get_future().wait();
+
+            std::promise<void> owner_started;
+            auto reset_gate = entry->allow_reset.get_future().share();
+            auto pool_copy = entry->pool;
+            entry->owner_future =
+                entry->pool->Enqueue([pool_copy, &owner_started, reset_gate]() mutable {
+                    arm_thread_exit_probe(g_early_static_exit_verifier.tls_exited);
+                    owner_started.set_value();
+                    reset_gate.wait();
+                    pool_copy.reset();
+                });
+            owner_started.get_future().wait();
+            hold_peer.set_value();
+            peer_future.get();
+
+            g_early_static_exit_verifier.expected_exits.store(2, std::memory_order_release);
+            g_early_static_pool_holder.armed_pool = std::move(entry);
+        }
     }
 }
 

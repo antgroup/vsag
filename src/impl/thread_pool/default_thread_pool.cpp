@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -145,8 +147,17 @@ class DefaultThreadPool::DeferredWorkerReaper {
 public:
     static DeferredWorkerReaper&
     Instance() {
-        static DeferredWorkerReaper instance;
-        return instance;
+        // Constructed in non-destroying static storage so late static destructors (for objects
+        // initialized before DefaultThreadPool / DeferredWorkerReaper) never invoke Enqueue,
+        // EnqueueBatch, or Flush on destroyed synchronization primitives.
+        alignas(DeferredWorkerReaper) static unsigned char storage[sizeof(DeferredWorkerReaper)];
+        static auto* const instance = new (storage) DeferredWorkerReaper();
+        return *instance;
+    }
+
+    static bool
+    IsStaticTeardownStarted() noexcept {
+        return static_teardown_started.load(std::memory_order_acquire);
     }
 
     DeferredWorkerReaper(const DeferredWorkerReaper&) = delete;
@@ -157,8 +168,22 @@ public:
     operator=(DeferredWorkerReaper&&) = delete;
 
     void
+    EnsureExitFlushRegistered() noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ensure_atexit_flush_registered_locked();
+        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        }
+    }
+
+    void
     FailNextStartForTesting() noexcept {
         fail_next_reaper_start_.store(true, std::memory_order_release);
+    }
+
+    void
+    SimulateAtExitFlushForTesting() noexcept {
+        flush_impl(true);
     }
 
     void
@@ -175,6 +200,9 @@ public:
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 append_one_locked(worker);
+                if (pending_head_ != nullptr) {
+                    ensure_atexit_flush_registered_locked();
+                }
                 prepare_reaper_start_locked(
                     previous_reaper, need_spawn_after_join, started, &error_message);
             }
@@ -199,6 +227,9 @@ public:
                 std::lock_guard<std::mutex> lock(mutex_);
                 append_batch_locked(first);
                 append_batch_locked(second);
+                if (pending_head_ != nullptr) {
+                    ensure_atexit_flush_registered_locked();
+                }
                 prepare_reaper_start_locked(
                     previous_reaper, need_spawn_after_join, started, &error_message);
             }
@@ -213,7 +244,38 @@ public:
 
     void
     Flush() noexcept {
-        if (current_worker_ != nullptr &&
+        flush_impl(false);
+    }
+
+private:
+    DeferredWorkerReaper() {
+        ensure_atexit_flush_registered_locked();
+    }
+
+    ~DeferredWorkerReaper() = default;
+
+    static void
+    on_atexit_flush() noexcept {
+        static_teardown_started.store(true, std::memory_order_release);
+        try {
+            Instance().flush_impl(true);
+        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        }
+    }
+
+    void
+    ensure_atexit_flush_registered_locked() noexcept {
+        if (atexit_flush_armed_) {
+            return;
+        }
+        if (std::atexit(&DeferredWorkerReaper::on_atexit_flush) == 0) {
+            atexit_flush_armed_ = true;
+        }
+    }
+
+    void
+    flush_impl(bool from_atexit) noexcept {
+        if (!from_atexit && current_worker_ != nullptr &&
             current_worker_->deferred_to_reaper.load(std::memory_order_acquire)) {
             return;
         }
@@ -223,11 +285,17 @@ public:
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 if (reaper_thread_.get_id() == self_id) {
+                    if (from_atexit) {
+                        atexit_flush_armed_ = false;
+                    }
                     return;
                 }
                 for (;;) {
                     if (current_worker_ != nullptr &&
                         current_worker_->deferred_to_reaper.load(std::memory_order_acquire)) {
+                        if (from_atexit) {
+                            atexit_flush_armed_ = false;
+                        }
                         (void)try_start_reaper_locked(nullptr);
                         return;
                     }
@@ -242,6 +310,9 @@ public:
                         continue;
                     }
                     if (pending_head_ == nullptr && active_drainers_ == 0) {
+                        if (from_atexit) {
+                            atexit_flush_armed_ = false;
+                        }
                         break;
                     }
                     idle_cv_.wait(lock, [this]() {
@@ -262,13 +333,6 @@ public:
             }
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
-    }
-
-private:
-    DeferredWorkerReaper() = default;
-
-    ~DeferredWorkerReaper() noexcept {
-        Flush();
     }
 
     void
@@ -386,7 +450,7 @@ private:
                 started = false;
             }
         }
-        if (!started) {
+        if (!started && !IsStaticTeardownStarted()) {
             try {
                 logger::error(
                     "DefaultThreadPool failed to start deferred worker reaper thread ({}); "
@@ -453,10 +517,12 @@ private:
                                         std::vector<std::shared_ptr<WorkerHandle>>* first,
                                         std::vector<std::shared_ptr<WorkerHandle>>* second,
                                         const char* reason) noexcept {
-        try {
-            logger::error("DefaultThreadPool failed to lock deferred worker reaper mutex: {}",
-                          reason);
-        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        if (!IsStaticTeardownStarted()) {
+            try {
+                logger::error("DefaultThreadPool failed to lock deferred worker reaper mutex: {}",
+                              reason);
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
         }
         if (single != nullptr) {
             detach_one_noexcept(*single);
@@ -469,6 +535,8 @@ private:
         }
     }
 
+    inline static std::atomic<bool> static_teardown_started{false};
+
     std::mutex mutex_;
     std::condition_variable idle_cv_;
     std::shared_ptr<WorkerHandle> pending_head_;
@@ -477,10 +545,12 @@ private:
     std::uint64_t active_drainers_{0};
     std::atomic<bool> fail_next_reaper_start_{false};
     bool reaper_thread_active_{false};
+    bool atexit_flush_armed_{false};
 };
 
 DefaultThreadPool::DefaultThreadPool(std::uint64_t threads)
     : state_(std::make_shared<SharedState>(allocate_pool_id(), threads)) {
+    DeferredWorkerReaper::Instance().EnsureExitFlushRegistered();
     try {
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
@@ -502,12 +572,26 @@ DefaultThreadPool::~DefaultThreadPool() {
 
 void
 DefaultThreadPool::FlushDeferredWorkerJoins() noexcept {
-    DeferredWorkerReaper::Instance().Flush();
+    try {
+        DeferredWorkerReaper::Instance().Flush();
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
 }
 
 void
 DefaultThreadPool::FailNextReaperThreadStartForTesting() noexcept {
-    DeferredWorkerReaper::Instance().FailNextStartForTesting();
+    try {
+        DeferredWorkerReaper::Instance().FailNextStartForTesting();
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+}
+
+void
+DefaultThreadPool::SimulateAtExitFlushForTesting() noexcept {
+    try {
+        DeferredWorkerReaper::Instance().SimulateAtExitFlushForTesting();
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
 }
 
 void
@@ -589,15 +673,20 @@ DefaultThreadPool::join_raw_thread_noexcept(std::thread& thread, const char* rol
     try {
         thread.join();
     } catch (const std::exception& e) {
-        try {
-            logger::error("DefaultThreadPool failed to join {} thread: {}", role, e.what());
-        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        if (!DeferredWorkerReaper::IsStaticTeardownStarted()) {
+            try {
+                logger::error("DefaultThreadPool failed to join {} thread: {}", role, e.what());
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
         }
         detach_raw_thread_noexcept(thread);
     } catch (...) {
-        try {
-            logger::error("DefaultThreadPool failed to join {} thread: unknown exception", role);
-        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        if (!DeferredWorkerReaper::IsStaticTeardownStarted()) {
+            try {
+                logger::error("DefaultThreadPool failed to join {} thread: unknown exception",
+                              role);
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
         }
         detach_raw_thread_noexcept(thread);
     }
@@ -644,15 +733,20 @@ DefaultThreadPool::shutdown() noexcept {
         retired.workers.swap(state->retired_workers);
         active.workers.swap(state->active_workers);
     } catch (const std::exception& e) {
-        try {
-            logger::error("DefaultThreadPool failed to lock mutex during shutdown: {}", e.what());
-        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        if (!DeferredWorkerReaper::IsStaticTeardownStarted()) {
+            try {
+                logger::error("DefaultThreadPool failed to lock mutex during shutdown: {}",
+                              e.what());
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
         }
         return;
     } catch (...) {
-        try {
-            logger::error("DefaultThreadPool failed to lock mutex during shutdown");
-        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        if (!DeferredWorkerReaper::IsStaticTeardownStarted()) {
+            try {
+                logger::error("DefaultThreadPool failed to lock mutex during shutdown");
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
         }
         return;
     }

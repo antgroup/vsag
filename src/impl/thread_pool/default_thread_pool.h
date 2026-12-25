@@ -75,9 +75,15 @@ public:
 
     // Test hook: forces the next on-demand deferred reaper thread creation to fail so tests can
     // deterministically verify that deferred worker handles remain preserved and joined by
-    // FlushDeferredWorkerJoins().
+    // FlushDeferredWorkerJoins() or a re-armed atexit flush hook.
     static void
     FailNextReaperThreadStartForTesting() noexcept;
+
+    // Test hook: simulates an atexit flush pass (draining pending deferred joins and disarming the
+    // current atexit registration) so unit tests can deterministically exercise late static pool
+    // destruction occurring after the initial exit flush has already run.
+    static void
+    SimulateAtExitFlushForTesting() noexcept;
 
 private:
     struct WorkerHandle;
