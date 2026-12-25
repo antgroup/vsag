@@ -17,13 +17,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <future>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 #include "impl/allocator/default_allocator.h"
@@ -57,10 +60,12 @@ public:
 
     uint64_t limit{std::numeric_limits<uint64_t>::max()};
     uint64_t rejected{0};
+    std::atomic<uint64_t> requested{0};
 
 private:
     void
     check_size(uint64_t size) {
+        requested.fetch_add(size, std::memory_order_relaxed);
         if (size > limit) {
             ++rejected;
             throw std::bad_alloc();
@@ -169,6 +174,10 @@ struct TrackingWrite {
 };
 
 struct TrackingWriteIOState {
+    std::optional<uint64_t> fail_acquire_bucket;
+    std::optional<uint64_t> fail_write_bucket;
+    std::optional<uint64_t> fail_flush_bucket;
+    bool persistent{false};
     std::vector<std::vector<TrackingWrite>> writes_by_bucket;
 };
 
@@ -204,10 +213,34 @@ public:
         state_->writes_by_bucket.emplace_back();
     }
 
+    auto
+    Acquire(uint64_t offset, uint64_t size) const {
+        if (state_->fail_acquire_bucket == bucket_id_) {
+            state_->fail_acquire_bucket.reset();
+            throw VsagException(ErrorType::READ_ERROR, "injected bucket acquisition failure");
+        }
+        return MemoryIO::Acquire(offset, size);
+    }
+
     void
     Write(const uint8_t* data, uint64_t size, uint64_t offset) {
         state_->writes_by_bucket[bucket_id_].emplace_back(TrackingWrite{size, offset});
+        if (state_->fail_write_bucket == bucket_id_) {
+            if (!state_->persistent) {
+                state_->fail_write_bucket.reset();
+            }
+            MemoryIO::Write(data, size / 2, offset);
+            throw std::runtime_error("torn block");
+        }
         MemoryIO::Write(data, size, offset);
+    }
+
+    void
+    Flush() {
+        if (state_->fail_flush_bucket == bucket_id_) {
+            state_->fail_flush_bucket.reset();
+            throw std::runtime_error("unpack flush failure");
+        }
     }
 
 private:
@@ -954,6 +987,81 @@ TEST_CASE("BucketDataCell batch query handles all bucket quantizers", "[ut][Buck
             }
         }
     }
+}
+
+TEST_CASE("BucketDataCell PQFastScan rejects reads after failed layout conversion",
+          "[ut][BucketDataCell]") {
+    constexpr uint64_t dim = 32;
+    constexpr uint64_t train_count = 256;
+    auto vectors = fixtures::generate_vectors(train_count, dim);
+    auto state = std::make_shared<TrackingWriteIOState>();
+    auto io_param = std::make_shared<TrackingWriteIOParameter>(state);
+    auto quantizer_param = QuantizerParameter::GetQuantizerParameterByJson(
+        JsonType::Parse(R"({"type":"pqfs","pq_dim":8})"));
+    IndexCommonParam common_param;
+    common_param.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common_param.dim_ = dim;
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto bucket = std::make_shared<BucketDataCell<PQFastScanQuantizer<>, TrackingWriteIO>>(
+        quantizer_param, io_param, common_param, 2);
+    bucket->Train(vectors.data(), train_count);
+    for (InnerIdType i = 0; i < 64; ++i) {
+        bucket->InsertVector(vectors.data() + i * dim, i % 2, i);
+    }
+    bucket->Package();
+    auto computer = bucket->FactoryComputer(vectors.data());
+    const auto expected = bucket->QueryOneById(computer, 0, 1);
+    const bool repack = GENERATE(false, true);
+    const auto failed_bucket = GENERATE(0, 1);
+    if (repack) {
+        bucket->Unpack();
+        state->fail_acquire_bucket = failed_bucket;
+        REQUIRE_THROWS_AS(bucket->Package(), VsagException);
+        if (failed_bucket == 0) {
+            // Still scalar, but intact. Do not scan it until the retry commits.
+            REQUIRE_THROWS_AS(bucket->QueryOneById(computer, 0, 1), VsagException);
+            bucket->Flush();
+            bucket->Package();
+            REQUIRE(bucket->QueryOneById(computer, 0, 1) == expected);
+            return;
+        }
+    } else {
+        const auto fault = GENERATE(0, 1, 2, 3);
+        const auto second = bucket->QueryOneById(computer, 1, 1);
+        if (fault == 0) {
+            state->fail_acquire_bucket = failed_bucket;
+            REQUIRE_THROWS_AS(bucket->Unpack(), VsagException);
+        } else if (fault == 1) {
+            state->fail_flush_bucket = failed_bucket;
+            REQUIRE_THROWS_WITH(bucket->Unpack(), "unpack flush failure");
+        } else {
+            state->fail_write_bucket = failed_bucket;
+            state->persistent = fault == 3;
+            REQUIRE_THROWS_WITH(bucket->Unpack(), "torn block");
+        }
+        if (!state->persistent) {
+            bucket->Flush();
+            REQUIRE(bucket->QueryOneById(computer, 0, 1) == expected);
+            REQUIRE(bucket->QueryOneById(computer, 1, 1) == second);
+            bucket->Unpack();
+            bucket->Package();
+            REQUIRE(bucket->QueryOneById(computer, 0, 1) == expected);
+            REQUIRE(bucket->QueryOneById(computer, 1, 1) == second);
+            return;
+        }
+    }
+    REQUIRE_FALSE(state->fail_acquire_bucket.has_value());
+    std::vector<float> distances(32);
+    std::vector<uint8_t> codes(bucket->code_size_);
+    CountingStreamWriter writer;
+    REQUIRE_THROWS_AS(bucket->ScanBucketById(distances.data(), computer, 0), VsagException);
+    REQUIRE_THROWS_AS(bucket->QueryOneById(computer, 1, 0), VsagException);
+    REQUIRE_THROWS_AS(bucket->GetCodesById(0, 0, codes.data()), VsagException);
+    REQUIRE_THROWS_AS(bucket->ComputePairVectors(1, 0, 1), VsagException);
+    REQUIRE_THROWS_AS(bucket->Serialize(writer), VsagException);
+    REQUIRE(writer.GetCursor() == 0);
+    REQUIRE_THROWS_AS(bucket->Unpack(), VsagException);
+    REQUIRE_THROWS_AS(bucket->Package(), VsagException);
 }
 
 TEST_CASE("BucketDataCell batch insert groups one write per bucket", "[ut][BucketDataCell]") {
@@ -3252,7 +3360,7 @@ TEST_CASE("RaBitQ split bucket IP, COSINE, thread pool, batch insert, and pair q
 
 TEST_CASE("RaBitQ split bucket holes, fallback, relocations, merges, and error guards",
           "[ut][BucketDataCell][rabitq_split]") {
-    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto allocator = std::make_shared<BoundedBucketAllocator>();
     constexpr uint64_t dim = 64;
     constexpr InnerIdType count = 32;
     constexpr BucketIdType bucket_count = 3;
@@ -3415,6 +3523,115 @@ TEST_CASE("RaBitQ split bucket holes, fallback, relocations, merges, and error g
         REQUIRE(bucket->GetBucketSize(1) == 3);
         REQUIRE(bucket->GetInnerIds(1)[0] == std::numeric_limits<InnerIdType>::max());
         REQUIRE(bucket->GetInnerIds(1)[2] == 1);
+    }
+
+    SECTION("concurrent stale candidates survive merge growth and rollback") {
+        auto dst = make_bucket(true, 2);
+        auto src = make_bucket(true, 2);
+        dst->Train(vectors.data(), count);
+        dst->ExportModel(src);
+        dst->InsertVector(vectors.data(), 0, 0);
+        for (InnerIdType i = 0; i < count; ++i) {
+            src->InsertVector(vectors.data() + i * dim, 0, i);
+        }
+        auto computer = dst->FactoryComputer(query.data());
+        const auto expected = dst->QueryOneById(computer, 0, 0);
+        std::atomic<bool> started{false};
+        auto reader = std::async(std::launch::async, [&] {
+            // An invalid hint forces a fresh location lookup and locked lane recheck.
+            BucketIdType invalid = -1;
+            InnerIdType id = 0;
+            InnerIdType offset = 0;
+            uint64_t version = 0;
+            float product = std::numeric_limits<float>::quiet_NaN();
+            started.store(true);
+            for (uint32_t i = 0; i < 512; ++i) {
+                float distance = 0;
+                dst->QueryWithCandidateFilterInnerProductBySource(
+                    &distance, nullptr, &product, &invalid, &offset, &version, computer, &id, 1);
+                if (not(std::abs(distance - expected) < 1e-4F)) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        while (not started.load()) {
+            std::this_thread::yield();
+        }
+        for (InnerIdType i = 0; i < 64; ++i) {
+            auto rollback = dst->PrepareMergeRollback();
+            dst->MergeOther(src, 1 + i * count);
+            rollback();
+        }
+        REQUIRE(reader.get());
+        REQUIRE(dst->GetBucketSize(0) == 1);
+        REQUIRE(dst->InsertVector(vectors.data(), 0, 1) == 1);
+    }
+
+    SECTION("merge checkpoints stay bounded as a partial bucket grows across units") {
+        auto dst = make_bucket(true, 2);
+        auto src = make_bucket(true, 2);
+        dst->Train(vectors.data(), count);
+        dst->ExportModel(src);
+        for (InnerIdType i = 0; i < count; ++i) {
+            src->InsertVector(vectors.data() + i * dim, 0, i);
+        }
+        dst->InsertVector(vectors.data(), 0, 0);
+        dst->InsertVector(vectors.data() + dim, 1, 1);
+        // Append whole blocks, keeping the number of partial tails constant.
+        // Total allocator traffic bounds peak live checkpoint bytes from above.
+        uint64_t first_bytes = 0;
+        for (InnerIdType unit = 0; unit < 16; ++unit) {
+            allocator->requested.store(0);
+            auto rollback = dst->PrepareMergeRollback();
+            const auto bytes = allocator->requested.load();
+            if (unit == 0) {
+                first_bytes = bytes;
+                REQUIRE(first_bytes > 0);
+            }
+            CAPTURE(unit, bytes, first_bytes);
+            REQUIRE(bytes == first_bytes);
+            dst->MergeOther(src, 2 + unit * count);
+            REQUIRE(dst->GetBucketSize(0) == 1 + (unit + 1) * count);
+            REQUIRE(dst->GetBucketSize(1) == 1);
+            if (unit == 15) {
+                rollback();
+                REQUIRE(dst->GetBucketSize(0) == 1 + unit * count);
+                REQUIRE(dst->InsertVector(vectors.data(), 0, 2 + unit * count) == 1 + unit * count);
+            }
+        }
+    }
+
+    SECTION("rollback restores residual scans and allows reusing the first appended ID") {
+        constexpr InnerIdType original = 5;
+        auto dst = make_bucket(true, 2, 1);
+        auto src = make_bucket(true, 2, 1);
+        dst->Train(vectors.data(), count);
+        dst->ExportModel(src);
+        for (InnerIdType i = 0; i < count; ++i) {
+            src->InsertVector(vectors.data() + i * dim, 0, i);
+            if (i < original) {
+                dst->InsertVector(vectors.data() + i * dim, 0, i);
+            }
+        }
+        auto scan = [&] {
+            std::array<float, original> distances{};
+            std::array<float, original> products{};
+            std::array<InnerIdType, original> ids{};
+            auto computer = dst->FactoryComputer(query.data());
+            auto version = dst->ScanBucketWithFilterInnerProduct(
+                distances.data(), products.data(), computer, 0, nullptr, ids.data(), original);
+            return std::make_tuple(version, ids, distances, products);
+        };
+        const auto before = scan();
+        auto rollback = dst->PrepareMergeRollback();
+        dst->MergeOther(src, original);  // Grow past the first packed block.
+        REQUIRE(dst->GetBucketSize(0) == original + count);
+        rollback();
+        REQUIRE(dst->GetBucketSize(0) == original);
+        REQUIRE(scan() == before);
+        REQUIRE(dst->InsertVector(vectors.data() + original * dim, 0, original) == original);
+        REQUIRE(dst->GetInnerIds(0)[original] == original);
     }
 
     SECTION("MergeOther mismatches and holes, ExportModel mismatch, and bad computer") {

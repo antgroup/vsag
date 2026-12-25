@@ -1313,7 +1313,6 @@ SIMQ::Add(const DatasetPtr& data) {
 
 void
 SIMQ::flush_pending_splits() {
-    // Three-phase parallel split:
     // Phase 1 (serial): Determine which clusters to split, collect tokens in one pass O(N)
     // Phase 2 (parallel): Execute splits concurrently (inter-cluster parallelism)
     // Phase 3 (serial): Finalize counters and check for re-split
@@ -1406,6 +1405,20 @@ SIMQ::flush_pending_splits() {
 
     pending_splits_ = std::move(deferred);
     if (not tasks.empty()) {
+        // Commit-before-publish for the split path: an Add that overflows a
+        // cluster reaches here with dirty multivector payloads when the
+        // payload store defers its flush (async_io). execute_split_parallel
+        // mutates vec_to_cluster_, both document lists and the token counts
+        // BEFORE its first AcquireCodesById at simq.cpp:1483 can report a
+        // deferred writeback error; even a transient ENOMEM would leave
+        // tokens assigned to a cluster whose representative was never
+        // inserted and whose count was never published, while the eager
+        // policy failed during the insertion itself. Nothing between here
+        // and the split has read the payload store, so draining it at this
+        // boundary keeps every split mutation behind a committed baseline
+        // WITHOUT paying an extra flush on the Add paths that do not
+        // overflow (tasks empty). No-op for in-memory stores.
+        mv_codes_->Flush();
         prepare_and_execute_splits(tasks);
     }
 }

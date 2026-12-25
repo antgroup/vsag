@@ -1822,6 +1822,60 @@ RaBitQSplitBucketDataCell::ExportModel(const BucketInterfacePtr& other) const {
     this->codes_->ExportModel(target->codes_);
 }
 
+std::function<void()>
+RaBitQSplitBucketDataCell::PrepareMergeRollback() {
+    // Merge only appends. At most one partially filled block per bucket can
+    // share bytes with existing rows, independent of the number of postings.
+    struct Checkpoint {
+        uint64_t ids;
+        uint64_t biases;
+        uint64_t bytes;
+        uint64_t version;
+    };
+    Vector<Checkpoint> checkpoints(allocator_);
+    checkpoints.reserve(bucket_count_);
+    Vector<uint8_t> tails(allocator_);
+    for (BucketIdType i = 0; i < bucket_count_; ++i) {
+        std::shared_lock bucket_lock(bucket_mutexes_[i]);
+        const auto& blocks = fastscan_blocks_[i];
+        const auto size = inner_ids_[i].size();
+        checkpoints.push_back({size, residual_bias_[i].size(), blocks.size(), bucket_versions_[i]});
+        const auto start = size / FASTSCAN_BATCH_SIZE * fastscan_block_size_;
+        if (start < blocks.size()) {
+            tails.insert(tails.end(), blocks.begin() + start, blocks.end());
+        }
+    }
+    // The caller must serialize writers across checkpoint and rollback. Release each
+    // bucket before taking the global locks; readers use bucket -> codes -> locations.
+    std::lock_guard codes_lock(codes_insert_mutex_);
+    std::lock_guard location_lock(locations_mutex_);
+    return [this,
+            count = codes_->TotalCount(),
+            locations = locations_.size(),
+            checkpoints = std::move(checkpoints),
+            tails = std::move(tails)] {
+        uint64_t cursor = 0;
+        for (BucketIdType i = 0; i < bucket_count_; ++i) {
+            std::unique_lock bucket_lock(bucket_mutexes_[i]);
+            const auto& saved = checkpoints[i];
+            inner_ids_[i].resize(saved.ids);
+            residual_bias_[i].resize(saved.biases);
+            bucket_versions_[i] = saved.version;
+            auto& blocks = fastscan_blocks_[i];
+            blocks.resize(saved.bytes);
+            const auto start = saved.ids / FASTSCAN_BATCH_SIZE * fastscan_block_size_;
+            if (start < saved.bytes) {
+                std::copy_n(tails.begin() + cursor, saved.bytes - start, blocks.begin() + start);
+                cursor += saved.bytes - start;
+            }
+        }
+        std::lock_guard restore_codes(codes_insert_mutex_);
+        std::lock_guard restore_locations(locations_mutex_);
+        locations_.resize(locations);
+        codes_->RestoreTotalCount(count);
+    };
+}
+
 void
 RaBitQSplitBucketDataCell::MergeOther(const BucketInterfacePtr& other, InnerIdType bias) {
     auto source = std::dynamic_pointer_cast<RaBitQSplitBucketDataCell>(other);
@@ -1830,7 +1884,29 @@ RaBitQSplitBucketDataCell::MergeOther(const BucketInterfacePtr& other, InnerIdTy
                    "merge RaBitQ split bucket count mismatch");
     CHECK_ARGUMENT(source->fastscan_block_size_ == this->fastscan_block_size_,
                    "merge RaBitQ split bucket FastScan layout mismatch");
-    this->codes_->MergeSupplementCodes(source->codes_, bias);
+    // An empty source is also used to validate existing sparse posting IDs.
+    // It has no append range, so the caller's bias is immaterial.
+    if (source->codes_->TotalCount() == 0) {
+        for (BucketIdType i = 0; i < bucket_count_; ++i) {
+            std::shared_lock bucket_lock(bucket_mutexes_[i]);
+            for (auto id : inner_ids_[i]) {
+                CHECK_ARGUMENT(id == EMPTY_INNER_ID || id < codes_->TotalCount(),
+                               "invalid inner id for RaBitQ split bucket");
+            }
+        }
+        return;
+    }
+    {
+        std::lock_guard codes_lock(codes_insert_mutex_);
+        {
+            std::lock_guard location_lock(locations_mutex_);
+            CHECK_ARGUMENT(bias >= locations_.size() && bias >= codes_->TotalCount(),
+                           "RaBitQ merge cannot overwrite existing postings");
+        }
+        CHECK_ARGUMENT(static_cast<uint64_t>(bias) + source->codes_->TotalCount() <= EMPTY_INNER_ID,
+                       "RaBitQ merge exceeds the inner ID range");
+        this->codes_->MergeSupplementCodes(source->codes_, bias);
+    }
     if (this->use_l2_residual_query()) {
         this->ensure_residual_centroid_transforms();
     }
@@ -1838,29 +1914,36 @@ RaBitQSplitBucketDataCell::MergeOther(const BucketInterfacePtr& other, InnerIdTy
         std::scoped_lock lock(this->bucket_mutexes_[bucket_id], source->bucket_mutexes_[bucket_id]);
         const auto old_size = this->inner_ids_[bucket_id].size();
         const auto source_size = source->inner_ids_[bucket_id].size();
-        Vector<uint8_t> merged_blocks(this->allocator_);
-        ByteBuffer filter_code(this->codes_->GetFilterCodeSize(), this->allocator_);
-        for (InnerIdType offset = 0; offset < old_size; ++offset) {
-            if (this->inner_ids_[bucket_id][offset] == EMPTY_INNER_ID) {
-                continue;
-            }
-            this->get_filter_code(this->fastscan_blocks_[bucket_id], offset, filter_code.data);
-            this->set_filter_code(merged_blocks, offset, filter_code.data);
+        if (source_size == 0) {
+            continue;
         }
+        CHECK_ARGUMENT(old_size + source_size <= EMPTY_INNER_ID, "RaBitQ bucket offset overflow");
+        ByteBuffer filter_code(this->codes_->GetFilterCodeSize(), this->allocator_);
         for (InnerIdType offset = 0; offset < source_size; ++offset) {
             if (source->inner_ids_[bucket_id][offset] == EMPTY_INNER_ID) {
                 continue;
             }
             source->get_filter_code(source->fastscan_blocks_[bucket_id], offset, filter_code.data);
-            this->set_filter_code(
-                merged_blocks, static_cast<InnerIdType>(old_size + offset), filter_code.data);
+            this->set_filter_code(fastscan_blocks_[bucket_id],
+                                  static_cast<InnerIdType>(old_size + offset),
+                                  filter_code.data);
         }
         this->inner_ids_[bucket_id].resize(old_size + source->inner_ids_[bucket_id].size(),
                                            EMPTY_INNER_ID);
-        for (uint64_t i = 0; i < source->inner_ids_[bucket_id].size(); ++i) {
-            const auto source_id = source->inner_ids_[bucket_id][i];
-            if (source_id != EMPTY_INNER_ID) {
-                this->inner_ids_[bucket_id][old_size + i] = source_id + bias;
+        {
+            std::lock_guard location_lock(locations_mutex_);
+            for (uint64_t i = 0; i < source->inner_ids_[bucket_id].size(); ++i) {
+                const auto source_id = source->inner_ids_[bucket_id][i];
+                if (source_id != EMPTY_INNER_ID) {
+                    CHECK_ARGUMENT(source_id < source->codes_->TotalCount(),
+                                   "invalid RaBitQ posting ID");
+                    const auto id = source_id + bias;
+                    this->inner_ids_[bucket_id][old_size + i] = id;
+                    if (locations_.size() <= id) {
+                        locations_.resize(static_cast<uint64_t>(id) + 1, INVALID_LOCATION);
+                    }
+                    locations_[id] = pack_location(bucket_id, old_size + i);
+                }
             }
         }
         if (this->use_residual_ and this->metric_ == MetricType::METRIC_TYPE_L2SQR) {
@@ -1873,13 +1956,13 @@ RaBitQSplitBucketDataCell::MergeOther(const BucketInterfacePtr& other, InnerIdTy
                                                        source->residual_bias_[bucket_id].end());
             }
         }
-        this->fastscan_blocks_[bucket_id] = std::move(merged_blocks);
         if (this->use_l2_residual_query()) {
             auto& residual_codes = *this->residual_original_query_codes_;
             const float* transformed_centroid =
                 this->residual_centroid_transforms_.data() +
                 static_cast<uint64_t>(bucket_id) * this->residual_transform_size_;
-            for (InnerIdType offset = 0; offset < this->inner_ids_[bucket_id].size(); ++offset) {
+            for (InnerIdType offset = old_size; offset < this->inner_ids_[bucket_id].size();
+                 ++offset) {
                 if (this->inner_ids_[bucket_id][offset] == EMPTY_INNER_ID) {
                     continue;
                 }
@@ -1898,7 +1981,6 @@ RaBitQSplitBucketDataCell::MergeOther(const BucketInterfacePtr& other, InnerIdTy
         }
         ++this->bucket_versions_[bucket_id];
     }
-    this->rebuild_locations();
 }
 
 void

@@ -422,9 +422,29 @@ IVF::search(const DatasetPtr& query,
     };
     std::vector<std::future<void>> futures;
     if (this->thread_pool_ != nullptr and search_thread_count > 1) {
-        for (int64_t thread_id = 0; thread_id < search_thread_count; ++thread_id) {
-            auto future = this->thread_pool_->GeneralEnqueue(search_func, thread_id);
-            futures.emplace_back(std::move(future));
+        std::exception_ptr error;
+        try {
+            for (int64_t thread_id = 0; thread_id < search_thread_count; ++thread_id) {
+                auto future = this->thread_pool_->GeneralEnqueue(search_func, thread_id);
+                futures.emplace_back(std::move(future));
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        // Every submitted task captures this scope (buckets, heaps, candidate buckets).
+        // Drain all of them before unwinding, including when submission or a worker's
+        // queued flush has already failed.
+        for (auto& future : futures) {
+            try {
+                future.get();
+            } catch (...) {
+                if (error == nullptr) {
+                    error = std::current_exception();
+                }
+            }
+        }
+        if (error != nullptr) {
+            std::rethrow_exception(error);
         }
     } else {
         search_func(0);
@@ -432,9 +452,6 @@ IVF::search(const DatasetPtr& query,
     }
 
     if (this->thread_pool_ != nullptr and search_thread_count > 1) {
-        for (auto& future : futures) {
-            future.get();
-        }
         if (collect_candidate_filter_inner_products) {
             search_result =
                 DistanceHeap::MakeInstanceBySizeWithAuxiliary<true, true>(this->allocator_, topk);
@@ -1020,12 +1037,29 @@ IVF::search_with_request(const SearchRequest& request,
 
         if (this->thread_pool_ != nullptr and param.parallel_search_thread_count > 1) {
             std::vector<std::future<void>> futures;
-            for (int64_t query_idx = 0; query_idx < num_queries; ++query_idx) {
-                auto future = this->thread_pool_->GeneralEnqueue(search_func, query_idx);
-                futures.emplace_back(std::move(future));
+            std::exception_ptr error;
+            try {
+                for (int64_t query_idx = 0; query_idx < num_queries; ++query_idx) {
+                    auto future = this->thread_pool_->GeneralEnqueue(search_func, query_idx);
+                    futures.emplace_back(std::move(future));
+                }
+            } catch (...) {
+                error = std::current_exception();
             }
+            // Every submitted task captures this scope (ids, distances, per-query state).
+            // Drain all of them before unwinding, including when submission or a worker's
+            // queued flush has already failed.
             for (auto& future : futures) {
-                future.get();
+                try {
+                    future.get();
+                } catch (...) {
+                    if (error == nullptr) {
+                        error = std::current_exception();
+                    }
+                }
+            }
+            if (error != nullptr) {
+                std::rethrow_exception(error);
             }
         } else {
             for (int64_t query_idx = 0; query_idx < num_queries; ++query_idx) {

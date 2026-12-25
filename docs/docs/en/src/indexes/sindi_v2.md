@@ -266,6 +266,8 @@ SINDI_V2 partitions documents into fixed-size windows of `window_size` internal 
 
 ## Constraints and pitfalls
 
+For `async_io` storage, see [Async write durability](../scenarios/disk_search.md#async-write-durability) for synchronization points and delayed write errors.
+
 - **Snapshots are format-specific**: `"sindi_v2"` (term-first) and `"sindi"` (window-first) binary streams are incompatible; never load one factory's snapshot into the other.
 - **Override `term_io` when building directly**: `"term_io"` defaults to read-only `{"type": "reader_io"}` for external reader binding. Set `"term_io": {"type": "memory_io"}` for in-memory builds, or configure `"buffer_io"`, `"mmap_io"`, or `"async_io"` with `"file_path"` for disk-backed builds.
 - **No `Remove` or `UpdateVector`**: SINDI_V2 throws `UNSUPPORTED_INDEX_OPERATION` on `Remove` and `UpdateVector`. Incremental `Add` requires `immutable: false`, `term_io: {"type": "memory_io"}`, and `rerank_type` other than `"dmq8"`; exclude deleted IDs at query time via a `Filter` or `Bitset`.

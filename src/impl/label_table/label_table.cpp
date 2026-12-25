@@ -15,6 +15,7 @@
 
 #include "label_table.h"
 
+#include "utils/merge_rollback.h"
 #include "utils/search_lock.h"
 
 namespace vsag {
@@ -267,13 +268,22 @@ LabelTable::TrimUnusedSlots(uint64_t valid_count) {
         label_remap_.Clear();
         label_remap_.Reserve(valid_count);
         for (InnerIdType id = 0; id < valid_count; ++id) {
+            // Keep deleted-only labels addressable, but never shadow a live row moved
+            // ahead of its tombstone by a force removal.
+            InnerIdType mapped = INVALID_ID;
+            if (deleted_ids_.count(id) != 0 && label_remap_.Find(label_table_[id], mapped) &&
+                deleted_ids_.count(mapped) == 0) {
+                continue;
+            }
             label_remap_.InsertOrAssign(label_table_[id], id);
         }
     }
 }
 
 void
-LabelTable::MergeOther(const LabelTablePtr& other, const IdMapFunction& id_map) {
+LabelTable::MergeOther(const LabelTablePtr& other,
+                       const IdMapFunction& id_map,
+                       const std::function<void()>& before_publish) {
     //            -- Lock order --
     //  1) Snapshot `other` under its lock (delete-then-storage).
     //  2) Reserve space once under our lock, then for each source row:
@@ -323,23 +333,36 @@ LabelTable::MergeOther(const LabelTablePtr& other, const IdMapFunction& id_map) 
     }();
 
     // -- 3. Per-element: callback outside lock, write inside lock --
-    for (uint64_t i = 0; i < other_size_u; ++i) {
-        // Callback runs outside any lock; re-entrant reads are safe.
-        LabelType new_label = std::get<1>(id_map(other_labels[i]));
+    // before_publish runs outside any lock; re-entrant reads are safe.
+    // A caller may finish committing copied records here, after the label snapshot and
+    // capacity preparation but before any incoming label becomes externally visible.
+    try {
+        if (before_publish) {
+            before_publish();
+        }
+        for (uint64_t i = 0; i < other_size_u; ++i) {
+            // Callback runs outside any lock; re-entrant reads are safe.
+            LabelType new_label = std::get<1>(id_map(other_labels[i]));
 
-        // Publish ONE label so the next callback sees it.
-        std::unique_lock<std::shared_mutex> delete_lock(delete_ids_mutex_);
-        std::unique_lock<std::shared_mutex> write_lock(storage_mutex_);
-        auto new_inner_id = static_cast<InnerIdType>(i + base);
-        CHECK_ARGUMENT(i + base < label_table_.size(),
-                       "merge destination label storage shrank during callbacks");
-        label_table_[i + base] = new_label;
-        if (new_label == -1 && not other_removed[i]) {
-            active_padding_label_ids_.insert(new_inner_id);
+            // Publish ONE label so the next callback sees it.
+            std::unique_lock<std::shared_mutex> delete_lock(delete_ids_mutex_);
+            std::unique_lock<std::shared_mutex> write_lock(storage_mutex_);
+            auto new_inner_id = static_cast<InnerIdType>(i + base);
+            CHECK_ARGUMENT(i + base < label_table_.size(),
+                           "merge destination label storage shrank during callbacks");
+            label_table_[i + base] = new_label;
+            if (new_label == -1 && not other_removed[i]) {
+                active_padding_label_ids_.insert(new_inner_id);
+            }
+            if (use_reverse_map_) {
+                label_remap_.InsertOrAssign(new_label, new_inner_id);
+            }
         }
-        if (use_reverse_map_) {
-            label_remap_.InsertOrAssign(new_label, new_inner_id);
-        }
+    } catch (...) {
+        // Per-row locks have unwound. Drop partial labels and rebuild the reverse
+        // map, including any pre-existing mapping overwritten by the callback.
+        TryMergeRollback("labels", [&] { TrimUnusedSlots(base); });
+        throw;
     }
     // A mapping callback may have cached the old live range between rows.
     std::unique_lock<std::shared_mutex> write_lock(storage_mutex_);

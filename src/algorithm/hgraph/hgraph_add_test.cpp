@@ -30,6 +30,7 @@
 
 #include "core/temp_dir.h"
 #include "datacell/flatten_datacell.h"
+#include "datacell/graph_datacell.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "framework/test_reader.h"
@@ -44,6 +45,7 @@
 #include "io/memory_io/memory_io_parameter.h"
 #include "mci_add_candidates.h"
 #include "quantization/fp32_quantizer.h"
+#include "quantization/fp32_quantizer_parameter.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
 #include "storage/serialization.h"
@@ -79,6 +81,26 @@ public:
     static InnerIdType
     InnerId(const HGraph& graph, int64_t label) {
         return graph.label_table_->GetIdByLabel(label);
+    }
+
+    static void
+    SetBottomGraph(HGraph& graph, const GraphInterfacePtr& bottom) {
+        graph.bottom_graph_ = bottom;
+    }
+
+    static uint64_t
+    LabelCount(const HGraph& graph) {
+        return graph.label_table_->GetTotalCount();
+    }
+
+    static InnerIdType
+    BottomCount(const HGraph& graph) {
+        return graph.bottom_graph_->TotalCount();
+    }
+
+    static InnerIdType
+    EntryPoint(const HGraph& graph) {
+        return graph.entry_point_id_;
     }
 
     static void
@@ -122,6 +144,21 @@ public:
     static void
     SetPrecise(HGraph& graph, const FlattenInterfacePtr& codes) {
         graph.high_precise_codes_ = codes;
+    }
+
+    static void
+    SetBase(HGraph& graph, const FlattenInterfacePtr& codes) {
+        graph.basic_flatten_codes_ = codes;
+    }
+
+    static void
+    SetRaw(HGraph& graph, const FlattenInterfacePtr& codes) {
+        graph.raw_vector_ = codes;
+    }
+
+    static bool
+    HasLabel(HGraph& graph, int64_t label) {
+        return graph.label_table_->CheckLabel(label);
     }
 
     static bool
@@ -1392,6 +1429,77 @@ TEST_CASE("HGraph Tune accepts complete shared code slots",
     REQUIRE(tuned.value());
     REQUIRE(index->GetNumElements() == 3);
     RequireRangeContains(index, MakeFloatQuery(duplicate, dim), {20, 30}, 2);
+}
+
+TEST_CASE("HGraph drains removed adjacency before retiring a non-tail label",
+          "[ut][hgraph][force_remove][remove_flush]") {
+    using Cell = vsag::GraphDataCell<vsag::MemoryIO>;
+    class FailingGraph : public Cell {
+    public:
+        using Cell::Cell;
+
+        void
+        InsertNeighborsById(vsag::InnerIdType id,
+                            const vsag::Vector<vsag::InnerIdType>& neighbors) override {
+            Cell::InsertNeighborsById(id, neighbors);
+            if (id == 0 and neighbors.empty()) {
+                dirty_ = true;
+            }
+        }
+
+        void
+        Flush() override {
+            CheckWriteback();
+            Cell::Flush();
+        }
+
+        void
+        GetNeighbors(vsag::InnerIdType id,
+                     vsag::Vector<vsag::InnerIdType>& neighbors) const override {
+            // With reverse edges, Move reads the destination before overwriting it.
+            CheckWriteback();
+            Cell::GetNeighbors(id, neighbors);
+        }
+
+    private:
+        void
+        CheckWriteback() const {
+            if (dirty_) {
+                throw vsag::VsagException(vsag::ErrorType::INTERNAL_ERROR,
+                                          "injected adjacency writeback failure");
+            }
+        }
+        bool dirty_{false};
+    };
+
+    auto common = MakeCommonParam(4);
+    auto parameters = MakeFp32HGraphJson(false);
+    parameters["support_force_remove"].SetBool(true);
+    auto index = MakeHGraphIndex(parameters, common);
+    std::vector<float> vectors{0, 0, 0, 0, 1, 1, 1, 1};
+    std::vector<int64_t> ids{10, 20};
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, 4, 2)).has_value());
+    auto graph = std::static_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    auto param = std::make_shared<vsag::GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<vsag::MemoryIOParameter>();
+    param->use_reverse_edges_ = true;
+    param->init_max_capacity_ = 0;
+    param->max_degree_ = 4;
+    auto bottom = std::make_shared<FailingGraph>(param, common);
+    bottom->Resize(2);
+    bottom->InsertNeighborsById(0, vsag::Vector<vsag::InnerIdType>({1}, common.allocator_.get()));
+    bottom->InsertNeighborsById(1, vsag::Vector<vsag::InnerIdType>(1, 0, common.allocator_.get()));
+    using Access = vsag::HGraphCodeWriteTestAccess;
+    Access::SetBottomGraph(*graph, bottom);
+    REQUIRE(Access::InnerId(*graph, 10) == 0);
+    const auto result = index->Remove({10}, vsag::RemoveMode::FORCE_REMOVE);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().message.find("injected adjacency writeback failure") !=
+            std::string::npos);
+    REQUIRE(index->GetNumElements() == 2);
+    REQUIRE(Access::LabelCount(*graph) == 2);
+    REQUIRE(Access::InnerId(*graph, 10) == 0);
+    REQUIRE(Access::InnerId(*graph, 20) == 1);
 }
 
 TEST_CASE("HGraph Tune coverage follows code compaction",
@@ -3790,4 +3898,296 @@ TEST_CASE("HGraph fused predicate preparation preserves the query deadline",
     CHECK(result.value()->GetStatistics({"is_timeout"})[0] == "true");
     CHECK(vsag::JsonType::Parse(result.value()->GetStatistics())["distance_evaluations"]
               .GetUint64() == 0);
+}
+
+namespace {
+using MergeFlushCell =
+    vsag::FlattenDataCell<vsag::FP32Quantizer<vsag::MetricType::METRIC_TYPE_L2SQR>,
+                          vsag::FixedLayout<vsag::MemoryIO>>;
+
+class MergeFlushTestCell : public MergeFlushCell {
+public:
+    MergeFlushTestCell(const vsag::QuantizerParamPtr& quantizer_param,
+                       const vsag::IOParamPtr& io_param,
+                       const vsag::IndexCommonParam& common)
+        : MergeFlushCell(quantizer_param, io_param, common) {
+    }
+
+    void
+    MergeOther(const vsag::FlattenInterfacePtr& other, vsag::InnerIdType bias) override {
+        MergeFlushCell::MergeOther(other, bias);
+        if (on_copy_) {
+            on_copy_();
+        }
+    }
+
+    void
+    Flush() override {
+        MergeFlushCell::Flush();
+        if (throw_on_flush_) {
+            throw vsag::VsagException(vsag::ErrorType::INTERNAL_ERROR,
+                                      "injected merge flush failure");
+        }
+        if (on_commit_) {
+            on_commit_();
+        }
+    }
+
+    bool throw_on_flush_{false};
+    std::function<void()> on_commit_;
+    std::function<void()> on_copy_;
+};
+
+std::shared_ptr<MergeFlushTestCell>
+ReplaceBaseStore(const std::shared_ptr<vsag::IndexImpl<vsag::HGraph>>& index) {
+    auto cell =
+        std::make_shared<MergeFlushTestCell>(std::make_shared<vsag::FP32QuantizerParameter>(),
+                                             std::make_shared<vsag::MemoryIOParameter>(),
+                                             index->GetCommonParam());
+    auto graph = std::dynamic_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    std::vector<float> vector(index->GetCommonParam().dim_);
+    for (vsag::InnerIdType id = 0; id < graph->GetNumElements(); ++id) {
+        graph->GetVectorByInnerId(id, vector.data());
+        cell->Train(vector.data(), 1);
+        cell->InsertVector(vector.data(), id);
+    }
+    vsag::HGraphCodeWriteTestAccess::SetBase(*graph, cell);
+    return cell;
+}
+
+std::pair<std::shared_ptr<vsag::IndexImpl<vsag::HGraph>>, std::shared_ptr<vsag::HGraph>>
+MakeMergeGraph(const vsag::IndexCommonParam& common, int64_t first_label) {
+    auto index = MakeHGraphIndex(MakeFp32HGraphJson(false), common);
+    auto graph = std::dynamic_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    constexpr int64_t count = 6;
+    constexpr int64_t dim = 4;
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    for (int64_t row = 0; row < count; ++row) {
+        labels[row] = first_label + row;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[row * dim + d] = static_cast<float>(first_label + row * dim + d);
+        }
+    }
+    REQUIRE(index->Build(MakeFloatDataset(vectors, labels, dim, count)).has_value());
+    return {index, graph};
+}
+
+vsag::MergeUnit
+IdentityMergeUnit(const std::shared_ptr<vsag::IndexImpl<vsag::HGraph>>& source) {
+    return {source, [](int64_t label) { return std::make_tuple(true, label); }};
+}
+}  // namespace
+
+TEST_CASE("HGraph Merge rejects uncommitted source stores before publishing rows",
+          "[ut][hgraph][merge_flush]") {
+    auto common = MakeCommonParam(4);
+    auto [destination, dest_graph] = MakeMergeGraph(common, 100);
+    auto [source, source_graph] = MakeMergeGraph(common, 200);
+    auto source_cell = ReplaceBaseStore(source);
+    source_cell->throw_on_flush_ = true;
+    auto result = destination->Merge({IdentityMergeUnit(source)});
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().message.find("injected merge flush failure") != std::string::npos);
+    REQUIRE(dest_graph->GetNumElements() == 6);
+    REQUIRE(dest_graph->PublishedCount() == 6);
+    for (int64_t label = 200; label < 206; ++label) {
+        REQUIRE_FALSE(vsag::HGraphCodeWriteTestAccess::HasLabel(*dest_graph, label));
+    }
+}
+
+TEST_CASE("HGraph Merge commits destination stores before publishing labels",
+          "[ut][hgraph][merge_flush]") {
+    auto common = MakeCommonParam(4);
+    auto [destination, dest_graph] = MakeMergeGraph(common, 100);
+    auto [source, source_graph] = MakeMergeGraph(common, 200);
+    ReplaceBaseStore(source);
+    auto dest_cell = ReplaceBaseStore(destination);
+    bool copied = false;
+    bool committed = false;
+    dest_cell->on_copy_ = [&] { copied = true; };
+    dest_cell->on_commit_ = [&] {
+        if (not copied) {
+            return;
+        }
+        committed = true;
+        for (int64_t label = 200; label < 206; ++label) {
+            REQUIRE_FALSE(vsag::HGraphCodeWriteTestAccess::HasLabel(*dest_graph, label));
+        }
+        REQUIRE(dest_graph->GetNumElements() == 6);
+    };
+    auto result = destination->Merge({IdentityMergeUnit(source)});
+    REQUIRE(result.has_value());
+    REQUIRE(committed);
+    REQUIRE(dest_graph->GetNumElements() == 12);
+    for (int64_t label = 200; label < 206; ++label) {
+        REQUIRE(vsag::HGraphCodeWriteTestAccess::HasLabel(*dest_graph, label));
+    }
+
+    auto [second_source, second_graph] = MakeMergeGraph(common, 300);
+    ReplaceBaseStore(second_source);
+    // Fail the final flush, not the destination preflight.
+    dest_cell->on_commit_ = nullptr;
+    dest_cell->on_copy_ = [&] { dest_cell->throw_on_flush_ = true; };
+    result = destination->Merge({IdentityMergeUnit(second_source)});
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().message.find("injected merge flush failure") != std::string::npos);
+    REQUIRE(dest_cell->TotalCount() == 12);
+    REQUIRE(dest_graph->GetNumElements() == 12);
+    REQUIRE(dest_graph->PublishedCount() == 12);
+    REQUIRE(vsag::HGraphCodeWriteTestAccess::BottomCount(*dest_graph) == 12);
+    for (int64_t label = 300; label < 306; ++label) {
+        REQUIRE_FALSE(vsag::HGraphCodeWriteTestAccess::HasLabel(*dest_graph, label));
+    }
+
+    dest_cell->on_copy_ = nullptr;
+    dest_cell->throw_on_flush_ = false;
+    REQUIRE(destination->Merge({IdentityMergeUnit(second_source)}).has_value());
+    REQUIRE(dest_cell->TotalCount() == 18);
+    REQUIRE(dest_graph->PublishedCount() == 18);
+    REQUIRE(vsag::HGraphCodeWriteTestAccess::BottomCount(*dest_graph) == 18);
+    for (int64_t label = 300; label < 306; ++label) {
+        REQUIRE(vsag::HGraphCodeWriteTestAccess::HasLabel(*dest_graph, label));
+    }
+}
+
+TEST_CASE("HGraph Merge rolls back partial label mappings and the entry point",
+          "[ut][hgraph][merge_flush]") {
+    using Access = vsag::HGraphCodeWriteTestAccess;
+    auto common = MakeCommonParam(4);
+    auto destination = MakeHGraphIndex(MakeFp32HGraphJson(false), common);
+    auto dest_graph = std::dynamic_pointer_cast<vsag::HGraph>(destination->GetInnerIndex());
+    auto [source, source_graph] = MakeMergeGraph(common, 200);
+    const auto entry = Access::EntryPoint(*dest_graph);
+    REQUIRE(entry != Access::EntryPoint(*source_graph));
+    bool saw_partial_label = false;
+    int calls = 0;
+    vsag::IdMapFunction map = [&](int64_t) {
+        if (++calls == 2) {
+            saw_partial_label = Access::HasLabel(*dest_graph, 900);
+            throw std::runtime_error("injected id map failure");
+        }
+        return std::make_tuple(true, int64_t{900});
+    };
+    auto result = destination->Merge({vsag::MergeUnit{source, map}});
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(saw_partial_label);
+    REQUIRE_FALSE(Access::HasLabel(*dest_graph, 900));
+    REQUIRE(Access::EntryPoint(*dest_graph) == entry);
+    REQUIRE(Access::BottomCount(*dest_graph) == 0);
+    REQUIRE(dest_graph->GetNumElements() == 0);
+    REQUIRE(dest_graph->PublishedCount() == 0);
+}
+
+TEST_CASE("HGraph Merge copies and commits all stores before labels", "[ut][hgraph][merge_flush]") {
+    auto common = MakeCommonParam(4);
+    auto json = MakeFp32ReorderHGraphJson();
+    json["deduplicate_storage"].SetBool(false);
+    json["store_raw_vector"].SetBool(true);
+    auto destination = MakeHGraphIndex(json, common);
+    auto source = MakeHGraphIndex(json, common);
+    constexpr int64_t count = 4;
+    std::vector<float> vectors(count * 4);
+    std::vector<int64_t> labels(count);
+    std::iota(labels.begin(), labels.end(), 1000);
+    for (size_t i = 0; i < vectors.size(); ++i) {
+        vectors[i] = static_cast<float>(i) * 0.1F;
+    }
+    REQUIRE(destination->Build(MakeFloatDataset(vectors, labels, 4, count)).has_value());
+    for (auto& label : labels) {
+        label += 100;
+    }
+    REQUIRE(source->Build(MakeFloatDataset(vectors, labels, 4, count)).has_value());
+    auto dest_graph = std::dynamic_pointer_cast<vsag::HGraph>(destination->GetInnerIndex());
+    auto dest_base = ReplaceBaseStore(destination);
+    auto source_graph = std::dynamic_pointer_cast<vsag::HGraph>(source->GetInnerIndex());
+    ReplaceBaseStore(source);
+    const auto replace = [&](const std::shared_ptr<vsag::HGraph>& graph, bool precise) {
+        auto cell =
+            std::make_shared<MergeFlushTestCell>(std::make_shared<vsag::FP32QuantizerParameter>(),
+                                                 std::make_shared<vsag::MemoryIOParameter>(),
+                                                 common);
+        cell->Train(vectors.data(), count);
+        cell->BatchInsertVector(vectors.data(), count, nullptr);
+        if (precise) {
+            vsag::HGraphCodeWriteTestAccess::SetPrecise(*graph, cell);
+        } else {
+            vsag::HGraphCodeWriteTestAccess::SetRaw(*graph, cell);
+        }
+        return cell;
+    };
+    auto dest_precise = replace(dest_graph, true);
+    auto dest_raw = replace(dest_graph, false);
+    replace(source_graph, true);
+    replace(source_graph, false);
+    std::vector<std::string> events;
+    const auto record = [&](const char* event) { events.emplace_back(event); };
+    dest_base->on_copy_ = [&] { record("base-copy"); };
+    dest_precise->on_copy_ = [&] { record("precise-copy"); };
+    // Raw and precise/base are distinct stores in this fixture. It has no
+    // separate raw MergeOther, but its Flush must be part of the final commit.
+    dest_raw->on_commit_ = [&] { record("raw-commit"); };
+    dest_base->on_commit_ = [&] { record("base-commit"); };
+    dest_precise->on_commit_ = [&] { record("precise-commit"); };
+    REQUIRE(destination->Merge({IdentityMergeUnit(source)}).has_value());
+    const std::vector<std::string> expected{
+        "base-commit",
+        "precise-commit",
+        "raw-commit",  // destination preflight
+        "base-copy",
+        "precise-copy",  // copy every code store first
+        "base-commit",
+        "precise-commit",
+        "raw-commit"  // commit, then publish labels
+    };
+    REQUIRE(events == expected);
+    REQUIRE(dest_graph->GetNumElements() == count * 2);
+    for (int64_t label = 1100; label < 1104; ++label) {
+        REQUIRE(vsag::HGraphCodeWriteTestAccess::HasLabel(*dest_graph, label));
+    }
+
+    const auto old_count = dest_graph->GetNumElements();
+    dest_precise->on_copy_ = [] {
+        throw vsag::VsagException(vsag::ErrorType::INTERNAL_ERROR,
+                                  "injected precise merge failure");
+    };
+    auto remap = [](int64_t label) { return std::make_tuple(true, label + 100); };
+    auto result = destination->Merge({vsag::MergeUnit{source, remap}});
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().message.find("injected precise merge failure") != std::string::npos);
+    REQUIRE(dest_base->TotalCount() == old_count);
+    REQUIRE(dest_precise->TotalCount() == old_count);
+    REQUIRE(dest_graph->GetNumElements() == old_count);
+    REQUIRE(dest_graph->PublishedCount() == old_count);
+    REQUIRE(vsag::HGraphCodeWriteTestAccess::BottomCount(*dest_graph) == old_count);
+    for (int64_t label = 1200; label < 1204; ++label) {
+        REQUIRE_FALSE(vsag::HGraphCodeWriteTestAccess::HasLabel(*dest_graph, label));
+    }
+}
+
+TEST_CASE("HGraph Merge preflights a deferred raw store failure", "[ut][hgraph][merge_flush]") {
+    auto common = MakeCommonParam(4);
+    auto json = MakeRabitQRawVectorHGraphJson();
+    json["deduplicate_storage"].SetBool(false);
+    auto destination = MakeHGraphIndex(json, common);
+    auto source = MakeHGraphIndex(json, common);
+    constexpr int64_t count = 4;
+    std::vector<float> vectors(count * 4);
+    std::vector<int64_t> labels(count);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = 1000 + i;
+    }
+    REQUIRE(source->Build(MakeFloatDataset(vectors, labels, 4, count)).has_value());
+    auto source_graph = std::dynamic_pointer_cast<vsag::HGraph>(source->GetInnerIndex());
+    auto cell =
+        std::make_shared<MergeFlushTestCell>(std::make_shared<vsag::FP32QuantizerParameter>(),
+                                             std::make_shared<vsag::MemoryIOParameter>(),
+                                             common);
+    vsag::HGraphCodeWriteTestAccess::SetRaw(*source_graph, cell);
+    cell->throw_on_flush_ = true;
+    auto result = destination->Merge({IdentityMergeUnit(source)});
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(source_graph->GetNumElements() == 4);
+    REQUIRE_FALSE(vsag::HGraphCodeWriteTestAccess::HasLabel(
+        *std::dynamic_pointer_cast<vsag::HGraph>(destination->GetInnerIndex()), 1000));
 }

@@ -16,10 +16,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -902,6 +904,40 @@ TEST_CASE("LabelTable concurrent Insert and Resize are mutually exclusive", "[ut
         REQUIRE(label_table.GetLabelById(static_cast<InnerIdType>(i + 1)) ==
                 static_cast<LabelType>(i));
     }
+}
+
+TEST_CASE("LabelTable MergeOther rollback prefers a moved live label over its tombstone",
+          "[ut][LabelTable]") {
+    DefaultAllocator allocator;
+    auto source = std::make_shared<LabelTable>(&allocator);
+    source->Insert(0, 400);
+    LabelTable destination(&allocator);
+    destination.Insert(0, 100);
+    destination.Insert(1, 200);
+    destination.Insert(2, 300);
+    REQUIRE(destination.MarkRemove(200) == 1);
+    destination.Insert(3, 200);
+    destination.ForceRemove(100, 0);
+    destination.Move(3, 0);
+    destination.ShrinkToFit(3);
+    REQUIRE(destination.GetIdByLabel(200) == 0);
+    REQUIRE(destination.IsRemoved(1));
+
+    auto fail = [](int64_t) -> std::tuple<bool, int64_t> {
+        throw std::runtime_error("first merge callback failed");
+    };
+    REQUIRE_THROWS_WITH(destination.MergeOther(source, fail), "first merge callback failed");
+    REQUIRE(destination.GetTotalCount() == 3);
+    REQUIRE(destination.CheckLabel(200));
+    REQUIRE(destination.GetIdByLabel(200) == 0);
+    REQUIRE(destination.IsRemoved(1));
+    REQUIRE(destination.GetIdByLabel(300) == 2);
+    REQUIRE_FALSE(destination.CheckLabel(400));
+
+    REQUIRE(destination.MarkRemove(300) == 1);
+    REQUIRE_THROWS_WITH(destination.MergeOther(source, fail), "first merge callback failed");
+    REQUIRE_FALSE(destination.CheckLabel(300));
+    REQUIRE(destination.GetIdByLabel(300, true) == 2);
 }
 
 TEST_CASE("LabelTable MergeOther rejects truncated source storage", "[ut][LabelTable]") {

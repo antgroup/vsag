@@ -48,6 +48,31 @@ GraphInterface::UpdateReverseEdges(InnerIdType id,
     }
 }
 
+std::function<void()>
+GraphInterface::PrepareRewriteRollback(InnerIdType end) {
+    const auto count = TotalCount();
+    CHECK_ARGUMENT(count <= end && end <= MaxCapacity(), "invalid graph rewrite range");
+    std::vector<Vector<InnerIdType>> rows;
+    rows.reserve(count);
+    for (InnerIdType id = 0; id < count; ++id) {
+        rows.emplace_back(allocator_);
+        GetNeighbors(id, rows.back());
+    }
+    return [this, count, rows = std::move(rows)] {
+        const auto written = TotalCount();
+        SetTotalCount(count);
+        for (InnerIdType id = 0; id < count; ++id) {
+            InsertNeighborsById(id, rows[id]);
+        }
+        const Vector<InnerIdType> empty(allocator_);
+        for (InnerIdType id = count; id < written; ++id) {
+            InsertNeighborsById(id, empty);
+        }
+        SetTotalCount(count);
+        Flush();
+    };
+}
+
 GraphInterfacePtr
 GraphInterface::MakeInstance(const GraphInterfaceParamPtr& graph_param,
                              const IndexCommonParam& common_param) {

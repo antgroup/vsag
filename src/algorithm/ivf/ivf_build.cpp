@@ -719,11 +719,28 @@ IVF::build_bucket_graphs() {
     if (this->thread_pool_ != nullptr) {
         std::vector<std::future<void>> futures;
         futures.reserve(bucket_count);
-        for (BucketIdType b = 0; b < bucket_count; ++b) {
-            futures.emplace_back(this->thread_pool_->GeneralEnqueue(build_one_bucket, b));
+        std::exception_ptr first_exception = nullptr;
+        try {
+            for (BucketIdType b = 0; b < bucket_count; ++b) {
+                futures.emplace_back(this->thread_pool_->GeneralEnqueue(build_one_bucket, b));
+            }
+        } catch (...) {
+            first_exception = std::current_exception();
         }
+        // Every submitted builder captures this scope and publishes into bucket_graphs_.
+        // Drain all of them before unwinding - an early exit would leave sibling builders
+        // writing through captured state (and into bucket_graphs_) after this frame is gone.
         for (auto& future : futures) {
-            future.get();
+            try {
+                future.get();
+            } catch (...) {
+                if (first_exception == nullptr) {
+                    first_exception = std::current_exception();
+                }
+            }
+        }
+        if (first_exception != nullptr) {
+            std::rethrow_exception(first_exception);
         }
     } else {
         for (BucketIdType b = 0; b < bucket_count; ++b) {

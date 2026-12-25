@@ -378,7 +378,9 @@ public:
     }
 
     void
-    MergeOther(const LabelTablePtr& other, const IdMapFunction& id_map = nullptr);
+    MergeOther(const LabelTablePtr& other,
+               const IdMapFunction& id_map = nullptr,
+               const std::function<void()>& before_publish = {});
 
     /**
      * Get memory usage of the label table.

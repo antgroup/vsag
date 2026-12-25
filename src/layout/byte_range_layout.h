@@ -114,6 +114,15 @@ public:
         io_->Prefetch(offset, length);
     }
 
+    /// Synchronous commit boundary for deferred-write IOs (e.g. async_io):
+    /// drain the payload's pending buffered writes now and latch hard
+    /// failures. No-op for in-memory IOs (ByteIO::Flush /
+    /// HasFlushPendingWrites); every ByteRangeLayout IO is a ByteIO type.
+    void
+    Flush() {
+        io_->Flush();
+    }
+
     void
     Resize(uint64_t byte_size) {
         io_->Resize(byte_size);
