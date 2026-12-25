@@ -272,6 +272,9 @@ def test_add_owns_vector_and_persists_native_index_before_first_search(store, mo
     assert store.objects == original
 
     monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
+    # Sealing a partial segment changes the journal digest but not the vectors.
+    assert agent.compact()
+    agent.wait_for_background(timeout=10)
     restored = create(vector_only=True, model="external")
     assert restored.list() == [stored]
     assert restored.search_vector([1, 0]) == [dict(stored, score=1.0)]

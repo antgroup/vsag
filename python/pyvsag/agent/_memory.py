@@ -268,8 +268,15 @@ class PersonAgent:
     def compact(self) -> bool:
         """Seal pending changes and wait for publication. Return False if already current."""
         with self._lock:
-            self._journal.refresh()
+            journal = self._journal
+            journal.refresh()
+            before = journal.digest
             future = self._schedule_checkpoint(force=True)
+            if self._auto_index and journal.rows and journal.digest != before:
+                # A manual seal changes the cache tag without changing row IDs.
+                if self._indexed_digest == before:
+                    self._install_index(self._index, journal.digest)
+                self._queue_index()
         return False if future is None else future.result()
 
     def wait_for_background(self, timeout: float | None = None) -> None:
