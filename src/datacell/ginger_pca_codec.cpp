@@ -33,6 +33,7 @@
 
 #include "common.h"
 #include "simd/rabitq_simd.h"
+#include "utils/float_utils.h"
 
 namespace vsag {
 namespace {
@@ -574,6 +575,36 @@ GingerPcaCodec::Encode(const float* projected, uint8_t* dst) const {
 void
 GingerPcaCodec::EncodeQuery(const float* projected, uint8_t* dst) const {
     EncodeNavigation(projected, dst, true);
+}
+
+bool
+GingerPcaCodec::EncodePseudoQuery(const uint8_t* base, uint8_t* query, float& regularizer) const {
+    const auto header = read_header(base);
+    if (!IsFiniteFloatBits(header.squared_norm) || !IsFiniteFloatBits(header.scale) ||
+        header.squared_norm <= 0 || header.scale <= 0) {
+        return false;
+    }
+    // Centroids are already rotated signed bytes. Preserve the projected norm
+    // and leave the TurboQuant debias factor on the database side only.
+    const auto pairs = (dim_ + 1) / 2;
+    const auto* packed = base + sizeof(Header);
+    auto* values = query + sizeof(Header);
+    uint64_t quantized_norm = 0;
+    for (uint64_t i = 0; i < pairs; ++i) {
+        const int lo = CENTROIDS[packed[i] & 15];
+        const int hi = 2 * i + 1 < dim_ ? CENTROIDS[packed[i] >> 4] : 0;
+        values[i] = static_cast<uint8_t>(lo);
+        values[i + pairs] = static_cast<uint8_t>(hi);
+        quantized_norm += lo * lo + hi * hi;
+    }
+    const float scale =
+        std::sqrt(header.squared_norm) / std::sqrt(static_cast<float>(quantized_norm));
+    // Treat 1 / DEBIAS as the mean cosine between an original direction
+    // and its normalized reconstruction. Use their RMS chord length as a
+    // relative uncertainty estimate only for synthetic probes.
+    regularizer = header.squared_norm * std::sqrt(2.0F * (1.0F - 1.0F / DEBIAS));
+    write_header(query, {header.squared_norm, scale});
+    return true;
 }
 
 void

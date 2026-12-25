@@ -1266,16 +1266,31 @@ HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters 
     ctx.rabitq_error_rate = params.rabitq_error_rate;
     ctx.enable_rabitq_reorder = params.enable_reorder;
 
+    // Resolve the default on this request's parameter copy. The same cached JSON
+    // can be used for a different index, a filtered query, or before SetImmutable.
+    const bool distance_metric =
+        metric_ == MetricType::METRIC_TYPE_L2SQR or metric_ == MetricType::METRIC_TYPE_COSINE;
+    if (rabitq_fused_datacell_ != nullptr and (params.early_stop or not params.has_early_stop)) {
+        const bool supported =
+            external and params.d2_rerank == 0 and
+            this->immutable_.load(std::memory_order_acquire) and
+            rabitq_fused_datacell_->UsesGingerCsr() and
+            rabitq_fused_datacell_->PcaCodec() != nullptr and rabitq_split_codes_ and
+            rabitq_split_codes_->FusedFilterBits() == 4 and
+            rabitq_split_codes_->FusedSupplementBits() == 4 and not request.filter_ and
+            not request.enable_attribute_filter_ and not request.enable_bitset_filter_ and
+            not request.threshold_ and request.expected_labels_.empty() and not support_duplicate_;
+        CHECK_ARGUMENT(not params.early_stop or supported,
+                       "distance early stop on fused RaBitQ split storage requires immutable "
+                       "unfiltered external TQ4 CSR 4+4 KNN with support_duplicate=false");
+        if (not params.has_early_stop) {
+            params.early_stop = supported and distance_metric;
+        }
+    }
     if (params.early_stop) {
         const bool supported_mode = not is_range and not use_custom_distance;
         CHECK_ARGUMENT(supported_mode, "distance early stop requires built-in KNN distance");
-        // The rule compares distances by ratio, which needs non-negative distances; inner-product
-        // distances of unnormalized vectors can be negative.
-        const bool supported_metric =
-            metric_ == MetricType::METRIC_TYPE_L2SQR or metric_ == MetricType::METRIC_TYPE_COSINE;
-        CHECK_ARGUMENT(supported_metric, "distance early stop requires l2 or cosine");
-        CHECK_ARGUMENT(rabitq_fused_datacell_ == nullptr,
-                       "distance early stop does not support fused RaBitQ split storage");
+        CHECK_ARGUMENT(distance_metric, "distance early stop requires l2 or cosine");
     }
 
     if (use_custom_distance) {
@@ -1912,7 +1927,7 @@ HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters 
                 if (mci_result.route == "mci") {
                     search_result = std::move(mci_result.result);
                 } else {
-                    if (params.early_stop and early_stop_alpha == 0.0F) {
+                    if (params.has_early_stop and params.early_stop and early_stop_alpha == 0.0F) {
                         std::call_once(this->early_stop_skip_warned_, [&]() {
                             logger::warn(fmt::format(
                                 "hgraph: early_stop is skipped while the search width (ef_search, "
@@ -1927,6 +1942,15 @@ HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters 
                         mci_result.route = "pathseer";
                     }
                     // Only the bottom-graph traversal runs the distance early stop.
+                    // Explicit distance settings keep their original ratio semantics.
+                    // Never spend a time-limited query's budget on calibration.
+                    if (external and early_stop_alpha > 0 and not params.has_early_stop and
+                        search_param.time_cost == nullptr and
+                        search_param.hops_limit == std::numeric_limits<uint32_t>::max() and
+                        ctx.reasoning_ctx == nullptr and vt != nullptr) {
+                        search_param.rabitq_stop_ratio = rabitq_fused_searcher_->CalibrateEarlyStop(
+                            rabitq_fused_datacell_, search_param, *vt);
+                    }
                     ctx.distance_early_stop_alpha = early_stop_alpha;
                     search_result = this->search_one_graph(raw_query,
                                                            this->bottom_graph_,

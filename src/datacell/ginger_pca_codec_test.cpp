@@ -99,6 +99,55 @@ TEST_CASE("Ginger navigation uses the rotated 4-bit codebook and asymmetric int8
     check_rotation(368, {0xab, 0x2d, 0x03, 0x32, 0x31, 0xac, 0x59, 0x98});
 }
 
+TEST_CASE("Ginger calibration expands rotated codes with query-side normalization",
+          "[ut][datacell][ginger_pca_codec]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    const int8_t levels[] = {
+        6, 18, 31, 44, 58, 75, 96, 127, -6, -18, -31, -44, -58, -75, -96, -127};
+    for (uint64_t dim : {1, 8, 239, 240, 241, 368}) {
+        CAPTURE(dim);
+        GingerPcaCodec codec(allocator.get(), dim);
+        std::vector<float> input(dim);
+        std::iota(input.begin(), input.end(), 1.0F);
+        std::vector<uint8_t> row(codec.CodeSize(dim) + 1);
+        std::vector<uint8_t> output(codec.QuerySize(dim) + 2, 0xa5);
+        auto* base = row.data() + 1;
+        auto* query = output.data() + 1;
+        codec.Encode(input.data(), base);
+        if (dim % 2) {
+            row.back() |= 0xf0;  // The unused nibble must not contribute to the norm.
+        }
+        float regularizer = 0;
+        REQUIRE(codec.EncodePseudoQuery(base, query, regularizer));
+        CHECK(regularizer ==
+              Catch::Approx(ReadFloat(base) * std::sqrt(2.0F * (1.0F - 1.0F / 1.0047848F))));
+        CHECK(output.front() == 0xa5);
+        CHECK(output.back() == 0xa5);
+        CHECK(ReadFloat(query) == ReadFloat(base));
+        std::vector<uint8_t> expected(codec.QuerySize(dim) - 8, 0);
+        double norm = 0;
+        for (uint64_t i = 0; i < dim; ++i) {
+            const auto c = levels[(base[8 + i / 2] >> (4 * (i % 2))) & 15];
+            expected[i / 2 + (i % 2) * ((dim + 1) / 2)] = static_cast<uint8_t>(c);
+            norm += c * c;
+        }
+        CHECK(std::equal(expected.begin(), expected.end(), query + 8));
+        CHECK(ReadFloat(query + 4) == Catch::Approx(std::sqrt(ReadFloat(base) / norm)));
+        CHECK(codec.Dot(query, base) == Catch::Approx(1.0047848 * ReadFloat(base)));
+        for (float value : {0.0F,
+                            -1.0F,
+                            std::numeric_limits<float>::infinity(),
+                            std::numeric_limits<float>::quiet_NaN()}) {
+            for (int field : {0, 1}) {
+                float header[] = {1.0F, 1.0F};
+                header[field] = value;
+                std::memcpy(base, header, sizeof(header));
+                CHECK_FALSE(codec.EncodePseudoQuery(base, query, regularizer));
+            }
+        }
+    }
+}
+
 TEST_CASE("Ginger packed dot preserves signs and exact tails across SIMD widths",
           "[ut][datacell][ginger_pca_codec]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();

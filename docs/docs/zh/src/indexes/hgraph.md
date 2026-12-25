@@ -219,7 +219,7 @@ print(hit_ids, hit_dists)
 | `enable_reorder` | bool | `true` | 在 `use_reorder: true` 的索引上使用精排编码重打分；设为 `false` 直接返回粗排结果。 |
 | `factor` | float | `0.0` | 精排候选池倍率上限；`> 1.0` 时将参与精排的候选数限制在 `floor(topk * factor)` 以内。 |
 | `hops_limit` | uint32 | 不限 | 图扩展最大跳数上限；仅当严格大于 `ef_search` 时生效。 |
-| `early_stop` | object | 未设置 | 基于距离比的早停配置：`{"type": "distance", "alpha": <float>}`。 |
+| `early_stop` | object / `false` | 仅符合条件的融合 TQ4 默认开启 | 传 `{"type":"distance","alpha":1.19}` 配置距离早停，传 `false` 关闭。 |
 | `use_extra_info_filter` | bool | `false` | 基于向量绑定的 `extra_info` 字节载荷而非 ID 执行查询过滤。 |
 | `skip_ratio` | float | `0.2` | 带过滤图遍历时跳过无效候选过滤检查的比例（范围 `[0.0, 1.0]`）。 |
 | `skip_strategy` | string | `"deterministic_accumulative"` | 过滤跳过调度策略：`"deterministic_accumulative"`（确定性累积）或 `"random"`（随机）。 |
@@ -242,9 +242,22 @@ print(hit_ids, hit_dists)
 {"hgraph": {"ef_search": 400, "early_stop": {"type": "distance", "alpha": 1.15}}}
 ```
 
-- 省略 `alpha` 时自动按 `k` 选取偏保守的默认值（`k = 1` 为 `1.85`，`k = 10` 为 `1.5`，`k >= 100` 为 `1.15`，中间按 `log10(k)` 线性插值）；也可在独立验证集上校准更接近 `1.0` 的阈值换取更高吞吐。
-- 支持 `l2` 与 `cosine` 度量下的 `KnnSearch`（含过滤与 `use_reorder`）；在 `ip`、`RangeSearch`、迭代器检索、搜索会话、自定义距离回调及 fused RaBitQ 上会直接报错拒绝。
+- 显式配置 `early_stop` 对象并省略 `alpha` 时，自动按 `k` 选取偏保守的默认值（`k = 1` 为 `1.85`，`k = 10` 为 `1.5`，`k >= 100` 为 `1.15`，中间按 `log10(k)` 线性插值）；也可在独立验证集上校准更接近 `1.0` 的阈值换取更高吞吐。
+- 支持 `l2` 与 `cosine` 度量下的 `KnnSearch`（含过滤与 `use_reorder`）；在 `ip`、`RangeSearch`、迭代器检索、搜索会话、自定义距离回调上会直接报错拒绝。融合 RaBitQ 的适用条件见下文。
 - 当 `ef_search <= 1.25 * k` 或查询由 MCI / 暴搜路径接管时自动跳过；实际运行该规则的查询会在统计信息中输出 `early_stop_count`。
+
+#### 融合 RaBitQ 的 TQ4 导航
+
+符合以下条件的融合 RaBitQ 检索默认使用自适应早停。索引已调用 `SetImmutable()`，使用 Ginger PCA、压缩 CSR、外置 4+4 和 `support_duplicate: false`，查询为无过滤的 L2 KNN，未指定距离阈值、推理目标或 `d2_rerank`。保留读锁和使用 `search_no_lock: true` 时均可启用。其他索引和不符合条件的查询保留原有默认行为。
+
+```json
+{"hgraph":{"ef_search":174}}
+```
+
+- 省略 `early_stop` 即可。每个 `(k, ef_search)` 组合首次使用时，从索引内分层采样至多 256 个节点，把旋转后的 TQ4 导航码还原为查询码，路由和底层搜索均排除采样节点自身。校准只使用导航码和图，不读取外置补充码。各样本记录搜索过程中经量化误差修正的最大距离比，取有效样本的中位数。每个索引在内存中缓存最近写入的 16 个组合。首次查询会有额外耗时，可在加载后按常用组合预热。阈值不写入索引文件。
+- 底层导航比较查询到候选的近似平方 L2 距离。至少展开 12 个节点，队列已满，前 `k` 均已展开，且第 `k` 名距离为正、连续 `ceil(sqrt(k × ef_search))` 步保持稳定时，才会尝试早停。最近未展开候选的距离既要超过校准阈值乘以第 `k` 名距离，两者之差也要大于最近两个搜索块内的最大单步距离回落。随后正常执行 4+4 精排。
+- 少于 512 个节点、搜索宽度超过 1024 或不小于节点数、限时或限制跳数、有效样本不足等情况沿用按 `k` 取值的固定规则。搜索宽度不超过 `1.25 × k` 时跳过早停。显式传入 `"early_stop":{"type":"distance"}` 使用原固定规则，仍可指定已有的 `alpha`。传入 `"early_stop":false` 关闭早停。
+- 自适应规则可能改变召回率。建议用独立查询集检验 `ef_search`，并按应用需要调整搜索宽度。
 
 ### 高选择性过滤下的暴搜回退（`brute_force_threshold`）
 

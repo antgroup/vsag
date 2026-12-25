@@ -967,6 +967,13 @@ TEST_CASE("HGraphSearchParameters picks the early-stop alpha for a search",
         R"({"hgraph":{"ef_search":64,"early_stop":{"type":"distance","alpha":1.25}}})");
     const auto omitted = HGraphSearchParameters::FromJson(
         R"({"hgraph":{"ef_search":64,"early_stop":{"type":"distance"}}})");
+    const auto disabled =
+        HGraphSearchParameters::FromJson(R"({"hgraph":{"ef_search":64,"early_stop":false}})");
+    REQUIRE_FALSE(off.has_early_stop);
+    REQUIRE(disabled.has_early_stop);
+    REQUIRE_FALSE(disabled.early_stop);
+    REQUIRE(disabled.DistanceEarlyStopAlpha(126, 100) == 0.0F);
+    REQUIRE(given.has_early_stop);
     REQUIRE(off.DistanceEarlyStopAlpha(126, 100) == 0.0F);
     REQUIRE(given.DistanceEarlyStopAlpha(126, 100) == 1.25F);
     REQUIRE(omitted.DistanceEarlyStopAlpha(126, 100) == 1.15F);
@@ -1990,6 +1997,97 @@ TEST_CASE("D2Graph static KNN handles small expansion budgets", "[ut][hgraph][d2
     REQUIRE_FALSE(idx->Add(data).has_value());
     REQUIRE_FALSE(idx->Remove(ids[0]).has_value());
     REQUIRE(idx->GetNumElements() == n);
+}
+
+TEST_CASE("Fused TQ4 CSR stops on a distance gap", "[ut][hgraph][distance_early_stop]") {
+    constexpr int n = 512, d = 256, k = 10;
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 7000);
+    std::mt19937 rng(439);
+    std::vector<float> vectors(n * d);
+    std::generate(vectors.begin(), vectors.end(), [&] {
+        return static_cast<float>(static_cast<int>(rng() % 2048) - 1024) / 1024.0F;
+    });
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(n)
+                    ->Dim(d)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Owner(false);
+    auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(d)->Float32Vectors(vectors.data())->Owner(false);
+    auto created = vsag::Factory::CreateIndex("hgraph", R"({
+        "dtype":"float32","metric_type":"l2","dim":256,"index_param":{
+            "graph_type":"pipnn","graph_storage_type":"flat","max_degree":16,
+            "ef_construction":100,"build_thread_count":1,"pipnn_cng_reverse":true,
+            "use_mci":false,"use_reorder":true,"reorder_source":"base",
+            "base_io_type":"memory_io","base_supplement_io_type":"memory_io",
+            "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
+            "rabitq_use_fht":true,"fast_encode_rabitq":true,"rabitq_fused_datacell":true,
+            "rabitq_fused_layout":"external_supplement","rabitq_fused_graph_storage":"ginger_csr",
+            "rabitq_bits_per_dim_base":4,"rabitq_bits_per_dim_precise":4,
+            "rabitq_fused_pca_type":"ginger","rabitq_fused_pca_dim":240,
+            "support_duplicate":false,"store_raw_vector":false
+        }})");
+    REQUIRE(created.has_value());
+    const auto& index = created.value();
+    REQUIRE(index->Build(data).has_value());
+    const auto params = [](const std::string& extra) {
+        return std::string(R"({"hgraph":{"ef_search":40,"search_no_lock":true)") + extra + "}}";
+    };
+    const auto early = params(R"(,"early_stop":{"type":"distance","alpha":1})");
+    const auto defaults = R"({"hgraph":{"ef_search":40}})";
+    const auto before = index->KnnSearch(query, k, defaults);
+    REQUIRE(before.has_value());
+    CHECK_FALSE(
+        vsag::JsonType::Parse(before.value()->GetStatistics()).Contains("early_stop_count"));
+    REQUIRE_FALSE(index->KnnSearch(query, k, early).has_value());
+    REQUIRE(index->SetImmutable().has_value());
+    const std::function<bool(int64_t)> exclude = [&](int64_t id) { return id == ids.front(); };
+    const auto filtered = index->KnnSearch(query, k, defaults, exclude);
+    REQUIRE(filtered.has_value());
+    CHECK_FALSE(
+        vsag::JsonType::Parse(filtered.value()->GetStatistics()).Contains("early_stop_count"));
+    REQUIRE_FALSE(index->KnnSearch(query, k, early, exclude).has_value());
+
+    const auto search = [&](const std::string& options) {
+        auto result = index->KnnSearch(query, k, options);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == k);
+        for (int i = 0; i < k; ++i) {
+            const auto score = index->CalcDistanceById(query, result.value()->GetIds()[i], true);
+            REQUIRE(score.has_value());
+            CHECK(result.value()->GetDistances()[i] == Catch::Approx(score.value()).margin(1e-5F));
+        }
+        return vsag::JsonType::Parse(result.value()->GetStatistics());
+    };
+    const auto automatic = search(defaults);
+    CHECK(automatic.Contains("early_stop_count"));
+    const auto unguarded = search(params(""));
+    const auto repeated = search(params(""));
+    const auto explicit_default =
+        search(params(R"(,"early_stop":{"type":"distance","alpha":1.5})"));
+    const auto fixed = search(params(R"(,"early_stop":{"type":"distance"})"));
+    for (const auto* key : {"early_stop_count", "hops", "dist_cmp"}) {
+        CHECK(unguarded[key].GetUint64() == repeated[key].GetUint64());
+        CHECK(fixed[key].GetUint64() == explicit_default[key].GetUint64());
+    }
+    const auto narrow = search(R"({"hgraph":{"ef_search":12}})");
+    CHECK_FALSE(narrow.Contains("early_stop_count"));
+    const auto baseline = search(params(R"(,"early_stop":false)"));
+    CHECK_FALSE(baseline.Contains("early_stop_count"));
+    CHECK(baseline["distance_evaluations_by_phase"]["approximate"].GetUint64() ==
+          baseline["dist_cmp"].GetUint64());
+    const auto stopped = search(early);
+    CHECK(stopped["distance_evaluations_by_phase"]["approximate"].GetUint64() ==
+          stopped["dist_cmp"].GetUint64());
+    CHECK(stopped["early_stop_count"].GetUint64() == 1);
+    const auto wide = search(params(R"(,"early_stop":{"type":"distance","alpha":1e30})"));
+    CHECK(wide["early_stop_count"].GetUint64() == 0);
+    CHECK(wide["hops"].GetUint64() == baseline["hops"].GetUint64());
+    CHECK(wide["dist_cmp"].GetUint64() == baseline["dist_cmp"].GetUint64());
+    CHECK(stopped["hops"].GetUint64() >= 12);
+    CHECK(stopped["hops"].GetUint64() < baseline["hops"].GetUint64());
 }
 
 TEST_CASE("D2Graph reranks external in-memory 4+4 codes by label",

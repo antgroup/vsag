@@ -4210,7 +4210,7 @@ Pass search options in a JSON string under `"hgraph"`. An optional root-level `"
 | `enable_reorder` | bool | `true` | Rescore coarse candidates using precise codes when built with `use_reorder: true`. |
 | `factor` | float | `0.0` | Reorder pool cap multiplier; when `> 1.0`, caps reranked candidates at `floor(topk * factor)`. |
 | `hops_limit` | uint32 | unlimited | Maximum graph expansion hops; ignored unless set strictly greater than `ef_search`. |
-| `early_stop` | object | unset | Distance-ratio early stop config: `{"type": "distance", "alpha": <float>}`. |
+| `early_stop` | object / `false` | on for eligible fused TQ4 only | Set `{"type":"distance","alpha":1.19}` to configure distance stopping or `false` to disable it. |
 | `use_extra_info_filter` | bool | `false` | Evaluate query filter predicates against stored `extra_info` bytes rather than IDs. |
 | `skip_ratio` | float | `0.2` | Fraction of invalid-candidate filter checks skipped during filtered traversal (`[0.0, 1.0]`). |
 | `skip_strategy` | string | `"deterministic_accumulative"` | Filter-skip scheduling mode: `"deterministic_accumulative"` or `"random"`. |
@@ -4233,9 +4233,22 @@ When `ef_search` is sized for hard queries, easy queries waste hops after findin
 {"hgraph": {"ef_search": 400, "early_stop": {"type": "distance", "alpha": 1.15}}}
 ```
 
-- Omit `alpha` to use the conservative `k`-based default (`1.85` at `k = 1`, `1.5` at `k = 10`, `1.15` for `k >= 100`, log-linear in between), or calibrate a smaller `alpha >= 1.0` on held-out queries for higher QPS.
-- Supported for `l2` and `cosine` `KnnSearch` (including filters and `use_reorder`). Rejected on `ip`, `RangeSearch`, iterators, search sessions, custom distance callbacks, and fused RaBitQ.
+- For an explicit `early_stop` object, omit `alpha` to use the conservative `k`-based default (`1.85` at `k = 1`, `1.5` at `k = 10`, `1.15` for `k >= 100`, log-linear in between), or calibrate a smaller `alpha >= 1.0` on held-out queries for higher QPS.
+- Supported for `l2` and `cosine` `KnnSearch` (including filters and `use_reorder`). Rejected on `ip`, `RangeSearch`, iterators, search sessions and custom distance callbacks. Fused RaBitQ has additional requirements below.
 - Automatically skipped when `ef_search <= 1.25 * k` or when MCI / brute-force routing handles the query. Queries that run the rule report `early_stop_count` in search statistics.
+
+#### TQ4 navigation with fused RaBitQ
+
+Adaptive early stopping is enabled by default for unfiltered L2 KNN on immutable Ginger PCA indexes with compressed CSR, external 4+4 and `support_duplicate: false`. Call `SetImmutable()` first. Omit distance thresholds, reasoning targets and `d2_rerank`. Both locked and `search_no_lock: true` queries are eligible. Other queries retain their existing defaults.
+
+```json
+{"hgraph":{"ef_search":174}}
+```
+
+- Omit `early_stop`. The first request for each `(k, ef_search)` samples up to 256 nodes across the index and converts rotated TQ4 codes to query codes. Each probe excludes its source from routing and bottom traversal. Calibration uses only the graph and navigation codes and takes the median of valid peak distance ratios adjusted for quantization error. The last 16 inserted configurations are cached in memory per index. Warm up common configurations after loading to avoid first-query calibration costs. Thresholds are never serialized.
+- The bottom graph compares approximate squared L2 distances from the query to candidates. It requires at least 12 expansions, a full queue, the current best `k` nodes expanded and a positive k-th distance unchanged for `ceil(sqrt(k × ef_search))` steps. Stop when the nearest unexpanded distance exceeds the calibrated ratio times the k-th distance and the gap exceeds the largest one-step distance drop in the current and previous blocks. Full 4+4 reranking follows.
+- The fixed k-based rule applies for fewer than 512 nodes, widths over 1024 or at least the node count, timed or hop-limited searches and insufficient valid samples. Widths at most `1.25 × k` skip early stopping. Set `"early_stop":{"type":"distance"}` to use the fixed rule with its optional `alpha` override. Set `"early_stop":false` to disable stopping.
+- Stopping can affect recall. Validate `ef_search` on held-out queries and adjust the width for your application.
 
 ### Brute-force fallback under highly selective filters (`brute_force_threshold`)
 

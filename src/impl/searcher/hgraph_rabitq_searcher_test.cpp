@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <sstream>
 #include <vector>
@@ -1138,6 +1139,78 @@ init_reasoning_targets(ReasoningContext& reasoning, InnerIdType node_count, Allo
 }
 
 }  // namespace
+
+TEST_CASE("Fused TQ4 calibrates from the graph without self matches or supplement reads",
+          "[ut][HGraphRaBitQSearcher][distance_early_stop]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 512;
+    const auto fx = make_fused_fixture(allocator, dim, 8, 4, 12, false, true, false, 16, true);
+    auto codes = std::dynamic_pointer_cast<CountingSupplementCodes>(fx.flatten);
+    REQUIRE(codes != nullptr);
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    param->max_degree_ = count;
+    param->init_max_capacity_ = count;
+    auto graph = std::make_shared<HGraphRaBitQFusedDataCell>(param,
+                                                             fx.split->OneBitCodeSize(),
+                                                             fx.split->SupplementCodeSize(),
+                                                             common,
+                                                             codes,
+                                                             false,
+                                                             16,
+                                                             32,
+                                                             true);
+    auto data = fixtures::generate_vectors(count, dim, false, 1024);
+    graph->TrainPca(data.data(), count);
+    Vector<InnerIdType> row(allocator.get());
+    // Every pseudo-query source is reachable from the first row. For k=1
+    // including that source would give a nonpositive k-th score on every probe.
+    for (InnerIdType id = 1; id < count; ++id) {
+        row.push_back(id);
+    }
+    for (InnerIdType id = 0; id < count; ++id) {
+        graph->SetNodeCodes(id,
+                            id,
+                            fx.clusters[0],
+                            fx.filters[0].data(),
+                            fx.supplements[0].data(),
+                            false,
+                            data.data() + id * dim);
+        graph->InsertNeighborsById(id, row);
+        row.clear();
+    }
+    graph->FlushCsr();
+    REQUIRE(graph->CsrRowCount() == count);
+    codes->rows_read = 0;
+    HGraphRaBitQSearcher searcher(common, nullptr);
+    InnerSearchParam search;
+    search.ep = 0;
+    search.ef = 32;
+    search.rerank_topk = 1;
+    const auto compute = [&] {
+        VisitedList visited(count, allocator.get());
+        return searcher.CalibrateEarlyStop(graph, search, visited);
+    };
+    auto concurrent = std::async(std::launch::async, compute);
+    const float narrow = compute();
+    REQUIRE(narrow > 1.0F);
+    CHECK(narrow == concurrent.get());
+    search.ef = 64;
+    CHECK(compute() > narrow);
+    search.rerank_topk = 10;
+    CHECK(compute() > 1.0F);
+    search.rerank_topk = 1;
+    search.ef = 32;
+    CHECK(compute() == narrow);
+    search.ef = count;
+    CHECK(compute() == 0.0F);
+    CHECK(codes->rows_read == 0);
+}
 
 TEST_CASE("External 4+4 route preserves full-dimensional scoring and first ties with Ginger PCA",
           "[ut][HGraphRaBitQSearcher][route][fused_pca][external_supplement]") {

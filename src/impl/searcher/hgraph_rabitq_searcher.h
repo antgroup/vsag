@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <array>
+#include <mutex>
+
 #include "datacell/flatten_interface.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "impl/heap/distance_heap.h"
@@ -43,6 +46,12 @@ public:
         neighbors_mutex_ = neighbors_mutex;
     }
 
+    // Called before search_one_graph resets its exclusively borrowed visited list.
+    [[nodiscard]] float
+    CalibrateEarlyStop(const HGraphRaBitQFusedDataCellPtr& graph,
+                       const InnerSearchParam& param,
+                       VisitedList& visited) const;
+
     DistHeapPtr
     Search(const HGraphRaBitQFusedDataCellPtr& graph,
            const FlattenInterfacePtr& flatten,
@@ -62,6 +71,18 @@ public:
           bool enable_one_bit_search) const;
 
 private:
+    struct Calibration {
+        std::weak_ptr<HGraphRaBitQFusedDataCell> graph;
+        uint64_t k{0};
+        uint64_t ef{0};
+        std::once_flag once;
+        float ratio{0.0F};
+    };
+    // Bound per-index cache growth even if every request uses a new width.
+    mutable std::mutex calibration_mutex_;
+    mutable std::array<std::shared_ptr<Calibration>, 16> calibrations_{};
+    mutable size_t next_calibration_{0};
+
     Allocator* allocator_{nullptr};
     MutexArrayPtr neighbors_mutex_{nullptr};
 };

@@ -174,6 +174,7 @@ public:
     int64_t ef_search{30};
     uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
     bool early_stop{false};
+    bool has_early_stop{false};    // Distinguish an explicit false from the index default.
     float early_stop_alpha{0.0F};  // 0 when early_stop omits alpha
     bool use_reorder{false};
     bool use_extra_info_filter{false};

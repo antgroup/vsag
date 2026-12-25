@@ -54,6 +54,7 @@ public:
     InnerIdType ep{0};
     uint64_t ef{10};
     uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
+    float rabitq_stop_ratio{0.0F};  // Set only after successful immutable TQ4 calibration.
     FilterPtr is_inner_id_allowed{nullptr};
     // Optional invocation-owned cancellation; cancellable scanners poll after admission.
     std::function<bool()> scan_cancelled;

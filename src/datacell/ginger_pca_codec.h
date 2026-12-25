@@ -52,6 +52,12 @@ public:
     void
     EncodeQuery(const float* projected, uint8_t* dst) const;
 
+    // Expand a rotated navigation code into a separate QuerySize(dim) buffer
+    // for calibration. The regularizer has units of squared distance.
+    // Skip zero vectors and invalid headers.
+    [[nodiscard]] bool
+    EncodePseudoQuery(const uint8_t* base, uint8_t* query, float& regularizer) const;
+
     float
     Distance(const uint8_t* query, const uint8_t* base) const;
 

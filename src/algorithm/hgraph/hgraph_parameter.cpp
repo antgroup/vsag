@@ -703,9 +703,13 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
         return obj;
     }
 
-    if (hgraph.Contains(HGRAPH_PARAMETER_EARLY_STOP)) {
+    obj.has_early_stop = hgraph.Contains(HGRAPH_PARAMETER_EARLY_STOP);
+    if (obj.has_early_stop and hgraph[HGRAPH_PARAMETER_EARLY_STOP].IsBool()) {
+        CHECK_ARGUMENT(not hgraph[HGRAPH_PARAMETER_EARLY_STOP].GetBool(),
+                       "hgraph early_stop must be false or a distance configuration");
+    } else if (obj.has_early_stop) {
         const auto& early_stop = hgraph[HGRAPH_PARAMETER_EARLY_STOP];
-        CHECK_ARGUMENT(early_stop.IsObject(), "hgraph early_stop must be an object");
+        CHECK_ARGUMENT(early_stop.IsObject(), "hgraph early_stop must be false or an object");
         // A misspelt key must not silently fall back to the default.
         for (const auto& item : early_stop.GetInnerJson()->items()) {
             CHECK_ARGUMENT(item.key() == HGRAPH_PARAMETER_EARLY_STOP_TYPE or
