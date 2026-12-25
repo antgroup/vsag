@@ -175,4 +175,199 @@ NearestCentroidAssign(const float* centroids,
     return error / static_cast<double>(query_count);
 }
 
+void
+ComputeCentroidSquaredNorms(const float* centroids,
+                            uint64_t centroid_count,
+                            uint64_t dim,
+                            const SafeThreadPoolPtr& thread_pool,
+                            float* y_sqr) {
+    if (centroids == nullptr || y_sqr == nullptr || thread_pool == nullptr ||
+        centroid_count == 0 || dim == 0) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid centroid norm input");
+    }
+    std::vector<std::future<void>> futures;
+    if (not thread_pool->RequiresInlineExecution()) {
+        futures.reserve((centroid_count + ASSIGN_BS - 1) / ASSIGN_BS);
+    }
+    struct JoinGuard {
+        std::vector<std::future<void>>& futs;
+        bool joined{false};
+        ~JoinGuard() {
+            if (not joined) {
+                for (auto& f : futs) {
+                    if (f.valid()) {
+                        try {
+                            f.get();
+                        } catch (...) {
+                        }
+                    }
+                }
+            }
+        }
+        void
+        JoinAll() {
+            joined = true;
+            std::exception_ptr first_err;
+            for (auto& f : futs) {
+                if (f.valid()) {
+                    try {
+                        f.get();
+                    } catch (...) {
+                        if (first_err == nullptr) {
+                            first_err = std::current_exception();
+                        }
+                    }
+                }
+            }
+            if (first_err != nullptr) {
+                std::rethrow_exception(first_err);
+            }
+        }
+    } guard{futures};
+    auto compute_ip_func = [&](uint64_t start, uint64_t end) -> void {
+        for (uint64_t i = start; i < end; ++i) {
+            y_sqr[i] = FP32ComputeIP(centroids + i * dim, centroids + i * dim, dim);
+        }
+    };
+    for (uint64_t i = 0; i < centroid_count; i += ASSIGN_BS) {
+        if (thread_pool->RequiresInlineExecution()) {
+            compute_ip_func(i, std::min(i + ASSIGN_BS, centroid_count));
+        } else {
+            futures.emplace_back(thread_pool->GeneralEnqueue(
+                compute_ip_func, i, std::min(i + ASSIGN_BS, centroid_count)));
+        }
+    }
+    guard.JoinAll();
+}
+
+double
+NearestCentroidAssignChunk(const float* centroids,
+                           const float* y_sqr,
+                           uint64_t centroid_count,
+                           const float* queries,
+                           uint64_t query_count,
+                           uint64_t dim,
+                           const SafeThreadPoolPtr& thread_pool,
+                           float* distances,
+                           int32_t* labels,
+                           uint64_t logical_query_count) {
+    if (centroids == nullptr || y_sqr == nullptr || queries == nullptr || distances == nullptr ||
+        labels == nullptr || thread_pool == nullptr || centroid_count == 0 || query_count == 0 ||
+        dim == 0 ||
+        centroid_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+        query_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+        dim > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT,
+                            "invalid nearest-centroid chunk assignment input");
+    }
+    constexpr uint64_t amx_bf16_min_dim = 32;
+    constexpr uint64_t amx_bf16_min_m = 16;
+    constexpr uint64_t amx_bf16_min_n = 16;
+    const uint64_t amx_n = logical_query_count == 0 ? query_count : logical_query_count;
+    bool used_amx = false;
+    if (dim >= amx_bf16_min_dim && centroid_count >= amx_bf16_min_m &&
+        amx_n >= amx_bf16_min_n && SimdStatus::SupportAMXBF16()) {
+        used_amx = amx::SgemmBF16IPColMajorOut(static_cast<int64_t>(centroid_count),
+                                               static_cast<int64_t>(query_count),
+                                               static_cast<int64_t>(dim),
+                                               -2.0F,
+                                               centroids,
+                                               queries,
+                                               distances,
+                                               static_cast<int64_t>(centroid_count));
+    }
+    if (!used_amx) {
+        BlasFunction::Sgemm(BlasFunction::ColMajor,
+                            BlasFunction::Trans,
+                            BlasFunction::NoTrans,
+                            static_cast<int32_t>(centroid_count),
+                            static_cast<int32_t>(query_count),
+                            static_cast<int32_t>(dim),
+                            -2.0F,
+                            centroids,
+                            static_cast<int32_t>(dim),
+                            queries,
+                            static_cast<int32_t>(dim),
+                            0.0F,
+                            distances,
+                            static_cast<int32_t>(centroid_count));
+    }
+
+    double error = 0.0;
+    std::mutex error_mutex;
+    std::vector<std::future<void>> futures;
+    if (not thread_pool->RequiresInlineExecution()) {
+        futures.reserve((query_count + ASSIGN_BS - 1) / ASSIGN_BS);
+    }
+    struct JoinGuard {
+        std::vector<std::future<void>>& futs;
+        bool joined{false};
+        ~JoinGuard() {
+            if (not joined) {
+                for (auto& f : futs) {
+                    if (f.valid()) {
+                        try {
+                            f.get();
+                        } catch (...) {
+                        }
+                    }
+                }
+            }
+        }
+        void
+        JoinAll() {
+            joined = true;
+            std::exception_ptr first_err;
+            for (auto& f : futs) {
+                if (f.valid()) {
+                    try {
+                        f.get();
+                    } catch (...) {
+                        if (first_err == nullptr) {
+                            first_err = std::current_exception();
+                        }
+                    }
+                }
+            }
+            if (first_err != nullptr) {
+                std::rethrow_exception(first_err);
+            }
+        }
+    } guard{futures};
+    auto assign_labels_func = [&](uint64_t start, uint64_t end) -> void {
+        omp_set_num_threads(1);
+        double thread_local_error = 0.0;
+        for (uint64_t j = start; j < end; ++j) {
+            BlasFunction::Saxpy(static_cast<int32_t>(centroid_count),
+                                1.0F,
+                                y_sqr,
+                                1,
+                                distances + j * centroid_count,
+                                1);
+            auto* min_elem = std::min_element(distances + j * centroid_count,
+                                              distances + j * centroid_count + centroid_count);
+            auto x_sqr = FP32ComputeIP(queries + j * dim, queries + j * dim, dim);
+            auto min_index = std::distance(distances + j * centroid_count, min_elem);
+            thread_local_error += static_cast<double>(*min_elem + x_sqr);
+            if (min_index != labels[j]) {
+                labels[j] = static_cast<int32_t>(min_index);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            error += thread_local_error;
+        }
+    };
+    for (uint64_t j = 0; j < query_count; j += ASSIGN_BS) {
+        if (thread_pool->RequiresInlineExecution()) {
+            assign_labels_func(j, std::min(j + ASSIGN_BS, query_count));
+        } else {
+            futures.emplace_back(thread_pool->GeneralEnqueue(
+                assign_labels_func, j, std::min(j + ASSIGN_BS, query_count)));
+        }
+    }
+    guard.JoinAll();
+    return error;
+}
+
 }  // namespace vsag

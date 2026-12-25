@@ -45,4 +45,31 @@ NearestCentroidAssign(const float* centroids,
                       Allocator* allocator,
                       int32_t* labels);
 
+// Computes squared L2 norms `y_sqr[c] = ||centroids[c]||^2` for `centroid_count`
+// row-major vectors of dimension `dim`.
+void
+ComputeCentroidSquaredNorms(const float* centroids,
+                            uint64_t centroid_count,
+                            uint64_t dim,
+                            const SafeThreadPoolPtr& thread_pool,
+                            float* y_sqr);
+
+// Assigns a single pre-decoded query chunk (`query_count` rows of `dim`) to its
+// nearest centroid using caller-owned precomputed `y_sqr` (`centroid_count`
+// floats) and `distances` (`centroid_count * query_count` floats) scratch
+// buffers, performing zero heap allocations for the distance matrix.
+// Returns the sum of minimal squared distances across the chunk (not divided by
+// `query_count`) so callers can accumulate exact totals across multiple chunks.
+double
+NearestCentroidAssignChunk(const float* centroids,
+                           const float* y_sqr,
+                           uint64_t centroid_count,
+                           const float* queries,
+                           uint64_t query_count,
+                           uint64_t dim,
+                           const SafeThreadPoolPtr& thread_pool,
+                           float* distances,
+                           int32_t* labels,
+                           uint64_t logical_query_count = 0);
+
 }  // namespace vsag

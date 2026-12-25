@@ -67,7 +67,49 @@ public:
         uint64_t batch_size = 0,
         double peak_step = 0.0);
 
-    // Typed compatibility path: one full FP32 expansion, then the unchanged algorithm.
+    /// Default workspace budget (128 MiB) bounding the FP16->FP32 conversion buffer
+    /// and nearest-centroid distance matrix during mixed-precision E-Means training
+    /// and final full reassignment. Existing O(N) shuffle indices and labels are
+    /// tracked separately.
+    static constexpr uint64_t kDefaultWorkspaceBudgetBytes = 128ULL << 20;
+
+    /// Exact scratch sizing for bounded-memory mixed-precision E-Means.
+    struct WorkspaceStats {
+        uint64_t chunk_rows{0};
+        uint64_t conversion_bytes{0};
+        uint64_t distance_bytes{0};
+        uint64_t total_scratch_bytes{0};
+    };
+
+    /// Computes the chunk size and bounded conversion/distance scratch bytes for
+    /// mixed-precision training under `workspace_budget_bytes` (0 uses the default).
+    static WorkspaceStats
+    PlanMixedPrecisionWorkspace(uint64_t count,
+                                uint32_t k,
+                                uint64_t dim,
+                                uint64_t workspace_budget_bytes = kDefaultWorkspaceBudgetBytes);
+
+    /// Clusters raw IEEE 754 FP16 (`uint16_t` bit-pattern) row-major vectors into
+    /// `k` FP32 clusters without materializing an N x D FP32 copy of the input.
+    ///
+    /// Centers and vector accumulation stay in FP32, counts stay in `double`, and
+    /// both per-batch conversion and distance scratch (during training, last-epoch
+    /// finalization and final reassignment) are bounded by `workspace_budget_bytes` (floored to at least one row when a smaller explicit budget is passed).
+    /// Rejects invalid parameters and non-finite (NaN / Inf) FP16 inputs without
+    /// modifying existing `k_centroids_`.
+    Vector<int>
+    RunFP16(uint32_t k,
+            const uint16_t* datas,
+            uint64_t count,
+            int epochs = 3,
+            double* err = nullptr,
+            std::optional<uint32_t> random_seed = std::nullopt,
+            uint64_t batch_size = 0,
+            double peak_step = 0.0,
+            uint64_t workspace_budget_bytes = kDefaultWorkspaceBudgetBytes);
+
+    /// Bounded-memory typed entry point (FP32 / FP16 / BF16 / provider rows).
+    /// Converts only the active chunk into FP32 under `workspace_budget_bytes`.
     Vector<int>
     Run(uint32_t k,
         const TrainingRows& rows,
@@ -75,7 +117,8 @@ public:
         double* err = nullptr,
         std::optional<uint32_t> random_seed = std::nullopt,
         uint64_t batch_size = 0,
-        double peak_step = 0.0);
+        double peak_step = 0.0,
+        uint64_t workspace_budget_bytes = kDefaultWorkspaceBudgetBytes);
 
     /// Batch size from the paper's batch law, rounded to a power of two and
     /// capped at `count`.
