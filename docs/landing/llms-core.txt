@@ -3013,7 +3013,7 @@ Source: https://vsag.io/docs/en/scenarios/person_agent.md | [Tier 2 - Specialize
 
 # Personal Agent Memory on OSS
 
-Use `pyvsag.agent.PersonAgent` to store and search a small personal collection. Supply a Python embedding function or an embeddings HTTP endpoint and an Alibaba Cloud OSS bucket. VSAG manages IDs, timestamps, vectors, the index and restart recovery. You do not need a local database or an explicit save step.
+Use `pyvsag.agent.PersonAgent` to store and search a small personal collection in Alibaba Cloud OSS. Add precomputed vectors directly or supply a Python embedding function or an HTTP endpoint for text. VSAG manages IDs, timestamps, vectors, the index and restart recovery. You do not need a local database or an explicit save step.
 
 ## Quick start
 

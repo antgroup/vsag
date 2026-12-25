@@ -7,7 +7,7 @@ languages: python
 
 # 用 OSS 持久化个人 Agent 记忆
 
-给 `pyvsag.agent.PersonAgent` 提供嵌入函数或 HTTP 嵌入服务，再配置阿里云 OSS，即可保存和检索小规模个人记忆。VSAG 自动管理 ID、时间戳、向量、索引和重启恢复，无需部署本地数据库或手动保存。
+配置阿里云 OSS 后，可以用 `pyvsag.agent.PersonAgent` 直接写入和检索已有向量。需要处理文本时，再提供嵌入函数或 HTTP 嵌入服务。VSAG 自动管理 ID、时间戳、向量、索引和重启恢复，适合小规模个人记忆，无需部署本地数据库或手动保存。
 
 ## 快速开始
 
@@ -40,6 +40,39 @@ curl -fsS http://127.0.0.1:8000/search \
 
 命令行服务仅监听 `127.0.0.1`，默认允许本机进程访问。设置 `VSAG_AGENT_TOKEN` 后，每个请求都需要携带 `Authorization: Bearer <token>`。每个进程绑定一组 `VSAG_USER_ID` 和 `VSAG_AGENT_ID`，两项默认值均为 `default`。`OSS_PREFIX` 默认为 `vsag-person-agent`。不同身份组合使用不同的记忆集合，Bucket 访问权限需单独控制。
 
+## 直接写入向量
+
+应用已有向量时，只需配置 OSS。下面的示例写入两条记录，第一条附带原文和元数据，第二条只指定 ID 和向量。即使第一个实例还在后台建索引，第二个实例也能立即检索这两条记录。
+
+```python
+import os
+from pyvsag.agent import OSSConfig, PersonAgent
+
+oss = OSSConfig(bucket=os.environ["OSS_BUCKET"], region=os.environ["OSS_REGION"])
+agent = PersonAgent(oss=oss, agent_id="vectors", model="example-v1")
+agent.add([1.0, 0.0], id="tea", text="绿茶", metadata={"kind": "drink"})
+agent.add([0.0, 1.0], id="rice")
+
+restored = PersonAgent(oss=oss, agent_id="vectors", model="example-v1")
+print(restored.search_vector([0.9, 0.1], k=1)[0]["text"])  # 绿茶
+```
+
+HTTP 服务不设置 `EMBEDDING_URL` 即可启用纯向量模式。可以通过 `EMBEDDING_MODEL` 标识产生向量的模型，默认值为 `default`。重启时保持模型名和集合身份一致。要访问上述 Python 示例的集合，在启动服务前设置 `VSAG_AGENT_ID=vectors` 和 `EMBEDDING_MODEL=example-v1`。
+
+```bash
+curl -fsS http://127.0.0.1:8000/memories \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"tea","vector":[1,0],"text":"绿茶","metadata":{"kind":"drink"}}'
+
+curl -fsS http://127.0.0.1:8000/search \
+  -H 'Content-Type: application/json' \
+  -d '{"vector":[0.9,0.1],"k":1,"where":{"kind":"drink"}}'
+```
+
+- 每次传入一个非空的一维数值向量，转换成 FP32 后范数须有限且非零。首次写入确定维度。混用文本和向量时，须保证它们来自同一向量空间。
+- 提供向量时，即使附带原文也不会调用嵌入服务。相同 ID 会覆盖原记录，仅向量变化也会生效。省略原文时，Python 返回 `None`，JSON 返回 `null`。结果不返回原始向量。检索请求的 `query` 和 `vector` 二选一。仅提供文本时需配置嵌入服务。
+- `add` 确认 OSS 日志写入后就会自动安排后台建索引和持久化，无需先检索。同实例连续新增 ID 时可增量添加，覆盖、删除或其他实例写入后可能需要重建。缓存就绪前的查询可以直接用已提交的向量建索引。只有需要等待缓存完成时才调用 `wait_for_background()`。
+
 ## 接入 Python 嵌入函数
 
 自定义同步函数 `embed(text)` 返回一维数值向量，各分量须有限且向量范数非零。下面用两个固定向量演示重启恢复。使用自己的模型时，请替换 `embed` 并指定对应的模型名。
@@ -61,9 +94,11 @@ print(restored.search("茶", k=1)[0]["text"])
 | Python | HTTP | 行为 |
 | --- | --- | --- |
 | `upsert(text, id=None, metadata=None)` | `POST /memories` | 新增或覆盖。返回 `id`、`text`、`metadata` 和 UTC 时间戳 `created_at`、`updated_at`。省略元数据将其重置为 `{}`。 |
+| `add(vector, id=None, text=None, metadata=None)` | `POST /memories` | 直接写入向量，可附带原文和元数据。 |
 | `get(id)` | `GET /memories/{id}` | 记录不存在时返回 `None` 或 HTTP 404。 |
 | `list(offset=0, limit=100)` | `GET /memories?offset=0&limit=100` | 分页列出有效记忆，最近写入的排在前面。 |
 | `search(query, k=5, where=None)` | `POST /search` | 按余弦相似度 `score` 降序返回最多 `k` 条结果。`where` 指定的顶层元数据字段必须全部匹配。 |
+| `search_vector(vector, k=5, where=None)` | `POST /search` | 按向量检索，评分和过滤规则同文本检索。 |
 | `delete(id)` | `DELETE /memories/{id}` | 逻辑删除成功时返回 `True` 或 HTTP 204，记录不存在时返回 `False` 或 HTTP 404。 |
 
 省略 ID 时服务自动生成。需要重试的写入建议传入固定 ID，长度为 1 至 128 个字符，可用英文字母、数字、连字符和下划线。元数据须为 JSON 对象。只改元数据会复用原向量。要把自定义嵌入函数接入 HTTP 服务，可调用 `pyvsag.agent.create_app(agent, token=...)` 创建应用。

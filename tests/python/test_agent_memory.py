@@ -68,12 +68,12 @@ def store(monkeypatch):
         yield store
 
 
-def create(embed=None, **kwargs):
+def create(embed=None, *, vector_only=False, **kwargs):
+    oss = OSSConfig("agent-demo", "cn-hangzhou")
+    if vector_only:
+        return PersonAgent(oss=oss, **kwargs)
     vectors = {"绿茶": [1, 0], "tea": [0.9, 0.1], "coffee": [0, 1], "milk": [-1, 0]}
-    return PersonAgent(
-        embed if embed is not None else vectors.__getitem__,
-        OSSConfig("agent-demo", "cn-hangzhou"), **kwargs,
-    )
+    return PersonAgent(embed if embed is not None else vectors.__getitem__, oss, **kwargs)
 
 
 @contextmanager
@@ -119,9 +119,9 @@ def _write_until_killed(objects, published, ready):
         writer = create(segment_events=3, compact_after_segments=1)
         writer.upsert("milk", id="one")
         writer.upsert("coffee", id="obsolete")
-        writer.upsert("tea", id="two")
+        writer.add([0, 1], id="two")
         assert blocked.wait(timeout=10)
-        writer.upsert("绿茶", id="one", metadata={"version": 2})
+        writer.add([1, 0], id="one", metadata={"version": 2})
         assert writer.delete("obsolete")
         ready.send(writer.list())
         Event().wait()
@@ -148,7 +148,12 @@ def test_process_kill_during_publication_preserves_acknowledged_changes(store, p
     assert any(key.endswith("/manifest") for key in store.objects) is published
     assert [row["id"] for row in expected] == ["one", "two"]
     assert expected[0]["metadata"] == {"version": 2}
-    assert create().list() == expected
+    # One vector lives in the sealed prefix and its peer in the unsealed tail.
+    restored = create(vector_only=True)
+    assert restored.list() == expected
+    assert restored.search_vector([1, 0]) == [
+        dict(expected[0], score=1.0), dict(expected[1], score=0.0),
+    ]
 
 
 def test_pending_snapshots_coalesce_without_blocking_reads_or_writes(store, monkeypatch):
@@ -246,6 +251,103 @@ def test_native_snapshot_does_not_block_search_or_updates(store, monkeypatch, st
     agent.wait_for_background(timeout=10)
     # The late upload belongs to the old digest, so it cannot serve the new row.
     assert create().search("绿茶") == [dict(updated, score=0.0)]
+
+
+def test_add_owns_vector_and_persists_native_index_before_first_search(store, monkeypatch):
+    agent = create(vector_only=True, model="external")
+    vector = np.array([1, 0], dtype=np.float32)
+    metadata = {"tags": ["green"]}
+    info = agent.add(vector, metadata=metadata)
+    assert info["id"] and info["text"] is None and "vector" not in info
+    vector[:] = [0, 1]
+    metadata["tags"].clear()
+    info["metadata"].clear()
+    stored = agent.get(info["id"])
+    assert stored["metadata"] == {"tags": ["green"]}
+    agent.wait_for_background(timeout=10)
+    assert any(key.endswith("/index.vsag") for key in store.objects)
+    original = store.objects.copy()
+    assert agent.add([1, 0], id=stored["id"], metadata=stored["metadata"]) == stored
+    agent.wait_for_background(timeout=10)
+    assert store.objects == original
+
+    monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
+    restored = create(vector_only=True, model="external")
+    assert restored.list() == [stored]
+    assert restored.search_vector([1, 0]) == [dict(stored, score=1.0)]
+    with pytest.raises(RuntimeError, match="model"):
+        create(vector_only=True, model="other").list()
+
+
+def test_direct_and_embedded_vectors_share_search_updates_and_filters(store):
+    embed = Mock(return_value=[1, 0])
+    agent = create(embed)
+    opts = {"id": "direct", "text": "coffee", "metadata": {"tag": "dark"}}
+    old = agent.add([0, 1], **opts)
+    assert agent.search_vector([0, 1]) == [dict(old, score=1.0)]
+    changed = agent.add([-1, 0], **opts)
+    assert changed["created_at"] == old["created_at"] and changed["text"] == "coffee"
+    embed.assert_not_called()
+    tea = agent.upsert("tea")
+    expected = [dict(tea, score=1.0), dict(changed, score=-1.0)]
+    assert agent.search("绿茶") == expected
+    assert embed.call_count == 2
+    restored = create(vector_only=True)
+    assert restored.search_vector([1, 0]) == expected
+    assert restored.search_vector([1, 0], k=1, where={"tag": "dark"}) == expected[1:]
+    with pytest.raises(AgentInputError):
+        restored.upsert("milk")
+    with pytest.raises(AgentInputError):
+        restored.search("tea")
+
+
+@pytest.mark.parametrize("search_during_build", [False, True])
+def test_add_during_background_build(store, monkeypatch, search_during_build):
+    agent = create(vector_only=True)
+    with pause_first_call(monkeypatch, Index, "build", lambda _: True) as gate:
+        pool, started, builds = gate
+        first = pool.submit(agent.add, [1, 0], id="first")
+        assert started.wait(timeout=10)
+        old = first.result(timeout=5)
+        new = pool.submit(agent.add, [0, 1], id="new").result(timeout=5)
+        assert create(vector_only=True).list() == [new, old]
+        hits = [dict(new, score=1.0)]
+        if search_during_build:
+            assert pool.submit(agent.search_vector, [0, 1], 1).result(timeout=5) == hits
+    agent.wait_for_background(timeout=10)
+    if not search_during_build:
+        assert len(builds) == 1  # Extend the first build when it finishes.
+    # A late build must not replace the snapshot for the newer journal digest.
+    monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("stale snapshot")))
+    assert create(vector_only=True).search_vector([0, 1], 1) == hits
+
+
+def test_incremental_index_reuses_only_an_unchanged_prefix(store, monkeypatch):
+    agent = create(vector_only=True)
+    with patch.object(Index, "build", autospec=True, side_effect=Index.build) as build:
+        agent.add([1, 0], id="first")
+        agent.wait_for_background(timeout=10)
+        build.assert_called_once()
+        # Append again while the worker is still extending the first native index.
+        with pause_first_call(monkeypatch, Index, "add", lambda _: True) as gate:
+            pool, started, additions = gate
+            second = pool.submit(agent.add, [0, 1], id="second").result(timeout=5)
+            assert started.wait(timeout=10)
+            third = pool.submit(agent.add, [-1, 0], id="third").result(timeout=5)
+        agent.wait_for_background(timeout=10)
+        build.assert_called_once()
+        assert len(additions) == 2
+        assert agent.search_vector([0, 1], 1) == [dict(second, score=1.0)]
+        assert agent.search_vector([-1, 0], 1) == [dict(third, score=1.0)]
+
+        changed = agent.add([0, -1], id="first")
+        agent.wait_for_background(timeout=10)
+        assert agent.search_vector([0, -1], 1) == [dict(changed, score=1.0)]
+        external = create().upsert("绿茶", id="second")
+        agent.add([0, 1], id="fourth")
+        agent.wait_for_background(timeout=10)
+        assert agent.search_vector([1, 0], 1) == [dict(external, score=1.0)]
+        assert build.call_count == 3 and len(additions) == 2
 
 
 def test_cold_start_and_native_snapshot_recovery(store, monkeypatch):
@@ -754,7 +856,8 @@ def test_failed_native_load_rebuilds_in_fresh_index(store, monkeypatch):
 
 
 @pytest.mark.parametrize("vector", [
-    [], [[1]], [0, 0], ["1", "2"], [True], [np.nan], [np.inf], [1e100], [1, 2, 3],
+    None, [], [[1]], [[1], [2, 3]], [0, 0], ["1", "2"], [True],
+    [np.nan], [np.inf], [1e100], [1, 2, 3],
 ])
 def test_invalid_embeddings_cannot_change_state(store, vector):
     create().upsert("tea", id="one")
@@ -764,6 +867,11 @@ def test_invalid_embeddings_cannot_change_state(store, vector):
         agent.upsert("milk", id="one")
     with pytest.raises(ValueError):
         agent.search("coffee")
+    direct = create(vector_only=True)
+    with pytest.raises(AgentInputError):
+        direct.add(vector, id="one")
+    with pytest.raises(AgentInputError):
+        direct.search_vector(vector)
     assert store.objects == original
 
 
@@ -778,6 +886,11 @@ def test_invalid_embeddings_cannot_change_state(store, vector):
     lambda a: a.search("tea", k=True),
     lambda a: a.search("tea", k=0),
     lambda a: a.search("tea", where=[]),
+    lambda a: a.add([1, 0], text=" "),
+    lambda a: a.add([1, 0], id="../foo"),
+    lambda a: a.add([1, 0], metadata={"bad": np.nan}),
+    lambda a: a.search_vector([1, 0], k=False),
+    lambda a: a.search_vector([1, 0], where=[]),
 ])
 def test_invalid_input_has_no_side_effects(store, operation):
     embed = Mock()

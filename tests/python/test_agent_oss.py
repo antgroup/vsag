@@ -145,6 +145,30 @@ def test_http_recovery_with_sdk_and_native_index(app_client, monkeypatch):
     embed.assert_called_once_with("drink")
 
 
+def test_vector_only_http_builds_index_before_first_search(app_client, bucket, monkeypatch):
+    from pyvsag import Index
+
+    objects, _ = bucket
+    with app_client(None, segment_events=2, compact_after_segments=1) as client:
+        first = client.post("/memories", json={"vector": [1, 0]}).raise_for_status().json()
+        second = client.post("/memories", json={
+            "id": "tea", "text": "绿茶", "metadata": {"kind": "tea"}, "vector": [0, 2.5],
+        }).raise_for_status().json()
+        assert first["text"] is None and second["text"] == "绿茶"
+        assert client.post("/memories", json={"text": "no embedder"}).status_code == 422
+        assert client.post("/search", json={"query": "no embedder"}).status_code == 422
+
+    # Neither a text embedding service nor a warmup search is needed for persistence.
+    assert any(key.endswith("/index.vsag") for key in objects)
+    monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
+    with app_client(None) as client:
+        assert client.get("/memories").json() == [second, first]
+        query = {"vector": [1, 0], "k": 1}
+        assert client.post("/search", json=query).json() == [dict(first, score=1.0)]
+        query["where"] = {"kind": "tea"}
+        assert client.post("/search", json=query).json() == [dict(second, score=0.0)]
+
+
 def test_http_recovery_after_two_compactions(app_client, bucket):
     objects, reads = bucket
     vectors = {"绿茶": [1, 0], "coffee": [0, 1], "milk": [-1, 0], "tea": [1, 0]}

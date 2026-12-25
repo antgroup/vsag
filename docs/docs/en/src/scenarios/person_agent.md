@@ -7,7 +7,7 @@ languages: python
 
 # Personal Agent Memory on OSS
 
-Use `pyvsag.agent.PersonAgent` to store and search a small personal collection. Supply a Python embedding function or an embeddings HTTP endpoint and an Alibaba Cloud OSS bucket. VSAG manages IDs, timestamps, vectors, the index and restart recovery. You do not need a local database or an explicit save step.
+Use `pyvsag.agent.PersonAgent` to store and search a small personal collection in Alibaba Cloud OSS. Add precomputed vectors directly or supply a Python embedding function or an HTTP endpoint for text. VSAG manages IDs, timestamps, vectors, the index and restart recovery. You do not need a local database or an explicit save step.
 
 ## Quick start
 
@@ -40,6 +40,39 @@ curl -fsS http://127.0.0.1:8000/search \
 
 The CLI listens only on `127.0.0.1`. By default, local processes can access the collection. Set `VSAG_AGENT_TOKEN` to require `Authorization: Bearer <token>` on every request. Each process serves one `VSAG_USER_ID` and `VSAG_AGENT_ID` pair, both defaulting to `default`. The default `OSS_PREFIX` is `vsag-person-agent`. Separate identities select separate collections. Restrict bucket access independently.
 
+## Add precomputed vectors
+
+An OSS configuration is sufficient when the application already has embeddings. The following example writes one vector with optional text and metadata and another with just an ID. A second instance can search both immediately, even while the first instance is building the index.
+
+```python
+import os
+from pyvsag.agent import OSSConfig, PersonAgent
+
+oss = OSSConfig(bucket=os.environ["OSS_BUCKET"], region=os.environ["OSS_REGION"])
+agent = PersonAgent(oss=oss, agent_id="vectors", model="example-v1")
+agent.add([1.0, 0.0], id="tea", text="Green tea", metadata={"kind": "drink"})
+agent.add([0.0, 1.0], id="rice")
+
+restored = PersonAgent(oss=oss, agent_id="vectors", model="example-v1")
+print(restored.search_vector([0.9, 0.1], k=1)[0]["text"])  # Green tea
+```
+
+For HTTP, omit `EMBEDDING_URL` to run in vector-only mode. Set `EMBEDDING_MODEL` to identify the model that produced the vectors (default `default`). Use the same model and collection identity on restart. To use the Python example's collection, set `VSAG_AGENT_ID=vectors` and `EMBEDDING_MODEL=example-v1` before starting the service.
+
+```bash
+curl -fsS http://127.0.0.1:8000/memories \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"tea","vector":[1,0],"text":"Green tea","metadata":{"kind":"drink"}}'
+
+curl -fsS http://127.0.0.1:8000/search \
+  -H 'Content-Type: application/json' \
+  -d '{"vector":[0.9,0.1],"k":1,"where":{"kind":"drink"}}'
+```
+
+- Provide one nonempty, one-dimensional numeric vector per call. Its FP32 norm must be finite and nonzero. The first write sets the dimension. Use the same embedding space for direct vectors and text in one collection.
+- A supplied vector bypasses embedding, including when text is attached. Reusing an ID replaces the record, even if only the vector changed. Omitted text becomes `None` in Python or `null` in JSON. Results omit the raw vector. For searches supply either `query` or `vector`. Text-only requests require an embedding provider.
+- `add` confirms the OSS journal append and automatically schedules index construction and persistence before any search. The worker can extend the index for new IDs appended locally. Replacements, deletions or external changes can require a rebuild. A query that arrives before the cache is ready can build from the committed vectors. Use `wait_for_background()` only if you need to wait for the cache.
+
 ## Python embedding callback
 
 For a custom model, pass a synchronous function returning a one-dimensional, finite, nonzero numeric vector. The example uses two fixed vectors to demonstrate recovery. Replace `embed` with your model and use a distinct model name for your data.
@@ -61,9 +94,11 @@ print(restored.search("Tea", k=1)[0]["text"])
 | Python | HTTP | Behavior |
 | --- | --- | --- |
 | `upsert(text, id=None, metadata=None)` | `POST /memories` | Create or replace. Returns `id`, `text`, `metadata`, `created_at` and `updated_at` in UTC. Omitted metadata becomes `{}`. |
+| `add(vector, id=None, text=None, metadata=None)` | `POST /memories` | Store a precomputed vector with optional text and metadata. |
 | `get(id)` | `GET /memories/{id}` | An absent ID returns `None` in Python or HTTP 404. |
 | `list(offset=0, limit=100)` | `GET /memories?offset=0&limit=100` | Return live memories, most recently written first. |
 | `search(query, k=5, where=None)` | `POST /search` | Return up to `k` matches by descending cosine `score`. All supplied top-level metadata fields must match. |
+| `search_vector(vector, k=5, where=None)` | `POST /search` | Search by vector with the same scoring and filters. |
 | `delete(id)` | `DELETE /memories/{id}` | Logically delete a memory. Returns `True` or HTTP 204 on success, `False` or HTTP 404 if absent. |
 
 Use a stable ID for retries. An omitted ID generates a new one. IDs accept 1–128 ASCII letters, digits, hyphens or underscores. Metadata must be a JSON object. Updating only metadata reuses the stored vector. For HTTP with a custom callback, wrap the instance with `pyvsag.agent.create_app(agent, token=...)`.

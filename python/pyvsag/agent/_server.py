@@ -16,20 +16,31 @@ def create_app(agent, *, token=None):
     from fastapi import FastAPI, HTTPException, Response
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse
-    from pydantic import BaseModel, StrictInt, StrictStr
+    from pydantic import BaseModel, StrictFloat, StrictInt, StrictStr
     from starlette.concurrency import run_in_threadpool
 
     from . import AgentInputError, WriteConflict
 
-    class Memory(BaseModel, extra="forbid"):
-        text: StrictStr
+    class Memory(BaseModel, extra="forbid", allow_inf_nan=False):
         id: StrictStr | None = None
         metadata: dict | None = None
 
-    class Search(BaseModel, extra="forbid"):
-        query: StrictStr
+    class TextMemory(Memory):
+        text: StrictStr
+
+    class VectorMemory(Memory):
+        vector: list[StrictInt | StrictFloat]
+        text: StrictStr | None = None
+
+    class Search(BaseModel, extra="forbid", allow_inf_nan=False):
         k: StrictInt = 5
         where: dict | None = None
+
+    class TextSearch(Search):
+        query: StrictStr
+
+    class VectorSearch(Search):
+        vector: list[StrictInt | StrictFloat]
 
     @asynccontextmanager
     async def lifespan(app):
@@ -72,7 +83,11 @@ def create_app(agent, *, token=None):
         return response
 
     @app.post("/memories")
-    def upsert(body: Memory):
+    def upsert(body: TextMemory | VectorMemory):
+        if isinstance(body, VectorMemory):
+            if not body.vector:
+                raise AgentInputError("Expected a non-empty vector")
+            return agent.add(body.vector, id=body.id, text=body.text, metadata=body.metadata)
         return agent.upsert(body.text, id=body.id, metadata=body.metadata)
 
     @app.get("/memories")
@@ -93,30 +108,38 @@ def create_app(agent, *, token=None):
         return Response(status_code=204)
 
     @app.post("/search")
-    def search(body: Search):
+    def search(body: TextSearch | VectorSearch):
+        if isinstance(body, VectorSearch):
+            if not body.vector:
+                raise AgentInputError("Expected a non-empty vector")
+            return agent.search_vector(body.vector, k=body.k, where=body.where)
         return agent.search(body.query, k=body.k, where=body.where)
 
     return app
 
 
 def _from_env():
-    import httpx
-
     from . import OSSConfig, PersonAgent
 
     env = os.environ
-    url = httpx.URL(env["EMBEDDING_URL"])
-    if url.scheme not in ("http", "https") or not url.host:
-        raise ValueError("Invalid EMBEDDING_URL")
-    key = env.get("EMBEDDING_API_KEY")
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
-    model = env["EMBEDDING_MODEL"]
+    if env.get("EMBEDDING_URL"):
+        import httpx
 
-    def embed(text):
-        response = httpx.post(url, headers=headers, json={"model": model, "input": text},
-                              timeout=30, follow_redirects=False)
-        response.raise_for_status()
-        return response.json()["data"][0]["embedding"]
+        model = env["EMBEDDING_MODEL"]
+        url = httpx.URL(env["EMBEDDING_URL"])
+        if url.scheme not in ("http", "https") or not url.host:
+            raise ValueError("Invalid EMBEDDING_URL")
+        key = env.get("EMBEDDING_API_KEY")
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+
+        def embed(text):
+            response = httpx.post(url, headers=headers, json={"model": model, "input": text},
+                                  timeout=30, follow_redirects=False)
+            response.raise_for_status()
+            return response.json()["data"][0]["embedding"]
+    else:
+        embed = None
+        model = env.get("EMBEDDING_MODEL", "default")
 
     config = OSSConfig(bucket=env["OSS_BUCKET"], region=env["OSS_REGION"],
                        prefix=env.get("OSS_PREFIX", "vsag-person-agent"),
@@ -138,8 +161,10 @@ def main(argv=None, *, prog="pyvsag agent"):
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Serve one personal agent on 127.0.0.1.",
-        epilog="Set OSS_BUCKET, OSS_REGION, OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET, "
-               "EMBEDDING_URL and EMBEDDING_MODEL. Optional settings include OSS_PREFIX, "
+        epilog="Set OSS_BUCKET, OSS_REGION, OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET. "
+               "For text input, set EMBEDDING_URL and EMBEDDING_MODEL. For vector-only use, "
+               "omit EMBEDDING_URL and optionally set EMBEDDING_MODEL (defaults to 'default'). "
+               "Optional settings include OSS_PREFIX, "
                "OSS_ENDPOINT, OSS_SESSION_TOKEN, EMBEDDING_API_KEY, VSAG_USER_ID, "
                "VSAG_AGENT_ID and VSAG_AGENT_TOKEN. Optional log limits are positive integers. "
                "VSAG_LOG_SEGMENT_BYTES defaults to 4194304, VSAG_LOG_SEGMENT_EVENTS to 1024 "

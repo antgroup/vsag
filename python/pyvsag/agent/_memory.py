@@ -1,7 +1,7 @@
 # Copyright 2026 The VSAG Authors. All Rights Reserved.
 # Licensed under the Apache License, Version 2.0.
 
-"""Synchronous text and metadata API for a personal VSAG collection."""
+"""Text and vector API for a personal VSAG collection."""
 
 from __future__ import annotations
 
@@ -65,17 +65,37 @@ def _matches(left, right):
     return left == right and json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
 
+def _vector(value) -> np.ndarray:
+    # NumPy silently promotes mixed lists such as [True, 1] to integer arrays.
+    if isinstance(value, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in value):
+        raise AgentInputError("Vector components must be numbers")
+    try:
+        values = np.asarray(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise AgentInputError("Invalid vector") from exc
+    if values.ndim != 1 or not values.size or values.dtype.kind not in "fiu":
+        raise AgentInputError("Expected one non-empty numeric vector")
+    with np.errstate(over="ignore", invalid="ignore"):
+        vector = np.array(values, dtype=np.float32, order="C", copy=True)
+        norm = np.dot(vector, vector)
+    if not np.isfinite(norm) or norm <= 0:
+        raise AgentInputError("Vector must have a finite, nonzero float32 norm")
+    vector.flags.writeable = False
+    return vector
+
+
 class PersonAgent:
     """Persist memories in OSS, isolated by user_id and agent_id.
 
-    embed(text) returns one dense vector. Keep model stable for the life of the
-    collection. Methods synchronize with OSS on each call, including reads.
+    Pass embed(text) to enable text queries and writes, or use add and
+    search_vector with precomputed vectors. All vectors in a collection must
+    share the same embedding space. Reads and writes synchronize with OSS.
     """
 
     def __init__(
         self,
-        embed: Callable[[str], Sequence[float] | np.ndarray],
-        oss: OSSConfig,
+        embed: Callable[[str], Sequence[float] | np.ndarray] | None = None,
+        oss: OSSConfig | None = None,
         *,
         user_id: str = "default",
         agent_id: str = "default",
@@ -84,7 +104,9 @@ class PersonAgent:
         segment_events: int = 1024,
         compact_after_segments: int = 4,
     ):
-        if not callable(embed):
+        if oss is None:
+            raise AgentInputError("oss is required")
+        if embed is not None and not callable(embed):
             raise AgentInputError("embed must be callable")
         for name, value in (
             ("segment_bytes", segment_bytes),
@@ -107,23 +129,43 @@ class PersonAgent:
         self._background = Background()
         self._index = None
         self._indexed_digest = None
+        self._prefix_digest = None
+        self._auto_index = embed is None
 
-    def _vector(self, text):
-        values = np.asarray(self._embed(text))
-        if values.ndim != 1 or not values.size or values.dtype.kind not in "fiu":
-            raise ValueError("Embedding service must return one non-empty numeric vector")
-        if self._journal.dim is not None and values.size != self._journal.dim:
-            raise ValueError("Embedding dimension differs from the persisted dimension")
-        with np.errstate(over="ignore", invalid="ignore"):
-            vector = np.array(values, dtype=np.float32, order="C", copy=True)
-            norm = np.dot(vector, vector)
-        if not np.isfinite(norm) or norm <= 0:
-            raise ValueError("Embedding must have a finite, nonzero float32 norm")
+    def _check_dimension(self, vector):
+        if self._journal.dim is not None and vector.size != self._journal.dim:
+            raise AgentInputError("Vector dimension differs from the persisted dimension")
         return vector
+
+    def _embed_text(self, text):
+        result = self._embed(text)
+        try:
+            return self._check_dimension(_vector(result))
+        except AgentInputError as exc:
+            # Bad provider responses are backend errors, not invalid HTTP input.
+            raise ValueError(f"Invalid vector from the embedding service. {exc}") from exc
 
     def upsert(self, text: str, *, id: str | None = None, metadata: dict | None = None) -> dict:
         """Insert or replace a memory. Omit id to generate one. Omitted metadata resets to {}."""
         _text(text, "text")
+        if self._embed is None:
+            raise AgentInputError("Text writes require embed. Use add for vectors.")
+        return self._write(text, None, id, metadata)
+
+    def add(
+        self, vector: Sequence[float] | np.ndarray, *, id: str | None = None,
+        text: str | None = None, metadata: dict | None = None,
+    ) -> dict:
+        """Persist one precomputed vector and schedule indexing without calling embed.
+
+        Reusing an ID replaces the record. Omitted text and metadata become None
+        and {} respectively. Acknowledgement only requires the OSS journal.
+        """
+        if text is not None:
+            _text(text, "text")
+        return self._write(text, _vector(vector), id, metadata)
+
+    def _write(self, text, vector, id, metadata):
         if id is None:
             id = uuid.uuid4().hex
         _check_id(id)
@@ -132,18 +174,21 @@ class PersonAgent:
             journal = self._journal
             journal.refresh()
             old = journal.rows.get(id)
-            if old and old.info["text"] == text:
-                if _matches(old.info["metadata"], metadata):
-                    return deepcopy(old.info)
-                vector = old.vector
+            same_text = old is not None and old.info["text"] == text
+            direct = vector is not None
+            if direct:
+                self._check_dimension(vector)
             else:
-                vector = self._vector(text)
+                vector = old.vector if same_text else self._embed_text(text)
+            if (same_text and _matches(old.info["metadata"], metadata)
+                    and (not direct or np.array_equal(vector, old.vector))):
+                return deepcopy(old.info)
             now = datetime.now(timezone.utc).isoformat()
             info = {
                 "id": id, "text": text, "metadata": metadata,
                 "created_at": old.info["created_at"] if old else now, "updated_at": now,
             }
-            self._commit(id, Row(info, vector))
+            self._commit(id, Row(info, vector), direct=direct)
             return deepcopy(info)
 
     def get(self, id: str) -> dict | None:
@@ -176,14 +221,22 @@ class PersonAgent:
             self._commit(id, None)
             return True
 
-    def _commit(self, memory_id, row):
+    def _commit(self, memory_id, row, *, direct=False):
         # The position-checked OSS append is the durability boundary. Never enqueue
         # the change itself or depend on a worker running before process exit.
-        self._journal.commit(memory_id, row)
+        journal = self._journal
+        extend = (row is not None and journal.digest == self._prefix_digest
+                  and memory_id not in journal.rows)
+        journal.commit(memory_id, row)
         try:
             self._schedule_checkpoint(force=False)
         except Exception:
             maintenance_warning("OSS journal maintenance deferred. The write is durable.")
+        if extend:
+            self._prefix_digest = journal.digest
+        self._auto_index |= direct
+        if self._auto_index and journal.rows:
+            self._queue_index()
 
     def _schedule_checkpoint(self, *, force):
         view = self._journal.checkpoint(force=force)
@@ -230,14 +283,28 @@ class PersonAgent:
     def search(self, query: str, k: int = 5, *, where: dict | None = None) -> list[dict]:
         """Return up to k memories by cosine similarity with optional metadata equality filters."""
         _text(query, "query")
+        if self._embed is None:
+            raise AgentInputError("Text queries require embed. Use search_vector for vectors.")
+        return self._search(query, None, k, where)
+
+    def search_vector(
+        self, vector: Sequence[float] | np.ndarray, k: int = 5, *, where: dict | None = None,
+    ) -> list[dict]:
+        """Search by cosine similarity without embedding the query."""
+        return self._search(None, _vector(vector), k, where)
+
+    def _search(self, query, vector, k, where):
         if type(k) is not int or k < 1:
             raise AgentInputError("k must be a positive integer")
         where = _metadata(where)
         with self._lock:
             self._journal.refresh()
+            if vector is not None:
+                self._check_dimension(vector)
             if not self._journal.rows:
                 return []
-            vector = self._vector(query)
+            if vector is None:
+                vector = self._embed_text(query)
             rows = list(self._journal.rows.values())
             # Filtering the unfiltered top k can discard valid matches further down.
             count = len(rows) if where else min(k, len(rows))
@@ -253,10 +320,8 @@ class PersonAgent:
                         break
             return hits
 
-    def _get_index(self, rows):
+    def _index_spec(self):
         journal = self._journal
-        if self._indexed_digest == journal.digest:
-            return self._index
         params = {
             "dim": journal.dim, "dtype": "float32", "metric_type": "cosine",
             # Avoid reserving 1024 rows for the first few personal memories.
@@ -266,28 +331,79 @@ class PersonAgent:
         # A cache upload may race with a newer writer. Bind the snapshot to the
         # exact event sequence (including row order) and the native format.
         tag = hashlib.sha256(journal.digest + encode([__version__, params])).digest()
-        index = None
-        if self._index is None:
-            index = self._load_snapshot(key, tag, params)
-        if index is None:
+        return key, tag, params
+
+    @staticmethod
+    def _build_index(rows, params, prefix=None):
+        if prefix is None:
             index = Index("brute_force", params)
-            vectors = np.stack([row.vector for row in rows]).astype(np.float32, copy=False)
-            ids = np.arange(len(rows), dtype=np.int64)
-            if index.build(vectors, ids, len(rows), journal.dim):
-                raise RuntimeError("VSAG rejected memory vectors")
-            # Built indexes are read-only. Retain this exact instance and digest,
-            # even if another query switches the foreground to a newer index.
-            try:
-                self._background.submit(
-                    "VSAG snapshot write", partial(self._save_index, index, key, tag),
-                )
-            except Exception:
-                maintenance_warning("VSAG snapshot write failed. The OSS journal is intact.")
-        self._index = index
-        self._indexed_digest = journal.digest
+            start, write = 0, index.build
+        else:
+            index = prefix
+            start, write = index.get_num_elements(), index.add
+        vectors = np.stack([row.vector for row in rows[start:]]).astype(np.float32, copy=False)
+        ids = np.arange(start, len(rows), dtype=np.int64)
+        if write(vectors, ids, len(ids), params["dim"]):
+            raise RuntimeError("VSAG rejected memory vectors")
         return index
 
-    def _save_index(self, index, key, tag):
+    def _install_index(self, index, digest):
+        self._index = index
+        self._indexed_digest = self._prefix_digest = digest
+
+    def _get_index(self, rows):
+        digest = self._journal.digest
+        if self._indexed_digest == digest:
+            return self._index
+        key, tag, params = self._index_spec()
+        if self._indexed_digest is None:
+            index = self._load_snapshot(key, tag, params)
+            if index is not None:
+                self._install_index(index, digest)
+                return index
+        # A query racing a background build must see the latest committed rows.
+        index = self._build_index(rows, params)
+        self._install_index(index, digest)
+        self._queue_index()
+        return index
+
+    def _queue_index(self):
+        try:
+            self._background.submit("VSAG snapshot write", self._persist_index)
+        except Exception:
+            maintenance_warning("VSAG snapshot write failed. The OSS journal is intact.")
+
+    def _persist_index(self):
+        # Coalesced work captures the latest view at dispatch, not on every add.
+        with self._lock:
+            journal = self._journal
+            if not journal.rows:
+                return
+            digest = journal.digest
+            key, tag, params = self._index_spec()
+            if self._indexed_digest == digest:
+                index = self._index
+            else:
+                rows = tuple(journal.rows.values())
+                # Only local, append-only changes preserve native row IDs. Detach
+                # the prefix before mutation. This worker also serializes all saves.
+                prefix = self._index if self._prefix_digest == digest else None
+                self._index = index = None
+                self._prefix_digest = digest
+        if index is None:
+            index = self._build_index(rows, params, prefix)
+            with self._lock:
+                if self._index is not None:
+                    return  # A racing query already built and queued a newer index.
+                if journal.digest != digest:
+                    # Retain the completed prefix for the next queued add, but
+                    # never publish it as the result of a later journal version.
+                    if self._prefix_digest == journal.digest:
+                        self._index = index
+                        self._indexed_digest = digest
+                    return
+                self._install_index(index, digest)
+
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "index"
             index.save(path)

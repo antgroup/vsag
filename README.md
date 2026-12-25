@@ -64,7 +64,7 @@ Full user documentation is published at **[vsag.io/docs/en/](https://vsag.io/doc
 
 #### Quantization, Persistence & Tooling
 
-- [Personal agent memory on OSS](./docs/docs/en/src/scenarios/person_agent.md) provides a Python API and a local HTTP service. Supply an embedding function or endpoint and an Alibaba Cloud OSS bucket to persist and search text, metadata, and vectors.
+- [Personal agent memory on OSS](./docs/docs/en/src/scenarios/person_agent.md) provides a Python API and a local HTTP service. Add precomputed vectors directly or supply an embedding function or endpoint for text. VSAG persists the records and index in Alibaba Cloud OSS.
 - **Quantization & Reorder** ([overview](./docs/docs/en/src/quantization/README.md)):
   - **Tier 1 defaults**: `fp32`, training-free [`fp16`](./docs/docs/en/src/quantization/fp16_bf16.md), [`sq8`](./docs/docs/en/src/quantization/sq.md) / [`sq8_uniform`](./docs/docs/en/src/quantization/sq_uniform.md) with optional `fp16`/`fp32` reorder in RAM or on SSD, and [`rabitq`](./docs/docs/en/src/quantization/rabitq.md) (1-bit binary traversal plus multi-bit [`rabitq` `x+y` split](./docs/docs/en/src/quantization/rabitq_split.md) without keeping a float copy).
   - **Tier 2 specialized**: `bf16`, `sq4` / `sq4_uniform`, [`pq`](./docs/docs/en/src/quantization/pq.md) / [`pqfs`](./docs/docs/en/src/quantization/pqfs.md), [`saq`](./docs/docs/en/src/quantization/saq.md), and [`tq`](./docs/docs/en/src/quantization/quantization_transform.md) transform chains.
