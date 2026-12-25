@@ -134,6 +134,7 @@ for neighbor_id, distance in zip(result_ids, result_dists):
 | `remove(ids)` | `int` | 按一维整数 ID 数组删除向量，返回实际删除条数。 |
 | `knn_search(vector, k, parameters)` | `(ndarray, ndarray)` | 单条稠密查询检索，返回长度为 `actual_count <= k` 的一维 `(ids, distances)` 数组（不填充补齐）。 |
 | `knn_search(index_pointers, indices, values, k, parameters)` | `(ndarray, ndarray)` | 稀疏 CSR 批量检索，返回 `(num_queries, k)` 二维数组，不足 `k` 处以 ID `-1` 与距离 `+inf` 填充。 |
+| `knn_search(query_tokens, k, parameters)` / `knn_search(multi_vectors, k, parameters)` | `(ndarray, ndarray)` | 单条多向量查询（SIMQ），返回长度为 `actual_count <= k` 的一维 `(ids, distances)` 数组。 |
 | `knn_search_with_statistics(...)` | `(ndarray, ndarray, str \| list[str])` | 执行稠密或稀疏 `knn_search`，并附带查询统计 JSON（稠密为 `str`，稀疏批量为 `list[str]`）。 |
 | `range_search(point, threshold, parameters)` | `(ndarray, ndarray)` | 单条稠密查询范围检索，返回距离不超过 `threshold` 的一维 `(ids, distances)` 数组。 |
 | `range_search_with_statistics(point, threshold, parameters)` | `(ndarray, ndarray, str)` | 执行 `range_search`，并额外返回查询统计 JSON 字符串。 |
@@ -152,7 +153,7 @@ for neighbor_id, distance in zip(result_ids, result_dists):
 接口使用边界：
 
 - **不提供单独的 `train()` 方法：** `pyvsag.Index` 在 `build(...)` 内一次性完成训练与建库。如需先独立 `Train` 再分批 `Add`，请使用 [C++ API](../api/) 或 [C API](c_api.md) 中的 `vsag_index_train`。
-- **尚未在 `pyvsag` 暴露的能力：** ID/属性过滤器、附加信息（Extra Info）、迭代式搜索、原地更新 ID/向量，以及多向量检索（`simq` / `warp`）目前仅在 C++ 接口提供（数据型与回调型 ID 过滤器亦可通过 [C API](c_api.md) 调用）。
+- **尚未在 `pyvsag` 暴露的能力：** ID/属性过滤器、附加信息（Extra Info）、迭代式搜索、原地更新 ID/向量，以及 `warp` 多向量检索目前仅在 C++ 接口提供（数据型与回调型 ID 过滤器以及 `simq` 多向量数据集亦可通过 [C API](c_api.md) 调用）。
 - **`calc_distances_by_id` 的输入转换：** 与 `build` / `knn_search` 不同，`calc_distances_by_id` 会按逻辑顺序将带步长的一维 NumPy 视图自动转换为连续的 `float32` / `int64` 数组。空查询或维度不匹配会抛出 `VsagError`，缺失或已删除的候选 ID 则产出 `NaN`（用 `np.isnan` 检测）。
 
 ## 稠密 NumPy 与稀疏 CSR 输入
@@ -279,6 +280,42 @@ print(pyvsag.__version__)
 - **多线程与 GIL：** 每次进入底层 C++ 库时都会释放 Python GIL。支持多个 Python 线程并发执行 `knn_search` 与 `range_search`；库内部 OpenMP 并行线程数由环境变量 `OMP_NUM_THREADS` 控制。
 - **OpenMP 共存与多进程：** `pyvsag` 对自带的 OpenMP 符号做了隔离，可与 PyTorch、scikit-learn 按任意顺序在同一进程内导入（已在 `torch==2.15.0`、`scikit-learn==1.9.1` 与 `KMP_DUPLICATE_LIB_OK=FALSE` 下验证）。使用 `multiprocessing` 时请务必采用 `spawn` 启动方式，切勿跨 `fork` 共享 `Index` 实例。
 - **浅拷贝语义：** `copy.copy(index)` 与原对象共享同一个原生索引句柄，底层资源在最后一个 Python 引用被回收时释放。
+
+## 多向量索引（SIMQ）
+
+对于 `simq` 等多向量索引，每篇文档包含变长个维度为 `dim` 的 token 向量。使用行优先连续二维矩阵 `vectors`（形状 `(total_tokens, dim)`）与长度为 `num_documents + 1` 的一维 `offsets`（从 `0` 开始、单调非递减、终点等于 `total_tokens`）表示一批文档，可通过 `pyvsag.MultiVectors` 封装，或使用 `pyvsag.MultiVectors.from_list` 从二维数组列表打包：
+
+```python
+import numpy as np
+import pyvsag
+
+dim = 32
+docs = [
+    np.random.rand(4, dim).astype(np.float32),
+    np.random.rand(7, dim).astype(np.float32),
+    np.random.rand(3, dim).astype(np.float32),
+]
+mv = pyvsag.MultiVectors.from_list(docs)
+ids = np.array([10, 20, 30], dtype=np.int64)
+
+index = pyvsag.Index("simq", {
+    "dtype": "float32",
+    "dim": dim,
+    "metric_type": "ip",
+    "index_param": {"base_io_type": "memory_io", "coarse_k": 16, "rerank_k": 64},
+})
+index.build(mv, ids)
+# 等价原始形式：index.add(vectors, offsets, add_ids)
+
+# 单条多向量查询：支持二维 (num_query_tokens, dim) 数组或单文档 MultiVectors
+res_ids, res_dists = index.knn_search(docs[0], 2, {"simq": {"coarse_k": 16, "rerank_k": 64}})
+```
+
+输入校验规则：
+- `vectors` 必须是本机字节序、行优先 C 连续的二维 `numpy.float32` 或 `numpy.float16` 数组，且与索引的 `dtype`、`dim` 一致（非连续视图会抛出 `ValueError`）。
+- `offsets` 必须是一维整数数组，满足 `offsets[0] == 0`、单调非递减、`offsets[-1] == vectors.shape[0]`，且单篇文档 token 数在 `uint32` 范围内。
+- 空批次（0 篇文档）遵循 VSAG 原生早返回语义（返回 `[]`），而包含 0 个 token 的空文档或空查询会按底层 SIMQ 约束抛出 `VsagError`。
+- 完整离线示例（含 `build` / `add` / `knn_search` / `save` / `load`）见 [`examples/python/114_index_simq.py`](https://github.com/antgroup/vsag/blob/main/examples/python/114_index_simq.py)。
 
 ## 下一步
 

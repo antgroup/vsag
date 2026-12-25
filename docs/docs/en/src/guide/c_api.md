@@ -133,6 +133,8 @@ A `vsag_dataset_t` wraps caller-owned buffers for both base vectors and queries.
 | `vsag_dataset_set_float16_vectors` | `(vsag_dataset_t* ds, const uint16_t* vectors)` | Raw 16-bit elements for indexes created with `dtype: "float16"` or `"bfloat16"`. |
 | `vsag_dataset_set_int8_vectors` | `(vsag_dataset_t* ds, const int8_t* vectors)` | Row-major buffer of `num_elements * dim` `int8_t` values (`dtype: "int8"`). |
 | `vsag_dataset_set_sparse_vectors` | `(vsag_dataset_t* ds, const uint32_t* ptrs, const uint32_t* idx, const float* vals)` | CSR sparse vectors: `ptrs` holds `num_elements + 1` offsets starting at `0`. |
+| `vsag_dataset_set_float32_multi_vectors` | `(vsag_dataset_t* ds, const uint64_t* offsets, const float* vectors)` | Variable-length FP32 multi-vector documents (e.g. SIMQ): `offsets` holds `num_elements + 1` non-decreasing token offsets starting at `0`; requires `vsag_dataset_set_dim`. |
+| `vsag_dataset_set_float16_multi_vectors` | `(vsag_dataset_t* ds, const uint64_t* offsets, const uint16_t* vectors)` | Variable-length FP16 multi-vector documents (raw `uint16_t` bits) with the same CSR-style `offsets` contract; requires `vsag_dataset_set_dim`. |
 
 ## Index lifecycle and mutation
 

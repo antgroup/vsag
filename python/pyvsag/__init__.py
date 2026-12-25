@@ -15,7 +15,7 @@
 
 from pathlib import Path
 
-from ._index import Index, VsagError, _check
+from ._index import Index, MultiVectors, VsagError, _check
 from ._lib import lib as _lib
 from ._version import __version__
 
@@ -57,6 +57,7 @@ def get_skill_path() -> Path:
 
 __all__ = [
     "Index",
+    "MultiVectors",
     "VsagError",
     "set_logger_off",
     "set_logger_info",
