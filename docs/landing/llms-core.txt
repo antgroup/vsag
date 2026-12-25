@@ -4005,7 +4005,7 @@ HGraph is VSAG's default hierarchical proximity-graph index for dense vector sim
 | Tier / Status | Tier 1 — Recommended default |
 | Supported `dtype` | `float32`, `float16`, `bfloat16`, `int8` |
 | Supported `metric_type` | `l2`, `ip`, `cosine` |
-| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq` |
+| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `sq4_local_shared`, `pq`, `pqfs`, `rabitq`, `saq`, `tq` |
 | Operations | `Build`, `Train`, `Add`, `UpdateId`, `UpdateVector`, `UpdateExtraInfo`, `UpdateAttribute`, `Remove`, `Merge`, `KnnSearch`, `RangeSearch`, `Tune` |
 | Persistence | `SerializeStreaming` / `Index::Load` (except with `use_mci: true` or `pipnn_incremental_add: true`) and `Serialize` / `Deserialize` |
 
@@ -4141,7 +4141,7 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `base_quantization_type` | string | `"fp32"` | Traversal quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`); see [Quantization](../quantization/). |
+| `base_quantization_type` | string | `"fp32"` | Traversal quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `sq4_local_shared`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`); see [Quantization](../quantization/). |
 | `use_reorder` | bool | `false` | Retain a second higher-precision representation to rescore coarse search candidates. |
 | `precise_quantization_type` | string | `"fp32"` | Quantizer for the reranking store when `use_reorder: true`. |
 | `reorder_source` | string | `"precise"` | Rerank from `"precise"` or `"base"` codes. RaBitQ `x+y` split sets `"base"` automatically. |
@@ -4198,6 +4198,8 @@ For `fast_encode_rabitq`, `fast_encode_rabitq_rounds`, and `rabitq_fused_*`, see
 
 - Fixed-width per-vector metadata uses the top-level `"extra_info_size"` integer field (outside `index_param`); see [Extra Info](../advanced/extra_info.md).
 - Enabling `deduplicate_storage: true` disables `support_force_remove`, `Merge`, `ImportCache`, and `UpdateVector` on shared duplicate slots.
+
+`sq4_local_shared` uses one SQ8 local byte stream for coarse SQ4 traversal and SQ8 local reranking; it requires `precise_quantization_type: "sq8_local"`, `use_reorder: true`, and `ignore_reorder: false`. See [shared local SQ4/SQ8](../quantization/sq.md#shared-local-sq4-traversal-and-sq8-reranking).
 
 ## Search parameters
 
@@ -5996,6 +5998,19 @@ During training, `sq8` scans sampled input vectors (normalized first when `metri
 - [Quantization overview](./)
 - [Scalar Uniform Quantization (SQ8 / SQ4 Uniform)](sq_uniform.md)
 - [Transform Quantizer (TQ)](quantization_transform.md)
+
+### Shared local SQ4 traversal and SQ8 reranking
+
+HGraph can derive its coarse local SQ4 levels from the same local SQ8 record used for reranking. Configure `base_quantization_type: "sq4_local_shared"`, `precise_quantization_type: "sq8_local"`, `use_reorder: true`, and `ignore_reorder: false`. This combination supports dense float32 L2, IP, and cosine; other precise quantizers and reorder-from-base are rejected. Tune is not supported for this shared view.
+
+```json
+{"dtype":"float32","metric_type":"l2","dim":128,
+ "index_param":{"base_quantization_type":"sq4_local_shared",
+                "precise_quantization_type":"sq8_local","use_reorder":true,
+                "max_degree":32,"ef_construction":300}}
+```
+
+Each vector stores just one `dim + 8`-byte SQ8 local record. Traversal derives each coarse code as `floor((code8 + 8) / 17)` (equivalent to rounding `code8 / 17`); reranking uses the original byte. The coarse reconstruction uses the same minimum and 17 times the SQ8 scale. This eliminates a separate SQ4 record, though code decoding during traversal costs work. Floating-point rounding can differ near a quantization boundary from independently encoded `sq4_local`.
 
 ---
 

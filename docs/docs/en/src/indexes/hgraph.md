@@ -15,7 +15,7 @@ HGraph is VSAG's default hierarchical proximity-graph index for dense vector sim
 | Tier / Status | Tier 1 — Recommended default |
 | Supported `dtype` | `float32`, `float16`, `bfloat16`, `int8` |
 | Supported `metric_type` | `l2`, `ip`, `cosine` |
-| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq` |
+| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `sq4_local_shared`, `pq`, `pqfs`, `rabitq`, `saq`, `tq` |
 | Operations | `Build`, `Train`, `Add`, `UpdateId`, `UpdateVector`, `UpdateExtraInfo`, `UpdateAttribute`, `Remove`, `Merge`, `KnnSearch`, `RangeSearch`, `Tune` |
 | Persistence | `SerializeStreaming` / `Index::Load` (except with `use_mci: true` or `pipnn_incremental_add: true`) and `Serialize` / `Deserialize` |
 
@@ -151,7 +151,7 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `base_quantization_type` | string | `"fp32"` | Traversal quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`); see [Quantization](../quantization/). |
+| `base_quantization_type` | string | `"fp32"` | Traversal quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `sq4_local_shared`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`); see [Quantization](../quantization/). |
 | `use_reorder` | bool | `false` | Retain a second higher-precision representation to rescore coarse search candidates. |
 | `precise_quantization_type` | string | `"fp32"` | Quantizer for the reranking store when `use_reorder: true`. |
 | `reorder_source` | string | `"precise"` | Rerank from `"precise"` or `"base"` codes. RaBitQ `x+y` split sets `"base"` automatically. |
@@ -208,6 +208,8 @@ For `fast_encode_rabitq`, `fast_encode_rabitq_rounds`, and `rabitq_fused_*`, see
 
 - Fixed-width per-vector metadata uses the top-level `"extra_info_size"` integer field (outside `index_param`); see [Extra Info](../advanced/extra_info.md).
 - Enabling `deduplicate_storage: true` disables `support_force_remove`, `Merge`, `ImportCache`, and `UpdateVector` on shared duplicate slots.
+
+`sq4_local_shared` uses one SQ8 local byte stream for coarse SQ4 traversal and SQ8 local reranking; it requires `precise_quantization_type: "sq8_local"`, `use_reorder: true`, and `ignore_reorder: false`. See [shared local SQ4/SQ8](../quantization/sq.md#shared-local-sq4-traversal-and-sq8-reranking).
 
 ## Search parameters
 
