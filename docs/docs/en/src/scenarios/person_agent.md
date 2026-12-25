@@ -69,9 +69,34 @@ curl -fsS http://127.0.0.1:8000/search \
   -d '{"vector":[0.9,0.1],"k":1,"where":{"kind":"drink"}}'
 ```
 
-- Provide one nonempty, one-dimensional numeric vector per call. Its FP32 norm must be finite and nonzero. The first write sets the dimension. Use the same embedding space for direct vectors and text in one collection.
+- Provide nonempty, one-dimensional numeric vectors with finite, nonzero FP32 norms. The first write sets the dimension. Use the same embedding space for direct vectors and text in one collection.
 - A supplied vector bypasses embedding, including when text is attached. Reusing an ID replaces the record, even if only the vector changed. Omitted text becomes `None` in Python or `null` in JSON. Results omit the raw vector. For searches supply either `query` or `vector`. Text-only requests require an embedding provider.
 - `add` confirms the OSS journal append and automatically schedules index construction and persistence before any search. The worker can extend the index for new IDs appended locally. Replacements, deletions or external changes can require a rebuild. A query that arrives before the cache is ready can build from the committed vectors. Use `wait_for_background()` only if you need to wait for the cache.
+
+### Add a batch of vectors
+
+Pass a nested list or a two-dimensional NumPy array to `add`, or call `add_batch(vectors, ids=..., texts=..., metadatas=...)` explicitly. Each vector maps to the ID, text and metadata at the same position. The result list follows input order.
+
+```python
+rows = agent.add(
+    [[1.0, 0.0], [0.0, 1.0]],
+    ids=["drink-1", "food-1"],
+    texts=["Green tea", "Rice"],
+    metadatas=[{"kind": "drink"}, {"kind": "food"}],
+)
+print([row["id"] for row in rows])  # ["drink-1", "food-1"]
+```
+
+```bash
+curl -fsS http://127.0.0.1:8000/memories/batch \
+  -H 'Content-Type: application/json' \
+  -d '{"vectors":[[1,0],[0,1]],"ids":["drink-1","food-1"],"texts":["Green tea","Rice"],"metadatas":[{"kind":"drink"},{"kind":"food"}]}'
+```
+
+- Only `vectors` is required. Supply at least one vector, all with the same dimension. Each supplied column must have one entry per vector. IDs must be unique within a batch. Any invalid row rejects the entire batch before writing.
+- Omitting `ids` generates an ID per row. Omitted text and metadata columns or individual `None` entries (`null` in JSON) reset those fields to null and `{}` respectively. Use stable IDs for retries. Identical records require no new append. Changed records replace the previous value for that ID.
+- The agent refreshes OSS state once per batch and writes all changes in one position-checked journal append. It confirms the full payload before reporting success and scheduling background indexing. After a lost acknowledgement, it checks the complete batch at the original offset. If the outcome remains uncertain, check the IDs before retrying. Rotation, snapshots and index uploads require additional requests.
+- Allow enough memory to encode a batch and keep it within the OSS single-append limit. For larger imports, submit smaller batches. Each call commits independently.
 
 ## Python embedding callback
 
@@ -95,6 +120,7 @@ print(restored.search("Tea", k=1)[0]["text"])
 | --- | --- | --- |
 | `upsert(text, id=None, metadata=None)` | `POST /memories` | Create or replace. Returns `id`, `text`, `metadata`, `created_at` and `updated_at` in UTC. Omitted metadata becomes `{}`. |
 | `add(vector, id=None, text=None, metadata=None)` | `POST /memories` | Store a precomputed vector with optional text and metadata. |
+| `add_batch(vectors, ids=None, texts=None, metadatas=None)` | `POST /memories/batch` | Append all changes together and return every record in input order. |
 | `get(id)` | `GET /memories/{id}` | An absent ID returns `None` in Python or HTTP 404. |
 | `list(offset=0, limit=100)` | `GET /memories?offset=0&limit=100` | Return live memories, most recently written first. |
 | `search(query, k=5, where=None)` | `POST /search` | Return up to `k` matches by descending cosine `score`. All supplied top-level metadata fields must match. |
@@ -105,7 +131,7 @@ Use a stable ID for retries. An omitted ID generates a new one. IDs accept 1–1
 
 ## Log rotation and automatic compaction
 
-Each user and agent pair has its own scope under the configured OSS prefix. The default settings need no configuration. The service seals the current segment after a write reaches either limit. Every four sealed segments it merges the live memories into a new data snapshot. A single event always stays in one segment, so the byte limit is a target.
+Each user and agent pair has its own scope under the configured OSS prefix. The default settings need no configuration. The service seals the current segment after a write reaches either limit. Every four sealed segments it merges the live memories into a new data snapshot. Each changed row counts as one event. The service checks limits after committing the entire batch, so a segment can exceed either target.
 
 | Python constructor option | CLI environment variable | Default |
 | --- | --- | --- |

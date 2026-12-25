@@ -21,6 +21,8 @@ def create_app(agent, *, token=None):
 
     from . import AgentInputError, WriteConflict
 
+    Vector = list[StrictInt | StrictFloat]
+
     class Memory(BaseModel, extra="forbid", allow_inf_nan=False):
         id: StrictStr | None = None
         metadata: dict | None = None
@@ -29,8 +31,14 @@ def create_app(agent, *, token=None):
         text: StrictStr
 
     class VectorMemory(Memory):
-        vector: list[StrictInt | StrictFloat]
+        vector: Vector
         text: StrictStr | None = None
+
+    class VectorBatch(BaseModel, extra="forbid", allow_inf_nan=False):
+        vectors: list[Vector]
+        ids: list[StrictStr] | None = None
+        texts: list[StrictStr | None] | None = None
+        metadatas: list[dict | None] | None = None
 
     class Search(BaseModel, extra="forbid", allow_inf_nan=False):
         k: StrictInt = 5
@@ -40,7 +48,7 @@ def create_app(agent, *, token=None):
         query: StrictStr
 
     class VectorSearch(Search):
-        vector: list[StrictInt | StrictFloat]
+        vector: Vector
 
     @asynccontextmanager
     async def lifespan(app):
@@ -89,6 +97,12 @@ def create_app(agent, *, token=None):
                 raise AgentInputError("Expected a non-empty vector")
             return agent.add(body.vector, id=body.id, text=body.text, metadata=body.metadata)
         return agent.upsert(body.text, id=body.id, metadata=body.metadata)
+
+    @app.post("/memories/batch")
+    def add_batch(body: VectorBatch):
+        return agent.add_batch(
+            body.vectors, ids=body.ids, texts=body.texts, metadatas=body.metadatas,
+        )
 
     @app.get("/memories")
     def memories(offset: int = 0, limit: int = 100):

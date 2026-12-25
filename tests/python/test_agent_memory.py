@@ -3,6 +3,7 @@
 
 """Use real VSAG indexes. Replace only the remote object store and embedding service."""
 
+import json
 import multiprocessing
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -116,12 +117,13 @@ def _write_until_killed(objects, published, ready):
 
     store.append = stall_manifest
     with patch("pyvsag.agent._memory.OSSStore", return_value=store):
-        writer = create(segment_events=3, compact_after_segments=1)
+        writer = create(segment_events=4, compact_after_segments=1)
         writer.upsert("milk", id="one")
-        writer.upsert("coffee", id="obsolete")
-        writer.add([0, 1], id="two")
+        writer.add([0, 1], id="obsolete")
+        writer.add_batch([[0, 1], [1, 1]], ids=["two", "three"])
         assert blocked.wait(timeout=10)
-        writer.add([1, 0], id="one", metadata={"version": 2})
+        writer.add_batch([[-1, 0], [1, 0]], ids=["three", "one"],
+                         metadatas=[None, {"version": 2}])
         assert writer.delete("obsolete")
         ready.send(writer.list())
         Event().wait()
@@ -146,13 +148,13 @@ def test_process_kill_during_publication_preserves_acknowledged_changes(store, p
         assert not process.is_alive()
         store.objects = dict(objects)
     assert any(key.endswith("/manifest") for key in store.objects) is published
-    assert [row["id"] for row in expected] == ["one", "two"]
+    assert [row["id"] for row in expected] == ["one", "three", "two"]
     assert expected[0]["metadata"] == {"version": 2}
-    # One vector lives in the sealed prefix and its peer in the unsealed tail.
+    # The two acknowledged batches straddle the stalled checkpoint.
     restored = create(vector_only=True)
     assert restored.list() == expected
     assert restored.search_vector([1, 0]) == [
-        dict(expected[0], score=1.0), dict(expected[1], score=0.0),
+        dict(expected[0], score=1.0), dict(expected[2], score=0.0), dict(expected[1], score=-1.0),
     ]
 
 
@@ -304,6 +306,83 @@ def test_direct_and_embedded_vectors_share_search_updates_and_filters(store):
         restored.search("tea")
 
 
+def test_batch_uses_one_append_and_one_index_job_even_on_retry(store):
+    agent = create(Mock(side_effect=AssertionError("unexpected embedding")))
+    vectors = np.array([[1, 0], [0, 1], [-1, 0]], dtype=np.float32)
+    cols = {"ids": ["a", "b", "c"], "texts": [None, "绿茶", None],
+            "metadatas": [{"notes": ["a\nb"]}, None, {}]}
+    with (
+        patch.object(store, "append", wraps=store.append) as append,
+        patch.object(store, "size", wraps=store.size) as head,
+        patch.object(agent._background, "submit", wraps=agent._background.submit) as submit,
+    ):
+        rows = agent.add(vectors, **cols)
+        vectors[:] = 0
+        assert agent.add_batch([[1, 0], [0, 1], [-1, 0]], **cols) == rows
+        agent.wait_for_background(timeout=10)
+        append.assert_called_once()
+        head.assert_called_once()  # One warm refresh on retry, never one per row.
+        submit.assert_called_once()
+    assert [row["id"] for row in rows] == cols["ids"]
+    assert [row["text"] for row in rows] == cols["texts"]
+    assert [row["metadata"] for row in rows] == [cols["metadatas"][0], {}, {}]
+    key, offset, data = append.call_args.args
+    assert key.endswith("/events") and offset == 0
+    events = [json.loads(line.split(b" ", 1)[1]) for line in data.splitlines()]
+    assert [(e["v"], e["op"], e["id"]) for e in events] == [
+        (1, "upsert", item) for item in cols["ids"]
+    ]
+    assert create(vector_only=True).list() == rows[::-1]
+
+
+def test_batch_generates_ids_and_rejects_mixed_fields(store):
+    agent = create(vector_only=True)
+    matrix = [[1, 0], [0, 1]]
+    with pytest.raises(AgentInputError):
+        agent.add(matrix, ids=["a", "b"], text="ambiguous")
+    assert not store.objects
+    rows = agent.add(matrix) + agent.add(np.array(matrix)) + agent.add_batch(matrix)
+    assert len({row["id"] for row in rows}) == 6
+    assert all(row["text"] is None and row["metadata"] == {} for row in rows)
+    assert create(vector_only=True).list() == rows[::-1]
+
+
+def test_batch_rollover_counts_changed_rows_and_never_splits_a_batch(store):
+    agent = create(vector_only=True, segment_events=5)
+    with patch.object(store, "append", wraps=store.append) as append:
+        first, old = agent.add_batch([[1, 0], [0, 1]], ids=["a", "b"])
+        same, updated, new = agent.add_batch([[1, 0], [-1, 0], [0, -1]], ids=["a", "b", "c"])
+        assert same == first and updated["created_at"] == old["created_at"]
+        assert append.call_count == 2  # Only four changes, no seal yet.
+        tail = agent.add_batch([[1, 1], [1, -1]], ids=["d", "e"])
+    agent.wait_for_background(timeout=10)
+    data = [call.args[2] for call in append.call_args_list if call.args[0].endswith("/events")]
+    assert [part.count(b"\n") for part in data] == [2, 2, 2, 1]
+    assert json.loads(data[-1].split(b" ", 1)[1])["op"] == "seal"
+    assert create(vector_only=True).list() == [*tail[::-1], new, updated, first]
+
+
+@pytest.mark.parametrize("vectors, columns", [
+    ([], {}), ([1, 0], {}), ([[1, 0], [0]], {}), ([[1, 0], [0, 0]], {}),
+    ([[1, 0], [np.nan, 1]], {}), ([[1, 0, 0], [0, 0, 1]], {}),
+    ([[1, 0], [0, 1]], {"ids": ["a", "a"]}),
+    ([[1, 0], [0, 1]], {"ids": ["a"]}),
+    ([[1, 0], [0, 1]], {"ids": "ab"}),
+    ([[1, 0], [0, 1]], {"ids": ["a", "../b"]}),
+    ([[1, 0], [0, 1]], {"texts": ["tea", " "]}),
+    ([[1, 0], [0, 1]], {"texts": ["tea"]}),
+    ([[1, 0], [0, 1]], {"metadatas": [None, {"bad": np.inf}]}),
+    ([[1, 0], [0, 1]], {"metadatas": [None]}),
+])
+def test_invalid_batch_never_commits_a_prefix(store, vectors, columns):
+    first = create().upsert("milk", id="a")
+    original = store.objects.copy()
+    agent = create(vector_only=True)
+    with pytest.raises(AgentInputError):
+        agent.add_batch(vectors, **columns)
+    assert agent.list() == [first] and store.objects == original
+
+
 @pytest.mark.parametrize("search_during_build", [False, True])
 def test_add_during_background_build(store, monkeypatch, search_during_build):
     agent = create(vector_only=True)
@@ -312,8 +391,9 @@ def test_add_during_background_build(store, monkeypatch, search_during_build):
         first = pool.submit(agent.add, [1, 0], id="first")
         assert started.wait(timeout=10)
         old = first.result(timeout=5)
-        new = pool.submit(agent.add, [0, 1], id="new").result(timeout=5)
-        assert create(vector_only=True).list() == [new, old]
+        new, other = pool.submit(agent.add_batch, [[0, 1], [-1, 0]]).result(timeout=5)
+        assert new["id"] and other["id"] and new["id"] != other["id"]
+        assert create(vector_only=True).list() == [other, new, old]
         hits = [dict(new, score=1.0)]
         if search_during_build:
             assert pool.submit(agent.search_vector, [0, 1], 1).result(timeout=5) == hits
@@ -322,7 +402,9 @@ def test_add_during_background_build(store, monkeypatch, search_during_build):
         assert len(builds) == 1  # Extend the first build when it finishes.
     # A late build must not replace the snapshot for the newer journal digest.
     monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("stale snapshot")))
-    assert create(vector_only=True).search_vector([0, 1], 1) == hits
+    restored = create(vector_only=True)
+    assert restored.search_vector([0, 1], 1) == hits
+    assert restored.search_vector([-1, 0], 1) == [dict(other, score=1.0)]
 
 
 def test_incremental_index_reuses_only_an_unchanged_prefix(store, monkeypatch):
@@ -471,7 +553,6 @@ def test_log_limits_are_positive_integers(store, options):
 
 def test_compact_existing_v1_journal_without_reembedding(store):
     import hashlib
-    import json
 
     # Original on-disk format, independent of the current writer.
     scope = hashlib.sha256(b'["default","default"]').hexdigest()
@@ -807,6 +888,68 @@ def test_lost_append_ack_and_failed_write(store, monkeypatch):
     assert agent.get("one")["text"] == "coffee"
 
 
+def test_batch_append_failure_conflict_and_lost_ack(store, monkeypatch):
+    writer = create(vector_only=True)
+    original = create().upsert("milk", id="a")
+    vectors, ids = [[1, 0], [0, 1]], ["a", "b"]
+    with patch.object(store, "append", side_effect=OSError("offline")):
+        with pytest.raises(OSError, match="offline"):
+            writer.add_batch(vectors, ids=ids)
+    assert writer.list() == [original]
+    append = store.append
+
+    def race(*args):
+        monkeypatch.setattr(store, "append", append)
+        create().upsert("coffee", id="other")
+        append(*args)
+
+    monkeypatch.setattr(store, "append", race)
+    with pytest.raises(WriteConflict):
+        writer.add_batch(vectors, ids=ids)
+    other = create().get("other")
+    assert writer.list() == [other, original]
+
+    def retry(*args):
+        append(*args)
+        append(*args)  # SDK retries at the original offset after losing the response.
+
+    monkeypatch.setattr(store, "append", retry)
+    rows = writer.add_batch(vectors, ids=ids)
+    assert writer.list() == create().list() == [*rows[::-1], other]
+    writer.wait_for_background(timeout=10)
+    events = next(data for key, data in store.objects.items() if key.endswith("/events"))
+    assert events.count(b"\n") == 4
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_batch_timeout_requires_confirmation_of_every_row(store, complete):
+    agent = create(vector_only=True)
+    initial = create().upsert("milk", id="old")
+    assert agent.list() == [initial]
+    append, get = store.append, store.get
+
+    def lose_ack(*args):
+        append(*args)
+        raise TimeoutError("lost acknowledgement")
+
+    def read_back(key, offset):
+        data = get(key, offset)
+        return data if complete else data.splitlines(keepends=True)[0]
+
+    vectors, ids = [[1, 0], [0, 1]], ["a", "b"]
+    with patch.object(store, "append", lose_ack), patch.object(store, "get", read_back):
+        if complete:
+            assert [row["id"] for row in agent.add_batch(vectors, ids)] == ids
+        else:
+            with pytest.raises(TimeoutError):
+                agent.add_batch(vectors, ids)
+    store.reads.clear()
+    recovered = agent.list()
+    assert bool(store.reads) is not complete  # Re-read only when the write wasn't confirmed.
+    assert [row["id"] for row in recovered] == ["b", "a", "old"]
+    assert create(vector_only=True).list() == recovered
+
+
 def test_journal_damage_fails_closed(store):
     agent = create()
     agent.upsert("绿茶")
@@ -892,6 +1035,8 @@ def test_invalid_embeddings_cannot_change_state(store, vector):
     lambda a: a.add([1, 0], text=" "),
     lambda a: a.add([1, 0], id="../foo"),
     lambda a: a.add([1, 0], metadata={"bad": np.nan}),
+    lambda a: a.add([[1, 0], [0, 1]], id="single"),
+    lambda a: a.add([[1, 0], [0, 1]], id="a", ids=["a", "b"]),
     lambda a: a.search_vector([1, 0], k=False),
     lambda a: a.search_vector([1, 0], where=[]),
 ])

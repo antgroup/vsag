@@ -78,6 +78,46 @@ def test_vector_requests_bypass_embedding(client_type):
         store.search.assert_not_called()
 
 
+def test_batch_dispatches_once_with_optional_columns(client_type):
+    store = Mock(spec=agent.PersonAgent)
+    vectors = [[1, 0.5], [-1, 0]]
+    columns = {"ids": ["z", "a"], "texts": [None, "绿茶"], "metadatas": [{"n": 1}, None]}
+    records = [{"id": "z"}, {"id": "a"}]
+    store.add_batch.return_value = records
+    with client_type(agent.create_app(store, token="key")) as client:
+        path = "/memories/batch"
+        assert client.post(path, json={"vectors": vectors}).status_code == 401
+        client.headers["Authorization"] = "Bearer key"
+        assert client.post(path, json=dict(columns, vectors=vectors)).json() == records
+        store.add_batch.assert_called_once_with(vectors, **columns)
+        assert client.post(path, json={"vectors": vectors}).json() == records
+        store.add_batch.assert_called_with(vectors, ids=None, texts=None, metadatas=None)
+        store.add.assert_not_called()
+        store.upsert.assert_not_called()
+
+
+def test_batch_rejects_invalid_types_and_redacts_errors(client_type):
+    store = Mock(spec=agent.PersonAgent)
+    path = "/memories/batch"
+    body = {"vectors": [[1, 0]], "texts": ["private"]}
+    with client_type(agent.create_app(store)) as client:
+        assert client.post(path, json={}).status_code == 422
+        for fields in (
+            {"vectors": [1, 0]}, {"vectors": [[1, True]]}, {"vectors": [["1", 0]]},
+            {"ids": [1]}, {"ids": [None]}, {"texts": [False]}, {"metadatas": ["bad"]},
+            {"metadata": [{}]}, {"user_id": "private"},
+        ):
+            result = client.post(path, json={**body, **fields})
+            assert result.status_code == 422 and "private" not in result.text
+        store.add_batch.assert_not_called()
+        store.add_batch.side_effect = [
+            agent.AgentInputError("private"), agent.WriteConflict("private"), RuntimeError("private")
+        ]
+        for status in (422, 409, 502):
+            result = client.post(path, json=body)
+            assert result.status_code == status and "private" not in result.text
+
+
 def test_rejects_malformed_vectors_and_ambiguous_queries(client_type):
     store = Mock(spec=agent.PersonAgent)
     with client_type(agent.create_app(store)) as client:

@@ -169,6 +169,65 @@ def test_vector_only_http_builds_index_before_first_search(app_client, bucket, m
         assert client.post("/search", json=query).json() == [dict(second, score=0.0)]
 
 
+def test_http_batch_saves_requests_and_survives_retry(app_client, transport):
+    """Count signed SDK requests after shutdown drains background index writes."""
+    embed = Mock(side_effect=AssertionError("unexpected embedding"))
+    path = "/memories/batch"
+    body = {
+        "vectors": [[1, 0], [0, 1], [-1, 0], [0, -1]],
+        "ids": ["tea", "milk", "coffee", "rice"],
+        "texts": ["绿茶", None, "coffee", None],
+        "metadatas": [None, {"kind": "drink"}, {"kind": "drink"}, None],
+    }
+    with app_client(embed) as client:
+        saved = client.post(path, json=body).raise_for_status().json()
+        assert [row["id"] for row in saved] == body["ids"]
+        assert [row["text"] for row in saved] == body["texts"]
+        assert [row["metadata"] for row in saved] == [item or {} for item in body["metadatas"]]
+
+    batch = [call.args[0] for call in transport.call_args_list]
+    append, = (request for request in batch if request.method == "POST")
+    assert urlsplit(append.url).path.endswith("/events")
+    assert "append" in parse_qs(urlsplit(append.url).query, keep_blank_values=True)
+    assert not any(request.method == "HEAD" for request in batch)
+    assert sum(request.method == "PUT" for request in batch) == 1
+
+    transport.reset_mock()
+    with app_client(None) as restarted:
+        assert restarted.get("/memories").json() == saved[::-1]
+        assert restarted.post(path, json=body).json() == saved
+        query = {"vector": [0, 1], "k": 1, "where": {"kind": "drink"}}
+        assert restarted.post("/search", json=query).json() == [dict(saved[1], score=1.0)]
+    assert all(call.args[0].method in ("HEAD", "GET") for call in transport.call_args_list)
+
+    transport.reset_mock()
+    with app_client(embed, agent_id="individual") as client:
+        for i, vector in enumerate(body["vectors"]):
+            client.post("/memories", json={
+                "vector": vector, "id": body["ids"][i],
+                "text": body["texts"][i], "metadata": body["metadatas"][i],
+            }).raise_for_status()
+    singles = [call.args[0] for call in transport.call_args_list]
+    assert sum(request.method == "POST" for request in singles) == len(saved)
+    assert sum(request.method == "HEAD" for request in singles) == len(saved) - 1
+    assert len(batch) < len(singles)
+    embed.assert_not_called()
+
+
+def test_http_rejects_entire_invalid_batch_before_append(app_client, transport):
+    with app_client(None) as client:
+        for invalid in (
+            {"vectors": []}, {"vectors": [[1, 0], []]}, {"vectors": [[1, 0], [0, 1, 2]]},
+            {"vectors": [[1, 0], [0, 0]]}, {"ids": ["only"]}, {"ids": ["dup", "dup"]},
+            {"texts": ["private"]}, {"metadatas": [{}, None, {}]},
+        ):
+            body = {"vectors": [[1, 0], [0, 1]], **invalid}
+            result = client.post("/memories/batch", json=body)
+            assert result.status_code == 422 and "private" not in result.text
+        assert client.get("/memories").json() == []
+    assert all(call.args[0].method in ("HEAD", "GET") for call in transport.call_args_list)
+
+
 def test_http_recovery_after_two_compactions(app_client, bucket):
     objects, reads = bucket
     vectors = {"绿茶": [1, 0], "coffee": [0, 1], "milk": [-1, 0], "tea": [1, 0]}

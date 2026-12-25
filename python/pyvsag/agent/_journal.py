@@ -229,50 +229,64 @@ class Journal:
                         raise ValueError("inconsistent memory ID")
                 elif event["op"] != "delete" or event["id"] not in self.rows:
                     raise ValueError("invalid operation")
-                self._apply(event["id"], row, len(line), digest)
+                self._apply(event["id"], row)
+                self.position += len(line)
+                self.digest = digest
             except (KeyError, TypeError, ValueError) as exc:
                 raise RuntimeError("Invalid OSS memory journal event") from exc
         return False
 
-    def _line(self, event):
+    @staticmethod
+    def _line(event, previous):
         payload = encode(event)
-        digest = hashlib.sha256(self.digest + payload).digest()
+        digest = hashlib.sha256(previous + payload).digest()
         return digest.hex().encode() + b" " + payload + b"\n", digest
 
-    def _append(self, line, *, successor=None):
+    def _append(self, data, *, successor=None):
         try:
-            self.store.append(self.key, self.position, line)
-        except AppendConflict as exc:
-            # An SDK retry can race with our own successful append after a lost response.
-            if (self.store.size(self.key) or 0) > self.position:
-                try:
-                    tail = self.store.get(self.key, self.position)
-                except InvalidOffset:
-                    tail = None
-                if tail and tail.startswith(line):
-                    return
-                # Only a different record at this exact offset proves we lost the seal.
-                # If the old segment was retired meanwhile, our successor may be live.
-                if successor and tail and tail != _RETIRED:
-                    self.store.delete(successor)
+            self.store.append(self.key, self.position, data)
+        except Exception as exc:
+            # A lost acknowledgement may surface as a timeout or an SDK retry
+            # conflict. Only the complete payload at the original offset counts.
+            try:
+                tail = self.store.get(self.key, self.position)
+            except InvalidOffset:
+                tail = None
+            if tail and tail.startswith(data):
+                return
+            if not isinstance(exc, AppendConflict):
+                raise
+            # Only a different record at this exact offset proves we lost the seal.
+            # If the old segment was retired meanwhile, our successor may be live.
+            if successor and tail and tail != _RETIRED:
+                self.store.delete(successor)
             raise WriteConflict("Memory changed concurrently. Refresh and retry.") from exc
 
-    def commit(self, memory_id: str, row: Row | None):
-        event = {"v": 1, "model": self.model, "id": memory_id, "op": "delete"}
-        if row is not None:
-            event.update(op="upsert", **row.dump())
-        line, digest = self._line(event)
-        self._append(line)
-        self._apply(memory_id, row, len(line), digest)
+    def commit(self, changes: dict[str, Row | None]):
+        """Append all changed rows at one position, retaining the v1 replay format."""
+        output = BytesIO()
+        digest = self.digest
+        for memory_id, row in changes.items():
+            event = {"v": 1, "model": self.model, "id": memory_id, "op": "delete"}
+            if row is not None:
+                event.update(op="upsert", **row.dump())
+            line, digest = self._line(event, digest)
+            output.write(line)
 
-    def _apply(self, memory_id, row, length, digest):
+        # Do not change the live view or its cursor until OSS confirms every byte.
+        data = output.getvalue()
+        self._append(data)
+        for memory_id, row in changes.items():
+            self._apply(memory_id, row)
+        self.position += len(data)
+        self.digest = digest
+
+    def _apply(self, memory_id, row):
         self.rows.pop(memory_id, None)
         if row is not None:
             self.dim = row.vector.size
             self.rows[memory_id] = row
-        self.position += length
         self._count += 1
-        self.digest = digest
 
     def _switch(self, key, digest, position):
         self._closed.append(self.key)
@@ -281,7 +295,9 @@ class Journal:
     def _rotate(self):
         name = uuid.uuid4().hex
         key = self._segment(name)
-        seal, digest = self._line({"v": 2, "model": self.model, "op": "seal", "next": name})
+        seal, digest = self._line(
+            {"v": 2, "model": self.model, "op": "seal", "next": name}, self.digest,
+        )
         # Create a nonempty successor before linking it. A delayed writer can never
         # recreate a retired segment at offset zero. Only the winning seal is followed.
         header = self._header(digest)

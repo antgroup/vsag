@@ -69,9 +69,34 @@ curl -fsS http://127.0.0.1:8000/search \
   -d '{"vector":[0.9,0.1],"k":1,"where":{"kind":"drink"}}'
 ```
 
-- 每次传入一个非空的一维数值向量，转换成 FP32 后范数须有限且非零。首次写入确定维度。混用文本和向量时，须保证它们来自同一向量空间。
+- 每个向量都应是非空的一维数值数组，转换成 FP32 后范数须有限且非零。首次写入确定维度。混用文本和向量时，须保证它们来自同一向量空间。
 - 提供向量时，即使附带原文也不会调用嵌入服务。相同 ID 会覆盖原记录，仅向量变化也会生效。省略原文时，Python 返回 `None`，JSON 返回 `null`。结果不返回原始向量。检索请求的 `query` 和 `vector` 二选一。仅提供文本时需配置嵌入服务。
 - `add` 确认 OSS 日志写入后就会自动安排后台建索引和持久化，无需先检索。同实例连续新增 ID 时可增量添加，覆盖、删除或其他实例写入后可能需要重建。缓存就绪前的查询可以直接用已提交的向量建索引。只有需要等待缓存完成时才调用 `wait_for_background()`。
+
+### 批量写入向量
+
+向 `add` 传入二维列表或 NumPy 矩阵即可批量写入。也可以显式调用 `add_batch(vectors, ids=..., texts=..., metadatas=...)`。每行向量对应相同位置的 ID、原文和元数据。返回列表保持输入顺序。
+
+```python
+rows = agent.add(
+    [[1.0, 0.0], [0.0, 1.0]],
+    ids=["drink-1", "food-1"],
+    texts=["绿茶", "米饭"],
+    metadatas=[{"kind": "drink"}, {"kind": "food"}],
+)
+print([row["id"] for row in rows])  # ["drink-1", "food-1"]
+```
+
+```bash
+curl -fsS http://127.0.0.1:8000/memories/batch \
+  -H 'Content-Type: application/json' \
+  -d '{"vectors":[[1,0],[0,1]],"ids":["drink-1","food-1"],"texts":["绿茶","米饭"],"metadatas":[{"kind":"drink"},{"kind":"food"}]}'
+```
+
+- 只有 `vectors` 必填。批次不能为空，向量维度须一致。提供的每一列长度都要等于向量行数，同一批内 ID 不得重复。任何一行无效，整批都不会写入。
+- 省略 `ids` 会逐行生成 ID。省略 `texts`、`metadatas` 或在列中使用 `None`（JSON 中为 `null`），相应记录的原文和元数据分别重置为空值和 `{}`。需要重试时请使用固定 ID。相同 ID 和内容再次提交不会重复追加，已存在且内容变化的记录会被覆盖。
+- 每批只同步一次 OSS 状态，把所有变化行合在一次校验位置的日志追加中。只有确认全部字节写入后才返回成功并安排后台索引任务。回执丢失时会回读原位置核对完整批次。若仍无法确认，请按 ID 检查再重试。分段、快照和索引上传会产生额外请求。
+- 每批必须能在内存中完成编码，并符合 OSS 单次追加限制。大批量导入可分多次调用，每次调用独立提交。
 
 ## 接入 Python 嵌入函数
 
@@ -95,6 +120,7 @@ print(restored.search("茶", k=1)[0]["text"])
 | --- | --- | --- |
 | `upsert(text, id=None, metadata=None)` | `POST /memories` | 新增或覆盖。返回 `id`、`text`、`metadata` 和 UTC 时间戳 `created_at`、`updated_at`。省略元数据将其重置为 `{}`。 |
 | `add(vector, id=None, text=None, metadata=None)` | `POST /memories` | 直接写入向量，可附带原文和元数据。 |
+| `add_batch(vectors, ids=None, texts=None, metadatas=None)` | `POST /memories/batch` | 一次追加整批变化，按输入顺序返回所有记录。 |
 | `get(id)` | `GET /memories/{id}` | 记录不存在时返回 `None` 或 HTTP 404。 |
 | `list(offset=0, limit=100)` | `GET /memories?offset=0&limit=100` | 分页列出有效记忆，最近写入的排在前面。 |
 | `search(query, k=5, where=None)` | `POST /search` | 按余弦相似度 `score` 降序返回最多 `k` 条结果。`where` 指定的顶层元数据字段必须全部匹配。 |
@@ -105,7 +131,7 @@ print(restored.search("茶", k=1)[0]["text"])
 
 ## 日志分段与自动合并
 
-每组用户 ID 和 Agent ID 在 OSS 前缀下拥有独立的存储目录。默认无需额外配置。每次写入后，记录数或字节数任一达到阈值，服务就会封存当前段并切换到新段。每累计 4 个已封存段，服务会将有效记忆合并为一份新数据快照。单条变更不会拆分，所以日志段可能略大于字节阈值。
+每组用户 ID 和 Agent ID 在 OSS 前缀下拥有独立的存储目录。默认无需额外配置。每次写入后，记录数或字节数任一达到阈值，服务就会封存当前段并切换到新段。每累计 4 个已封存段，服务会将有效记忆合并为一份新数据快照。批量写入按变化行数计数，整批提交后才检查分段阈值，因此单个日志段可能超过阈值。
 
 | Python 构造参数 | 命令行环境变量 | 默认值 |
 | --- | --- | --- |

@@ -84,10 +84,20 @@ def _vector(value) -> np.ndarray:
     return vector
 
 
+def _column(values, name, size=None):
+    if (not isinstance(values, (Sequence, np.ndarray))
+            or isinstance(values, (str, bytes, bytearray))
+            or (isinstance(values, np.ndarray) and values.ndim == 0)):
+        raise AgentInputError(f"{name} must be a sequence")
+    if size is not None and len(values) != size:
+        raise AgentInputError(f"{name} must have one entry per vector")
+    return tuple(values)
+
+
 class PersonAgent:
     """Persist memories in OSS, isolated by user_id and agent_id.
 
-    Pass embed(text) to enable text queries and writes, or use add and
+    Pass embed(text) to enable text queries and writes, or use add, add_batch and
     search_vector with precomputed vectors. All vectors in a collection must
     share the same embedding space. Reads and writes synchronize with OSS.
     """
@@ -150,46 +160,94 @@ class PersonAgent:
         _text(text, "text")
         if self._embed is None:
             raise AgentInputError("Text writes require embed. Use add for vectors.")
-        return self._write(text, None, id, metadata)
-
-    def add(
-        self, vector: Sequence[float] | np.ndarray, *, id: str | None = None,
-        text: str | None = None, metadata: dict | None = None,
-    ) -> dict:
-        """Persist one precomputed vector and schedule indexing without calling embed.
-
-        Reusing an ID replaces the record. Omitted text and metadata become None
-        and {} respectively. Acknowledgement only requires the OSS journal.
-        """
-        if text is not None:
-            _text(text, "text")
-        return self._write(text, _vector(vector), id, metadata)
-
-    def _write(self, text, vector, id, metadata):
         if id is None:
             id = uuid.uuid4().hex
         _check_id(id)
-        metadata = _metadata(metadata)
+        return self._write({id: (text, None, _metadata(metadata))}, direct=False)[0]
+
+    def add(
+        self, vector: Sequence[float] | Sequence[Sequence[float]] | np.ndarray, *,
+        id: str | None = None,
+        text: str | None = None, metadata: dict | None = None,
+        ids: Sequence[str] | None = None, texts: Sequence[str | None] | None = None,
+        metadatas: Sequence[dict | None] | None = None,
+    ) -> dict | list[dict]:
+        """Persist one vector or a matrix of vectors without calling embed.
+
+        Reusing an ID replaces the record. Omitted text and metadata become None
+        and {} respectively. A matrix takes plural columns and returns a list.
+        """
+        matrix = (vector.ndim == 2 if isinstance(vector, np.ndarray) else
+                  isinstance(vector, Sequence) and len(vector) > 0
+                  and isinstance(vector[0], (list, tuple, np.ndarray)))
+        if matrix or ids is not None or texts is not None or metadatas is not None:
+            if id is not None or text is not None or metadata is not None:
+                raise AgentInputError("Cannot mix single-record and batch fields")
+            return self.add_batch(vector, ids, texts, metadatas)
+        return self.add_batch([vector], None if id is None else [id], [text], [metadata])[0]
+
+    def add_batch(
+        self, vectors: Sequence[Sequence[float]] | np.ndarray,
+        ids: Sequence[str] | None = None,
+        texts: Sequence[str | None] | None = None,
+        metadatas: Sequence[dict | None] | None = None,
+    ) -> list[dict]:
+        """Validate a dense batch and persist its changes in one OSS append.
+
+        Columns correspond by position. IDs must be unique within the batch.
+        Omit ids to generate them. Results follow input order, including unchanged
+        rows. Use stable IDs when retrying a request with an uncertain outcome.
+        """
+        vectors = _column(vectors, "vectors")
+        size = len(vectors)
+        if not size:
+            raise AgentInputError("Expected at least one vector")
+        ids = _column(ids, "ids", size) if ids is not None else [uuid.uuid4().hex for _ in vectors]
+        texts = _column(texts, "texts", size) if texts is not None else [None] * size
+        metadatas = (_column(metadatas, "metadatas", size)
+                     if metadatas is not None else [None] * size)
+        entries = {}
+        dim = None
+        for memory_id, text, vector, metadata in zip(ids, texts, vectors, metadatas, strict=True):
+            _check_id(memory_id)
+            if memory_id in entries:
+                raise AgentInputError("Duplicate ID in batch")
+            if text is not None:
+                _text(text, "text")
+            vector = _vector(vector)
+            if dim is not None and vector.size != dim:
+                raise AgentInputError("All vectors must have the same dimension")
+            dim = vector.size
+            entries[memory_id] = (text, vector, _metadata(metadata))
+        return self._write(entries, direct=True)
+
+    def _write(self, entries, *, direct):
         with self._lock:
             journal = self._journal
             journal.refresh()
-            old = journal.rows.get(id)
-            same_text = old is not None and old.info["text"] == text
-            direct = vector is not None
-            if direct:
-                self._check_dimension(vector)
-            else:
-                vector = old.vector if same_text else self._embed_text(text)
-            if (same_text and _matches(old.info["metadata"], metadata)
-                    and (not direct or np.array_equal(vector, old.vector))):
-                return deepcopy(old.info)
-            now = datetime.now(timezone.utc).isoformat()
-            info = {
-                "id": id, "text": text, "metadata": metadata,
-                "created_at": old.info["created_at"] if old else now, "updated_at": now,
-            }
-            self._commit(id, Row(info, vector), direct=direct)
-            return deepcopy(info)
+            changes = {}
+            results = []
+            for memory_id, (text, vector, metadata) in entries.items():
+                old = journal.rows.get(memory_id)
+                same_text = old is not None and old.info["text"] == text
+                if direct:
+                    self._check_dimension(vector)
+                else:
+                    vector = old.vector if same_text else self._embed_text(text)
+                if (same_text and _matches(old.info["metadata"], metadata)
+                        and (not direct or np.array_equal(vector, old.vector))):
+                    results.append(deepcopy(old.info))
+                    continue
+                now = datetime.now(timezone.utc).isoformat()
+                info = {
+                    "id": memory_id, "text": text, "metadata": metadata,
+                    "created_at": old.info["created_at"] if old else now, "updated_at": now,
+                }
+                changes[memory_id] = Row(info, vector)
+                results.append(deepcopy(info))
+            if changes:
+                self._commit(changes, direct=direct)
+            return results
 
     def get(self, id: str) -> dict | None:
         """Return a memory or None if it does not exist."""
@@ -218,16 +276,16 @@ class PersonAgent:
             self._journal.refresh()
             if id not in self._journal.rows:
                 return False
-            self._commit(id, None)
+            self._commit({id: None})
             return True
 
-    def _commit(self, memory_id, row, *, direct=False):
+    def _commit(self, changes: dict[str, Row | None], *, direct=False):
         # The position-checked OSS append is the durability boundary. Never enqueue
         # the change itself or depend on a worker running before process exit.
         journal = self._journal
-        extend = (row is not None and journal.digest == self._prefix_digest
-                  and memory_id not in journal.rows)
-        journal.commit(memory_id, row)
+        extend = (journal.digest == self._prefix_digest
+                  and all(row is not None and key not in journal.rows for key, row in changes.items()))
+        journal.commit(changes)
         try:
             self._schedule_checkpoint(force=False)
         except Exception:
