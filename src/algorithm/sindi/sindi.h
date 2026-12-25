@@ -209,7 +209,8 @@ private:
                 SearchStatistics* statistics = nullptr,
                 const uint64_t* filter_callback_remaining = nullptr,
                 const SindiMetadataSearchRoute& metadata_route = {},
-                SindiParallelState* parallel = nullptr) const;
+                SindiParallelState* parallel = nullptr,
+                bool use_maxscore = false) const;
 
     bool
     UseTermListsHeapInsert(const SINDISearchParameter& search_param,

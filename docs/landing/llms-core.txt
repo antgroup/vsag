@@ -6829,7 +6829,7 @@ Pass the Search JSON string to `KnnSearch`, `RangeSearch`, `SearchWithRequest`, 
 | `"simq"` | `{"simq": {...}}` | none (`coarse_k` / `rerank_k` inherit build values) | Positive values override build-time `coarse_k` and `rerank_k`. |
 | `"pyramid"` | `{"pyramid": {...}}` | `ef_search` | Enforces `1 <= ef_search <= max(100 * topk, 1000)` on `KnnSearch`. |
 | `"brute_force"`, `"warp"` | root `{"parallelism": 4}` or `{"brute_force": {...}}` | none (`{}` uses defaults) | Do **not** nest WARP search options under `"warp"`. |
-| `"sindi"` (`[Legacy]`) | `{"sindi": {...}}` | none (`n_candidate` defaults to `0`) | Legacy snapshot format; prefer `"sindi_v2"` for new sparse indexes. |
+| `"sindi"` (`[Legacy]`) | `{"sindi": {...}}` | none (`n_candidate` defaults to `0`) | Use `"algorithm": "maxscore"` for serial KNN on legacy snapshots with precomputed BM25 scores. The default is `"sindi"`. |
 
 ### Shared runtime search keys
 
