@@ -145,14 +145,18 @@ half_to_float(uint16_t val, DataTypes data_type) {
 
 struct SparseDmqQuantizer::QueryData {
     explicit QueryData(Allocator* allocator)
-        : ids(allocator), values(allocator), term_to_index(allocator), code_lut(allocator) {
+        : ids(allocator),
+          values(allocator),
+          byte_lookup(allocator),
+          term_to_index(allocator),
+          code_lut(allocator) {
     }
 
     Vector<uint32_t> ids;
     Vector<float> values;
+    Vector<uint8_t> byte_lookup;
     Vector<uint32_t> term_to_index;
     Vector<float> code_lut;
-    bool has_lookup{false};
 };
 
 SparseDmqQuantizer::SparseDmqQuantizer(uint32_t term_id_limit,
@@ -572,20 +576,30 @@ SparseDmqQuantizer::ProcessQueryImpl(const float* query,
     query_data->ids = std::move(compact_ids);
     query_data->values = std::move(matched_values);
     if (!query_data->ids.empty() && query_data->ids.back() < K_MAX_LOOKUP_VALUES) {
-        query_data->term_to_index.assign(query_data->ids.back() + 1, K_INVALID_INDEX);
-        for (uint32_t index = 0; index < query_data->ids.size(); ++index) {
-            query_data->term_to_index[query_data->ids[index]] = index;
+        // Reserve the largest index as a miss. A byte covers positions 0 through 254.
+        auto fill_lookup = [&](auto& lookup, auto missing) {
+            lookup.assign(query_data->ids.back() + 1, missing);
+            for (uint32_t index = 0; index < query_data->ids.size(); ++index) {
+                lookup[query_data->ids[index]] = static_cast<decltype(missing)>(index);
+            }
+        };
+        if (query_data->ids.size() <= std::numeric_limits<uint8_t>::max()) {
+            fill_lookup(query_data->byte_lookup, std::numeric_limits<uint8_t>::max());
+        } else {
+            fill_lookup(query_data->term_to_index, K_INVALID_INDEX);
         }
-        query_data->has_lookup = true;
     }
-    query_data->code_lut.resize(static_cast<uint64_t>(query_data->ids.size()) * CODEBOOK_SIZE,
-                                0.0F);
-    for (uint32_t index = 0; index < query_data->ids.size(); ++index) {
-        const uint32_t codebook_index = GetCodebookIndex(query_data->ids[index]);
-        const auto& codebook = codebooks_[codebook_index];
-        for (uint32_t code = 0; code < CODEBOOK_SIZE; ++code) {
-            query_data->code_lut[static_cast<uint64_t>(index) * CODEBOOK_SIZE + code] =
-                query_data->values[index] * codebook.values[code];
+    // For a single shared codebook, compute products only for actual matches.
+    if (codebooks_.size() > 1) {
+        query_data->code_lut.resize(static_cast<uint64_t>(query_data->ids.size()) * CODEBOOK_SIZE,
+                                    0.0F);
+        for (uint32_t index = 0; index < query_data->ids.size(); ++index) {
+            const uint32_t codebook_index = GetCodebookIndex(query_data->ids[index]);
+            const auto& codebook = codebooks_[codebook_index];
+            for (uint32_t code = 0; code < CODEBOOK_SIZE; ++code) {
+                query_data->code_lut[static_cast<uint64_t>(index) * CODEBOOK_SIZE + code] =
+                    query_data->values[index] * codebook.values[code];
+            }
         }
     }
     computer.buf_ = reinterpret_cast<uint8_t*>(query_data);
@@ -602,52 +616,59 @@ SparseDmqQuantizer::ComputeDistImpl(Computer<SparseDmqQuantizer>& computer,
     const auto* value_codes = packed_ids + get_packed_size(header.len, id_bits_);
     float query_sum = 0.0F;
     float qualifier_product = 0.0F;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    // A 32-bit load covers a <=24-bit ID at any bit offset. Even the last
-    // load stays within this record because at least four value bytes follow.
-    if (query.has_lookup && id_bits_ > 0 && id_bits_ <= 24 && header.len >= 4) {
-        const uint32_t mask = (1U << id_bits_) - 1U;
-        uint64_t pos = 0;
-        for (uint32_t j = 0; j < header.len; ++j, pos += id_bits_) {
-            uint32_t word;
-            std::memcpy(&word, packed_ids + (pos >> 3), sizeof(word));
-            const auto id = (word >> (pos & 7U)) & mask;
-            if (id >= query.term_to_index.size())
-                continue;
-            const auto matched = query.term_to_index[id];
-            if (matched != K_INVALID_INDEX) {
-                query_sum += query.values[matched];
-                qualifier_product +=
-                    query.code_lut[static_cast<uint64_t>(matched) * CODEBOOK_SIZE + value_codes[j]];
-            }
-        }
-        dists[0] =
-            1.0F - (header.factors.mean * query_sum + header.factors.alpha * qualifier_product);
-        return;
-    }
-#endif
-    uint32_t query_index = 0;
-    PackedReader id_reader(packed_ids, id_bits_);
-    for (uint32_t base_index = 0; base_index < header.len; ++base_index) {
-        const uint32_t id = id_reader.Read();
-        uint32_t matched = K_INVALID_INDEX;
-        if (query.has_lookup) {
-            if (id < query.term_to_index.size()) {
-                matched = query.term_to_index[id];
-            }
+    auto accumulate_match = [&](uint32_t index, uint8_t code) {
+        const auto weight = query.values[index];
+        query_sum += weight;
+        if (query.code_lut.empty()) {
+            // Round to float just like a stored LUT entry, even with FMA enabled.
+            volatile float product = weight * codebooks_.front().values[code];
+            qualifier_product += product;
         } else {
-            while (query_index < query.ids.size() && query.ids[query_index] < id) {
-                ++query_index;
+            qualifier_product +=
+                query.code_lut[static_cast<uint64_t>(index) * CODEBOOK_SIZE + code];
+        }
+    };
+    // Dispatch once per row so the packed-ID loop uses a single lookup width.
+    auto scan = [&](const auto& lookup, auto missing) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        // A 32-bit load covers a <=24-bit ID at any bit offset. Even the last
+        // load stays within this record because at least four value bytes follow.
+        if (!lookup.empty() && id_bits_ > 0 && id_bits_ <= 24 && header.len >= 4) {
+            const uint32_t mask = (1U << id_bits_) - 1U;
+            uint64_t pos = 0;
+            for (uint32_t j = 0; j < header.len; ++j, pos += id_bits_) {
+                uint32_t word;
+                std::memcpy(&word, packed_ids + (pos >> 3), sizeof(word));
+                const auto id = (word >> (pos & 7U)) & mask;
+                if (id < lookup.size() && lookup[id] != missing) {
+                    accumulate_match(lookup[id], value_codes[j]);
+                }
             }
-            if (query_index < query.ids.size() && query.ids[query_index] == id) {
-                matched = query_index;
+            return;
+        }
+#endif
+        uint32_t query_index = 0;
+        PackedReader id_reader(packed_ids, id_bits_);
+        for (uint32_t j = 0; j < header.len; ++j) {
+            const uint32_t id = id_reader.Read();
+            if (!lookup.empty()) {
+                if (id < lookup.size() && lookup[id] != missing) {
+                    accumulate_match(lookup[id], value_codes[j]);
+                }
+            } else {
+                while (query_index < query.ids.size() && query.ids[query_index] < id) {
+                    ++query_index;
+                }
+                if (query_index < query.ids.size() && query.ids[query_index] == id) {
+                    accumulate_match(query_index, value_codes[j]);
+                }
             }
         }
-        if (matched != K_INVALID_INDEX) {
-            query_sum += query.values[matched];
-            qualifier_product += query.code_lut[static_cast<uint64_t>(matched) * CODEBOOK_SIZE +
-                                                value_codes[base_index]];
-        }
+    };
+    if (!query.byte_lookup.empty()) {
+        scan(query.byte_lookup, std::numeric_limits<uint8_t>::max());
+    } else {
+        scan(query.term_to_index, K_INVALID_INDEX);
     }
     dists[0] = 1.0F - (header.factors.mean * query_sum + header.factors.alpha * qualifier_product);
 }

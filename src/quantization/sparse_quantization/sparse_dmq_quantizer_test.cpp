@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -199,6 +200,52 @@ TEST_CASE("SparseDmqQuantizer shares low frequency codebooks", "[ut][SparseDmqQu
     expected_computer->ComputeDist(codes.data(), &expected_distance);
     restored_computer->ComputeDist(codes.data(), &restored_distance);
     REQUIRE(restored_distance == expected_distance);
+}
+
+TEST_CASE("SparseDmqQuantizer matches decoded scores across the byte lookup boundary",
+          "[ut][SparseDmqQuantizer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    std::vector<uint32_t> ids(258);
+    std::iota(ids.begin(), ids.end(), 0U);
+    std::vector<float> weights(258, 0.25F);
+    weights[255] = 0.5F;
+    weights[256] = 0.75F;
+    uint32_t doc_ids[] = {0, 255, 256, 257};
+    float doc_weights[] = {0.25F, 0.5F, 0.875F, 0.125F};
+    SparseVector docs[] = {{3, doc_ids, doc_weights}, {4, doc_ids, doc_weights}};
+    SparseVector training[] = {{258, ids.data(), weights.data()}, docs[0], docs[1]};
+
+    for (uint32_t threshold : {1U, 3U}) {
+        SparseDmqQuantizer model(258, allocator.get(), threshold);
+        REQUIRE(model.TrainImpl(reinterpret_cast<const float*>(training), 3));
+        REQUIRE(model.GetCodebookCount() == (threshold == 1 ? 5U : 1U));
+        for (const auto& doc : docs) {
+            std::vector<uint8_t> codes(model.GetEncodedSize(doc));
+            REQUIRE(model.EncodeOne(reinterpret_cast<const float*>(&doc), codes.data()));
+            SparseVector decoded{};
+            REQUIRE(model.DecodeOne(codes.data(), reinterpret_cast<float*>(&decoded)));
+            // Queries span [1, length]. ID 0 is a lookup miss and ID 257 is out of range.
+            // ID 256 has query position 255, which must not collide with the byte sentinel.
+            for (uint32_t length : {0U, 1U, 255U, 256U}) {
+                CAPTURE(threshold, doc.len_, length);
+                SparseVector query{length, ids.data() + 1, weights.data() + 1};
+                auto computer = model.FactoryComputer();
+                computer->SetQuery(reinterpret_cast<const float*>(&query));
+                float distance = 0.0F;
+                computer->ComputeDist(codes.data(), &distance);
+                float expected = 1.0F;
+                for (uint32_t i = 0; i < decoded.len_; ++i) {
+                    const auto id = decoded.ids_[i];
+                    if (id > 0 && id <= length) {
+                        expected -= weights[id] * decoded.vals_[i];
+                    }
+                }
+                REQUIRE(std::abs(distance - expected) <= 1e-6F);
+            }
+            allocator->Deallocate(decoded.ids_);
+            allocator->Deallocate(decoded.vals_);
+        }
+    }
 }
 
 TEST_CASE("SparseDmqQuantizer serializes empty model metadata", "[ut][SparseDmqQuantizer]") {
