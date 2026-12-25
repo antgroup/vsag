@@ -112,10 +112,14 @@ RaBitQ models with PCA reduction and `ip` or `cosine` carry a single 16-byte
 version header. The per-vector code size stays the same. Upgrade all readers
 before loading snapshots that use this header.
 
-Legacy snapshots keep their norm conventions for queries and inserts, even
-after saving and reloading. Split keeps the unit divisor for small residuals.
-With PCA reduction, IP and cosine keep the input prefix norm. Rebuild the index
-to use the corrected norms. Avoid merging shards that use different conventions.
+These models use the true residual length, including zero at the centroid.
+Using a length of one instead can distort cosine rankings when the projected
+vector is short.
+
+Legacy snapshots keep the unit divisor for small residuals and, for PCA-reduced
+IP and cosine, the input prefix norm. Queries and inserts follow those rules
+even after saving and reloading. Rebuild the index to use the corrected norms.
+Avoid merging shards that use different conventions.
 
 ## Tips
 

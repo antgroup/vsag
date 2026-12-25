@@ -578,7 +578,64 @@ TEST_CASE("RaBitQ Split keeps legacy small residuals until retraining",
     REQUIRE(std::abs(q.ComputeDist(*computer, appended.data()) - 1e-6F) < 3e-8F);
 }
 
-TEST_CASE("Standard RaBitQ keeps its unit divisor at the centroid",
+TEMPLATE_TEST_CASE_SIG("Standard RaBitQ PCA uses true residual lengths with projected norms",
+                       "[ut][RaBitQuantizer][split_norms][standard_pca]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    // The middle row is the centroid. Its projection before centering is
+    // nonzero, so substituting a unit residual can invert the cosine ranking.
+    constexpr float eps = 1.0F / 1024.0F;
+    const float training[] = {1.0F, -1.0F, 1.0F, eps, 1.0F, 1.0F + 2.0F * eps};
+    const float nearby[] = {1.0F, 2.0F * eps};
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<metric> q(2, 1, 32, 1, false, false, allocator.get());
+    REQUIRE(q.Train(training, 3));
+    const bool reload = GENERATE(false, true);
+    CAPTURE(reload);
+    if (reload) {
+        std::stringstream model;
+        IOStreamWriter writer(model);
+        q.Serialize(writer);
+        IOStreamReader reader(model);
+        q.Deserialize(reader);
+    }
+    auto distance = [&](const float* query, const float* base) {
+        std::vector<uint8_t> code(q.GetCodeSize());
+        REQUIRE(q.EncodeOne(base, code.data()));
+        auto computer = q.FactoryComputer();
+        computer->SetQuery(query);
+        return q.ComputeDist(*computer, code.data());
+    };
+    constexpr bool cosine = metric == MetricType::METRIC_TYPE_COSINE;
+    for (const float* x : {training + 2, nearby}) {
+        const float self = distance(x, x);
+        const float opposite = distance(x, training);
+        CAPTURE(x[1], self, opposite);
+        REQUIRE(self < opposite);
+        REQUIRE(std::abs(self - (cosine ? 0.0F : 1.0F - x[1] * x[1])) < 1e-6F);
+        REQUIRE(std::abs(opposite - (cosine ? 2.0F : 1.0F + x[1])) < 1e-5F);
+        REQUIRE(std::abs(distance(training, x) - opposite) < 1e-5F);
+    }
+
+    // Load an unversioned 1.0 model with the same projection. Its prefix norm
+    // and residual divisor are both 1, so the old self distance must stay 1.
+    std::stringstream legacy;
+    IOStreamWriter writer(legacy);
+    StreamWriter::WriteObj(writer, uint64_t{1});
+    StreamWriter::WriteObj(writer, MetricType::METRIC_TYPE_L2SQR);
+    StreamWriter::WriteObj(writer, q.GetCodeSize());
+    StreamWriter::WriteObj(writer, true);
+    StreamWriter::WriteVector(writer, std::vector<float>{0.0F});
+    StreamWriter::WriteVector(writer, std::vector<float>{1.0F});
+    StreamWriter::WriteVector(writer, std::vector<float>{0.0F, 1.0F});
+    StreamWriter::WriteVector(writer, std::vector<float>{1.0F, eps});
+    IOStreamReader reader(legacy);
+    q.Deserialize(reader);
+    REQUIRE(std::abs(distance(training + 2, training + 2) - 1.0F) < 1e-6F);
+}
+
+TEST_CASE("Standard RaBitQ L2 keeps its unit divisor at the centroid",
           "[ut][RaBitQuantizer][split_norms]") {
     constexpr uint64_t dim = 64;
     auto allocator = SafeAllocator::FactoryDefaultAllocator();

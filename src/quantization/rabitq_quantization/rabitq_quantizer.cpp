@@ -37,9 +37,8 @@ namespace {
 constexpr uint64_t RABITQ_NORM_MARKER = std::numeric_limits<uint64_t>::max();
 constexpr uint64_t RABITQ_NORM_VERSION = 1;
 
-// Newly trained Split models store true residual lengths, including zero.
-// Scoring paths that divide by a norm must guard it first (e.g. is_approx_zero).
-// Standard RaBitQ and legacy Split keep the original normalization divisor.
+// Versioned models use the true residual length, even at the centroid.
+// Unversioned models keep the original divisor for both stored codes and queries.
 float
 normalize_rabitq_residual(
     const float* data, const float* centroid, float* residual, uint64_t dim, bool use_true_length) {
@@ -237,7 +236,8 @@ RaBitQuantizer<metric>::UsesPcaNorms() const {
 template <MetricType metric>
 bool
 RaBitQuantizer<metric>::UsesVersionedNorms() const {
-    // One header covers both the Split residual length and the PCA input norm.
+    // Split and reduced PCA IP/cosine models both reconstruct scores from
+    // residual lengths. A unit substitute can overwhelm a small projected norm.
     return SupportSplitCodeStorage() or UsesPcaNorms();
 }
 
@@ -689,7 +689,7 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
                                                centroid_.data(),
                                                normed_data.data(),
                                                this->dim_,
-                                               SupportSplitCodeStorage() and not legacy_norms_);
+                                               UsesVersionedNorms() and not legacy_norms_);
 
     if (num_bits_per_dim_base_ != 1) {
         float norm_code = 0;
@@ -1846,12 +1846,11 @@ RaBitQuantizer<metric>::ProcessQueryImpl(const float* query,
         rom_->Transform(pca_data.data(), transformed_data.data());
 
         // 3. norm
-        float query_norm =
-            normalize_rabitq_residual(transformed_data.data(),
-                                      centroid_.data(),
-                                      normed_data.data(),
-                                      this->dim_,
-                                      SupportSplitCodeStorage() and not legacy_norms_);
+        float query_norm = normalize_rabitq_residual(transformed_data.data(),
+                                                     centroid_.data(),
+                                                     normed_data.data(),
+                                                     this->dim_,
+                                                     UsesVersionedNorms() and not legacy_norms_);
 
         // 4. query quantization
         if (num_bits_per_dim_query_ == 4) {
