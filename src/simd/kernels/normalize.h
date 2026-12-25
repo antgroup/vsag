@@ -25,6 +25,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "simd/normalize.h"
+
 namespace vsag::simd {
 
 using NormCentroidFallback = float (*)(const float*, const float*, float*, uint64_t);
@@ -64,7 +66,8 @@ NormalizeWithCentroidImpl(const float* from,
         norm_sq += d * d;
     }
 
-    float norm = (norm_sq < 1e-5f) ? 1.0f : std::sqrt(norm_sq);
+    const float norm =
+        norm_sq < CENTROID_NORM_SQUARED_THRESHOLD ? CENTROID_UNIT_DIVISOR : std::sqrt(norm_sq);
 
     // Phase 2: to = (from - centroid) / norm
     V normVec = T::set1(norm);

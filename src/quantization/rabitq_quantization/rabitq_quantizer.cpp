@@ -85,19 +85,18 @@ fast_scan_uniform_random(uint64_t* random_state) {
     return static_cast<float>(value >> 40U) * inverse_random_range;
 }
 
-// NormalizeWithCentroid uses 1 as a divisor for very small residuals. Split IP
-// reranking needs the actual residual length in its distance formula, including zero.
+// Split stores the true residual length, which can be zero or near zero.
+// Scoring paths that divide by a norm must guard it first (e.g. is_approx_zero).
+// Standard RaBitQ keeps the divisor returned by NormalizeWithCentroid.
 float
-normalize_split_ip_residual(const float* data,
-                            const float* centroid,
-                            float* residual,
-                            uint64_t dim) {
+normalize_rabitq_residual(
+    const float* data, const float* centroid, float* residual, uint64_t dim, bool split) {
     const float norm = NormalizeWithCentroid(data, centroid, residual, dim);
-    if (norm != 1.0F) {
+    if (not split or norm != CENTROID_UNIT_DIVISOR) {
         return norm;
     }
     const float norm_sq = FP32ComputeIP(residual, residual, dim);
-    if (norm_sq >= 1e-5F) {
+    if (norm_sq >= CENTROID_NORM_SQUARED_THRESHOLD) {
         return norm;
     }
     const float actual_norm = std::sqrt(norm_sq);
@@ -986,18 +985,17 @@ RaBitQuantizer<metric>::encode_rotated(const float* data,
     float raw_norm = 0;
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
                   metric == MetricType::METRIC_TYPE_COSINE) {
-        for (uint64_t d = 0; d < this->dim_; ++d) {
+        for (uint64_t d = 0; d < this->original_dim_; ++d) {
             raw_norm += data[d] * data[d];
         }
     }
     raw_norm = std::sqrt(raw_norm);
 
-    const norm_type norm =
-        metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage()
-            ? normalize_split_ip_residual(
-                  transformed_data, centroid_.data(), normed_data.data(), this->dim_)
-            : NormalizeWithCentroid(
-                  transformed_data, centroid_.data(), normed_data.data(), this->dim_);
+    const norm_type norm = normalize_rabitq_residual(transformed_data,
+                                                     centroid_.data(),
+                                                     normed_data.data(),
+                                                     this->dim_,
+                                                     SupportSplitCodeStorage());
 
     if (num_bits_per_dim_base_ != 1) {
         uint8_t* scalar_code = build_scalar_code;
@@ -3752,8 +3750,11 @@ RaBitQuantizer<metric>::ProcessTransformedResidualQuery(const float* transformed
         float* normed_data = this->num_bits_per_dim_query_ == 4
                                  ? quantized_query_scratch.data()
                                  : reinterpret_cast<float*>(computer.buf_);
-        const float query_norm = NormalizeWithCentroid(
-            transformed_query, this->centroid_.data(), normed_data, this->dim_);
+        const float query_norm = normalize_rabitq_residual(transformed_query,
+                                                           this->centroid_.data(),
+                                                           normed_data,
+                                                           this->dim_,
+                                                           SupportSplitCodeStorage());
         if (this->num_bits_per_dim_query_ == 4) {
             Vector<uint8_t> quantized_data(this->dim_, 0, this->allocator_);
             float lower_bound = std::numeric_limits<float>::max();
@@ -3792,7 +3793,7 @@ RaBitQuantizer<metric>::TransformFusedQuery(const float* query,
     mrq_norm_sqr = 0.0F;
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
                   metric == MetricType::METRIC_TYPE_COSINE) {
-        for (uint64_t d = 0; d < this->dim_; ++d) {
+        for (uint64_t d = 0; d < this->original_dim_; ++d) {
             query_raw_norm += query[d] * query[d];
         }
         query_raw_norm = std::sqrt(query_raw_norm);
@@ -5002,12 +5003,11 @@ RaBitQuantizer<metric>::ProcessTransformedFusedQuery(const float* transformed_qu
     }
     std::fill(computer.buf_, computer.buf_ + this->query_code_size_, 0);
     Vector<float> normed_data(this->dim_, 0, this->allocator_);
-    const float query_norm =
-        metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage()
-            ? normalize_split_ip_residual(
-                  transformed_query, centroid_.data(), normed_data.data(), this->dim_)
-            : NormalizeWithCentroid(
-                  transformed_query, centroid_.data(), normed_data.data(), this->dim_);
+    const float query_norm = normalize_rabitq_residual(transformed_query,
+                                                       centroid_.data(),
+                                                       normed_data.data(),
+                                                       this->dim_,
+                                                       SupportSplitCodeStorage());
 
     if (num_bits_per_dim_query_ == 4) {
         Vector<uint8_t> quantized_data(this->dim_, 0, this->allocator_);
