@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <filesystem>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "algorithm/hgraph/hgraph.h"
 #include "impl/allocator/safe_allocator.h"
 #include "index_common_param.h"
+#include "io/mmap_io/mmap_io.h"
 #include "unittest.h"
 #include "vsag/factory.h"
 #include "vsag/index_features.h"
@@ -582,7 +584,7 @@ TEST_CASE("LazyHGraph preserves marked deletions in graph phase", "[ut][lazy_hgr
     CHECK(result->GetIds()[0] == 1001);
 }
 
-TEST_CASE("LazyHGraph resets mixed removals only after a successful rebuild", "[ut][lazy_hgraph]") {
+TEST_CASE("LazyHGraph keeps mixed removals until a rebuild commits", "[ut][lazy_hgraph]") {
     auto index = MakeLazyIndex(4, "fp32", true);
     std::vector<float> vectors;
     std::vector<int64_t> ids;
@@ -593,7 +595,8 @@ TEST_CASE("LazyHGraph resets mixed removals only after a successful rebuild", "[
     REQUIRE(index->GetNumberRemoved() == 3);
 
     const int64_t count = GENERATE(2, 4);
-    CAPTURE(count);
+    const bool duplicate = GENERATE(false, true);
+    CAPTURE(count, duplicate);
     auto replacement = MakeDataset(count, 2000, vectors, ids);
     ids[0] = 1000;  // Reuse a marked label with a different vector.
     replacement->Dim(DIM - 1);
@@ -604,15 +607,67 @@ TEST_CASE("LazyHGraph resets mixed removals only after a successful rebuild", "[
     REQUIRE_FALSE(index->CheckIdExist(1000));
 
     replacement->Dim(DIM);
-    REQUIRE(index->Build(replacement).empty());
+    if (duplicate) {
+        ids.back() = ids.front();
+    }
+    auto failed = index->Build(replacement);
+    if (duplicate) {
+        REQUIRE(failed == std::vector<int64_t>{1000});
+    } else {
+        REQUIRE(failed.empty());
+    }
     const auto phase = count < 4 ? vsag::LazyHGraph::Phase::FLAT : vsag::LazyHGraph::Phase::GRAPH;
     REQUIRE(index->GetPhase() == phase);
-    REQUIRE(index->GetNumElements() == count);
+    REQUIRE(index->GetNumElements() == count - (duplicate ? 1 : 0));
     REQUIRE(index->GetNumberRemoved() == 0);
     REQUIRE(index->CheckIdExist(1000));
     REQUIRE(index->CalcDistanceById(vectors.data(), 1000) == 0.0F);
     REQUIRE_FALSE(index->CheckIdExist(1001));
     REQUIRE_FALSE(index->CheckIdExist(1003));
+}
+
+TEST_CASE("LazyHGraph protects active mmap files during graph replacement", "[ut][lazy_hgraph]") {
+    fixtures::TempDir dir("lazy_hgraph_mmap");
+    const auto path = dir.GenerateRandomFile(false);
+    auto config = vsag::JsonType::Parse(MakeFactoryParam(4));
+    auto graph = config["lazy_hgraph"]["hgraph"];
+    const std::string component = GENERATE("base", "graph", "precise", "raw_vector");
+    CAPTURE(component);
+    graph[component + "_io_type"].SetString("mmap_io");
+    graph[component + "_file_path"].SetString(path);
+    graph["use_reorder"].SetBool(component == "precise");
+    graph["store_raw_vector"].SetBool(component == "raw_vector");
+    // Grow the file on the first insertion, beyond the constructor's initial mapping.
+    graph["hgraph_init_capacity"].SetUint64(0);
+    auto index = vsag::Factory::CreateIndex("lazy_hgraph", config.Dump()).value();
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    constexpr int64_t count = 256;
+    REQUIRE(index->Build(MakeDataset(count, 1000, vectors, ids)).value().empty());
+    REQUIRE(index->Remove(ids).value() == count);
+    const auto size = std::filesystem::file_size(path);
+    REQUIRE(size > vsag::MMapIO::DEFAULT_INIT_MMAP_SIZE);
+
+    const auto check_rejected = [&](const auto& result) {
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        REQUIRE(std::filesystem::file_size(path) == size);
+        REQUIRE(index->GetNumberRemoved() == count);
+    };
+    auto replacement = MakeDataset(4, 2000, vectors, ids);
+    replacement->Dim(DIM - 1);
+    check_rejected(index->Build(replacement));
+    replacement->Dim(DIM);
+    check_rejected(index->Build(replacement));
+    REQUIRE(index->EstimateMemory(count) > 0);
+    REQUIRE(std::filesystem::file_size(path) == size);
+    auto snapshot = index->Serialize();
+    REQUIRE(snapshot.has_value());
+    check_rejected(index->Deserialize(snapshot.value()));
+
+    REQUIRE(index->Build(MakeDataset(2, 3000, vectors, ids)).value().empty());
+    REQUIRE(index->GetNumElements() == 2);
+    REQUIRE(index->GetNumberRemoved() == 0);
 }
 
 TEST_CASE("LazyHGraph rejects invalid serialized phase", "[ut][lazy_hgraph]") {

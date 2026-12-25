@@ -175,6 +175,10 @@ public:
     }
 
 private:
+    /// Caller holds phase_mutex_ exclusively while creating a graph with graph_param_.
+    std::shared_ptr<HGraph>
+    create_graph() const;
+
     /**
      * @brief Migrate data from the flat index to a new HGraph and switch
      *        phase_ to GRAPH.  Idempotent after the first successful call.

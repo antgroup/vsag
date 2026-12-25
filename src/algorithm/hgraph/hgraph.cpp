@@ -338,6 +338,14 @@ HGraph::Tune(const std::string& parameters, bool disable_future_tuning) {
     return true;
 }
 
+bool
+HGraph::InMemory() const {
+    return basic_flatten_codes_->InMemory() and bottom_graph_->InMemory() and
+           (high_precise_codes_ == nullptr or high_precise_codes_->InMemory()) and
+           (raw_vector_ == nullptr or raw_vector_->InMemory()) and
+           (extra_infos_ == nullptr or extra_infos_->InMemory());
+}
+
 uint64_t
 HGraph::EstimateMemory(uint64_t num_elements) const {
     uint64_t estimate_memory = 0;

@@ -84,10 +84,17 @@ the supplied HGraph search parameters such as `ef_search`.
 - `Build` requires zero live vectors. It builds a flat index below
   `transition_threshold` and an HGraph at or above the threshold.
 - Restoring a graph snapshot preserves deletion marks even when no live
-  vectors remain. A successful `Build` starts over with the supplied data
-  and resets `GetNumberRemoved()` to zero. A deleted ID becomes live again
-  only if the new data includes it. If `Build` returns an error, the
-  original graph keeps its deletion marks.
+  vectors remain. Passing an empty dataset to `Build` leaves the index unchanged.
+- When rebuilding with new data, check the result of `Build`. If it returns
+  an error (`!result.has_value()`), the original graph keeps its deletion marks.
+  If it returns a list of failed IDs, even a nonempty one, the accepted rows
+  replace the original graph and `GetNumberRemoved()` resets to zero. A deleted
+  ID becomes live again only if the rebuild accepts a new row with that ID.
+- When the active graph uses disk storage such as `mmap_io`, LazyHGraph
+  rejects an in-place `Build` at or above the threshold or a `Deserialize`
+  of another graph snapshot. Reopening the same files could truncate the
+  active graph. Use a new index with separate file paths for a replacement
+  graph. An emptied graph can still be rebuilt below the threshold.
 - `Add` can trigger the one-way transition from flat to graph.
 - Flat-phase `Remove` always performs physical removal, even if the caller
   passes `RemoveMode::MARK_REMOVE`, so graph transition does not carry

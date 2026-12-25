@@ -113,6 +113,10 @@ public:
     uint64_t
     EstimateMemory(uint64_t num_elements) const override;
 
+    /// Whether every active storage component is memory-backed.
+    [[nodiscard]] bool
+    InMemory() const;
+
     void
     GetAttributeSetByInnerId(InnerIdType inner_id, AttributeSet* attr) const override;
 
