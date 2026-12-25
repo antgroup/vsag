@@ -21,6 +21,7 @@ basenames, and the payload is capped in size by dropping the missed-recall
 samples when it exceeds :data:`MAX_REQUEST_BYTES`.
 """
 
+import copy
 import json
 import os
 
@@ -109,7 +110,7 @@ def _report_dict(report) -> dict:
     if hasattr(report, "to_dict"):
         data = report.to_dict()
     elif isinstance(report, dict):
-        data = dict(report)
+        data = copy.deepcopy(report)
     else:
         raise TypeError("report must be a Report or a mapping")
     return data if isinstance(data, dict) else {}

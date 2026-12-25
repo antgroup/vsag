@@ -19,6 +19,7 @@ followed (a 3xx is reported as an error), response reads are bounded, and the
 API key is redacted from everything returned to the caller.
 """
 
+import http
 import http.client
 import json
 import socket
@@ -27,8 +28,6 @@ import urllib.request
 
 #: Maximum number of bytes read from a successful response body.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-#: Maximum number of bytes read from an HTTP error body.
-MAX_ERROR_BODY_BYTES = 64 * 1024
 #: Maximum length of the server error text quoted in an error message.
 MAX_ERROR_TEXT = 200
 
@@ -77,35 +76,8 @@ def _timeout_message(url, timeout):
     return "request to %s timed out after %s s" % (url, _format_timeout(timeout))
 
 
-def _error_text(error: urllib.error.HTTPError, key):
-    try:
-        raw = error.read(MAX_ERROR_BODY_BYTES)
-    except Exception:
-        raw = b""
-    text = ""
-    if raw:
-        try:
-            data = json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            data = None
-        if isinstance(data, dict):
-            inner = data.get("error")
-            if isinstance(inner, dict) and isinstance(inner.get("message"), str):
-                text = inner["message"]
-            elif isinstance(inner, str):
-                text = inner
-        if not text:
-            try:
-                text = raw.decode("utf-8", "replace")
-            except Exception:
-                text = ""
-    text = _redact(text, key).strip()
-    return text[:MAX_ERROR_TEXT]
-
-
 def _http_error_message(error: urllib.error.HTTPError, url, config) -> str:
     code = error.code
-    key = config.api_key
     if code in (401, 403):
         where = config.path or "the configuration"
         return (
@@ -114,8 +86,13 @@ def _http_error_message(error: urllib.error.HTTPError, url, config) -> str:
         )
     if 300 <= code < 400:
         return "endpoint returned a redirect (HTTP %d); refusing to follow" % (code,)
-    detail = _error_text(error, key)
-    return "HTTP %d from %s: %s" % (code, url, detail)
+    # The provider's body and reason phrase are untrusted and may echo the request; only
+    # the status code and the standard phrase for it are reported.
+    try:
+        phrase = http.HTTPStatus(code).phrase
+    except ValueError:
+        phrase = "error"
+    return "HTTP %d (%s) from %s" % (code, phrase, url)
 
 
 def _bounded(detail):

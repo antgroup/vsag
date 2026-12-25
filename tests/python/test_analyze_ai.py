@@ -462,8 +462,8 @@ def test_chat_completion_http_error(server):
     with pytest.raises(AIError) as excinfo:
         chat_completion(cfg, [{"role": "user", "content": "hi"}])
     message = str(excinfo.value)
-    assert "HTTP 500 from" in message
-    assert "server exploded" in message
+    assert "HTTP 500 (Internal Server Error) from" in message
+    assert "server exploded" not in message
     assert KEY not in message
 
 
@@ -472,7 +472,7 @@ def test_chat_completion_http_error_long_body_is_bounded(server):
     with pytest.raises(AIError) as excinfo:
         chat_completion(cfg, [{"role": "user", "content": "hi"}])
     message = str(excinfo.value)
-    assert "HTTP 500 from" in message
+    assert "HTTP 500 (Internal Server Error) from" in message
     assert len(message) < 400
 
 
@@ -578,6 +578,19 @@ def test_build_messages_sanitizes_and_deduplicates_samples():
     assert "secret" not in context_text
 
 
+def test_build_messages_does_not_mutate_a_mapping_report():
+    samples = [{"query": 0, "missed": [1]}]
+    report = {
+        "lang": "en",
+        "analysis": {"missed_recall": {"samples": list(samples)}},
+        "missed_recall": {"samples": list(samples)},
+    }
+    context_module.build_messages(report, include_samples=False)
+    assert report["analysis"]["missed_recall"]["samples"] == samples
+    assert report["missed_recall"]["samples"] == samples
+    assert "context_truncated" not in report
+
+
 def test_build_messages_zh_instruction():
     report = _report(lang="zh")
     messages = context_module.build_messages(report)
@@ -660,6 +673,13 @@ def test_render_ai_strips_del_and_c1_controls_and_escapes_ampersand():
     assert "ab31mc" in text
     markdown = render_report(report, "markdown")
     assert "&amp;lt; d" in markdown
+
+
+def test_render_ai_markdown_escapes_model_name():
+    report = Report(ai={"status": "ok", "model": "<img src=x onerror=1>&", "content": "ok"})
+    text = render_report(report, "markdown")
+    assert "<img" not in text
+    assert "Model: &lt;img src=x onerror=1>&amp;" in text
 
 
 def test_render_ai_ok_html():

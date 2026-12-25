@@ -643,9 +643,14 @@ def _strip_terminal_controls(text) -> str:
     )
 
 
+def _markdown_inline(text) -> str:
+    """Strip control characters and escape raw HTML in untrusted Markdown text."""
+    return _strip_terminal_controls(text).replace("&", "&amp;").replace("<", "&lt;")
+
+
 def _markdown_ai_paragraphs(content) -> list:
     """Escape raw HTML in ``content`` and return plain paragraphs."""
-    escaped = _strip_terminal_controls(content).replace("&", "&amp;").replace("<", "&lt;")
+    escaped = _markdown_inline(content)
     paragraphs = []
     current = []
     for line in escaped.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
@@ -913,12 +918,12 @@ def render_markdown(report: Report) -> str:
                 "%s: %s"
                 % (
                     label("AI analysis failed", lang),
-                    _strip_terminal_controls(shaped[2]).replace("&", "&amp;").replace("<", "&lt;"),
+                    _markdown_inline(shaped[2]),
                 )
             )
             lines.append("")
         else:
-            lines.append("%s: %s" % (label("Model", lang), _strip_terminal_controls(shaped[1])))
+            lines.append("%s: %s" % (label("Model", lang), _markdown_inline(shaped[1])))
             lines.append("")
             for paragraph in _markdown_ai_paragraphs(shaped[2]):
                 lines.append(paragraph)
