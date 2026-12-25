@@ -83,12 +83,38 @@
           "oneOf": [{ "$ref": "#/$defs/memory_io" }, { "$ref": "#/$defs/async_io" }],
           "description": "Storage for reranking vectors. DMQ8 only supports memory_io.", "x-vsag-tier": 3
         },
+        "dmq_encoding": {
+          "enum": ["native", "uniform", "strict", "dual"], "default": "native",
+          "description": "Build-time DMQ8 encoding policy. Calibrated policies use a single shared codebook.", "x-vsag-tier": 3
+        },
+        "dmq_model_path": {
+          "type": "string", "minLength": 1, "pattern": "^[^\\u0000]+$",
+          "description": "Calibration file for strict and dual encoding, only read during Build.", "x-vsag-tier": 3
+        },
         "dmq_shared_codebook_threshold": {
           "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 1024,
           "description": "Maximum document frequency for sharing the DMQ8 codebook.", "x-vsag-tier": 3
         }
       },
       "allOf": [
+        {
+          "if": { "anyOf": [{ "required": ["dmq_encoding"] }, { "required": ["dmq_model_path"] }] },
+          "then": {
+            "required": ["use_reorder", "rerank_type", "dmq_encoding"],
+            "properties": { "use_reorder": { "const": true }, "rerank_type": { "const": "dmq8" } },
+            "allOf": [
+              {
+                "if": { "properties": { "dmq_encoding": { "enum": ["strict", "dual"] } } },
+                "then": { "required": ["dmq_model_path"] },
+                "else": { "not": { "required": ["dmq_model_path"] } }
+              },
+              {
+                "if": { "properties": { "dmq_encoding": { "enum": ["strict", "dual", "uniform"] } } },
+                "then": { "properties": { "dmq_shared_codebook_threshold": { "const": 4294967295 } } }
+              }
+            ]
+          }
+        },
         {
           "if": { "required": ["adaptive"], "properties": { "adaptive": { "const": true } } },
           "then": {

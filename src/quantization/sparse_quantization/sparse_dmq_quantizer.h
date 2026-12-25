@@ -15,6 +15,7 @@
 #pragma once
 
 #include <array>
+#include <iosfwd>
 
 #include "data_type.h"
 #include "hash_types.h"
@@ -22,6 +23,7 @@
 #include "vsag/dataset.h"
 
 namespace vsag {
+class SafeThreadPool;
 
 class SparseDmqQuantizer : public Quantizer<SparseDmqQuantizer> {
 public:
@@ -50,6 +52,16 @@ public:
                        Allocator* allocator,
                        uint32_t shared_codebook_threshold = DEFAULT_SHARED_CODEBOOK_THRESHOLD,
                        DataTypes data_type = DataTypes::DATA_TYPE_FLOAT);
+
+    void
+    EncodeRetrievalBatch(const SparseVector* rows,
+                         uint64_t count,
+                         const uint64_t* offsets,
+                         uint8_t* codes,
+                         std::istream& input,
+                         const std::string& mode = "strict",
+                         SafeThreadPool* pool = nullptr,
+                         uint32_t threads = 1);
 
     bool
     TrainImpl(const float* data, uint64_t count);

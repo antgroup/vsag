@@ -36,7 +36,7 @@ languages: cpp
 - 两种模式均可启用 FP16 或 FP32 重排。将 `use_reorder` 设为 true 并指定 `rerank_io`。`rerank_type` 支持默认的 `fp16`（文档权重上限 65504）和 `fp32`。手动模式的剪枝阈值须小于 16，文档权重不受此限制。
   - 内存重排使用 `"rerank_io": {"type": "memory_io"}`，不填 `file_path`。
   - 使用磁盘重排时，将 `rerank_io.type` 设为 `"async_io"`，为每个索引指定独立、可写的 `rerank_io.file_path`。详见[磁盘与低内存检索](../scenarios/disk_search.md#部署与系统调优要点)。
-- 两种模式也支持 DMQ8 内存重排。设置 `use_reorder=true` 和 `rerank_type="dmq8"`，省略 `rerank_io` 或显式指定 `{"type": "memory_io"}`。DMQ8 不接受磁盘后端或文件路径。可选参数 `dmq_shared_codebook_threshold` 默认为 1024，取值为 0 到 4294967295 之间的整数。出现文档数不超过该阈值的词项共用一个码本。DMQ8 只压缩重排正排，各层倒排沿用分层索引的编码。
+- 两种模式也支持 DMQ8 内存重排。设置 `use_reorder=true` 和 `rerank_type="dmq8"`，省略 `rerank_io` 或显式指定 `{"type": "memory_io"}`。DMQ8 不接受磁盘后端或 `rerank_io.file_path`。使用默认的 `native` 编码时，`dmq_shared_codebook_threshold` 默认为 1024，取值为 0 到 4294967295 之间的整数。出现文档数不超过该阈值的词项共用一个码本。DMQ8 只压缩重排正排，各层倒排沿用分层索引的编码。
 
 使用内存重排时，可将上例中的 `index_param` 替换为以下配置，`rerank_type` 可选 `dmq8`、`fp16` 或 `fp32`。
 
@@ -75,3 +75,26 @@ languages: cpp
 `query_prune_ratio` 取值为 [0, 1)，默认为 0。设为正值时，按查询权重从大到小保留前 `floor((1 - query_prune_ratio) × 词项数)` 项。非空查询至少保留一项。该设置只影响内存中的候选生成和分层计分。重排仍使用完整的查询向量。可选的 `timeout_ms` 是检索时间预算，超时请求会报错。
 
 手动模式下，`min_weight` 作用于所有倒排，`tail_threshold` 作用于头部以外的倒排，两者须满足 `0 ≤ min_weight ≤ tail_threshold < 16`。分层边界须满足 `0 < head_size < middle_end`。每块最多容纳 2^25 份文档，跨块合并后再做重排。
+
+## DMQ8 建库策略
+
+上例 DMQ8 的 `index_param` 中，`dmq_encoding` 默认为 `native`。还可以选择逐文档均匀量化 `uniform`、逐词单码 `strict` 或允许在单个文档内重新分配槽位的 `dual`。这三种策略都使用单个共享码本，请省略 `dmq_shared_codebook_threshold` 或将其设为 4294967295。使用这三种策略时，文档权重须在 `[0, FLT_MAX / 8]` 内。
+
+`dual` 可从极小权重词回收一个重排槽，给重要词写入两个连续的同 ID 槽。倒排和重排总槽数保持不变。只在允许重建向量缺少部分词项时启用。原始文档与查询都须使用不重复的词项 ID。若需要保留每个输入词，请使用 `strict`。
+
+使用 `strict` 或 `dual` 时，必须将 `dmq_model_path` 设为执行 `Build` 的进程可读的校准文件路径。使用 `native` 或 `uniform` 时须省略该参数。快照已保存码本和编码，恢复索引时无需读取该文件。
+
+校准文件按以下顺序存放数字，以空白字符分隔。
+
+1. 三个整数，依次为初始试探次数（1–256）、迭代优化次数（0–10）和高值尾部的中心数（0–16）。
+2. 256 个递增的量化中心，首尾分别为 0 和 1，相邻中心之差须大于 0.0001。
+3. 1,920 个取值在开区间 `(0, 1000000)` 内的损失权重。权重表的三个维度依次为文档内按最小值和最大值归一化的词权重（24 档）、包含该词的文档占比（10 档）、词权重与该词在全库最大权重之比（8 档）。最后一维变化最快。
+
+在建库进程的工作目录运行以下 Python 示例，即可生成量化中心均匀分布、损失权重相等的文件，用于验证格式。在上例 DMQ8 的 `index_param` 中加入 `"dmq_encoding": "dual"` 和 `"dmq_model_path": "example.dmq"`。评测检索效果时，请使用有代表性的训练数据校准量化中心和损失权重。
+
+```python
+with open("example.dmq", "x", encoding="ascii") as model:
+    print(1, 0, 0, file=model)
+    print(*(i / 255 for i in range(256)), file=model)
+    print(*([1] * (24 * 10 * 8)), file=model)
+```

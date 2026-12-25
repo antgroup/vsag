@@ -15,8 +15,10 @@
 #include "sparse_dmq_quantizer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <istream>
 #include <limits>
 #include <new>
 #include <numeric>
@@ -24,8 +26,11 @@
 #include <utility>
 
 #include "common.h"
+#include "impl/thread_pool/safe_thread_pool.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
+#include "sparse_dmq_fit.h"
+#include "storage/parallel_deserialize_utils.h"
 
 namespace vsag {
 namespace {
@@ -447,7 +452,7 @@ SparseDmqQuantizer::DecodeOneImpl(const uint8_t* codes, float* data) const {
     auto* vector = reinterpret_cast<SparseVector*>(data);
     EncodedHeader header;
     std::memcpy(&header, codes, sizeof(header));
-    vector->len_ = header.len;
+    vector->len_ = 0;
     vector->ids_ =
         static_cast<uint32_t*>(this->allocator_->Allocate(sizeof(uint32_t) * header.len));
     vector->vals_ = static_cast<float*>(this->allocator_->Allocate(sizeof(float) * header.len));
@@ -459,9 +464,15 @@ SparseDmqQuantizer::DecodeOneImpl(const uint8_t* codes, float* data) const {
         CHECK_ARGUMENT(compact_id < term_ids_.size(),
                        fmt::format("invalid DMQ compact ID {}", compact_id));
         const uint32_t codebook_index = GetCodebookIndex(compact_id);
-        vector->ids_[index] = term_ids_[compact_id];
-        vector->vals_[index] =
+        const auto term = term_ids_[compact_id];
+        const auto val =
             DecodeValue(header.factors, codebooks_[codebook_index], value_codes[index]);
+        if (vector->len_ && vector->ids_[vector->len_ - 1] == term) {
+            vector->vals_[vector->len_ - 1] += val;
+        } else {
+            vector->ids_[vector->len_] = term;
+            vector->vals_[vector->len_++] = val;
+        }
     }
     return true;
 }
@@ -512,16 +523,19 @@ SparseDmqQuantizer::ComputeImpl(const uint8_t* codes1, const uint8_t* codes2) co
         } else {
             const uint32_t codebook_index = GetCodebookIndex(left_id);
             const auto& codebook = codebooks_[codebook_index];
-            product += DecodeValue(left.factors, codebook, left_codes[left_index]) *
-                       DecodeValue(right.factors, codebook, right_codes[right_index]);
-            ++left_index;
-            ++right_index;
-            if (left_index < left.len) {
-                left_id = left_reader.Read();
-            }
-            if (right_index < right.len) {
-                right_id = right_reader.Read();
-            }
+            const auto id = left_id;
+            float lv = 0.f, rv = 0.f;
+            do {
+                lv += DecodeValue(left.factors, codebook, left_codes[left_index++]);
+                if (left_index < left.len)
+                    left_id = left_reader.Read();
+            } while (left_index < left.len && left_id == id);
+            do {
+                rv += DecodeValue(right.factors, codebook, right_codes[right_index++]);
+                if (right_index < right.len)
+                    right_id = right_reader.Read();
+            } while (right_index < right.len && right_id == id);
+            product += lv * rv;
         }
     }
     return 1.0F - product;
@@ -588,6 +602,30 @@ SparseDmqQuantizer::ComputeDistImpl(Computer<SparseDmqQuantizer>& computer,
     const auto* value_codes = packed_ids + get_packed_size(header.len, id_bits_);
     float query_sum = 0.0F;
     float qualifier_product = 0.0F;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // A 32-bit load covers a <=24-bit ID at any bit offset. Even the last
+    // load stays within this record because at least four value bytes follow.
+    if (query.has_lookup && id_bits_ > 0 && id_bits_ <= 24 && header.len >= 4) {
+        const uint32_t mask = (1U << id_bits_) - 1U;
+        uint64_t pos = 0;
+        for (uint32_t j = 0; j < header.len; ++j, pos += id_bits_) {
+            uint32_t word;
+            std::memcpy(&word, packed_ids + (pos >> 3), sizeof(word));
+            const auto id = (word >> (pos & 7U)) & mask;
+            if (id >= query.term_to_index.size())
+                continue;
+            const auto matched = query.term_to_index[id];
+            if (matched != K_INVALID_INDEX) {
+                query_sum += query.values[matched];
+                qualifier_product +=
+                    query.code_lut[static_cast<uint64_t>(matched) * CODEBOOK_SIZE + value_codes[j]];
+            }
+        }
+        dists[0] =
+            1.0F - (header.factors.mean * query_sum + header.factors.alpha * qualifier_product);
+        return;
+    }
+#endif
     uint32_t query_index = 0;
     PackedReader id_reader(packed_ids, id_bits_);
     for (uint32_t base_index = 0; base_index < header.len; ++base_index) {
@@ -687,6 +725,155 @@ SparseDmqQuantizer::ExportModel(const SparseDmqQuantizer& other) {
     codebook_index_by_compact_id_ = other.codebook_index_by_compact_id_;
     RebuildCompactIdLookup();
     this->is_trained_ = other.is_trained_;
+}
+
+// Build-only calibration. All transient term statistics and fit weights are
+// discarded before search. The native serialized representation is unchanged.
+void
+SparseDmqQuantizer::EncodeRetrievalBatch(const SparseVector* rows,
+                                         uint64_t count,
+                                         const uint64_t* offsets,
+                                         uint8_t* codes,
+                                         std::istream& input,
+                                         const std::string& mode,
+                                         SafeThreadPool* pool,
+                                         uint32_t threads) {
+    CHECK_ARGUMENT(count > 0 && rows != nullptr && offsets != nullptr && codes != nullptr,
+                   "Invalid batch for retrieval-calibrated DMQ");
+    CHECK_ARGUMENT(
+        (data_type_ == DataTypes::DATA_TYPE_FLOAT || data_type_ == DataTypes::DATA_TYPE_SPARSE) &&
+            this->is_trained_ &&
+            (term_ids_.empty() ? codebooks_.empty() : codebooks_.size() == 1) &&
+            shared_codebook_threshold_ == std::numeric_limits<uint32_t>::max(),
+        "Offline model needs a single shared book, FP32 input, and UINT32_MAX threshold");
+    hard_dmq::Model model;
+    if (mode == "uniform") {
+        for (uint32_t i = 0; i < 256; ++i) model.u[i] = static_cast<float>(i) / 255.0F;
+    } else {
+        input >> model.starts >> model.refine >> model.tail;
+        for (auto& v : model.u) input >> v;
+        for (auto& v : model.weight) input >> v;
+        CHECK_ARGUMENT(input && model.starts >= 1 && model.starts <= 256 && model.refine >= 0 &&
+                           model.refine <= 10 && model.tail >= 0 && model.tail <= 16 &&
+                           model.u[0] == 0.0F && model.u.back() == 1.0F,
+                       "Invalid retrieval DMQ model header");
+        for (uint32_t k = 1; k < 256; ++k) {
+            CHECK_ARGUMENT(model.u[k] - model.u[k - 1] > 1e-4F, "Invalid retrieval DMQ centers");
+        }
+        for (auto w : model.weight) {
+            CHECK_ARGUMENT(w > 0.0F && w < 1e6F, "Invalid retrieval DMQ weight");
+        }
+        CHECK_ARGUMENT(mode == "dual" || mode == "strict", "unknown DMQ plan");
+    }
+    // Training on all-empty documents creates no vocabulary or codebook. Preserve
+    // that representation on disk and still validate the calibration file above.
+    if (term_ids_.empty()) {
+        const EncodedHeader empty{};
+        for (uint64_t i = 0; i < count; ++i) {
+            CHECK_ARGUMENT(rows[i].len_ == 0 && offsets[i + 1] >= offsets[i] &&
+                               offsets[i + 1] - offsets[i] == sizeof(empty),
+                           "Invalid empty retrieval DMQ row");
+            std::memcpy(codes + offsets[i], &empty, sizeof(empty));
+        }
+        return;
+    }
+    model.setup();
+    const hard_dmq::Config cfg{
+        mode == "dual" ? 12 : (mode == "strict" ? 96 : 0), 1.f, .04f, int(mode == "strict")};
+    const hard_dmq::PairTable table(model);
+    Vector<uint64_t> freq(term_ids_.size(), 0, allocator_);
+    Vector<float> high(term_ids_.size(), 0.0F, allocator_);
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto& d = rows[i];
+        CHECK_ARGUMENT(
+            offsets[i + 1] >= offsets[i] && offsets[i + 1] - offsets[i] == GetEncodedSize(d),
+            "Invalid retrieval DMQ row length");
+        for (uint32_t j = 0; j < d.len_; ++j) {
+            CHECK_ARGUMENT(
+                std::isfinite(d.vals_[j]) && d.vals_[j] >= 0 &&
+                    d.vals_[j] <= std::numeric_limits<float>::max() / 8,
+                "Retrieval DMQ expects finite nonnegative sparse input within FP32 range");
+            auto k = GetCompactId(d.ids_[j]);
+            ++freq[k];
+            high[k] = std::max(high[k], d.vals_[j]);
+        }
+    }
+    codebooks_.front().values = model.u;
+    codebooks_.front().thresholds = model.cuts;
+    // Each worker writes disjoint, pre-sized records. Respect the index build pool
+    // and its inline execution policy, including builds invoked from a pool task.
+    constexpr uint64_t block = 4096;
+    std::atomic<uint64_t> next{0};
+    auto encode_rows = [&] {
+        for (auto start = next.fetch_add(block); start < count; start = next.fetch_add(block)) {
+            const auto end = std::min(count, start + block);
+            for (uint64_t i = start; i < end; ++i) {
+                const auto& d = rows[i];
+                auto* dst = codes + offsets[i];
+                if (d.len_ == 0) {
+                    EncodedHeader empty{};
+                    std::memcpy(dst, &empty, sizeof(empty));
+                    continue;
+                }
+                auto [ids, x] = sort_sparse_vector(d, allocator_);
+                CHECK_ARGUMENT(std::adjacent_find(ids.begin(), ids.end()) == ids.end(),
+                               "Retrieval DMQ expects distinct IDs");
+                auto [lo, hi] = std::minmax_element(x.begin(), x.end());
+                const float span = *hi - *lo;
+                std::vector<float> weight(d.len_);
+                auto* packed = dst + sizeof(EncodedHeader);
+                const auto bytes = get_packed_size(d.len_, id_bits_);
+                std::fill_n(packed, bytes, 0);
+                for (uint32_t j = 0; j < d.len_; ++j) {
+                    auto key = GetCompactId(ids[j]);
+                    const float z = span > 0 ? (x[j] - *lo) / span : 0;
+                    const float rel = high[key] > 0 ? x[j] / high[key] : 0;
+                    weight[j] =
+                        model.weight[hard_dmq::key(z, static_cast<double>(freq[key]) / count, rel)];
+                }
+                if (mode == "uniform") {
+                    EncodedHeader uniform{};
+                    uniform.len = d.len_;
+                    uniform.factors.mean = *lo;
+                    uniform.factors.alpha = span;
+                    std::memcpy(dst, &uniform, sizeof(uniform));
+                    for (uint32_t j = 0; j < d.len_; ++j) {
+                        store_packed(packed, j, id_bits_, GetCompactId(ids[j]));
+                        packed[bytes + j] =
+                            EncodeResidual(span > 0 ? (x[j] - *lo) / span : 0, codebooks_.front());
+                    }
+                    continue;
+                }
+                auto encoded = hard_dmq::search(x.data(), weight.data(), d.len_, model, table, cfg);
+                EncodedHeader header{};
+                header.len = d.len_;
+                header.factors.mean = encoded.b;
+                header.factors.alpha = encoded.a;
+                std::memcpy(dst, &header, sizeof(header));
+                uint32_t pos = 0;
+                for (uint32_t j = 0; j < d.len_; ++j) {
+                    for (int code : {encoded.primary[j], encoded.extra[j]})
+                        if (code >= 0) {
+                            CHECK_ARGUMENT(pos < d.len_, "Too many DMQ codes");
+                            store_packed(packed, pos, id_bits_, GetCompactId(ids[j]));
+                            packed[bytes + pos++] = uint8_t(code);
+                        }
+                }
+                CHECK_ARGUMENT(pos == d.len_, "Wrong DMQ code count");
+            }
+        }
+    };
+    const auto workers = std::min<uint64_t>(threads, (count + block - 1) / block);
+    if (workers < 2 || !pool || pool->RequiresInlineExecution()) {
+        encode_rows();
+        return;
+    }
+    TaskBatch batch(*pool, workers - 1);
+    for (uint64_t i = 1; i < workers; ++i) {
+        batch.Submit(encode_rows);
+    }
+    encode_rows();
+    batch.Run();
 }
 
 }  // namespace vsag

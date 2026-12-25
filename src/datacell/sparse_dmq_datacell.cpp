@@ -15,6 +15,7 @@
 #include "sparse_dmq_datacell.h"
 
 #include <cstring>
+#include <fstream>
 #include <limits>
 
 #include "common.h"
@@ -65,6 +66,8 @@ SparseDmqDataCell::Query(float* result_dists,
     }
     QueryProfileTimer timer(profile != nullptr ? &profile->compute_ns : nullptr);
     for (InnerIdType index = 0; index < id_count; ++index) {
+        if (id_count - index > 4)
+            Prefetch(idx[index + 4]);
         dmq_computer->ComputeDist(GetCode(idx[index]), result_dists + index);
     }
     if (ctx != nullptr and ctx->stats != nullptr and ctx->track_distance_evaluations) {
@@ -100,6 +103,17 @@ SparseDmqDataCell::InsertVector(const void* vector, InnerIdType idx) {
 
 void
 SparseDmqDataCell::BatchInsertVector(const void* vectors, InnerIdType count, InnerIdType* idx_vec) {
+    BatchInsertDmq(vectors, count, idx_vec, "native", "");
+}
+
+void
+SparseDmqDataCell::BatchInsertDmq(const void* vectors,
+                                  InnerIdType count,
+                                  InnerIdType* idx_vec,
+                                  const std::string& encoding,
+                                  const std::string& path,
+                                  SafeThreadPool* pool,
+                                  uint32_t threads) {
     CHECK_ARGUMENT(vectors != nullptr, "SparseDmqDataCell insertion vectors are null");
     CHECK_ARGUMENT(count > 0, "SparseDmqDataCell insertion count must be positive");
     const auto* sparse_vectors = static_cast<const SparseVector*>(vectors);
@@ -109,6 +123,12 @@ SparseDmqDataCell::BatchInsertVector(const void* vectors, InnerIdType count, Inn
                             "SparseDmqDataCell does not support incremental insertion");
     }
     quantizer_->TrainImpl(reinterpret_cast<const float*>(vectors), count);
+    const bool fit = encoding != "native";
+    std::ifstream input;
+    if (fit && encoding != "uniform") {
+        input.open(path);
+        CHECK_ARGUMENT(input.good(), "Could not open retrieval DMQ calibration file");
+    }
     offsets_.reserve(offsets_.size() + count);
     for (InnerIdType index = 0; index < count; ++index) {
         const InnerIdType expected_id = this->total_count_.load(std::memory_order_relaxed) + index;
@@ -119,10 +139,14 @@ SparseDmqDataCell::BatchInsertVector(const void* vectors, InnerIdType count, Inn
         const uint64_t code_size = quantizer_->GetEncodedSize(sparse_vectors[index]);
         const uint64_t offset = codes_.size();
         codes_.resize(offset + code_size);
-        quantizer_->EncodeOneImpl(reinterpret_cast<const float*>(sparse_vectors + index),
-                                  codes_.data() + offset);
+        if (!fit)
+            quantizer_->EncodeOneImpl(reinterpret_cast<const float*>(sparse_vectors + index),
+                                      codes_.data() + offset);
         offsets_.push_back(codes_.size());
     }
+    if (fit)
+        quantizer_->EncodeRetrievalBatch(
+            sparse_vectors, count, offsets_.data(), codes_.data(), input, encoding, pool, threads);
     this->total_count_.fetch_add(count, std::memory_order_release);
     this->max_capacity_ =
         std::max(this->max_capacity_, this->total_count_.load(std::memory_order_relaxed));

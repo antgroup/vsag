@@ -899,6 +899,86 @@ TEST_CASE("Tiered floating point snapshots can change storage backends", "[ut][S
     REQUIRE(bad->GetNumElements() == 0);
 }
 
+TEST_CASE("Tiered DMQ can replace all tail scores only without a shortlist cut",
+          "[ut][SindiTiered]") {
+    auto index =
+        make_tiered(
+            {{"head_size", 1}, {"middle_end", 2}, {"use_reorder", true}, {"rerank_type", "dmq8"}})
+            .value();
+    uint32_t terms[] = {9, 11, 12, 13};
+    uint32_t pair[] = {9, 12};
+    float weights[] = {1.0F, 0.75F, 0.5F, 0.5F, 0.875F, 0.125F};
+    SparseVector docs[] = {{1, terms, weights},
+                           {2, terms, weights + 1},
+                           {2, pair, weights + 3},
+                           {1, terms + 3, weights + 5}};
+    int64_t labels[] = {10, 20, 30, 42};
+    REQUIRE(index->Build(dataset(docs, 4, labels)).has_value());
+    const auto stats = Json::parse(index->GetStats());
+    REQUIRE(stats["blocks"][0]["tail"] == 1);
+    float qw[] = {1, 1, 1, 1};
+    SparseVector query{4, terms, qw};
+    auto q = dataset(&query);
+    // Row 30 moves from third to first after term 9 contributes its tail weight.
+    const auto coarse =
+        index->KnnSearch(q, 1, R"({"n_candidate":3,"rerank_candidates":0})").value();
+    REQUIRE(coarse->GetIds()[0] == 30);
+    const auto cut = index->KnnSearch(q, 1, R"({"n_candidate":3,"rerank_candidates":1})").value();
+    REQUIRE(cut->GetIds()[0] == 30);
+    auto filter = std::make_shared<CountingFilter>();
+    const auto direct = index->KnnSearch(q, 2, R"({"n_candidate":3})", filter).value();
+    const auto calls = filter->calls;
+    filter->calls = 0;
+    const auto reference =
+        index->KnnSearch(q, 2, R"({"n_candidate":3,"threshold":10})", filter).value();
+    REQUIRE(filter->calls == calls);
+    REQUIRE(direct->GetDim() == 2);
+    REQUIRE(reference->GetDim() == 2);
+    REQUIRE(direct->GetIds()[0] == 30);
+    REQUIRE(direct->GetIds()[1] == 20);
+    for (int i = 0; i < 2; ++i) {
+        REQUIRE(direct->GetIds()[i] == reference->GetIds()[i]);
+        REQUIRE(direct->GetDistances()[i] == reference->GetDistances()[i]);
+    }
+}
+
+TEST_CASE("Tiered DMQ build policy is scoped to one index", "[ut][SindiTiered]") {
+    const Json base{{"adaptive", true}, {"use_reorder", true}, {"rerank_type", "dmq8"}};
+    auto opts = base;
+    opts["dmq_encoding"] = "uniform";
+    REQUIRE(make_tiered(opts).has_value());
+    opts["dmq_shared_codebook_threshold"] = 1024;
+    REQUIRE_FALSE(make_tiered(opts).has_value());
+    opts = base;
+    opts["dmq_encoding"] = "other";
+    REQUIRE_FALSE(make_tiered(opts).has_value());
+    opts["dmq_encoding"] = "dual";
+    REQUIRE_FALSE(make_tiered(opts).has_value());
+    opts["dmq_model_path"] = "nonexistent-model-for-tiered-dmq.model";
+    auto missing = make_tiered(opts).value();
+    uint32_t ids[] = {0, 2, 4, 7};
+    float weights[] = {0.1F, 0.3F, 0.7F, 1.0F};
+    int64_t label = 88;
+    SparseVector row{4, ids, weights};
+    auto input = dataset(&row, 1, &label);
+    REQUIRE_FALSE(missing->Build(input).has_value());
+    REQUIRE(missing->GetNumElements() == 0);
+    opts["rerank_type"] = "fp32";
+    opts["rerank_io"] = {{"type", "memory_io"}};
+    REQUIRE_FALSE(make_tiered(opts).has_value());
+    opts = base;
+    opts["dmq_encoding"] = "uniform";
+    auto linear = make_tiered(opts).value();
+    REQUIRE(linear->Build(input).has_value());
+    auto snapshot = linear->Serialize().value();
+    REQUIRE(missing->Deserialize(snapshot).has_value());
+    const auto q = dataset(&row);
+    auto pred = missing->KnnSearch(q, 1, "{}").value();
+    REQUIRE(pred->GetDim() == 1);
+    REQUIRE(pred->GetIds()[0] == 88);
+    REQUIRE(std::abs(pred->GetDistances()[0] + .59F) < .005F);
+}
+
 TEST_CASE("Tiered DMQ8 validates storage and codebook options", "[ut][SindiTiered]") {
     const Json opts{{"use_reorder", true}, {"rerank_type", "dmq8"}};
     for (const auto& io : {Json{{"type", "async_io"}, {"file_path", "unused"}},

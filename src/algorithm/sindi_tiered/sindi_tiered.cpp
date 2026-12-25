@@ -37,6 +37,8 @@ struct Parameters final : InnerIndexParameter {
     bool low_memory_build{false};
     Precision precision{Precision::NONE};
     std::string path;
+    std::string dmq_encoding{"native"};
+    std::string dmq_model_path;
     uint32_t shared_codebook_threshold{SparseDmqQuantizer::DEFAULT_SHARED_CODEBOOK_THRESHOLD};
 
     [[nodiscard]] bool
@@ -134,6 +136,33 @@ read_flag(const JsonType& json, const char* key) {
 void
 read_rerank(const JsonType& json, tiered::Parameters& params) {
     params.use_reorder = read_flag(json, USE_REORDER_KEY);
+    if (json.Contains("dmq_encoding") || json.Contains("dmq_model_path")) {
+        require_argument(params.use_reorder && json.Contains(SPARSE_RERANK_TYPE) &&
+                             json[SPARSE_RERANK_TYPE].IsString() &&
+                             json[SPARSE_RERANK_TYPE].GetString() == SPARSE_RERANK_TYPE_DMQ8,
+                         "dmq_encoding and dmq_model_path require dmq8 reranking");
+        require_argument(json.Contains("dmq_encoding") && json["dmq_encoding"].IsString(),
+                         "dmq_encoding must be a string");
+        params.dmq_encoding = json["dmq_encoding"].GetString();
+        const auto& enc = params.dmq_encoding;
+        const bool calibrated = enc == "strict" || enc == "dual";
+        require_argument(calibrated || enc == "uniform" || enc == "native", "unknown dmq_encoding");
+        require_argument(json.Contains("dmq_model_path") == calibrated,
+                         "only strict and dual require dmq_model_path");
+        if (calibrated) {
+            require_argument(json["dmq_model_path"].IsString(), "expected dmq_model_path string");
+            params.dmq_model_path = json["dmq_model_path"].GetString();
+            require_argument(!params.dmq_model_path.empty() &&
+                                 params.dmq_model_path.find('\0') == std::string::npos,
+                             "invalid dmq_model_path");
+        }
+        if (enc != "native") {
+            require_argument(
+                read_count(json, SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD, UINT32_MAX) == UINT32_MAX,
+                "calibrated and uniform DMQ require one shared codebook");
+            params.shared_codebook_threshold = UINT32_MAX;
+        }
+    }
     if (!params.use_reorder) {
         require_argument(!json.Contains(SPARSE_RERANK_TYPE) && !json.Contains("rerank_io") &&
                              !json.Contains(SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD),
@@ -234,6 +263,8 @@ SindiTiered::CheckAndMappingExternalParam(const JsonType& json, const IndexCommo
                 USE_REORDER_KEY,
                 SPARSE_RERANK_TYPE,
                 "rerank_io",
+                "dmq_encoding",
+                "dmq_model_path",
                 SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD,
                 BUILD_THREAD_COUNT_KEY});
     param->build_thread_count = read_count(json, BUILD_THREAD_COUNT_KEY, 1);
@@ -511,7 +542,17 @@ SindiTiered::Build(const DatasetPtr& base) {
     // point rows only once the layout fits, regardless of the target backend.
     uint64_t reserved = next->labels.capacity() * sizeof(int64_t);
     if (next->dmq) {
-        next->dmq->BatchInsertVector(vectors, n);
+        if (params_->dmq_encoding == "native") {
+            next->dmq->BatchInsertVector(vectors, n);
+        } else {
+            next->dmq->BatchInsertDmq(vectors,
+                                      n,
+                                      nullptr,
+                                      params_->dmq_encoding,
+                                      params_->dmq_model_path,
+                                      thread_pool_.get(),
+                                      static_cast<uint32_t>(build_thread_count_));
+        }
         reserved += next->dmq->GetMemoryUsage();
     } else if (next->floats) {
         reserved += next->floats->Plan(vectors, n);
@@ -653,6 +694,11 @@ SindiTiered::KnnSearch(const DatasetPtr& query,
     const auto count = static_cast<uint32_t>(std::min(k, GetNumElements()));
     const uint32_t depth =
         std::min(std::max(count, rerank), static_cast<uint32_t>(data_->labels.size()));
+    // With one block and no intermediate cut, DMQ overwrites every shortlisted score.
+    // Threshold searches still require the coarse nonfinite checks after tail scoring.
+    work.final_dmq =
+        data_->dmq && data_->blocks.size() == 1 && rerank != 0 && !threshold && !work.timer;
+    work.direct_dmq = work.final_dmq && candidates <= depth;
     std::vector<tiered::Hit> merged;
     for (const auto& b : data_->blocks) {
         if (limit == 0) {

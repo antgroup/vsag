@@ -189,6 +189,9 @@ struct Scratch {
     // With a distance threshold, invalid scores must not displace finite hits
     // from a bounded shortlist. The distance limit itself applies only at the end.
     bool finite_only{false};
+    bool final_dmq{false};
+    bool direct_dmq{false};
+    bool has_tail{false};
 
     void
     DropNonFinite(std::vector<Hit>& candidates) const {
@@ -493,7 +496,9 @@ private:
         const auto head_bits = adaptive ? head_bits_ : 7U;
         const auto head_mask = (1U << head_bits) - 1;
         auto& hits = work.hits;
-        const bool late = !work.lookup.empty();
+        // Preserve the original selection, cutoff and filter callback order even if
+        // the next stage will replace all scores and needs no tail table.
+        const bool late = work.has_tail;
         const auto budget = late ? std::max(k, candidates) : k;
         uint64_t calls = 0;
         float cutoff = 0;
@@ -596,12 +601,17 @@ private:
         limit -= calls;
         if (late) {
             trim(hits, budget);
+            if (work.direct_dmq) {
+                return;
+            }
             score_tail(work);
             work.DropNonFinite(hits);
             trim(hits, k);
-            std::sort(hits.begin(), hits.end());
+            if (!work.final_dmq)
+                std::sort(hits.begin(), hits.end());
         } else {
-            std::sort_heap(hits.begin(), hits.end());
+            if (!work.final_dmq)
+                std::sort_heap(hits.begin(), hits.end());
         }
     }
 
@@ -640,6 +650,7 @@ private:
         work.runs.clear();
         work.hits.clear();
         // One lookup table per block. Tail tags and code widths are block-local.
+        work.has_tail = false;
         work.lookup.clear();
         for (uint32_t j = 0; j < query.len_; ++j) {
             const float w = query.vals_[j];
@@ -675,6 +686,10 @@ private:
                                  seg.scale * w,
                                  seg.bias * w});
             if (seg.tag != NONE) {
+                work.has_tail = true;
+                if (work.direct_dmq) {
+                    continue;
+                }
                 if (work.lookup.empty()) {
                     work.lookup.resize(1U << 16);
                 }
@@ -689,7 +704,15 @@ private:
 
     void
     score_tail(Scratch& work) const {
-        for (auto& hit : work.hits) {
+        for (size_t i = 0; i < work.hits.size(); ++i) {
+            if (i + 24 < work.hits.size())
+                __builtin_prefetch(&offsets_[work.hits[i + 24].row], 0, 1);
+            if (i + 8 < work.hits.size()) {
+                const auto off = offsets_[work.hits[i + 8].row];
+                if (off < tail_.size())
+                    __builtin_prefetch(&tail_[off], 0, 1);
+            }
+            auto& hit = work.hits[i];
             float delta = 0;
             for (auto i = offsets_[hit.row]; i < offsets_[hit.row + 1]; ++i) {
                 delta += work.lookup[tail_[i]];

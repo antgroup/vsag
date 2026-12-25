@@ -36,7 +36,7 @@ Use `Factory::CreateIndex("sindi_tiered", parameters)` to build a separate spars
 - Both modes support optional FP16 or FP32 reranking. Set `use_reorder` to true and specify `rerank_io`. Choose `rerank_type` of `fp16` (default, document weights up to 65504) or `fp32`. The manual pruning threshold limit of 16 does not apply to document weights.
   - For in-memory reranking, set `rerank_io` to `{"type": "memory_io"}` and omit `file_path`.
   - For disk reranking, set `rerank_io.type` to `"async_io"` and assign each index a distinct writable `rerank_io.file_path`. See [Disk-Backed and Low-Memory Search](../scenarios/disk_search.md#deployment-and-os-tuning).
-- In-memory DMQ8 reranking is available in both modes. Set `use_reorder` to true and `rerank_type` to `dmq8`. Omit `rerank_io` or set it to `{"type": "memory_io"}`. File paths and disk backends are invalid for DMQ8. The optional `dmq_shared_codebook_threshold` defaults to 1024 and accepts integers from 0 to 4294967295. Terms appearing in at most this many rows share a codebook. DMQ8 compresses the rerank vectors only. The tiered postings keep their own encoding.
+- In-memory DMQ8 reranking is available in both modes. Set `use_reorder` to true and `rerank_type` to `dmq8`. Omit `rerank_io` or set it to `{"type": "memory_io"}`. DMQ8 rejects `rerank_io.file_path` and disk backends. For the default `native` encoding, `dmq_shared_codebook_threshold` defaults to 1024 and accepts integers from 0 to 4294967295. Terms appearing in at most this many rows share a codebook. DMQ8 compresses the rerank vectors only. The tiered postings keep their own encoding.
 
 For in-memory reranking, use the following `index_param` with `rerank_type` set to `dmq8`, `fp16` or `fp32`.
 
@@ -75,3 +75,26 @@ Snapshots with separate outlier weights require a reader that supports the exten
 `query_prune_ratio` is in [0, 1) and defaults to zero. A positive ratio keeps the highest-weight `floor((1 - query_prune_ratio) * query_length)` entries, with a minimum of one for a nonempty query. Pruning affects the in-memory candidate search and tier scoring only. Reranking always uses the original query. An optional `timeout_ms` bounds the search. A timeout fails the request.
 
 In manual mode `min_weight` applies to all postings and `tail_threshold` to postings outside the head. Set `0 <= min_weight <= tail_threshold < 16` and `0 < head_size < middle_end`. Blocks hold at most 2^25 documents each. Reranking takes place after merging the block results.
+
+## DMQ8 build policies
+
+In the DMQ8 `index_param` above, `dmq_encoding` defaults to `native`. The alternatives are per-document min–max quantization (`uniform`), calibrated single-code quantization (`strict`) and slot reallocation within each document (`dual`). All three use one shared codebook. Omit `dmq_shared_codebook_threshold` or set it to 4294967295. Document weights for these policies must be in `[0, FLT_MAX / 8]`.
+
+The `dual` policy can omit a low-impact term in the reranking store and allocate two consecutive slots with the same term ID to another weight. The postings and the total slot count are unchanged. Documents and queries must have unique term IDs. Choose `strict` if reconstructed vectors must preserve all terms.
+
+For `strict` and `dual`, set `dmq_model_path` to a calibration file readable by the process running `Build`. Omit it for `native` and `uniform`. The snapshot stores the codebook and codes, so restoring an index does not read the file.
+
+The file contains whitespace-separated numbers in this order.
+
+1. Three integers giving the initial trial count (1–256), refinement steps (0–10) and number of upper-tail centers (0–16).
+2. 256 increasing centers from 0 to 1 inclusive. Adjacent centers must differ by more than 0.0001.
+3. 1,920 loss weights in the open interval `(0, 1000000)`. The table has 24 bins for the min–max normalized document weight, 10 for the term's document frequency fraction and 8 for the weight relative to the term's maximum. The last axis varies fastest.
+
+To test the format, run this Python example in the build process's working directory. It creates a uniform grid with equal loss weights. Add `"dmq_encoding": "dual"` and `"dmq_model_path": "example.dmq"` to the DMQ8 `index_param`. For retrieval benchmarks, calibrate the centers and loss weights on representative training data.
+
+```python
+with open("example.dmq", "x", encoding="ascii") as model:
+    print(1, 0, 0, file=model)
+    print(*(i / 255 for i in range(256)), file=model)
+    print(*([1] * (24 * 10 * 8)), file=model)
+```
