@@ -51,7 +51,7 @@ Full user documentation is published at **[vsag.io/docs/en/](https://vsag.io/doc
 
 - **Index Families** ([overview](./docs/docs/en/src/indexes/README.md)):
   - **Dense**: [HGraph](./docs/docs/en/src/indexes/hgraph.md), [LazyHGraph](./docs/docs/en/src/indexes/lazy_hgraph.md), [IVF](./docs/docs/en/src/indexes/ivf.md) (`kmeans`, `e_means`, `gno_imi`, and optional CUDA GPU construction), [Pyramid](./docs/docs/en/src/indexes/pyramid.md) (hierarchical/multi-tenant paths), and [BruteForce](./docs/docs/en/src/indexes/brute_force.md).
-  - **Sparse**: [SINDI](./docs/docs/en/src/indexes/sindi.md) and [SINDI_V2](./docs/docs/en/src/indexes/sindi_v2.md) (in-memory and disk-based inverted-list search).
+  - **Sparse**: [SINDI](./docs/docs/en/src/indexes/sindi.md) and [SINDI_V2](./docs/docs/en/src/indexes/sindi_v2.md) support inverted-list search. Experimental [Tiered SINDI](./docs/docs/en/src/indexes/sindi_tiered.md) supports build-once sparse search with optional in-memory or disk-based reranking.
   - **Multi-Vector**: [SIMQ](./docs/docs/en/src/indexes/simq.md) and [WARP](./docs/docs/en/src/indexes/warp.md) for ColBERT-style MaxSim retrieval.
 - **Quantization & Compression** ([overview](./docs/docs/en/src/quantization/README.md)): `fp32`, native `fp16` / `bf16`, `sq8` / `sq4` (including SIMD-friendly `sq8_uniform` / `sq4_uniform` and per-vector `sq8_local` / `sq4_local`), `pq` / `pqfs`, `rabitq` (1-bit and multi-bit x+y split), [`saq`](./docs/docs/en/src/quantization/saq.md), and transform chains (`tq`).
 - **Platforms & Tools**: Supports Linux (`x86_64` / `aarch64`) and macOS Apple Silicon (`arm64`, C++ and Python wheels). Includes benchmarking, auto-tuning, index analysis, and compatibility verification utilities under [tools/](./tools/README.md).

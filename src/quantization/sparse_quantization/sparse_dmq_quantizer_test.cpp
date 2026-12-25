@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -200,6 +202,52 @@ TEST_CASE("SparseDmqQuantizer shares low frequency codebooks", "[ut][SparseDmqQu
     REQUIRE(restored_distance == expected_distance);
 }
 
+TEST_CASE("SparseDmqQuantizer matches decoded scores across the byte lookup boundary",
+          "[ut][SparseDmqQuantizer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    std::vector<uint32_t> ids(258);
+    std::iota(ids.begin(), ids.end(), 0U);
+    std::vector<float> weights(258, 0.25F);
+    weights[255] = 0.5F;
+    weights[256] = 0.75F;
+    uint32_t doc_ids[] = {0, 255, 256, 257};
+    float doc_weights[] = {0.25F, 0.5F, 0.875F, 0.125F};
+    SparseVector docs[] = {{3, doc_ids, doc_weights}, {4, doc_ids, doc_weights}};
+    SparseVector training[] = {{258, ids.data(), weights.data()}, docs[0], docs[1]};
+
+    for (uint32_t threshold : {1U, 3U}) {
+        SparseDmqQuantizer model(258, allocator.get(), threshold);
+        REQUIRE(model.TrainImpl(reinterpret_cast<const float*>(training), 3));
+        REQUIRE(model.GetCodebookCount() == (threshold == 1 ? 5U : 1U));
+        for (const auto& doc : docs) {
+            std::vector<uint8_t> codes(model.GetEncodedSize(doc));
+            REQUIRE(model.EncodeOne(reinterpret_cast<const float*>(&doc), codes.data()));
+            SparseVector decoded{};
+            REQUIRE(model.DecodeOne(codes.data(), reinterpret_cast<float*>(&decoded)));
+            // Queries span [1, length]. ID 0 is a lookup miss and ID 257 is out of range.
+            // ID 256 has query position 255, which must not collide with the byte sentinel.
+            for (uint32_t length : {0U, 1U, 255U, 256U}) {
+                CAPTURE(threshold, doc.len_, length);
+                SparseVector query{length, ids.data() + 1, weights.data() + 1};
+                auto computer = model.FactoryComputer();
+                computer->SetQuery(reinterpret_cast<const float*>(&query));
+                float distance = 0.0F;
+                computer->ComputeDist(codes.data(), &distance);
+                float expected = 1.0F;
+                for (uint32_t i = 0; i < decoded.len_; ++i) {
+                    const auto id = decoded.ids_[i];
+                    if (id > 0 && id <= length) {
+                        expected -= weights[id] * decoded.vals_[i];
+                    }
+                }
+                REQUIRE(std::abs(distance - expected) <= 1e-6F);
+            }
+            allocator->Deallocate(decoded.ids_);
+            allocator->Deallocate(decoded.vals_);
+        }
+    }
+}
+
 TEST_CASE("SparseDmqQuantizer serializes empty model metadata", "[ut][SparseDmqQuantizer]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     SparseDmqQuantizer empty(1024, allocator.get(), 7);
@@ -209,6 +257,128 @@ TEST_CASE("SparseDmqQuantizer serializes empty model metadata", "[ut][SparseDmqQ
     REQUIRE(restored.GetIdBits() == empty.GetIdBits());
     REQUIRE(restored.GetCodebookCount() == 0);
     REQUIRE(restored.GetSharedCodebookThreshold() == 7);
+}
+
+namespace {
+std::stringstream
+calibration_stream(const char* header) {
+    std::stringstream in;
+    in << header << ' ';
+    for (int i = 0; i < 255; i++) in << i / 320.0 << ' ';
+    in << "1 ";
+    for (int i = 0; i < 1920; i++) in << "1 ";
+    return in;
+}
+}  // namespace
+
+TEST_CASE("SparseDmqQuantizer retrieval policies preserve an empty vocabulary",
+          "[ut][SparseDmqQuantizer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    SparseVector rows[] = {{0, nullptr, nullptr}, {0, nullptr, nullptr}};
+    SparseDmqQuantizer model(32, allocator.get(), std::numeric_limits<uint32_t>::max());
+    REQUIRE(model.TrainImpl(reinterpret_cast<const float*>(rows), 2));
+    REQUIRE(model.GetCodebookCount() == 0);
+    const auto size = model.GetEncodedSize(rows[0]);
+    const uint64_t offsets[] = {0, size, size * 2};
+    std::vector<uint8_t> bytes(offsets[2]);
+    std::stringstream malformed;
+    REQUIRE_THROWS(model.EncodeRetrievalBatch(rows, 2, offsets, bytes.data(), malformed, "dual"));
+    for (const auto* mode : {"uniform", "strict", "dual"}) {
+        std::fill(bytes.begin(), bytes.end(), 0xff);
+        auto in = calibration_stream("1 0 0");
+        model.EncodeRetrievalBatch(rows, 2, offsets, bytes.data(), in, mode);
+        SparseDmqQuantizer restored(32, allocator.get());
+        test_serializion(model, restored);
+        REQUIRE(restored.GetCodebookCount() == 0);
+        REQUIRE(SparseDmqQuantizer::GetEncodedLength(bytes.data()) == 0);
+        REQUIRE(SparseDmqQuantizer::GetEncodedLength(bytes.data() + size) == 0);
+        REQUIRE(restored.ComputeImpl(bytes.data(), bytes.data() + size) == 1.0F);
+    }
+}
+
+TEST_CASE("SparseDmqQuantizer dual reuses a zero-weight slot for a second code",
+          "[ut][SparseDmqQuantizer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    uint32_t ids[] = {2, 4, 7, 8, 11, 13};
+    // Only 0.875 lies between the last two centers. Two centers can sum to it exactly.
+    float weights[] = {0.0F, 0.25F, 0.5F, 0.625F, 0.875F, 1.0F};
+    float constant[] = {0.25F, 0.25F, 0.25F, 0.25F, 0.25F, 0.25F};
+    SparseVector rows[] = {{6, ids, weights}, {6, ids, constant}};
+    SparseDmqQuantizer model(32, allocator.get(), std::numeric_limits<uint32_t>::max());
+    REQUIRE(model.TrainImpl(reinterpret_cast<const float*>(rows), 2));
+    const auto size = model.GetEncodedSize(rows[0]);
+    const uint64_t offsets[] = {0, size, size * 2};
+    std::vector<uint8_t> bytes(offsets[2]);
+    auto in = calibration_stream("1 0 0");
+    model.EncodeRetrievalBatch(rows, 2, offsets, bytes.data(), in, "dual");
+    SparseDmqQuantizer restored(32, allocator.get());
+    test_serializion(model, restored);
+    REQUIRE(SparseDmqQuantizer::GetEncodedLength(bytes.data()) == 6);
+    SparseVector decoded{};
+    REQUIRE(restored.DecodeOneImpl(bytes.data(), reinterpret_cast<float*>(&decoded)));
+    REQUIRE(decoded.len_ == 5);
+    float self = 1.0F, other = 1.0F;
+    for (uint32_t i = 0; i < decoded.len_; ++i) {
+        REQUIRE(decoded.ids_[i] == ids[i + 1]);
+        REQUIRE(std::abs(decoded.vals_[i] - weights[i + 1]) < 1e-5F);
+        self -= weights[i + 1] * weights[i + 1];
+        other -= weights[i + 1] * constant[i + 1];
+    }
+    allocator->Deallocate(decoded.ids_);
+    allocator->Deallocate(decoded.vals_);
+    REQUIRE(std::abs(restored.ComputeImpl(bytes.data(), bytes.data()) - self) < 1e-5F);
+    REQUIRE(std::abs(restored.ComputeImpl(bytes.data(), bytes.data() + size) - other) < 1e-5F);
+    auto computer = restored.FactoryComputer();
+    computer->SetQuery(reinterpret_cast<const float*>(rows));
+    float distance = 0.0F;
+    computer->ComputeDist(bytes.data(), &distance);
+    REQUIRE(std::abs(distance - self) < 1e-5F);
+}
+
+TEST_CASE("SparseDmqQuantizer retrieval calibration roundtrip", "[ut][SparseDmqQuantizer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    std::vector<uint32_t> ids{2, 7, 8, 13};
+    std::vector<float> peak{0.01F, 0.03F, 0.05F, 1.0F}, constant(4, 0.25F);
+    std::vector<SparseVector> rows{
+        {4, ids.data(), peak.data()}, {4, ids.data(), constant.data()}, {0, nullptr, nullptr}};
+    SparseDmqQuantizer model(32, allocator.get(), std::numeric_limits<uint32_t>::max());
+    REQUIRE(model.TrainImpl(reinterpret_cast<const float*>(rows.data()), rows.size()));
+    std::vector<uint64_t> offsets{0};
+    for (const auto& d : rows) offsets.push_back(offsets.back() + model.GetEncodedSize(d));
+    REQUIRE(offsets.back() == 46);
+    std::vector<uint8_t> bytes(offsets.back());
+    std::stringstream malformed("1 0 0");
+    REQUIRE_THROWS(model.EncodeRetrievalBatch(
+        rows.data(), rows.size(), offsets.data(), bytes.data(), malformed));
+    auto in = calibration_stream("12 3 1");
+    model.EncodeRetrievalBatch(rows.data(), rows.size(), offsets.data(), bytes.data(), in);
+    SparseDmqQuantizer restored(32, allocator.get());
+    test_serializion(model, restored);
+    REQUIRE(restored.GetCodebookCount() == 1);
+    auto computer = restored.FactoryComputer();
+    computer->SetQuery(reinterpret_cast<const float*>(rows.data()));
+    for (uint32_t i = 0; i < rows.size(); i++) {
+        auto* p = bytes.data() + offsets[i];
+        float dist = 0, exact = 1;
+        computer->ComputeDist(p, &dist);
+        for (uint32_t j = 0; j < rows[i].len_; ++j) exact -= peak[j] * rows[i].vals_[j];
+        REQUIRE(std::abs(dist - exact) < 0.003F);
+    }
+    SparseVector decoded{};
+    REQUIRE(restored.DecodeOneImpl(bytes.data(), reinterpret_cast<float*>(&decoded)));
+    REQUIRE(decoded.len_ == ids.size());
+    REQUIRE(std::equal(ids.begin(), ids.end(), decoded.ids_));
+    allocator->Deallocate(decoded.ids_);
+    allocator->Deallocate(decoded.vals_);
+    ids[1] = ids[0];
+    std::stringstream duplicate(in.str());
+    REQUIRE_THROWS(model.EncodeRetrievalBatch(
+        rows.data(), rows.size(), offsets.data(), bytes.data(), duplicate));
+    ids[1] = 7;
+    peak[0] = std::numeric_limits<float>::quiet_NaN();
+    std::stringstream invalid(in.str());
+    REQUIRE_THROWS(model.EncodeRetrievalBatch(
+        rows.data(), rows.size(), offsets.data(), bytes.data(), invalid));
 }
 
 }  // namespace vsag

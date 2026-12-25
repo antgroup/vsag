@@ -17,6 +17,7 @@ export const INDEX_SCHEMA_NAMES = [
     'pyramid',
     'brute_force',
     'warp',
+    'sindi_tiered',
     'sindi'
 ];
 
@@ -107,6 +108,7 @@ const SEARCH_ENVELOPE_KEYS = new Set([
     'hgraph',
     'ivf',
     'sindi_v2',
+    'sindi_tiered',
     'sindi',
     'simq',
     'pyramid',
