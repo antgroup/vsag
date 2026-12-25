@@ -628,47 +628,59 @@ SparseDmqQuantizer::ComputeDistImpl(Computer<SparseDmqQuantizer>& computer,
                 query.code_lut[static_cast<uint64_t>(index) * CODEBOOK_SIZE + code];
         }
     };
-    // Dispatch once per row so the packed-ID loop uses a single lookup width.
-    auto scan = [&](const auto& lookup, auto missing) {
+    // Choose the matching strategy once per row. Large vocabularies use a sorted
+    // merge instead of a dense lookup, but can use the same packed-ID decoder.
+    auto scan = [&](auto visit) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         // A 32-bit load covers a <=24-bit ID at any bit offset. Even the last
         // load stays within this record because at least four value bytes follow.
-        if (!lookup.empty() && id_bits_ > 0 && id_bits_ <= 24 && header.len >= 4) {
+        if (id_bits_ > 0 && id_bits_ <= 24 && header.len >= 4) {
             const uint32_t mask = (1U << id_bits_) - 1U;
             uint64_t pos = 0;
             for (uint32_t j = 0; j < header.len; ++j, pos += id_bits_) {
                 uint32_t word;
                 std::memcpy(&word, packed_ids + (pos >> 3), sizeof(word));
                 const auto id = (word >> (pos & 7U)) & mask;
-                if (id < lookup.size() && lookup[id] != missing) {
-                    accumulate_match(lookup[id], value_codes[j]);
+                if (!visit(id, j)) {
+                    break;
                 }
             }
             return;
         }
 #endif
-        uint32_t query_index = 0;
         PackedReader id_reader(packed_ids, id_bits_);
         for (uint32_t j = 0; j < header.len; ++j) {
-            const uint32_t id = id_reader.Read();
-            if (!lookup.empty()) {
-                if (id < lookup.size() && lookup[id] != missing) {
-                    accumulate_match(lookup[id], value_codes[j]);
-                }
-            } else {
-                while (query_index < query.ids.size() && query.ids[query_index] < id) {
-                    ++query_index;
-                }
-                if (query_index < query.ids.size() && query.ids[query_index] == id) {
-                    accumulate_match(query_index, value_codes[j]);
-                }
+            if (!visit(id_reader.Read(), j)) {
+                break;
             }
         }
     };
+    auto scan_lookup = [&](const auto& lookup, auto missing) {
+        scan([&](uint32_t id, uint32_t j) {
+            if (id < lookup.size() && lookup[id] != missing) {
+                accumulate_match(lookup[id], value_codes[j]);
+            }
+            return true;
+        });
+    };
     if (!query.byte_lookup.empty()) {
-        scan(query.byte_lookup, std::numeric_limits<uint8_t>::max());
+        scan_lookup(query.byte_lookup, std::numeric_limits<uint8_t>::max());
+    } else if (!query.term_to_index.empty()) {
+        scan_lookup(query.term_to_index, K_INVALID_INDEX);
     } else {
-        scan(query.term_to_index, K_INVALID_INDEX);
+        uint32_t query_index = 0;
+        scan([&](uint32_t id, uint32_t j) {
+            while (query_index < query.ids.size() && query.ids[query_index] < id) {
+                ++query_index;
+            }
+            if (query_index == query.ids.size()) {
+                return false;
+            }
+            if (query.ids[query_index] == id) {
+                accumulate_match(query_index, value_codes[j]);
+            }
+            return true;
+        });
     }
     dists[0] = 1.0F - (header.factors.mean * query_sum + header.factors.alpha * qualifier_product);
 }
