@@ -88,6 +88,25 @@ using FP32SparseAccumulateType = void (*)(float* RESTRICT dists,
                                           uint32_t num);
 extern FP32SparseAccumulateType FP32SparseAccumulate;
 
+// Accumulate native FP32 representations from a possibly unaligned posting payload.
+void
+FP32SparseAccumulateBytes(float* RESTRICT dists,
+                          const uint16_t* RESTRICT ids,
+                          const uint8_t* RESTRICT vals,
+                          float query_val,
+                          uint32_t num);
+
+#if defined(ENABLE_AVX512)
+namespace avx512 {
+void
+FP32SparseAccumulateBytes(float* RESTRICT dists,
+                          const uint16_t* RESTRICT ids,
+                          const uint8_t* RESTRICT vals,
+                          float query_val,
+                          uint32_t num);
+}  // namespace avx512
+#endif
+
 using FP32ComputeBatch4Type = void (*)(const float* RESTRICT query,
                                        uint64_t dim,
                                        const float* RESTRICT codes1,

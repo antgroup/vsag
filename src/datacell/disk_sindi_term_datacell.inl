@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "datacell/sindi_candidate_scan.h"
 #include "impl/reasoning/reasoning_context.h"
 
 namespace vsag {
@@ -276,6 +277,10 @@ DiskSindiTermDataCell<IOTmpl>::InsertHeapByDists(float* dists,
         }
     }
 
+    if constexpr (mode == InnerSearchMode::KNN_SEARCH && type == InnerSearchType::PURE) {
+        id =
+            sindi_detail::ScanFullHeap(dists, id, dists_size, offset_id, heap, cur_heap_top, param);
+    }
     for (; id < dists_size; id++) {
         insert_candidate_into_heap<mode, type>(id,
                                                dists[id],

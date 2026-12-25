@@ -21,7 +21,9 @@
 #include <sstream>
 #include <vector>
 
+#include "datacell/disk_sindi_term_datacell.h"
 #include "impl/allocator/safe_allocator.h"
+#include "io/reader_io/reader_io_parameter.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "unittest.h"
@@ -525,4 +527,146 @@ TEST_CASE("Immutable SINDI scratch tracking follows actual pruned postings",
         REQUIRE_FALSE(serial_context.scratch_ranges_available);
         REQUIRE(serial_context.scratch_ranges.empty());
     }
+}
+
+TEST_CASE("SINDI distance scans preserve heap order and scratch across storage types",
+          "[ut][SINDI][SINDIV2][SindiDistanceScan]") {
+    const bool stable_ties = GENERATE(false, true);
+    const uint32_t prefilled = GENERATE(4U, 8U);
+    const uint32_t count =
+        GENERATE(0U, 15U, 16U, 63U, 64U, 65U, 67U, 68U, 69U, 79U, 80U, 81U, 129U, 257U);
+    CAPTURE(stable_ties, prefilled, count);
+    constexpr uint32_t window_size = 512;
+    constexpr uint32_t offset = window_size;
+    constexpr auto fp32 = SparseValueQuantizationType::FP32;
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto* allocator = common.allocator_.get();
+    auto quantization = std::make_shared<QuantizationParams>();
+    MutableSindiTermDataCell staging(4, window_size, allocator, fp32, quantization);
+    staging.InsertVector(SparseVector{}, offset);
+    ImmutableSindiTermDataCell immutable(4, window_size, false, fp32, quantization, allocator);
+    auto disk = DiskSindiTermDataCellInterface::MakeInstance(4,
+                                                             allocator,
+                                                             fp32,
+                                                             quantization,
+                                                             window_size,
+                                                             std::make_shared<ReaderIOParameter>(),
+                                                             common);
+    const std::array<const SindiSearchTermDataCell*, 3> cells{&staging, &immutable, disk.get()};
+
+    InnerSearchParam param;
+    param.ef = param.topk = 8;
+    MaxHeap initial(CompareByFirst{stable_ties}, Vector<std::pair<float, InnerIdType>>(allocator));
+    for (uint32_t i = 0; i < prefilled; ++i) {
+        initial.emplace(-2.0F, i);
+    }
+    // Four ties finish a half-full heap. Then exercise an entire block of ties, a
+    // block of rejects and a cutoff that tightens in the middle of a block.
+    std::array<float, window_size + 2> scores;
+    scores.fill(37.0F);
+    constexpr std::array<float, 8> mixed{-3.0F, -2.0F, -5.0F, 0.0F, -5.0F, 3.0F, -4.0F, -0.0F};
+    for (uint32_t i = 0; i < count; ++i) {
+        scores[i + 1] = i < 20 ? -2.0F : (i < 36 ? 1.0F : mixed[i % mixed.size()]);
+    }
+    auto reference = initial;
+    auto expected = scores;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto& dist = expected[i + 1];
+        if (reference.size() < param.ef) {
+            if (dist >= 0) {
+                continue;
+            }
+            reference.emplace(dist, offset + i);
+        } else if (dist <= reference.top().first) {
+            reference.emplace(dist, offset + i);
+            reference.pop();
+        }
+        dist = 0;
+    }
+    for (size_t index = 0; index < cells.size(); ++index) {
+        CAPTURE(index);
+        auto heap = initial;
+        auto target = reference;
+        alignas(64) auto scratch = scores;
+        REQUIRE_FALSE(cells[index]->InsertHeapByDists(
+            scratch.data() + 1, count, heap, param, offset, KNN_SEARCH, false));
+        REQUIRE(std::memcmp(scratch.data(), expected.data(), scores.size() * sizeof(float)) == 0);
+        REQUIRE(heap.size() == target.size());
+        while (not heap.empty()) {
+            REQUIRE(heap.top().second == target.top().second);
+            REQUIRE(std::memcmp(&heap.top().first, &target.top().first, sizeof(float)) == 0);
+            heap.pop();
+            target.pop();
+        }
+    }
+}
+
+TEST_CASE("Immutable SINDI term ranks preserve pruned postings and term layout",
+          "[ut][SINDIV2][ImmutableSindiTermDataCell]") {
+    // The last 40-bit mask in the wide case needs a prefix larger than UINT16_MAX.
+    const uint32_t count = GENERATE(64U, 65560U);
+    const uint32_t boundary = count == 64 ? 48 : 40;
+    CAPTURE(count);
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto params = std::make_shared<QuantizationParams>();
+    constexpr auto fp32 = SparseValueQuantizationType::FP32;
+    MutableSindiTermDataCell source(count + 1, 2, allocator.get(), fp32, params);
+    std::vector<uint32_t> ids(count);
+    std::vector<float> values(count, 1.0F);
+    for (uint32_t i = 0; i < count; ++i) {
+        ids[i] = i < 17 ? i : i + 1;
+    }
+    source.InsertVector({count, ids.data(), values.data()}, 0);
+    std::array<uint32_t, 4> hits{0, boundary - 1, boundary, count};
+    std::array<float, 4> weights{2, 3, 4, 5};
+    source.InsertVector({4, hits.data(), weights.data()}, 1);
+
+    // A second window is either tiny or too sparse to justify a bitmap.
+    const uint32_t sparse_count = count == 64 ? 1 : 64;
+    for (uint32_t i = 0; i < sparse_count; ++i) {
+        ids[i] = 17 + i * 1024;
+    }
+    source.InsertVector({sparse_count, ids.data(), values.data()}, 2);
+    source.Finalize();
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    source.SerializeTermLayout(writer, count + 1);
+    ImmutableSindiTermDataCell cell(count + 1, 2, true, fp32, params, allocator.get());
+    IOStreamReader reader(stream);
+    cell.DeserializeTermLayout(reader, 2, 3);
+    REQUIRE(cell.GetTermDictCount() == count + 1);
+    REQUIRE(cell.GetWindows()[0].sorted_global_terms.empty());
+    REQUIRE(cell.GetWindows()[0].term_ranks.size() == count / boundary + 1);
+    REQUIRE(cell.GetWindows()[1].term_ranks.empty());
+    REQUIRE(cell.GetWindows()[1].sorted_global_terms.size() == sparse_count);
+
+    std::array<uint32_t, 6> terms{0, 17, boundary - 1, boundary, count, count + 64};
+    std::array<float, 6> scores{1, 9, 2, 3, 4, 8};
+    SparseVector query{6, terms.data(), scores.data()};
+    SINDISearchParameter search;
+    search.term_prune_ratio = 0.5F;
+    auto computer = std::make_shared<SparseTermComputer>(query, search, allocator.get());
+    SindiQueryContext context(allocator.get());
+    std::array<float, 2> dists{};
+    cell.QueryWindow(dists.data(), 0, computer, true, context);
+    REQUIRE(dists[0] == 0.0F);
+    REQUIRE(dists[1] == -40.0F);
+    QueryTermBuffers buffers(allocator.get());
+    REQUIRE(cell.CalcDistanceByInnerId(computer, 0, buffers) == -9.0F);
+    dists.fill(0.0F);
+    cell.QueryWindow(dists.data(), 1, computer, true, context);
+    REQUIRE(dists[0] == -9.0F);
+
+    SparseVector restored;
+    cell.GetSparseVector(1, &restored, allocator.get());
+    REQUIRE(restored.len_ == hits.size());
+    REQUIRE(std::memcmp(restored.ids_, hits.data(), sizeof(hits)) == 0);
+    REQUIRE(std::memcmp(restored.vals_, weights.data(), sizeof(weights)) == 0);
+    allocator->Deallocate(restored.ids_);
+    allocator->Deallocate(restored.vals_);
+    std::stringstream output;
+    IOStreamWriter out(output);
+    cell.SerializeTermLayout(out, cell.GetTermDictCount());
+    REQUIRE(output.str() == stream.str());
 }
