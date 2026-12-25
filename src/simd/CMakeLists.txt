@@ -46,10 +46,13 @@ set (SIMD_SRCS
         sq4_uniform_simd.cpp
         sq8_uniform_simd.cpp
         rabitq_simd.cpp
+        rabitq_batch32.cpp
         normalize.cpp
         generic_mci_packed_filter.cpp
         mci_packed_filter_simd.cpp
 )
+set_source_files_properties (rabitq_batch32.cpp PROPERTIES COMPILE_FLAGS
+        "-fno-fast-math -ffp-contract=off")
 # SSE kernels require SSE4.1. Older x86 CPUs use the generic fallback.
 if (DIST_CONTAINS_SSE)
     set_source_files_properties (
@@ -97,6 +100,9 @@ set(AVX512_FLAGS "-mavx512f -mavx512cd -mavx512vl -mavx512bw -mavx512dq")
 set(PIPNN_AVX512_FLAGS "-mavx512f -mavx512vl -mavx512bw -mavx512dq")
 
 if (DIST_CONTAINS_AVX512)
+    list (APPEND SIMD_SRCS avx512_rabitq_batch32.cpp)
+    set_source_files_properties (avx512_rabitq_batch32.cpp PROPERTIES COMPILE_FLAGS
+            "${AVX512_FLAGS} -fno-fast-math -ffp-contract=off")
     list (APPEND SIMD_SRCS pipnn_sq8_avx512.cpp avx512_mci_packed_filter.cpp)
     set_source_files_properties (
             avx512.cpp

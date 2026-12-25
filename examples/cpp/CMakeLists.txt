@@ -204,6 +204,12 @@ target_link_libraries(200_user_defined_io vsag)
 add_executable(601_utils_rpt_partition 601_utils_rpt_partition.cpp)
 target_link_libraries(601_utils_rpt_partition vsag)
 
+add_executable(602_utils_segment_pruning 602_utils_segment_pruning.cpp)
+target_link_libraries(602_utils_segment_pruning vsag)
+
+add_executable(603_utils_segment_router 603_utils_segment_router.cpp)
+target_link_libraries(603_utils_segment_router vsag)
+
 # Independent expected inventory: consumers must not infer coverage from whichever
 # binaries survived artifact transfer. Includes only configured numbered examples.
 get_property(VSAG_CI_EXAMPLE_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

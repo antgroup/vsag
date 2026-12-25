@@ -490,6 +490,15 @@ RaBitQuantizer<metric>::SetCentroid(const float* centroid) {
 }
 
 template <MetricType metric>
+bool
+RaBitQuantizer<metric>::HasSameFhtRotation(const RaBitQuantizer& other) const {
+    return use_fht_ and other.use_fht_ and pca_dim_ == original_dim_ and
+           other.pca_dim_ == other.original_dim_ and
+           (rom_ == other.rom_ or static_cast<const FhtKacRotator&>(*rom_).SameRotation(
+                                      static_cast<const FhtKacRotator&>(*other.rom_)));
+}
+
+template <MetricType metric>
 void
 RaBitQuantizer<metric>::ShareFusedModelFrom(const RaBitQuantizer& source) {
     CHECK_ARGUMENT(this->dim_ == source.dim_ and this->original_dim_ == source.original_dim_ and
@@ -5105,6 +5114,41 @@ RaBitQuantizer<metric>::ComputeDistsBatch4Impl(Computer<RaBitQuantizer>& compute
         dist3 = this->ComputeQueryBaseImpl(computer.buf_, codes3);
         dist4 = this->ComputeQueryBaseImpl(computer.buf_, codes4);
     }
+}
+
+template <MetricType metric>
+std::vector<uint8_t>
+RaBitQuantizer<metric>::PackBinaryBlocks(const uint8_t* codes, uint64_t count) const {
+    constexpr auto batch = FASTSCAN_BATCH_SIZE;
+    const auto bytes = this->dim_ / 8;
+    const auto stride = this->code_size_;
+    // As in RaBitQFloatBinaryIPBatch4Impl, very high dimensions use unsigned bits.
+    if (metric != MetricType::METRIC_TYPE_L2SQR or num_bits_per_dim_base_ != 1 or
+        num_bits_per_dim_query_ != 32 or pca_dim_ != original_dim_ or this->dim_ % 8 != 0 or
+        inv_sqrt_d_ < 1e-3F) {
+        return {};
+    }
+    count = count / batch * batch;
+    std::vector<uint8_t> packed(count * stride);
+    for (uint64_t i = 0; i < count; i += batch) {
+        auto* block = packed.data() + i * stride;
+        auto* norms = block + bytes * batch;
+        auto* errors = norms + sizeof(float) * batch;
+        for (uint64_t j = 0; j < batch; ++j) {
+            const auto* code = codes + (i + j) * stride;
+            for (uint64_t d = 0; d < bytes; ++d) {
+                block[d * batch + j] = code[offset_code_ + d];
+            }
+            // Keep both fields next to the transposed bits. Looking them up in the
+            // original records would bring in another 32 cache lines per block.
+            std::memcpy(norms + j * sizeof(float), code + offset_norm_, sizeof(float));
+            float error;
+            std::memcpy(&error, code + offset_error_, sizeof(float));
+            error = effective_rabitq_error(error);
+            std::memcpy(errors + j * sizeof(float), &error, sizeof(float));
+        }
+    }
+    return packed;
 }
 
 template <MetricType metric>

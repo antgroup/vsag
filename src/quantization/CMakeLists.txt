@@ -27,6 +27,7 @@ set (QUANTIZER_SRC
         product_quantization/pq_fastscan_quantizer.cpp
         product_quantization/product_quantizer.cpp
         rabitq_quantization/rabitq_quantizer.cpp
+        rabitq_quantization/segment_quantizer.cpp
         saq_quantization/saq_quantizer.cpp
         sparse_quantization/sparse_dmq_quantizer.cpp
         quantizer_parameter.cpp
@@ -42,6 +43,8 @@ set (QUANTIZER_SRC
         transform_quantization/transform_quantizer_parameter.cpp
 )
 
+set_source_files_properties (rabitq_quantization/segment_quantizer.cpp PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 add_library (quantizer OBJECT ${QUANTIZER_SRC})
 target_link_libraries (quantizer PRIVATE coverage_config vsag_src_common)
 

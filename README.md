@@ -283,6 +283,8 @@ Runnable C++, Python, and TypeScript examples live under [examples/](./examples/
 
 The [Pyramid fused split example](./examples/cpp/115_index_pyramid_fused_split.cpp) configures a PiPNN root graph and compares KNN results with memory-backed and disk-backed 5-bit supplements.
 
+The [segment router example](./examples/cpp/603_utils_segment_router.cpp) uses serialized summaries and offline RaBitQ calibration to select the segment IDs a database should contact.
+
 ## Building from Source
 Please read the [DEVELOPMENT](./DEVELOPMENT.md) guide for instructions on how to build.
 
