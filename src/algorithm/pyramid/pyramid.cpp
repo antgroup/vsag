@@ -655,8 +655,11 @@ Pyramid::run_parallel_insertions(
         task(seed_index, sampled_levels[seed_index]);
     }
 
+    const bool use_parallel = thread_pool_ != nullptr and not thread_pool_->IsCurrentThread();
     Vector<std::future<void>> futures(allocator_);
-    futures.reserve(has_route_seed ? count - 1 : count);
+    if (use_parallel) {
+        futures.reserve(has_route_seed ? count - 1 : count);
+    }
     std::exception_ptr submit_exception = nullptr;
     try {
         for (uint64_t index = 0; index < count; ++index) {
@@ -665,7 +668,7 @@ Pyramid::run_parallel_insertions(
             }
             const int sampled_level =
                 has_route_seed ? sampled_levels[index] : std::numeric_limits<int>::min();
-            if (thread_pool_ != nullptr) {
+            if (use_parallel) {
                 futures.push_back(thread_pool_->GeneralEnqueue(task, index, sampled_level));
             } else {
                 task(index, sampled_level);
@@ -870,8 +873,9 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
 
     // The parallel branch below requires a thread pool and more than one hierarchy; a
     // single-hierarchy or PiPNN build runs serially even when a thread pool is configured.
-    const bool parallel_hierarchies = graph_type_ != GRAPH_TYPE_VALUE_PIPNN and
-                                      thread_pool_ != nullptr and hierarchies_.size() > 1;
+    const bool parallel_hierarchies =
+        graph_type_ != GRAPH_TYPE_VALUE_PIPNN and thread_pool_ != nullptr and
+        not thread_pool_->IsCurrentThread() and hierarchies_.size() > 1;
     {
         logger::info(
             "[pyramid_build] phase=graph_build builder={} nodes={} hierarchies={} parallel={}",
@@ -1176,7 +1180,8 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                          hierarchies_.size(),
                          hierarchy_ms);
         }
-    } else if (thread_pool_ != nullptr && hierarchies_.size() > 1) {
+    } else if (thread_pool_ != nullptr && not thread_pool_->IsCurrentThread() &&
+               hierarchies_.size() > 1) {
         const auto parallel_start = std::chrono::steady_clock::now();
         auto build_flatten = ODescent::CreateBuildFlatten(codes, build_vectors, data_num);
         Vector<std::future<void>> futures(allocator_);
@@ -2630,7 +2635,8 @@ Pyramid::encode_add_batch(const DatasetPtr& base, const AddBatch& batch) {
         (not has_precise_reorder() || supports_parallel_encode(precise_codes_)) &&
         (raw_vector_ == nullptr || supports_parallel_encode(raw_vector_));
     if (batch.storage_preallocated and stores_support_parallel_encode and thread_pool_ != nullptr &&
-        build_thread_count_ > 1 and batch.input_indices.size() > 1) {
+        not thread_pool_->IsCurrentThread() && build_thread_count_ > 1 and
+        batch.input_indices.size() > 1) {
         const uint64_t count = batch.input_indices.size();
         const uint64_t worker_count = std::min<uint64_t>(build_thread_count_, count);
         const uint64_t block_size = (count + worker_count - 1) / worker_count;
@@ -4142,19 +4148,24 @@ Pyramid::populate_path_tree(Hierarchy& h,
 void
 Pyramid::populate_hierarchy_trees(const DatasetPtr& base, const Vector<int64_t>* input_indices) {
     const auto data_num = base->GetNumElements();
-    if (thread_pool_ != nullptr && hierarchies_.size() > 1) {
+    if (thread_pool_ != nullptr && not thread_pool_->IsCurrentThread() && hierarchies_.size() > 1) {
         Vector<std::future<void>> futures(allocator_);
-        for (const auto& [hname, hierarchy_ptr] : hierarchies_) {
-            // Hierarchy keys stay alive until every future below has completed.
-            const auto* hierarchy_name = &hname;
-            futures.push_back(thread_pool_->GeneralEnqueue(
-                [&hierarchy = *hierarchy_ptr, base, hierarchy_name, data_num, input_indices]() {
-                    populate_path_tree(hierarchy, base, *hierarchy_name, data_num, input_indices);
-                }));
+        futures.reserve(hierarchies_.size());
+        std::exception_ptr submit_exception = nullptr;
+        try {
+            for (const auto& [hname, hierarchy_ptr] : hierarchies_) {
+                // Hierarchy keys stay alive until every future below has completed.
+                const auto* hierarchy_name = &hname;
+                futures.push_back(thread_pool_->GeneralEnqueue(
+                    [&hierarchy = *hierarchy_ptr, base, hierarchy_name, data_num, input_indices]() {
+                        populate_path_tree(
+                            hierarchy, base, *hierarchy_name, data_num, input_indices);
+                    }));
+            }
+        } catch (...) {
+            submit_exception = std::current_exception();
         }
-        for (auto& future : futures) {
-            future.get();
-        }
+        drain_futures(futures, submit_exception);
         return;
     }
 
@@ -5214,16 +5225,22 @@ Pyramid::build_with_cache(const DatasetPtr& base) {
                     }
                 };
 
-                if (thread_pool_ != nullptr && restore_blocks > 1) {
+                if (thread_pool_ != nullptr && not thread_pool_->IsCurrentThread() &&
+                    restore_blocks > 1) {
                     restore_futures.reserve(restore_blocks);
-                    for (uint64_t block = 0; block < restore_blocks; ++block) {
-                        const uint64_t begin = block * restore_block_size;
-                        const uint64_t end =
-                            std::min<uint64_t>(begin + restore_block_size, node_member_ids.size());
-                        restore_futures.push_back(
-                            thread_pool_->GeneralEnqueue(restore_block, begin, end));
+                    std::exception_ptr submit_exception = nullptr;
+                    try {
+                        for (uint64_t block = 0; block < restore_blocks; ++block) {
+                            const uint64_t begin = block * restore_block_size;
+                            const uint64_t end = std::min<uint64_t>(begin + restore_block_size,
+                                                                    node_member_ids.size());
+                            restore_futures.push_back(
+                                thread_pool_->GeneralEnqueue(restore_block, begin, end));
+                        }
+                    } catch (...) {
+                        submit_exception = std::current_exception();
                     }
-                    drain_futures(restore_futures, nullptr);
+                    drain_futures(restore_futures, submit_exception);
                 } else {
                     restore_block(0, node_member_ids.size());
                 }
@@ -5362,16 +5379,22 @@ Pyramid::build_with_cache(const DatasetPtr& base) {
                 const uint64_t refine_blocks =
                     (node_hit_ids.size() + refine_block_size - 1) / refine_block_size;
                 Vector<std::future<void>> refine_futures(allocator_);
-                if (thread_pool_ != nullptr && refine_blocks > 1) {
+                if (thread_pool_ != nullptr && not thread_pool_->IsCurrentThread() &&
+                    refine_blocks > 1) {
                     refine_futures.reserve(refine_blocks);
-                    for (uint64_t block = 0; block < refine_blocks; ++block) {
-                        const uint64_t begin = block * refine_block_size;
-                        const uint64_t end =
-                            std::min<uint64_t>(begin + refine_block_size, node_hit_ids.size());
-                        refine_futures.push_back(
-                            thread_pool_->GeneralEnqueue(refine_block, begin, end));
+                    std::exception_ptr submit_exception = nullptr;
+                    try {
+                        for (uint64_t block = 0; block < refine_blocks; ++block) {
+                            const uint64_t begin = block * refine_block_size;
+                            const uint64_t end =
+                                std::min<uint64_t>(begin + refine_block_size, node_hit_ids.size());
+                            refine_futures.push_back(
+                                thread_pool_->GeneralEnqueue(refine_block, begin, end));
+                        }
+                    } catch (...) {
+                        submit_exception = std::current_exception();
                     }
-                    drain_futures(refine_futures, nullptr);
+                    drain_futures(refine_futures, submit_exception);
                 } else {
                     refine_block(0, node_hit_ids.size());
                 }

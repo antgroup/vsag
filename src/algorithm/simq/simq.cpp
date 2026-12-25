@@ -527,7 +527,8 @@ HGraphDynamicClustering::fit_fixed_centers(const std::vector<int>& all_indices,
                 assignments[i] = find_nearest_cluster(all_indices[start + i]);
             }
         };
-        if (thread_pool && build_thread_count_ > 1 && count > 100) {
+        if (thread_pool && not thread_pool->IsCurrentThread() && build_thread_count_ > 1 &&
+            count > 100) {
             const int64_t chunk_size = (count + build_thread_count_ - 1) / build_thread_count_;
             std::vector<std::future<void>> futures;
             futures.reserve((count + chunk_size - 1) / chunk_size);
@@ -539,7 +540,9 @@ HGraphDynamicClustering::fit_fixed_centers(const std::vector<int>& all_indices,
                 }
             } catch (...) {
                 for (auto& future : futures) {
-                    future.wait();
+                    if (future.valid()) {
+                        future.wait();
+                    }
                 }
                 throw;
             }
@@ -928,7 +931,7 @@ SIMQ::build_fixed_representatives(const uint8_t* codes,
                     code_size);
     };
 
-    if (this->thread_pool_ && members.size() > 10) {
+    if (this->thread_pool_ && not this->thread_pool_->IsCurrentThread() && members.size() > 10) {
         std::vector<std::future<void>> futures;
         futures.reserve(members.size());
         try {
@@ -938,7 +941,9 @@ SIMQ::build_fixed_representatives(const uint8_t* codes,
             }
         } catch (...) {
             for (auto& future : futures) {
-                future.wait();
+                if (future.valid()) {
+                    future.wait();
+                }
             }
             throw;
         }
@@ -1019,7 +1024,7 @@ SIMQ::build_online_representatives(const uint8_t* codes,
             labels[i] = static_cast<int64_t>(cid);
             token_codes_->EncodeToken(mean, representative_codes_.data() + cid * code_size);
         };
-        if (this->thread_pool_ && count > 10) {
+        if (this->thread_pool_ && not this->thread_pool_->IsCurrentThread() && count > 10) {
             std::vector<std::future<void>> futures;
             futures.reserve(count);
             try {
@@ -1029,7 +1034,9 @@ SIMQ::build_online_representatives(const uint8_t* codes,
                 }
             } catch (...) {
                 for (auto& future : futures) {
-                    future.wait();
+                    if (future.valid()) {
+                        future.wait();
+                    }
                 }
                 throw;
             }
@@ -1153,7 +1160,8 @@ SIMQ::Add(const DatasetPtr& data) {
     };
 
     const auto udim = static_cast<uint64_t>(dim_);
-    bool use_parallel = this->thread_pool_ != nullptr and num_docs > 1;
+    bool use_parallel = this->thread_pool_ != nullptr and
+                        not this->thread_pool_->IsCurrentThread() and num_docs > 1;
 
     add_completed_docs_.store(0, std::memory_order_relaxed);
     add_completed_tokens_.store(0, std::memory_order_relaxed);
@@ -1165,71 +1173,84 @@ SIMQ::Add(const DatasetPtr& data) {
         Vector<PerThreadClusterData> per_thread(num_docs, allocator_);
         std::vector<std::future<void>> futures;
         futures.reserve(num_docs);
+        std::exception_ptr submit_error;
+        try {
+            for (int64_t i = 0; i < num_docs; ++i) {
+                futures.emplace_back(this->thread_pool_->GeneralEnqueue(
+                    [this, i, input, &per_thread, &doc_token_offsets, base_inner_id, udim]() {
+                        auto inner_id = static_cast<InnerIdType>(base_inner_id + i);
+                        uint64_t tok_off = doc_token_offsets[i];
+                        auto& td = per_thread[i];
 
-        for (int64_t i = 0; i < num_docs; ++i) {
-            futures.emplace_back(this->thread_pool_->GeneralEnqueue(
-                [this, i, input, &per_thread, &doc_token_offsets, base_inner_id, udim]() {
-                    auto inner_id = static_cast<InnerIdType>(base_inner_id + i);
-                    uint64_t tok_off = doc_token_offsets[i];
-                    auto& td = per_thread[i];
-
-                    std::unordered_set<InnerIdType> clusters_seen;
-                    thread_local std::vector<float> worker_scratch;
-                    if (input.fp16 != nullptr) {
-                        worker_scratch.resize(udim);
-                    }
-                    for (uint32_t t = 0; t < input.length(i); ++t) {
-                        thread_local std::vector<uint8_t> token_code;
-                        token_code.resize(mv_codes_->GetQuantizerCodeSize());
-                        const auto* token_vec = input.token(i, t, worker_scratch.data());
-                        token_codes_->EncodeToken(token_vec, token_code.data());
-                        auto query_ds = Dataset::Make();
-                        query_ds->NumElements(1)
-                            ->Dim(static_cast<int64_t>(udim))
-                            ->Float32Vectors(token_vec)
-                            ->Owner(false);
-                        auto result_ds = rep_hgraph_->KnnSearch(
-                            query_ds, 1, R"({"hgraph": {"ef_search": 100}})", nullptr);
-
-                        auto cluster_idx = static_cast<InnerIdType>(result_ds->GetIds()[0]);
-                        float token_dist = token_codes_->ComputeTokenCodes(
-                            token_code.data(),
-                            representative_codes_.data() +
-                                static_cast<uint64_t>(cluster_idx) * token_code.size());
-
-                        // Write to pre-allocated token slot (no race:
-                        // each thread owns a disjoint token range)
-                        uint64_t tid = tok_off + t;
-                        vec_to_cluster_[tid] = cluster_idx;
-                        token_to_doc_[tid] = inner_id;
-                        token_to_offset_[tid] = t;
-                        token_to_dist_[tid] = token_dist;
-
-                        if (clusters_seen.insert(cluster_idx).second) {
-                            td.cluster_docs[cluster_idx].push_back(inner_id);
+                        std::unordered_set<InnerIdType> clusters_seen;
+                        thread_local std::vector<float> worker_scratch;
+                        if (input.fp16 != nullptr) {
+                            worker_scratch.resize(udim);
                         }
-                        td.cluster_token_contrib[cluster_idx]++;
-                    }
+                        for (uint32_t t = 0; t < input.length(i); ++t) {
+                            thread_local std::vector<uint8_t> token_code;
+                            token_code.resize(mv_codes_->GetQuantizerCodeSize());
+                            const auto* token_vec = input.token(i, t, worker_scratch.data());
+                            token_codes_->EncodeToken(token_vec, token_code.data());
+                            auto query_ds = Dataset::Make();
+                            query_ds->NumElements(1)
+                                ->Dim(static_cast<int64_t>(udim))
+                                ->Float32Vectors(token_vec)
+                                ->Owner(false);
+                            auto result_ds = rep_hgraph_->KnnSearch(
+                                query_ds, 1, R"({"hgraph": {"ef_search": 100}})", nullptr);
 
-                    add_completed_docs_.fetch_add(1, std::memory_order_relaxed);
-                    add_completed_tokens_.fetch_add(input.length(i), std::memory_order_relaxed);
+                            auto cluster_idx = static_cast<InnerIdType>(result_ds->GetIds()[0]);
+                            float token_dist = token_codes_->ComputeTokenCodes(
+                                token_code.data(),
+                                representative_codes_.data() +
+                                    static_cast<uint64_t>(cluster_idx) * token_code.size());
 
-                    uint64_t completed = add_completed_docs_.load(std::memory_order_relaxed);
-                    int pct = static_cast<int>(100.0 * static_cast<double>(completed) /
-                                               static_cast<double>(add_total_docs_));
-                    if (pct > last_reported_pct_) {
-                        last_reported_pct_ = pct;
-                        logger::info("[SIMQ Add] Progress: {}% ({}/{} docs, {}/{} tokens)",
-                                     pct,
-                                     completed,
-                                     add_total_docs_,
-                                     add_completed_tokens_.load(std::memory_order_relaxed),
-                                     add_total_tokens_);
-                    }
-                }));
+                            // Write to pre-allocated token slot (no race:
+                            // each thread owns a disjoint token range)
+                            uint64_t tid = tok_off + t;
+                            vec_to_cluster_[tid] = cluster_idx;
+                            token_to_doc_[tid] = inner_id;
+                            token_to_offset_[tid] = t;
+                            token_to_dist_[tid] = token_dist;
+
+                            if (clusters_seen.insert(cluster_idx).second) {
+                                td.cluster_docs[cluster_idx].push_back(inner_id);
+                            }
+                            td.cluster_token_contrib[cluster_idx]++;
+                        }
+
+                        add_completed_docs_.fetch_add(1, std::memory_order_relaxed);
+                        add_completed_tokens_.fetch_add(input.length(i), std::memory_order_relaxed);
+
+                        uint64_t completed = add_completed_docs_.load(std::memory_order_relaxed);
+                        int pct = static_cast<int>(100.0 * static_cast<double>(completed) /
+                                                   static_cast<double>(add_total_docs_));
+                        if (pct > last_reported_pct_) {
+                            last_reported_pct_ = pct;
+                            logger::info("[SIMQ Add] Progress: {}% ({}/{} docs, {}/{} tokens)",
+                                         pct,
+                                         completed,
+                                         add_total_docs_,
+                                         add_completed_tokens_.load(std::memory_order_relaxed),
+                                         add_total_tokens_);
+                        }
+                    }));
+            }
+        } catch (...) {
+            submit_error = std::current_exception();
         }
 
-        wait_all_futures(futures);
+        try {
+            wait_all_futures(futures);
+        } catch (...) {
+            if (submit_error == nullptr) {
+                submit_error = std::current_exception();
+            }
+        }
+        if (submit_error != nullptr) {
+            std::rethrow_exception(submit_error);
+        }
 
         for (int64_t i = 0; i < num_docs; ++i) {
             auto& td = per_thread[i];
@@ -1421,17 +1442,29 @@ SIMQ::prepare_and_execute_splits(std::vector<SplitTask>& tasks) {
         cluster_token_counts_.push_back(0);
     }
 
-    if (this->thread_pool_) {
+    if (this->thread_pool_ && not this->thread_pool_->IsCurrentThread() && tasks.size() > 1) {
         std::vector<std::future<void>> futures;
         futures.reserve(tasks.size());
-
-        for (const auto& task : tasks) {
-            const SplitTask* task_ptr = &task;
-            futures.push_back(this->thread_pool_->GeneralEnqueue(
-                [this, task_ptr]() { execute_split_parallel(*task_ptr); }));
+        std::exception_ptr submit_error;
+        try {
+            for (const auto& task : tasks) {
+                const SplitTask* task_ptr = &task;
+                futures.push_back(this->thread_pool_->GeneralEnqueue(
+                    [this, task_ptr]() { execute_split_parallel(*task_ptr); }));
+            }
+        } catch (...) {
+            submit_error = std::current_exception();
         }
-
-        wait_all_futures(futures);
+        try {
+            wait_all_futures(futures);
+        } catch (...) {
+            if (submit_error == nullptr) {
+                submit_error = std::current_exception();
+            }
+        }
+        if (submit_error != nullptr) {
+            std::rethrow_exception(submit_error);
+        }
     } else {
         for (const auto& task : tasks) {
             execute_split_parallel(task);

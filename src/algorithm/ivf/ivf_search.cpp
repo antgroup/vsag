@@ -1089,6 +1089,7 @@ IVF::search_with_request(const SearchRequest& request,
             }
         }
         auto result = Dataset::Make()
+                          ->Owner(false)
                           ->NumElements(num_queries)
                           ->Dim(request.topk_)
                           ->Ids(ids)

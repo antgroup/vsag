@@ -439,7 +439,7 @@ private:
 };
 }  // namespace
 
-TEST_CASE("Same-pool parallel searches run inline and partial submission failures drain helpers",
+TEST_CASE("Same-pool parallel operations run inline and partial submission failures drain helpers",
           "[ut][DefaultThreadPool]") {
     constexpr int64_t dim = 4;
     constexpr int64_t num_vectors = 32;
@@ -448,7 +448,7 @@ TEST_CASE("Same-pool parallel searches run inline and partial submission failure
     for (int64_t i = 0; i < num_vectors; ++i) {
         ids[i] = i;
         for (int64_t d = 0; d < dim; ++d) {
-            vectors[i * dim + d] = static_cast<float>(i * dim + d) * 0.1F;
+            vectors[i * dim + d] = static_cast<float>((i + 1) * dim + d) * 0.1F;
         }
     }
     auto make_base = [&]() {
@@ -464,6 +464,41 @@ TEST_CASE("Same-pool parallel searches run inline and partial submission failure
         auto q = Dataset::Make();
         q->NumElements(rows)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
         return q;
+    };
+
+    std::vector<std::string> sites(num_vectors, "tenant");
+    std::vector<std::string> categories(num_vectors, "item");
+    std::vector<std::string> regions(num_vectors, "ap");
+    auto make_pyramid_base = [&]() {
+        auto ds = Dataset::Make();
+        ds->NumElements(num_vectors)
+            ->Dim(dim)
+            ->Ids(ids.data())
+            ->Float32Vectors(vectors.data())
+            ->Paths("site", sites.data())
+            ->Paths("category", categories.data())
+            ->Paths("region", regions.data())
+            ->Owner(false);
+        return ds;
+    };
+
+    constexpr uint32_t tokens_per_doc = 4;
+    std::vector<MultiVector> multivectors(4);
+    for (uint64_t doc = 0; doc < multivectors.size(); ++doc) {
+        multivectors[doc].len_ = tokens_per_doc;
+        multivectors[doc].vectors_ = vectors.data() + doc * tokens_per_doc * dim;
+    }
+    std::vector<int64_t> simq_build_ids = {0};
+    std::vector<int64_t> simq_add_ids = {1, 2, 3};
+    auto make_simq_docs = [&](const MultiVector* mvs, const int64_t* doc_ids, int64_t count) {
+        auto ds = Dataset::Make();
+        ds->NumElements(count)
+            ->Dim(dim)
+            ->MultiVectorDim(dim)
+            ->Ids(doc_ids)
+            ->MultiVectors(mvs)
+            ->Owner(false);
+        return ds;
     };
 
     const char* ivf_build_params = R"({
@@ -494,8 +529,33 @@ TEST_CASE("Same-pool parallel searches run inline and partial submission failure
             "ef_construction": 32
         }
     })";
+    const char* simq_build_params = R"({
+        "dtype": "float32",
+        "metric_type": "ip",
+        "dim": 4,
+        "index_param": {
+            "base_io_type": "memory_io",
+            "init_cluster_ratio": 0.5,
+            "max_cluster_size": 4,
+            "split_start_idx": 2,
+            "build_thread_count": 3
+        }
+    })";
+    const char* pyramid_pipnn_params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 4,
+        "index_param": {
+            "base_quantization_type": "fp32",
+            "graph_type": "pipnn",
+            "max_degree": 8,
+            "index_min_size": 4,
+            "build_thread_count": 3,
+            "hierarchies": ["site", "category", "region"]
+        }
+    })";
 
-    SECTION("One-worker Engine pool with queue limit 1 runs same-pool parallel searches inline") {
+    SECTION("One-worker Engine pool with queue limit 1 runs same-pool build/add/search inline") {
         auto pool_res = Engine::CreateThreadPool(1);
         REQUIRE(pool_res.has_value());
         auto pool = pool_res.value();
@@ -507,14 +567,31 @@ TEST_CASE("Same-pool parallel searches run inline and partial submission failure
         auto ivf = engine.CreateIndex("ivf", ivf_build_params);
         auto bf = engine.CreateIndex("brute_force", bf_build_params);
         auto hgraph = engine.CreateIndex("hgraph", hgraph_build_params);
+        auto simq = engine.CreateIndex("simq", simq_build_params);
+        auto pyramid = engine.CreateIndex("pyramid", pyramid_pipnn_params);
         REQUIRE(ivf.has_value());
         REQUIRE(bf.has_value());
         REQUIRE(hgraph.has_value());
-        REQUIRE(ivf.value()->Build(make_base()).has_value());
-        REQUIRE(bf.value()->Build(make_base()).has_value());
-        REQUIRE(hgraph.value()->Build(make_base()).has_value());
+        REQUIRE(simq.has_value());
+        REQUIRE(pyramid.has_value());
+        REQUIRE(simq.value()
+                    ->Build(make_simq_docs(multivectors.data(), simq_build_ids.data(), 1))
+                    .has_value());
 
         auto fut = pool->Enqueue([&]() {
+            REQUIRE(ivf.value()->Build(make_base()).has_value());
+            REQUIRE(bf.value()->Build(make_base()).has_value());
+            REQUIRE(hgraph.value()->Build(make_base()).has_value());
+            REQUIRE(pyramid.value()->Build(make_pyramid_base()).has_value());
+
+            auto simq_added =
+                simq.value()->Add(make_simq_docs(multivectors.data() + 1,
+                                                 simq_add_ids.data(),
+                                                 static_cast<int64_t>(simq_add_ids.size())));
+            REQUIRE(simq_added.has_value());
+            REQUIRE(simq_added.value().empty());
+            REQUIRE(simq.value()->GetNumElements() == 4);
+
             auto ivf_batch = ivf.value()->KnnSearch(
                 make_queries(3), 2, R"({"ivf":{"scan_buckets_count":4,"parallelism":2}})");
             REQUIRE(ivf_batch.has_value());
@@ -547,12 +624,30 @@ TEST_CASE("Same-pool parallel searches run inline and partial submission failure
         auto ivf = engine.CreateIndex("ivf", ivf_build_params);
         auto bf = engine.CreateIndex("brute_force", bf_build_params);
         auto hgraph = engine.CreateIndex("hgraph", hgraph_build_params);
+        auto simq = engine.CreateIndex("simq", simq_build_params);
+        auto pyramid = engine.CreateIndex("pyramid", pyramid_pipnn_params);
         REQUIRE(ivf.has_value());
         REQUIRE(bf.has_value());
         REQUIRE(hgraph.has_value());
+        REQUIRE(simq.has_value());
+        REQUIRE(pyramid.has_value());
         REQUIRE(ivf.value()->Build(make_base()).has_value());
         REQUIRE(bf.value()->Build(make_base()).has_value());
         REQUIRE(hgraph.value()->Build(make_base()).has_value());
+        REQUIRE(simq.value()
+                    ->Build(make_simq_docs(multivectors.data(), simq_build_ids.data(), 1))
+                    .has_value());
+
+        rejecting_pool->ArmRejectOn(2);
+        auto simq_add_fail =
+            simq.value()->Add(make_simq_docs(multivectors.data() + 1,
+                                             simq_add_ids.data(),
+                                             static_cast<int64_t>(simq_add_ids.size())));
+        REQUIRE_FALSE(simq_add_fail.has_value());
+
+        rejecting_pool->ArmRejectOn(2);
+        auto pyramid_build_fail = pyramid.value()->Build(make_pyramid_base());
+        REQUIRE_FALSE(pyramid_build_fail.has_value());
 
         rejecting_pool->ArmRejectOn(2);
         auto ivf_batch_fail = ivf.value()->KnnSearch(

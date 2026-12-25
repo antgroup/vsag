@@ -271,53 +271,74 @@ KMedoidsCluster::update_medoids(const float* datas, uint64_t count, const Vector
         }
     }
     const uint64_t batch_size = CLUSTER_BATCH;
-    std::vector<std::future<void>> futures;
-    for (uint64_t start = 0; start < k; start += batch_size) {
-        const auto end = std::min(start + batch_size, k);
-        futures.emplace_back(thread_pool_->GeneralEnqueue([&, start, end]() {
-            Vector<double> sums(static_cast<uint64_t>(dim_), 0.0, allocator_);
-            Vector<float> mean(static_cast<uint64_t>(dim_), 0.0F, allocator_);
-            for (uint64_t c = start; c < end; ++c) {
-                const auto member_start = bucket_sizes[c];
-                const auto member_end = bucket_sizes[c + 1];
-                if (member_start == member_end) {
-                    continue;
-                }
-                std::fill(sums.begin(), sums.end(), 0.0);
-                const auto member_count = member_end - member_start;
-                for (uint64_t p = member_start; p < member_end; ++p) {
-                    const auto index = members[p];
-                    const auto* data = datas + index * static_cast<uint64_t>(dim_);
-                    for (int32_t d = 0; d < dim_; ++d) {
-                        sums[static_cast<uint64_t>(d)] += data[d];
-                    }
-                }
-                for (int32_t d = 0; d < dim_; ++d) {
-                    mean[static_cast<uint64_t>(d)] = static_cast<float>(
-                        sums[static_cast<uint64_t>(d)] / static_cast<double>(member_count));
-                }
-                uint64_t best_index = members[member_start];
-                float best_distance =
-                    FP32ComputeL2Sqr(datas + best_index * static_cast<uint64_t>(dim_),
-                                     mean.data(),
-                                     static_cast<uint64_t>(dim_));
-                for (uint64_t p = member_start + 1; p < member_end; ++p) {
-                    const auto index = members[p];
-                    const auto distance =
-                        FP32ComputeL2Sqr(datas + index * static_cast<uint64_t>(dim_),
-                                         mean.data(),
-                                         static_cast<uint64_t>(dim_));
-                    if (distance < best_distance) {
-                        best_distance = distance;
-                        best_index = index;
-                    }
-                }
-                new_ids[c] = static_cast<int64_t>(best_index);
+    auto update_medoids_batch = [&](uint64_t start, uint64_t end) {
+        Vector<double> sums(static_cast<uint64_t>(dim_), 0.0, allocator_);
+        Vector<float> mean(static_cast<uint64_t>(dim_), 0.0F, allocator_);
+        for (uint64_t c = start; c < end; ++c) {
+            const auto member_start = bucket_sizes[c];
+            const auto member_end = bucket_sizes[c + 1];
+            if (member_start == member_end) {
+                continue;
             }
-        }));
-    }
-    for (auto& future : futures) {
-        future.wait();
+            std::fill(sums.begin(), sums.end(), 0.0);
+            const auto member_count = member_end - member_start;
+            for (uint64_t p = member_start; p < member_end; ++p) {
+                const auto index = members[p];
+                const auto* data = datas + index * static_cast<uint64_t>(dim_);
+                for (int32_t d = 0; d < dim_; ++d) {
+                    sums[static_cast<uint64_t>(d)] += data[d];
+                }
+            }
+            for (int32_t d = 0; d < dim_; ++d) {
+                mean[static_cast<uint64_t>(d)] = static_cast<float>(
+                    sums[static_cast<uint64_t>(d)] / static_cast<double>(member_count));
+            }
+            uint64_t best_index = members[member_start];
+            float best_distance = FP32ComputeL2Sqr(datas + best_index * static_cast<uint64_t>(dim_),
+                                                   mean.data(),
+                                                   static_cast<uint64_t>(dim_));
+            for (uint64_t p = member_start + 1; p < member_end; ++p) {
+                const auto index = members[p];
+                const auto distance = FP32ComputeL2Sqr(datas + index * static_cast<uint64_t>(dim_),
+                                                       mean.data(),
+                                                       static_cast<uint64_t>(dim_));
+                if (distance < best_distance) {
+                    best_distance = distance;
+                    best_index = index;
+                }
+            }
+            new_ids[c] = static_cast<int64_t>(best_index);
+        }
+    };
+    if (thread_pool_ == nullptr or thread_pool_->IsCurrentThread()) {
+        for (uint64_t start = 0; start < k; start += batch_size) {
+            update_medoids_batch(start, std::min(start + batch_size, k));
+        }
+    } else {
+        std::vector<std::future<void>> futures;
+        futures.reserve((k + batch_size - 1) / batch_size);
+        std::exception_ptr first_exception = nullptr;
+        try {
+            for (uint64_t start = 0; start < k; start += batch_size) {
+                const auto end = std::min(start + batch_size, k);
+                futures.emplace_back(
+                    thread_pool_->GeneralEnqueue(update_medoids_batch, start, end));
+            }
+        } catch (...) {
+            first_exception = std::current_exception();
+        }
+        for (auto& future : futures) {
+            try {
+                future.get();
+            } catch (...) {
+                if (first_exception == nullptr) {
+                    first_exception = std::current_exception();
+                }
+            }
+        }
+        if (first_exception != nullptr) {
+            std::rethrow_exception(first_exception);
+        }
     }
 
     bool changed = false;
