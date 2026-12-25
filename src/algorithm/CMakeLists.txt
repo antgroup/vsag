@@ -15,6 +15,7 @@
 
 add_subdirectory (sindi)
 add_subdirectory (sindi_v2)
+add_subdirectory (sindi_tiered)
 add_subdirectory (hgraph)
 add_subdirectory (lazy_hgraph)
 add_subdirectory (bruteforce)
@@ -35,6 +36,7 @@ set (ALGORITHM_LIBS
         algorithm
         sindi
         sindi_v2
+        sindi_tiered
         hgraph
         lazy_hgraph
         bruteforce

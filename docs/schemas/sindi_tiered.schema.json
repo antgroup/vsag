@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/sindi_tiered.schema.json",
+  "title": "VSAG Tiered SINDI Index Parameters",
+  "description": "Build and search settings for the experimental sindi_tiered sparse index.",
+  "x-vsag-tier": 3,
+  "$defs": {
+    "memory_io": {
+      "type": "object",
+      "description": "Resident reranking vectors.",
+      "x-vsag-tier": 3,
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "memory_io", "description": "Keep codes in memory.", "x-vsag-tier": 3 }
+      }
+    },
+    "async_io": {
+      "type": "object",
+      "description": "File-backed FP16 or FP32 reranking vectors.",
+      "x-vsag-tier": 3,
+      "additionalProperties": false,
+      "required": ["type", "file_path"],
+      "properties": {
+        "type": { "const": "async_io", "description": "Read codes from disk.", "x-vsag-tier": 3 },
+        "file_path": {
+          "type": "string", "minLength": 1, "pattern": "^[^\\u0000]+$",
+          "description": "Writable file dedicated to one live index. Build and restore overwrite its contents.", "x-vsag-tier": 3
+        }
+      }
+    },
+    "index_param": {
+      "type": "object",
+      "description": "Tiered SINDI build parameters.",
+      "x-vsag-tier": 3,
+      "additionalProperties": false,
+      "properties": {
+        "adaptive": {
+          "type": "boolean", "default": false,
+          "description": "Plan the layout from document statistics.", "x-vsag-tier": 3
+        },
+        "memory_budget": {
+          "type": "integer", "minimum": 1,
+          "description": "Adaptive index memory limit in bytes, including resident rerank data.", "x-vsag-tier": 3
+        },
+        "window_size": {
+          "enum": [4096, 8192],
+          "description": "Window width in documents. Defaults to 8192 in manual mode.", "x-vsag-tier": 3
+        },
+        "head_size": {
+          "type": "integer", "minimum": 1, "maximum": 4294967294, "default": 20506,
+          "description": "Manual head limit, strictly below middle_end.", "x-vsag-tier": 3
+        },
+        "middle_end": {
+          "type": "integer", "minimum": 2, "maximum": 4294967295, "default": 262144,
+          "description": "Manual end of the middle tier.", "x-vsag-tier": 3
+        },
+        "min_weight": {
+          "type": "number", "minimum": 0, "exclusiveMaximum": 16, "default": 0.038,
+          "description": "Minimum manual posting weight, at most tail_threshold.", "x-vsag-tier": 3
+        },
+        "tail_threshold": {
+          "type": "number", "minimum": 0, "exclusiveMaximum": 16, "default": 0.045,
+          "description": "Manual minimum weight outside the head.", "x-vsag-tier": 3
+        },
+        "low_memory_build": {
+          "type": "boolean", "default": false,
+          "description": "Reduce temporary posting storage during construction without changing the saved layout.", "x-vsag-tier": 3
+        },
+        "build_thread_count": {
+          "type": "integer", "minimum": 1, "maximum": 4096, "default": 1,
+          "description": "Threads used to unpack postings.", "x-vsag-tier": 3
+        },
+        "use_reorder": {
+          "type": "boolean", "default": false,
+          "description": "Store full document vectors for reranking.", "x-vsag-tier": 3
+        },
+        "rerank_type": {
+          "enum": ["fp16", "fp32", "dmq8"], "default": "fp16",
+          "description": "Encoding for reranking vectors.", "x-vsag-tier": 3
+        },
+        "rerank_io": {
+          "oneOf": [{ "$ref": "#/$defs/memory_io" }, { "$ref": "#/$defs/async_io" }],
+          "description": "Storage for reranking vectors. DMQ8 only supports memory_io.", "x-vsag-tier": 3
+        },
+        "dmq_shared_codebook_threshold": {
+          "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 1024,
+          "description": "Maximum document frequency for sharing the DMQ8 codebook.", "x-vsag-tier": 3
+        }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["adaptive"], "properties": { "adaptive": { "const": true } } },
+          "then": {
+            "not": { "anyOf": [
+              { "required": ["head_size"] }, { "required": ["middle_end"] },
+              { "required": ["min_weight"] }, { "required": ["tail_threshold"] }
+            ] }
+          },
+          "else": { "not": { "required": ["memory_budget"] } }
+        },
+        {
+          "if": { "required": ["use_reorder"], "properties": { "use_reorder": { "const": true } } },
+          "then": {
+            "if": { "required": ["rerank_type"], "properties": { "rerank_type": { "const": "dmq8" } } },
+            "then": { "properties": { "rerank_io": { "$ref": "#/$defs/memory_io" } } },
+            "else": { "required": ["rerank_io"], "not": { "required": ["dmq_shared_codebook_threshold"] } }
+          },
+          "else": {
+            "not": { "anyOf": [
+              { "required": ["rerank_type"] }, { "required": ["rerank_io"] },
+              { "required": ["dmq_shared_codebook_threshold"] }
+            ] }
+          }
+        }
+      ]
+    },
+    "build": {
+      "type": "object",
+      "description": "CreateIndex('sindi_tiered', ...) configuration.",
+      "x-vsag-tier": 3,
+      "additionalProperties": false,
+      "required": ["dtype", "metric_type"],
+      "properties": {
+        "dtype": { "const": "sparse", "description": "Sparse input vectors.", "x-vsag-tier": 3 },
+        "metric_type": { "const": "ip", "description": "Inner product.", "x-vsag-tier": 3 },
+        "dim": { "$ref": "common.schema.json#/$defs/dim" },
+        "repr": { "const": "sparse", "description": "Sparse record layout.", "x-vsag-tier": 3 },
+        "extra_info_size": { "const": 0, "description": "Extra metadata is unsupported.", "x-vsag-tier": 3 },
+        "use_old_serial_format": { "$ref": "common.schema.json#/$defs/use_old_serial_format" },
+        "index_param": { "$ref": "#/$defs/index_param" }
+      }
+    },
+    "search_params": {
+      "type": "object",
+      "description": "Runtime parameters under sindi_tiered.",
+      "x-vsag-tier": 3,
+      "additionalProperties": false,
+      "properties": {
+        "n_candidate": {
+          "type": "integer", "minimum": 1, "maximum": 4294967295, "default": 1800,
+          "description": "Shortlist size per block for tail scoring.", "x-vsag-tier": 3
+        },
+        "query_prune_ratio": {
+          "type": "number", "minimum": 0, "exclusiveMaximum": 1, "default": 0,
+          "description": "Fraction of query terms pruned for tier scoring.", "x-vsag-tier": 3
+        },
+        "filter_callback_limit": {
+          "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0,
+          "description": "Maximum filter calls across blocks. Zero means unlimited.", "x-vsag-tier": 3
+        },
+        "rerank_candidates": {
+          "type": "integer", "minimum": 0, "maximum": 4294967295,
+          "description": "Rerank after merging blocks. Zero skips reranking for this request.", "x-vsag-tier": 3
+        },
+        "timeout_ms": {
+          "type": "number", "minimum": 0,
+          "description": "Per-query time budget in milliseconds.", "x-vsag-tier": 3
+        }
+      }
+    },
+    "search": {
+      "type": "object",
+      "description": "Tiered SINDI search envelope.",
+      "x-vsag-tier": 3,
+      "additionalProperties": false,
+      "required": ["sindi_tiered"],
+      "properties": {
+        "threshold": { "$ref": "common.schema.json#/$defs/search_threshold" },
+        "sindi_tiered": { "$ref": "#/$defs/search_params" }
+      }
+    }
+  },
+  "$ref": "#/$defs/build"
+}

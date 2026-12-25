@@ -60,6 +60,7 @@ Full user documentation is published at **[vsag.io/docs/en/](https://vsag.io/doc
 | [LazyHGraph](./docs/docs/en/src/indexes/lazy_hgraph.md) | `"lazy_hgraph"` | Tier 2 | Dense (`float32`/`float16`/`bfloat16`; `l2`, `ip`, `cosine`) | Starts small tables as exact flat scans and converts in place to `hgraph` at `transition_threshold`. |
 | [Pyramid](./docs/docs/en/src/indexes/pyramid.md) | `"pyramid"` | Tier 2 | Dense (`float32`/`float16`/`bfloat16`; `l2`, `ip`, `cosine`) | Multi-tenant and catalog search scoped by `/` hierarchical path prefixes ([guide](./docs/docs/en/src/scenarios/multi_tenant_search.md)). |
 | [BruteForce](./docs/docs/en/src/indexes/brute_force.md) / [WARP](./docs/docs/en/src/indexes/warp.md) | `"brute_force"`, `"warp"` | Tier 2 | Dense & Multi-vector | Exhaustive exact baselines for small collections and recall ground-truth evaluation. |
+| [SINDI Tiered (Experimental)](./docs/docs/en/src/indexes/sindi_tiered.md) | `"sindi_tiered"` | Tier 3 | Sparse (`sparse`; `ip`) | Build-once sparse search with tiered postings and optional in-memory (DMQ8, FP16, FP32) or disk (FP16, FP32) reranking. |
 | [SINDI (Legacy)](./docs/docs/en/src/indexes/sindi.md) | `"sindi"` | Tier 3 | Sparse (`sparse`; `ip`) | Legacy window-first in-memory sparse format retained for existing snapshots; use `"sindi_v2"` for new builds. |
 
 #### Quantization, Persistence & Tooling

@@ -300,6 +300,50 @@ describe('valid Build JSON configurations across all VSAG indexes', () => {
     });
 });
 
+describe('Tiered SINDI configurations', () => {
+    const registry = loadSchemas();
+    const options = { indexName: 'sindi_tiered', registry };
+    const build = index_param => ({ dtype: 'sparse', metric_type: 'ip', index_param });
+    const memory = { type: 'memory_io' };
+    const disk = { type: 'async_io', file_path: 'rerank.codes' };
+
+    it('accepts floating-point reranking on either backend and DMQ8 in memory', () => {
+        for (const rerank_type of ['fp16', 'fp32']) {
+            for (const rerank_io of [memory, disk]) {
+                const config = build({ adaptive: true, memory_budget: 65536, use_reorder: true, rerank_type, rerank_io });
+                assert.deepEqual(validateBuildConfig(config, options), []);
+                assert.deepEqual(validateBuildConfig(config, { registry }), []);
+            }
+        }
+        assert.deepEqual(validateBuildConfig(build({ use_reorder: true, rerank_type: 'dmq8' }), options), []);
+        const query = { sindi_tiered: { n_candidate: 250, rerank_candidates: 0 } };
+        assert.deepEqual(validateSearchConfig(query, options), []);
+        assert.deepEqual(validateSearchConfig(query, { registry }), []);
+    });
+
+    it('rejects mixed layouts, incompatible storage and invalid search limits', () => {
+        for (const params of [
+            { adaptive: true, head_size: 10 }, { memory_budget: 100 },
+            { use_reorder: true }, { rerank_io: memory },
+            { use_reorder: true, rerank_type: 'dmq8', rerank_io: disk },
+            { use_reorder: true, rerank_io: { ...memory, file_path: 'unused' } },
+            { use_reorder: true, rerank_io: { type: 'async_io' } }
+        ]) {
+            assert.ok(validateBuildConfig(build(params), options).length > 0);
+        }
+        for (const params of [{ n_candidate: 0 }, { query_prune_ratio: 1 }, { rerank_candidates: -1 }]) {
+            assert.ok(validateSearchConfig({ sindi_tiered: params }, options).length > 0);
+        }
+        const query = { sindi_tiered: {} };
+        for (const schema of [options, { registry }]) {
+            assert.deepEqual(validateSearchConfig(query, schema), []);
+            assert.deepEqual(validateSearchConfig({ ...query, threshold: 0 }, schema), []);
+            assert.ok(validateSearchConfig({ ...query, threshold: '0' }, schema).length > 0);
+            assert.ok(validateSearchConfig({ sindi_tiered: { threshold: 0 } }, schema).length > 0);
+        }
+    });
+});
+
 describe('rejection of invalid or hallucinated Build JSON configurations', () => {
     const registry = loadSchemas();
 
