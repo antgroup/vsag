@@ -344,7 +344,7 @@ SparseVectorDataCell<QuantTmpl, IOTmpl>::InsertVector(const void* vector, InnerI
 template <typename QuantTmpl, typename IOTmpl>
 bool
 SparseVectorDataCell<QuantTmpl, IOTmpl>::InMemory() const {
-    return FlattenInterface::InMemory();
+    return IOTmpl::InMemory;
 }
 
 template <typename QuantTmpl, typename IOTmpl>

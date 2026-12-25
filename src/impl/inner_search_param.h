@@ -15,7 +15,6 @@
 
 #pragma once
 
-#include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -54,8 +53,6 @@ public:
     uint64_t ef{10};
     uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
     FilterPtr is_inner_id_allowed{nullptr};
-    // Optional invocation-owned cancellation; cancellable scanners poll after admission.
-    std::function<bool()> scan_cancelled;
     bool use_pathseer{false};
     uint64_t pathseer_valid_count{std::numeric_limits<uint64_t>::max()};
     float skip_ratio{0.2F};

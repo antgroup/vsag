@@ -129,6 +129,8 @@ fill_initial(uint32_t id,
         return false;
     }
     if (dist >= 0) {
+        // A negative inner product leaves a positive distance in the next window's slot.
+        dist = 0.0F;
         return false;
     }
     if constexpr (type != InnerSearchType::PURE) {
@@ -351,9 +353,6 @@ ImmutableSindiTermDataCell::QueryWindow(float* dists,
                                         SindiQueryContext& query_context) const {
     CHECK_ARGUMENT(window_id < windows_.size(), "immutable SINDI window id out of range");
     const auto& window = windows_[window_id];
-    if (query_context.record_scratch_ranges) {
-        query_context.scratch_ranges_available = true;
-    }
     auto& mapped_terms = query_context.mapped_query_terms;
     this->map_query_terms(window, computer, mapped_terms);
     for (uint32_t pos = 0; pos < mapped_terms.size(); ++pos) {
@@ -376,9 +375,6 @@ ImmutableSindiTermDataCell::QueryWindow(float* dists,
         const auto* ids = window.id_payloads.data() + begin;
         const auto* values =
             window.value_payloads.data() + static_cast<uint64_t>(begin) * value_code_size_;
-        if (query_context.record_scratch_ranges and count != 0) {
-            query_context.scratch_ranges.push_back({ids, values, count});
-        }
         if (sparse_value_quant_type_ == SparseValueQuantizationType::SQ8) {
             computer->ScanForAccumulateSQ8(query_term, ids, values, count, dists);
         } else if (sparse_value_quant_type_ == SparseValueQuantizationType::FP16) {
@@ -390,7 +386,7 @@ ImmutableSindiTermDataCell::QueryWindow(float* dists,
     computer->ResetTerm();
 }
 
-template <InnerSearchMode mode, InnerSearchType type, bool cancellable>
+template <InnerSearchMode mode, InnerSearchType type>
 bool
 ImmutableSindiTermDataCell::insert_heap_by_terms(float* dists,
                                                  const ImmutableSINDIWindow& window,
@@ -401,11 +397,6 @@ ImmutableSindiTermDataCell::insert_heap_by_terms(float* dists,
                                                  uint32_t offset_id,
                                                  SparseEvaluationTracker* candidate_tracker,
                                                  const uint64_t* filter_callback_remaining) const {
-    if constexpr (cancellable) {
-        if (param.scan_cancelled()) {
-            return true;
-        }
-    }
     const auto n_candidate = static_cast<uint32_t>(param.ef);
     const auto radius = param.radius;
     const auto range_search_limit_size = param.range_search_limit_size;
@@ -418,12 +409,6 @@ ImmutableSindiTermDataCell::insert_heap_by_terms(float* dists,
         }
     }
     for (const auto& mapped_term : mapped_terms) {
-        if constexpr (cancellable) {
-            if (param.scan_cancelled()) {
-                return true;
-            }
-        }
-
         const auto begin = window.offsets[mapped_term.first];
         const auto count =
             computer->GetTermScanCount(window.offsets[mapped_term.first + 1] - begin);
@@ -442,11 +427,6 @@ ImmutableSindiTermDataCell::insert_heap_by_terms(float* dists,
                                                             param.distance_threshold,
                                                             param.enable_reorder,
                                                             param.reasoning_ctx);
-                if constexpr (cancellable) {
-                    if (param.scan_cancelled()) {
-                        return true;
-                    }
-                }
                 if constexpr (type == InnerSearchType::WITH_FILTER_LIMIT) {
                     if (filter_callback_remaining != nullptr and *filter_callback_remaining == 0) {
                         return true;
@@ -457,8 +437,7 @@ ImmutableSindiTermDataCell::insert_heap_by_terms(float* dists,
                 }
             }
         }
-        if constexpr (mode == InnerSearchMode::KNN_SEARCH && type == InnerSearchType::PURE &&
-                      !cancellable) {
+        if constexpr (mode == InnerSearchMode::KNN_SEARCH && type == InnerSearchType::PURE) {
             // Once full, each accepted candidate replaces exactly one entry. Clear even
             // rejected scores since the same document can occur in subsequent terms.
             if (!param.distance_threshold && param.reasoning_ctx == nullptr &&
@@ -496,11 +475,6 @@ ImmutableSindiTermDataCell::insert_heap_by_terms(float* dists,
                                          param.distance_threshold,
                                          param.enable_reorder,
                                          param.reasoning_ctx);
-            if constexpr (cancellable) {
-                if (param.scan_cancelled()) {
-                    return true;
-                }
-            }
             if constexpr (type == InnerSearchType::WITH_FILTER_LIMIT) {
                 if (filter_callback_remaining != nullptr and *filter_callback_remaining == 0) {
                     return true;
@@ -511,7 +485,7 @@ ImmutableSindiTermDataCell::insert_heap_by_terms(float* dists,
     return false;
 }
 
-template <InnerSearchMode mode, InnerSearchType type, bool cancellable>
+template <InnerSearchMode mode, InnerSearchType type>
 bool
 ImmutableSindiTermDataCell::insert_heap_by_dists(float* dists,
                                                  uint32_t dists_size,
@@ -519,11 +493,6 @@ ImmutableSindiTermDataCell::insert_heap_by_dists(float* dists,
                                                  const InnerSearchParam& param,
                                                  uint32_t offset_id,
                                                  const uint64_t* filter_callback_remaining) const {
-    if constexpr (cancellable) {
-        if (param.scan_cancelled()) {
-            return true;
-        }
-    }
     const auto n_candidate = static_cast<uint32_t>(param.ef);
     const auto radius = param.radius;
     const auto range_search_limit_size = param.range_search_limit_size;
@@ -548,11 +517,6 @@ ImmutableSindiTermDataCell::insert_heap_by_dists(float* dists,
                                                         param.distance_threshold,
                                                         param.enable_reorder,
                                                         param.reasoning_ctx);
-            if constexpr (cancellable) {
-                if (param.scan_cancelled()) {
-                    return true;
-                }
-            }
             if constexpr (type == InnerSearchType::WITH_FILTER_LIMIT) {
                 if (filter_callback_remaining != nullptr and *filter_callback_remaining == 0) {
                     return true;
@@ -578,11 +542,6 @@ ImmutableSindiTermDataCell::insert_heap_by_dists(float* dists,
                                      param.distance_threshold,
                                      param.enable_reorder,
                                      param.reasoning_ctx);
-        if constexpr (cancellable) {
-            if (param.scan_cancelled()) {
-                return true;
-            }
-        }
         if constexpr (type == InnerSearchType::WITH_FILTER_LIMIT) {
             if (filter_callback_remaining != nullptr and *filter_callback_remaining == 0) {
                 return true;
@@ -610,31 +569,6 @@ ImmutableSindiTermDataCell::InsertHeapByWindow(float* dists,
     if (mode == InnerSearchMode::RANGE_SEARCH) {
         query_context.candidate_tracker.BeginWindow(window_size_);
         candidate_tracker = &query_context.candidate_tracker;
-    }
-    if (mode == InnerSearchMode::KNN_SEARCH and param.scan_cancelled) {
-        if (with_filter) {
-            return insert_heap_by_terms<InnerSearchMode::KNN_SEARCH,
-                                        InnerSearchType::WITH_FILTER_LIMIT,
-                                        true>(dists,
-                                              window,
-                                              computer,
-                                              mapped_terms,
-                                              heap,
-                                              param,
-                                              offset_id,
-                                              candidate_tracker,
-                                              filter_callback_remaining);
-        }
-        return insert_heap_by_terms<InnerSearchMode::KNN_SEARCH, InnerSearchType::PURE, true>(
-            dists,
-            window,
-            computer,
-            mapped_terms,
-            heap,
-            param,
-            offset_id,
-            candidate_tracker,
-            filter_callback_remaining);
     }
     if (mode == InnerSearchMode::KNN_SEARCH && with_filter) {
         if (filter_callback_remaining != nullptr) {
@@ -689,16 +623,6 @@ ImmutableSindiTermDataCell::InsertHeapByDists(float* dists,
                                               InnerSearchMode mode,
                                               bool with_filter,
                                               const uint64_t* filter_callback_remaining) const {
-    if (mode == InnerSearchMode::KNN_SEARCH and param.scan_cancelled) {
-        if (with_filter) {
-            return insert_heap_by_dists<InnerSearchMode::KNN_SEARCH,
-                                        InnerSearchType::WITH_FILTER_LIMIT,
-                                        true>(
-                dists, dists_size, heap, param, offset_id, filter_callback_remaining);
-        }
-        return insert_heap_by_dists<InnerSearchMode::KNN_SEARCH, InnerSearchType::PURE, true>(
-            dists, dists_size, heap, param, offset_id, filter_callback_remaining);
-    }
     if (mode == InnerSearchMode::KNN_SEARCH && with_filter) {
         if (filter_callback_remaining != nullptr) {
             return this->insert_heap_by_dists<InnerSearchMode::KNN_SEARCH,

@@ -166,7 +166,6 @@ SindiV2SearchProfile::CapturePartitions(const SindiParallelState& state) noexcep
             consumed_windows += slot.consumed;
             compute_sum_ns += slot.compute_ns;
             consume_ns += slot.consume_ns;
-            clear_ns += slot.clear_ns;
             filter_ns += slot.filter_ns;
             filter_calls += slot.filter_calls;
             scan_postings += slot.postings;
@@ -278,7 +277,8 @@ SindiV2SearchProfile::Dump(const SearchStatistics& statistics) const {
             us("sindi_v2_caller_compute_us", caller_compute_ns);
         }
         if (parallel) {
-            us("sindi_v2_clear_sum_us", clear_ns);
+            // Keep the profile key for consumers. Candidate scans now reset scores inline.
+            us("sindi_v2_clear_sum_us", 0);
             us("sindi_v2_filter_sum_us", filter_ns);
             json["sindi_v2_filter_calls"].SetUint64(filter_calls);
             json["sindi_v2_scratch_bytes"].SetUint64(scratch_bytes);

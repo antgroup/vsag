@@ -222,6 +222,8 @@ Pass search options under `"sindi"`. An optional root-level `"threshold"` float 
 | `timeout_ms` | int | unlimited | Soft elapsed-time budget in milliseconds across window scans. |
 
 - **Parallel immutable KNN**: `window_parallelism > 1` requires an `immutable: true` in-memory index and a `vsag::Engine` initialized with `vsag::SearchResource` (from `include/vsag/search_resource.h`; otherwise queries fall back to serial `window_parallelism = 1`). Filtered parallel queries require a `Filter` implementing `vsag::ConcurrentFilterProvider` (`include/vsag/concurrent_filter.h`); see [Runtime Integration](../tuning/runtime_integration.md).
+- During parallel KNN candidate selection, workers check `timeout_ms` between windows and every 32 filter callback attempts. Slow callbacks can delay the timeout until workers drain. All partitions share `filter_callback_limit`. Reaching the limit can stop a window early after processing the final permitted callback.
+- With in-memory FP32 reranking, parallel KNN can split distance calculations across available search slots. Small candidate sets and searches with a single available slot use serial reranking. The caller selects the final top K in candidate order.
 - **Inherited and legacy keys**: `parallelism`, `factor`, `enable_reorder`, and `use_term_lists_heap_insert` are accepted but ignored (`use_reorder` is fixed at build time); `worker_n_candidate`, `filter_callback_limit_weight`, and `window_scheduler` are rejected.
 
 ## How it works

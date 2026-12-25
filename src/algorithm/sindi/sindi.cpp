@@ -34,6 +34,7 @@
 #include "impl/heap/standard_heap.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "impl/searcher/sindi_cpu_timer.h"
+#include "impl/searcher/sindi_parallel_rerank.h"
 #include "impl/searcher/sindi_parallel_search.h"
 #include "index_feature_list.h"
 #include "io/memory_block_io/memory_block_io_parameter.h"
@@ -1090,19 +1091,30 @@ SINDI::search_impl(const SparseTermComputerPtr& computer,
             }
             heap.pop();
         }
-        // Ordinary serial searches retain one batched Query. Parallel searches poll their
-        // deadline between bounded batches instead of taking the datacell lock per candidate.
-        const uint64_t rerank_batch_size =
-            parallel == nullptr ? std::max<uint64_t>(1, candidate_size) : deadline_batch_size;
-        for (uint64_t start = 0; start < candidate_size; start += rerank_batch_size) {
-            check_deadline();
-            QueryContext query_context{.stats = statistics,
-                                       .distance_phase = DistanceEvaluationPhase::RERANK};
-            rerank_datacell->Query(rerank_distances.data() + start,
-                                   rerank_computer,
-                                   rerank_ids.data() + start,
-                                   std::min<uint64_t>(rerank_batch_size, candidate_size - start),
-                                   &query_context);
+        QueryContext rerank_context{.alloc = search_allocator,
+                                    .stats = statistics,
+                                    .distance_phase = DistanceEvaluationPhase::RERANK};
+        if (parallel == nullptr || rerank_type_ != SPARSE_RERANK_TYPE_FP32 ||
+            !try_parallel_sindi_rerank(*parallel,
+                                       *rerank_datacell,
+                                       rerank_computer,
+                                       rerank_ids.data(),
+                                       rerank_distances.data(),
+                                       candidate_size,
+                                       rerank_context)) {
+            // Ordinary serial searches retain one batched Query. Parallel searches poll their
+            // deadline between bounded batches instead of taking the datacell lock per candidate.
+            const uint64_t rerank_batch_size =
+                parallel == nullptr ? std::max<uint64_t>(1, candidate_size) : deadline_batch_size;
+            for (uint64_t start = 0; start < candidate_size; start += rerank_batch_size) {
+                check_deadline();
+                rerank_datacell->Query(
+                    rerank_distances.data() + start,
+                    rerank_computer,
+                    rerank_ids.data() + start,
+                    std::min<uint64_t>(rerank_batch_size, candidate_size - start),
+                    &rerank_context);
+            }
         }
         for (uint64_t i = 0; i < candidate_size; ++i) {
             if (parallel != nullptr and i % deadline_batch_size == 0) {

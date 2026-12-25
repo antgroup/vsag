@@ -256,7 +256,10 @@ vsag::IndexPtr CreateParallelSindiV2(const std::string& build_params) {
 ```
 
 - 并行路径下传入的非空 `Filter` 必须实现 `vsag::ConcurrentFilterProvider`（`include/vsag/concurrent_filter.h`）；可变索引、磁盘倒排、`RangeSearch`、归因分析或未注入 `SearchResource` 时自动保持串行执行。
-- 由于各分区独立维护局部候选堆（规划分区数 `G = min(16, W, floor(ceil(R * N) / K_plan))`），截断与同分边界可能与串行近似检索存在细微差异；开启 `window_parallelism > 1` 后若触发 `timeout_ms`，会在安全回收后台任务后返回 `ErrorType::INTERNAL_ERROR` 而非部分结果集。
+- 由于各分区独立维护局部候选堆（规划分区数 `G = min(16, W, floor(ceil(R * N) / K_plan))`），截断与同分边界可能与串行近似检索存在细微差异。
+- 并行 KNN 筛选候选时，工作线程在窗口之间及每尝试 32 次过滤回调时检查 `timeout_ms`。慢回调可能延迟工作线程退出和超时错误的返回。所有分区共享 `filter_callback_limit`。达到上限时，处理完最后一次获准回调的结果即可在窗口内停止。
+- 使用内存 FP32 精排时，并行 KNN 可将候选距离计算分给多个可用的搜索槽位。候选较少或只有一个可用槽位时，精排串行执行。最后由调用线程按原候选顺序选出 TopK。 启用 `parallel_rerank_reads` 时，仍使用原有的读取路径。
+- 并行检索在筛选候选时同步清零分值，无需单独清零，因此性能统计字段 `sindi_v2_clear_sum_us` 保持为 0。
 
 ## 工作原理
 

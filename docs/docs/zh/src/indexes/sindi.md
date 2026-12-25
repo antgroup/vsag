@@ -222,6 +222,8 @@ void attach_publish_time(const vsag::DatasetPtr& base,
 | `timeout_ms` | int | 不限 | 窗口扫描阶段的毫秒级软超时预算。 |
 
 - **只读并行 KNN 要求**：`window_parallelism > 1` 仅支持 `immutable: true` 的内存 KNN 查询，且宿主需以 `vsag::SearchResource`（声明于 `include/vsag/search_resource.h`）初始化 `vsag::Engine`，否则自动回退至串行 `window_parallelism = 1`。带过滤的并行查询还要求 `Filter` 实现 `vsag::ConcurrentFilterProvider`（`include/vsag/concurrent_filter.h`）；详见[运行时集成与资源管理](../tuning/runtime_integration.md)。
+- 并行 KNN 筛选候选时，工作线程在窗口之间及每尝试 32 次过滤回调时检查 `timeout_ms`。慢回调可能延迟工作线程退出和超时错误的返回。所有分区共享 `filter_callback_limit`。达到上限时，处理完最后一次获准回调的结果即可在窗口内停止。
+- 使用内存 FP32 精排时，并行 KNN 可将候选距离计算分给多个可用的搜索槽位。候选较少或只有一个可用槽位时，精排串行执行。最后由调用线程按原候选顺序选出 TopK。
 - **继承键与废弃键处理**：`parallelism`、`factor`、`enable_reorder` 与 `use_term_lists_heap_insert` 会被忽略（是否精排由构建期 `use_reorder` 决定）；`worker_n_candidate`、`filter_callback_limit_weight` 与 `window_scheduler` 会直接报错拒绝。
 
 ## 工作原理

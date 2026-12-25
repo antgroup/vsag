@@ -18,23 +18,32 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <future>
 #include <map>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <tuple>
 
 #include "algorithm/sparse_distance.h"
+#include "datacell/sparse_vector_datacell.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/searcher/search_execution_context.h"
 #include "index_common_param.h"
+#include "io/memory_block_io/memory_block_io_parameter.h"
+#include "quantization/sparse_quantization/sparse_quantizer_parameter.h"
 #include "simd/fp16_simd.h"
 #include "storage/serialization_tags.h"
 #include "storage/serialization_template_test.h"
 #include "storage/streaming_serialization_test_utils.h"
 #include "unittest.h"
+#include "vsag/engine.h"
 #include "vsag_exception.h"
 using namespace vsag;
 
@@ -73,6 +82,11 @@ namespace vsag {
 
 class SINDITestAccess {
 public:
+    static void
+    SetRerankCell(SINDI& index, const FlattenInterfacePtr& cell) {
+        index.rerank_flat_ = cell;
+    }
+
     static std::unique_lock<std::shared_mutex>
     LockStructure(SINDI& index) {
         return std::unique_lock<std::shared_mutex>(index.global_mutex_);
@@ -224,6 +238,140 @@ private:
     bool accept_all_{false};
     mutable uint64_t count_{0};
 };
+
+namespace {
+using FP32RerankCell =
+    SparseVectorDataCell<SparseQuantizer<MetricType::METRIC_TYPE_IP>, MemoryBlockIO>;
+
+class ObservedRerankCell : public FP32RerankCell {
+public:
+    using FP32RerankCell::FP32RerankCell;
+
+    bool memory_backed{true};
+    bool
+    InMemory() const override {
+        return memory_backed;
+    }
+
+    void
+    Query(float* distances,
+          const ComputerInterfacePtr& computer,
+          const InnerIdType* ids,
+          InnerIdType count,
+          QueryContext* context) override {
+        const bool on_caller = std::this_thread::get_id() == caller;
+        if (context == nullptr || context->alloc == nullptr ||
+            (context->alloc == expected_allocator) != on_caller) {
+            throw std::runtime_error("rerank must isolate background scratch from the caller");
+        }
+        FP32RerankCell::Query(distances, computer, ids, count, context);
+        processed += count;
+        if (std::this_thread::get_id() != caller) {
+            background += count;
+        }
+        if (delay.count() > 0) {
+            std::this_thread::sleep_for(delay);
+        }
+    }
+
+    const std::thread::id caller{std::this_thread::get_id()};
+    Allocator* expected_allocator{nullptr};
+    std::atomic<uint32_t> processed{0};
+    std::atomic<uint32_t> background{0};
+    std::chrono::milliseconds delay{0};
+};
+}  // namespace
+
+TEST_CASE("SINDI FP32 rerank splits candidates and rejects partial distances on timeout",
+          "[ut][SINDI][SINDIParallel]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.metric_ = MetricType::METRIC_TYPE_IP;
+    auto resources = std::make_shared<SearchExecutionContext>(0);
+    auto pool = Engine::CreateThreadPool(1);
+    REQUIRE(pool.has_value());
+    resources->pool = std::make_shared<SafeThreadPool>(pool.value());
+    resources->slots = 2;
+    resources->limit = 1;
+    common.search_resources_ = resources;
+    auto params = std::make_shared<SINDIParameter>();
+    params->immutable = true;
+    params->term_id_limit = 4;
+    params->window_size = 8;
+    params->doc_prune_ratio = 0;
+    params->use_reorder = true;
+    params->rerank_type = SPARSE_RERANK_TYPE_FP32;
+    params->sparse_value_quant_type = SparseValueQuantizationType::FP32;
+    auto scratch = SafeAllocator::FactoryDefaultAllocator();
+    SINDI index(params, common);
+    auto cell = std::make_shared<ObservedRerankCell>(std::make_shared<SparseQuantizerParameter>(),
+                                                     std::make_shared<MemoryBlockIOParameter>(),
+                                                     common);
+    cell->expected_allocator = scratch.get();
+    SINDITestAccess::SetRerankCell(index, cell);
+
+    // Two partitions keep every document. Both uneven slices span multiple 64-ID batches.
+    constexpr uint32_t count = 259;
+    uint32_t term = 1;
+    std::vector<float> values(count);
+    std::vector<int64_t> labels(count);
+    std::vector<SparseVector> vectors(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        values[i] = static_cast<float>(i + 1);
+        labels[i] = 1000 + i;
+        vectors[i] = SparseVector{1, &term, &values[i]};
+    }
+    auto base = Dataset::Make()
+                    ->NumElements(count)
+                    ->SparseVectors(vectors.data())
+                    ->Ids(labels.data())
+                    ->Owner(false);
+    REQUIRE(index.Build(base).empty());
+    auto query = Dataset::Make()->NumElements(1)->SparseVectors(vectors.data())->Owner(false);
+    const auto search = [&](const std::string& options) {
+        return index.KnnSearch(query, count, options, nullptr, scratch.get());
+    };
+    auto serial = search(R"({"sindi":{"query_prune_ratio":0,"n_candidate":259}})");
+    REQUIRE(serial->GetDim() == count);
+    REQUIRE(cell->background.load() == 0);
+    cell->processed = 0;
+    auto parallel =
+        search(R"({"sindi":{"query_prune_ratio":0,"n_candidate":259,"window_parallelism":2}})");
+    REQUIRE(cell->processed.load() == count);
+    REQUIRE(cell->background.load() == 130);
+    REQUIRE(parallel->GetDim() == count);
+    for (uint32_t i = 0; i < count; ++i) {
+        REQUIRE(parallel->GetIds()[i] == serial->GetIds()[i]);
+        REQUIRE(parallel->GetDistances()[i] == serial->GetDistances()[i]);
+    }
+
+    // Hold the slot grant and candidate count constant while changing only the IO trait.
+    cell->memory_backed = false;
+    cell->processed = 0;
+    cell->background = 0;
+    auto disk =
+        search(R"({"sindi":{"query_prune_ratio":0,"n_candidate":259,"window_parallelism":2}})");
+    REQUIRE(disk->GetDim() == count);
+    REQUIRE(cell->processed.load() == count);
+    REQUIRE(cell->background.load() == 0);
+    for (uint32_t i = 0; i < count; ++i) {
+        REQUIRE(disk->GetIds()[i] == serial->GetIds()[i]);
+        REQUIRE(disk->GetDistances()[i] == serial->GetDistances()[i]);
+    }
+    cell->memory_backed = true;
+
+    // Delay only the first batch on each slot so the deadline expires inside reranking.
+    cell->processed = 0;
+    cell->delay = std::chrono::milliseconds(500);
+    REQUIRE_THROWS_WITH(
+        search(
+            R"({"sindi":{"query_prune_ratio":0,"n_candidate":259,"window_parallelism":2,"timeout_ms":500}})"),
+        "SINDI deadline exceeded during rerank");
+    REQUIRE(cell->processed.load() > 0);
+    REQUIRE(cell->processed.load() <= 128);
+    REQUIRE(resources->busy == 0);
+    REQUIRE(resources->callers == 0);
+}
 
 TEST_CASE("SINDI Range Remap Filter Callback Lifetime", "[ut][SINDI]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
