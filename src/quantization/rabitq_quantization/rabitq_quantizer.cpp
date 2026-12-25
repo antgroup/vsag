@@ -844,6 +844,58 @@ l2_ube(float norm_base_raw, float norm_query_raw, float est_ip_norm) {
     return ret;
 }
 
+namespace {
+struct distance_norms {
+    float residual;
+    float raw{0.0F};
+    float mrq_sq{0.0F};
+};
+
+// Keep the correction separate from the numerator until the final calculation.
+// A float quotient near one can lose the entire angular contribution.
+template <MetricType metric>
+float
+reconstruct_distance(const distance_norms& base,
+                     const distance_norms& query,
+                     float numerator,
+                     float correction,
+                     bool versioned_pca) {
+    if constexpr (metric == MetricType::METRIC_TYPE_IP or
+                  metric == MetricType::METRIC_TYPE_COSINE) {
+        if (is_approx_zero(query.raw) or is_approx_zero(base.raw)) {
+            return 1.0F;
+        }
+        if (versioned_pca) {
+            // For a large PCA mean, a and b can dwarf the projected norms.
+            // Use (a-b)^2 + 2ab(1-IP) instead of subtracting large squares.
+            const double a = base.residual;
+            const double b = query.residual;
+            const double gap = (static_cast<double>(correction) - numerator) / correction;
+            const double l2 = (a - b) * (a - b) + 2.0 * a * b * gap +
+                              (static_cast<double>(base.mrq_sq) + query.mrq_sq);
+            const double x = base.raw;
+            const double y = query.raw;
+            if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
+                return static_cast<float>((l2 - (x - y) * (x - y)) / (2.0 * x * y));
+            }
+            return static_cast<float>(1.0 - 0.5 * (x * x + y * y - l2));
+        }
+    }
+
+    // Preserve the existing arithmetic for L2 and models without new PCA norms.
+    const float l2 = l2_ube(base.residual, query.residual, numerator / correction) +
+                     (query.mrq_sq + base.mrq_sq);
+    if constexpr (metric == MetricType::METRIC_TYPE_L2SQR) {
+        return l2;
+    }
+    const float ip = (query.raw * query.raw + base.raw * base.raw - l2) * 0.5F;
+    if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
+        return 1.0F - ip / (query.raw * base.raw);
+    }
+    return 1.0F - ip;
+}
+}  // namespace
+
 float
 recover_dist_between_sq4u_and_fp32(uint32_t ip_bq_1_4,
                                    float base_sum,
@@ -1152,40 +1204,26 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
     }
     // A centered vector can have zero alignment. Use the same unit divisor as
     // full-width scoring when the correction is unavailable.
-    const float ip_est = has_correction ? filter_ip_estimate / one_bit_error : filter_ip_estimate;
-
-    norm_type query_norm = *((norm_type*)(query + query_offset_norm_));
-    norm_type base_norm = *((norm_type*)(one_bit_code + OneBitRecordNormOffset()));
-    float result = l2_ube(base_norm, query_norm, ip_est);
-
-    if (pca_dim_ != this->original_dim_ && use_mrq_) {
-        norm_type query_mrq_norm_sqr = *(norm_type*)(query + query_offset_mrq_norm_);
-        norm_type base_mrq_norm_sqr = *(norm_type*)(one_bit_code + OneBitRecordMrqNormOffset());
-        result += (query_mrq_norm_sqr + base_mrq_norm_sqr);
+    const auto query_norm = *reinterpret_cast<const norm_type*>(query + query_offset_norm_);
+    const auto base_norm =
+        *reinterpret_cast<const norm_type*>(one_bit_code + OneBitRecordNormOffset());
+    distance_norms q{query_norm};
+    distance_norms base{base_norm};
+    if (pca_dim_ != original_dim_ and use_mrq_) {
+        q.mrq_sq = *reinterpret_cast<const norm_type*>(query + query_offset_mrq_norm_);
+        base.mrq_sq =
+            *reinterpret_cast<const norm_type*>(one_bit_code + OneBitRecordMrqNormOffset());
     }
-
-    if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
-        norm_type query_raw_norm = *((norm_type*)(query + query_offset_raw_norm_));
-        norm_type base_raw_norm = *((norm_type*)(one_bit_code + OneBitRecordRawNormOffset()));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
-            result = 1;
-        } else {
-            result =
-                1 - (query_raw_norm * query_raw_norm + base_raw_norm * base_raw_norm - result) *
-                        0.5F / (query_raw_norm * base_raw_norm);
-        }
+    if constexpr (metric == MetricType::METRIC_TYPE_IP or
+                  metric == MetricType::METRIC_TYPE_COSINE) {
+        q.raw = *reinterpret_cast<const norm_type*>(query + query_offset_raw_norm_);
+        base.raw = *reinterpret_cast<const norm_type*>(one_bit_code + OneBitRecordRawNormOffset());
     }
-    if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-        norm_type query_raw_norm = *((norm_type*)(query + query_offset_raw_norm_));
-        norm_type base_raw_norm = *((norm_type*)(one_bit_code + OneBitRecordRawNormOffset()));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
-            result = 1;
-        } else {
-            result =
-                1 -
-                (query_raw_norm * query_raw_norm + base_raw_norm * base_raw_norm - result) * 0.5F;
-        }
-    }
+    const float result = reconstruct_distance<metric>(base,
+                                                      q,
+                                                      filter_ip_estimate,
+                                                      has_correction ? one_bit_error : 1.0F,
+                                                      UsesPcaNorms() and not legacy_norms_);
 
     if (not std::isfinite(result)) {
         return false;
@@ -1209,10 +1247,8 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
     float lower_bound_error_term =
         2.0F * base_norm * query_norm * effective_error_rate * low_bound_error / one_bit_error;
     if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
-        norm_type query_raw_norm = *((norm_type*)(query + query_offset_raw_norm_));
-        norm_type base_raw_norm = *((norm_type*)(one_bit_code + OneBitRecordRawNormOffset()));
-        if (not is_approx_zero(query_raw_norm) and not is_approx_zero(base_raw_norm)) {
-            lower_bound_error_term *= 0.5F / (query_raw_norm * base_raw_norm);
+        if (not is_approx_zero(q.raw) and not is_approx_zero(base.raw)) {
+            lower_bound_error_term *= 0.5F / (q.raw * base.raw);
         }
     }
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
@@ -1454,16 +1490,17 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& compu
         ip_bq_estimate = ip_obar_q(ip_yu_q, query_raw_sum, base_norm_code, num_bits_per_dim_base_);
     }
 
-    norm_type query_norm = *((norm_type*)(query + query_offset_norm_));
-    norm_type base_norm = 0;
-    memcpy(&base_norm, meta_field(offset_norm_), sizeof(base_norm));
-
-    norm_type query_raw_norm = 0;
-    norm_type base_raw_norm = 0;
+    distance_norms q{*reinterpret_cast<const norm_type*>(query + query_offset_norm_)};
+    distance_norms base{};
+    memcpy(&base.residual, meta_field(offset_norm_), sizeof(base.residual));
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
                   metric == MetricType::METRIC_TYPE_COSINE) {
-        query_raw_norm = *((norm_type*)(query + query_offset_raw_norm_));
-        memcpy(&base_raw_norm, meta_field(offset_raw_norm_), sizeof(base_raw_norm));
+        q.raw = *reinterpret_cast<const norm_type*>(query + query_offset_raw_norm_);
+        memcpy(&base.raw, meta_field(offset_raw_norm_), sizeof(base.raw));
+    }
+    if (pca_dim_ != original_dim_ and use_mrq_) {
+        q.mrq_sq = *reinterpret_cast<const norm_type*>(query + query_offset_mrq_norm_);
+        memcpy(&base.mrq_sq, meta_field(offset_mrq_norm_), sizeof(base.mrq_sq));
     }
 
     error_type base_error = 0;
@@ -1472,35 +1509,8 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& compu
         base_error = (base_error >= 0) ? 1.0F : -1.0F;
     }
 
-    float ip_est = ip_bq_estimate / base_error;
-    float result = l2_ube(base_norm, query_norm, ip_est);
-
-    if (pca_dim_ != this->original_dim_ and use_mrq_) {
-        norm_type query_mrq_norm_sqr = *(norm_type*)(query + query_offset_mrq_norm_);
-        norm_type base_mrq_norm_sqr = 0;
-        memcpy(&base_mrq_norm_sqr, meta_field(offset_mrq_norm_), sizeof(base_mrq_norm_sqr));
-        result += (query_mrq_norm_sqr + base_mrq_norm_sqr);
-    }
-    if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
-            result = 1;
-        } else {
-            result =
-                1 - (query_raw_norm * query_raw_norm + base_raw_norm * base_raw_norm - result) *
-                        0.5F / (query_raw_norm * base_raw_norm);
-        }
-    }
-    if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
-            result = 1;
-        } else {
-            result =
-                1 -
-                (query_raw_norm * query_raw_norm + base_raw_norm * base_raw_norm - result) * 0.5F;
-        }
-    }
-
-    *dists = result;
+    *dists = reconstruct_distance<metric>(
+        base, q, ip_bq_estimate, base_error, UsesPcaNorms() and not legacy_norms_);
     return true;
 }
 
@@ -1629,15 +1639,16 @@ RaBitQuantizer<metric>::ComputeQueryBaseImpl(const uint8_t* query_codes,
         // num_bits_per_dim_query_ == 4 and num_bits_per_dim_base_ != 1: not support for now
     }
 
-    norm_type query_norm = *((norm_type*)(query_codes + query_offset_norm_));
-    norm_type base_norm = *((norm_type*)(base_codes + offset_norm_));
-
-    norm_type query_raw_norm = 0;
-    norm_type base_raw_norm = 0;
+    distance_norms q{*reinterpret_cast<const norm_type*>(query_codes + query_offset_norm_)};
+    distance_norms base{*reinterpret_cast<const norm_type*>(base_codes + offset_norm_)};
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
                   metric == MetricType::METRIC_TYPE_COSINE) {
-        query_raw_norm = *((norm_type*)(query_codes + query_offset_raw_norm_));
-        base_raw_norm = *((norm_type*)(base_codes + offset_raw_norm_));
+        q.raw = *reinterpret_cast<const norm_type*>(query_codes + query_offset_raw_norm_);
+        base.raw = *reinterpret_cast<const norm_type*>(base_codes + offset_raw_norm_);
+    }
+    if (pca_dim_ != original_dim_ and use_mrq_) {
+        q.mrq_sq = *reinterpret_cast<const norm_type*>(query_codes + query_offset_mrq_norm_);
+        base.mrq_sq = *reinterpret_cast<const norm_type*>(base_codes + offset_mrq_norm_);
     }
 
     error_type base_error = *((error_type*)(base_codes + offset_error_));
@@ -1645,37 +1656,8 @@ RaBitQuantizer<metric>::ComputeQueryBaseImpl(const uint8_t* query_codes,
         base_error = (base_error >= 0) ? 1.0F : -1.0F;
     }
 
-    float ip_bb_1_32 = base_error;
-    float ip_est = ip_bq_estimate / ip_bb_1_32;
-
-    float result = l2_ube(base_norm, query_norm, ip_est);
-
-    if (pca_dim_ != this->original_dim_ and use_mrq_) {
-        norm_type query_mrq_norm_sqr = *(norm_type*)(query_codes + query_offset_mrq_norm_);
-        norm_type base_mrq_norm_sqr = *(norm_type*)(base_codes + offset_mrq_norm_);
-
-        result += (query_mrq_norm_sqr + base_mrq_norm_sqr);
-    }
-    if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
-            result = 1;
-        } else {
-            result =
-                1 - (query_raw_norm * query_raw_norm + base_raw_norm * base_raw_norm - result) *
-                        0.5F / (query_raw_norm * base_raw_norm);
-        }
-    }
-    if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
-            result = 1;
-        } else {
-            result =
-                1 -
-                (query_raw_norm * query_raw_norm + base_raw_norm * base_raw_norm - result) * 0.5F;
-        }
-    }
-
-    return result;
+    return reconstruct_distance<metric>(
+        base, q, ip_bq_estimate, base_error, UsesPcaNorms() and not legacy_norms_);
 }
 
 template <MetricType metric>

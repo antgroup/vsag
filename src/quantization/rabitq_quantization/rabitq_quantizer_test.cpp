@@ -635,6 +635,58 @@ TEMPLATE_TEST_CASE_SIG("Standard RaBitQ PCA uses true residual lengths with proj
     REQUIRE(std::abs(distance(training + 2, training + 2) - 1.0F) < 1e-6F);
 }
 
+TEMPLATE_TEST_CASE_SIG("RaBitQ PCA preserves small distances far from the training mean",
+                       "[ut][RaBitQuantizer][split_norms][pca_shift]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    const bool split = GENERATE(false, true);
+    const bool use_mrq = GENERATE(false, true);
+    // MRQ uses the full input norm. Drop the constant offset in that variant
+    // so both modes have the same reference distances.
+    const float offset = use_mrq ? 0.0F : 1.0F;
+    CAPTURE(split, use_mrq);
+    const auto version = split ? RaBitQuantizerParameter::RABITQ_VERSION_SPLIT
+                               : RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<metric> q(2, 1, 32, 1, false, use_mrq, allocator.get(), version);
+    const float training[] = {offset, 0.0F, offset, 2048.0F};
+    REQUIRE(q.Train(training, 2));
+
+    // The one-dimensional residuals have identical direction and lengths near
+    // 1024. Their squared distance is exactly (36/64)^2, not 0.25.
+    const float a[] = {offset, 1.0F / 64.0F};
+    const float b[] = {offset, -35.0F / 64.0F};
+    auto check = [&](const float* query, const float* base, float expected) {
+        std::vector<uint8_t> code(q.GetCodeSize());
+        REQUIRE(q.EncodeOne(base, code.data()));
+        auto computer = q.FactoryComputer();
+        computer->SetQuery(query);
+        const float full = q.ComputeDist(*computer, code.data());
+        CAPTURE(query[1], base[1], expected, full);
+        REQUIRE(std::abs(full - expected) < 1e-5F);
+        if (split) {
+            std::vector<uint8_t> filter(q.GetOneBitCodeSize());
+            std::vector<uint8_t> supplement(q.GetSupplementCodeSize());
+            q.SplitCode(code.data(), filter.data(), supplement.data());
+            float d = 0.0F;
+            float bound = 0.0F;
+            REQUIRE(q.ComputeDistWithOneBitLowerBound(*computer, filter.data(), &d, &bound));
+            REQUIRE(std::abs(d - expected) < 1e-5F);
+            REQUIRE(bound <= d);
+            REQUIRE(q.ComputeDistWithSplitCode(*computer, filter.data(), supplement.data(), &d));
+            REQUIRE(std::abs(d - expected) < 1e-5F);
+        }
+    };
+    constexpr bool cosine = metric == MetricType::METRIC_TYPE_COSINE;
+    constexpr float opposite = cosine ? 2.0F : 1.0F + 35.0F / 4096.0F;
+    check(a, a, cosine ? 0.0F : 1.0F - 1.0F / 4096.0F);
+    check(a, b, opposite);
+    check(b, a, opposite);
+    check(a, training, 1.0F);  // Zero projected norm.
+    check(training, a, 1.0F);
+}
+
 TEST_CASE("Standard RaBitQ L2 keeps its unit divisor at the centroid",
           "[ut][RaBitQuantizer][split_norms]") {
     constexpr uint64_t dim = 64;
