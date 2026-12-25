@@ -286,6 +286,18 @@ public:
 
 private:
     [[nodiscard]] bool
+    UsesPcaNorms() const;
+
+    [[nodiscard]] bool
+    UsesVersionedNorms() const;
+
+    void
+    RefreshPcaOrigin();
+
+    [[nodiscard]] float
+    ReconstructionNorm(const float* input, const float* projected) const;
+
+    [[nodiscard]] bool
     HasFilterQueryLookupTable() const;
 
     [[nodiscard]] uint64_t
@@ -316,9 +328,12 @@ private:
 
     // pca related
     std::shared_ptr<PCATransformer> pca_;
+    // Derived from the PCA model on train and reload. Never persisted.
+    Vector<float> pca_origin_{this->allocator_};
     std::uint64_t original_dim_{0};
     std::uint64_t pca_dim_{0};
     bool use_mrq_{false};
+    bool legacy_norms_{false};
 
     /***
      * query layout: sq-code(required) + lower_bound(sq4) + delta(sq4) + sum(sq4 or extend_rabitq) + norm(required) + mrq_norm(required)

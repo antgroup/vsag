@@ -17,6 +17,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,8 @@
 #include "impl/logger/logger.h"
 #include "quantization/quantizer_test.h"
 #include "quantization/scalar_quantization/sq4_uniform_quantizer.h"
+#include "storage/stream_reader.h"
+#include "storage/stream_writer.h"
 #include "unittest.h"
 #include "utils/util_functions.h"
 using namespace vsag;
@@ -256,6 +260,447 @@ TEST_CASE("RaBitQ Split Code Storage", "[ut][RaBitQuantizer]") {
             }
         }
     }
+}
+
+TEMPLATE_TEST_CASE_SIG("RaBitQ split preserves residual lengths and original vector norms",
+                       "[ut][RaBitQuantizer][rabitq_split][split_norms]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_L2SQR,
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    constexpr uint64_t dim = 64;
+    constexpr bool is_l2 = metric == MetricType::METRIC_TYPE_L2SQR;
+    const bool use_mrq = is_l2 ? false : GENERATE(false, true);
+    CAPTURE(use_mrq);
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<metric> quantizer(dim,
+                                     is_l2 ? dim : dim / 2,
+                                     32,
+                                     8,
+                                     false,
+                                     use_mrq,
+                                     allocator.get(),
+                                     RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                     3);
+    auto check_distance =
+        [&](const float* base, const float* query, float expected, bool reject_hint = false) {
+            std::vector<uint8_t> code(quantizer.GetCodeSize());
+            std::vector<uint8_t> filter(quantizer.GetOneBitCodeSize());
+            std::vector<uint8_t> supplement(quantizer.GetSupplementCodeSize());
+            REQUIRE(quantizer.EncodeOne(base, code.data()));
+            quantizer.SplitCode(code.data(), filter.data(), supplement.data());
+            auto computer = quantizer.FactoryComputer();
+            computer->SetQuery(query);
+            float distance = 0.0F;
+            if (reject_hint) {
+                // A zero residual rules out recovering the filter IP by division.
+                REQUIRE_FALSE(quantizer.ComputeDistWithSplitCodeAndFilterDist(
+                    *computer, filter.data(), supplement.data(), 0.0F, &distance));
+            }
+            REQUIRE(quantizer.ComputeDistWithSplitCode(
+                *computer, filter.data(), supplement.data(), &distance));
+            if constexpr (is_l2) {
+                // A zero estimate must still fail for a squared offset of 1e-6.
+                REQUIRE(std::abs(distance - expected) <= 1e-8F + 0.02F * std::abs(expected));
+            } else {
+                REQUIRE(std::abs(distance - expected) <= 1e-4F);
+            }
+        };
+
+    if constexpr (is_l2) {
+        // An untrained index learns its centroid from the first single-row Add.
+        std::vector<float> center(dim, 0.0F);
+        center[0] = 1.0F;
+        REQUIRE(quantizer.TrainImpl(center.data(), 1));
+        auto nearby = center;
+        nearby[1] = 0.001F;
+        check_distance(center.data(), center.data(), 0.0F, true);
+        check_distance(center.data(), nearby.data(), 1e-6F, true);
+        check_distance(nearby.data(), center.data(), 1e-6F, true);
+        check_distance(nearby.data(), nearby.data(), 0.0F);
+    } else {
+        // The last 32 axes span the retained subspace. All training rows have zero mean
+        // as a group, so the other 32 axes have exactly zero training variance.
+        std::vector<float> training(dim * dim, 0.0F);
+        for (uint64_t i = 0; i < dim / 2; ++i) {
+            training[2 * i * dim + dim / 2 + i] = 1.0F;
+            training[(2 * i + 1) * dim + dim / 2 + i] = -1.0F;
+        }
+        REQUIRE(quantizer.TrainImpl(training.data(), dim));
+        check_distance(training.data(), training.data(), 0.0F);
+        check_distance(training.data(), training.data() + dim, 2.0F);
+        if (use_mrq) {
+            // Orthogonal discarded components have squared lengths 4 and 9.
+            // MRQ adds 13 to L2, leaving the retained dot product of 1 intact.
+            std::vector<float> base(dim, 0.0F);
+            std::vector<float> query(dim, 0.0F);
+            base[dim - 1] = query[dim - 1] = 1.0F;
+            base[0] = 2.0F;
+            query[1] = 3.0F;
+            const float expected =
+                metric == MetricType::METRIC_TYPE_IP ? 0.0F : 1.0F - 1.0F / std::sqrt(50.0F);
+            check_distance(base.data(), query.data(), expected);
+        }
+    }
+}
+
+TEMPLATE_TEST_CASE_SIG("RaBitQ Split excludes discarded PCA energy without MRQ",
+                       "[ut][RaBitQuantizer][rabitq_split][split_norms][pca_energy]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    constexpr uint64_t dim = 64;
+    IndexCommonParam common;
+    common.dim_ = dim;
+    common.metric_ = metric;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto param = std::make_shared<RaBitQuantizerParameter>();
+    param->pca_dim_ = dim / 2;
+    param->num_bits_per_dim_base_ = 8;
+    param->num_bits_per_dim_filter_ = 3;
+    param->rabitq_version_ = RaBitQuantizerParameter::RABITQ_VERSION_SPLIT;
+
+    // Only the first 32 axes vary. Shifting the mean changes the centered
+    // residuals, but must not change the inner product of the projections.
+    const float shift = GENERATE(0.0F, 2.0F);
+    const bool reload = GENERATE(false, true);
+    CAPTURE(shift, reload);
+    std::vector<float> training(dim * dim, 0.0F);
+    for (uint64_t i = 0; i < dim; ++i) {
+        training[i * dim] = shift;
+        training[i * dim + i / 2] += i % 2 == 0 ? 1.0F : -1.0F;
+    }
+    RaBitQuantizer<metric> trained(param, common);
+    REQUIRE(trained.Train(training.data(), dim));
+    RaBitQuantizer<metric> restored(param, common);
+    if (reload) {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        trained.Serialize(writer);
+        IOStreamReader reader(stream);
+        restored.Deserialize(reader);
+    }
+    auto& quantizer = reload ? restored : trained;
+    auto check = [&](const float* base, const float* query, float expected) {
+        std::vector<uint8_t> code(quantizer.GetCodeSize());
+        std::vector<uint8_t> filter(quantizer.GetOneBitCodeSize());
+        std::vector<uint8_t> supplement(quantizer.GetSupplementCodeSize());
+        REQUIRE(quantizer.EncodeOne(base, code.data()));
+        quantizer.SplitCode(code.data(), filter.data(), supplement.data());
+        auto computer = quantizer.FactoryComputer();
+        computer->SetQuery(query);
+        float distance = 0.0F;
+        REQUIRE(quantizer.ComputeDistWithSplitCode(
+            *computer, filter.data(), supplement.data(), &distance));
+        REQUIRE(std::abs(distance - expected) < 1e-4F);
+        REQUIRE(std::abs(quantizer.ComputeDist(*computer, code.data()) - expected) < 1e-4F);
+        REQUIRE(quantizer.ComputeDistWithOneBitLowerBound(
+            *computer, filter.data(), &distance, nullptr));
+        REQUIRE(std::abs(distance - expected) < 1e-4F);
+    };
+
+    std::vector<float> a(dim, 0.0F);
+    std::vector<float> b(dim, 0.0F);
+    a[0] = 1.0F;
+    b[0] = -1.0F;
+    b[dim - 1] = 4.0F;
+    check(b.data(), a.data(), 2.0F);
+    check(a.data(), b.data(), 2.0F);
+    check(a.data(), a.data(), 0.0F);
+}
+
+TEMPLATE_TEST_CASE_SIG("RaBitQ keeps legacy PCA prefix norms on load and append",
+                       "[ut][RaBitQuantizer][split_norms][pca_legacy]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    constexpr uint64_t dim = 64;
+    constexpr uint64_t kept = 32;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<metric> quantizer(dim,
+                                     kept,
+                                     32,
+                                     8,
+                                     false,
+                                     false,
+                                     allocator.get(),
+                                     RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                     3);
+
+    // The 1.0 model at 9f973fa2 has an identity rotation and keeps the last 32 axes.
+    std::vector<float> rotation(kept * kept, 0.0F);
+    std::vector<float> projection(kept * dim, 0.0F);
+    for (uint64_t i = 0; i < kept; ++i) {
+        rotation[i * kept + i] = 1.0F;
+        projection[i * dim + kept + i] = 1.0F;
+    }
+    std::stringstream legacy;
+    IOStreamWriter writer(legacy);
+    StreamWriter::WriteObj(writer, kept);
+    StreamWriter::WriteObj(writer, MetricType::METRIC_TYPE_L2SQR);
+    StreamWriter::WriteObj(writer, uint64_t{56});
+    StreamWriter::WriteObj(writer, true);
+    StreamWriter::WriteVector(writer, std::vector<float>(kept, 0.0F));
+    StreamWriter::WriteVector(writer, rotation);
+    StreamWriter::WriteVector(writer, projection);
+    StreamWriter::WriteVector(writer, std::vector<float>(dim, 0.0F));
+    IOStreamReader reader(legacy);
+    quantizer.Deserialize(reader);
+    std::vector<float> x(dim, 0.0F);
+    x[0] = 4.0F;
+    x.back() = 1.0F;
+
+    // Frozen 3+5 code for 4e0 + e63 from 9f973fa2. The raw norm is 4 (input
+    // prefix), whereas a newly trained model would store 1 (projection).
+    std::vector<uint8_t> frozen(56, 0);
+    std::memset(frozen.data(), 0xff, 4);
+    const float error = 1.0F / std::sqrt(32.0F);
+    const float metadata[] = {std::sqrt(8.0F), 1.0F, error, 4.0F, error, error};
+    std::memcpy(frozen.data() + 32, metadata, sizeof(metadata));
+    constexpr float expected = metric == MetricType::METRIC_TYPE_IP ? -15.0F : 0.0F;
+    auto computer = quantizer.FactoryComputer();
+    computer->SetQuery(x.data());
+    REQUIRE(std::abs(quantizer.ComputeDist(*computer, frozen.data()) - expected) < 1e-4F);
+    std::vector<uint8_t> appended(quantizer.GetCodeSize());
+    REQUIRE(quantizer.EncodeOne(x.data(), appended.data()));
+    REQUIRE(std::abs(quantizer.ComputeDist(*computer, appended.data()) - expected) < 1e-4F);
+
+    std::stringstream saved;
+    IOStreamWriter output(saved);
+    quantizer.Serialize(output);
+    REQUIRE(saved.str() == legacy.str());
+
+    // Retraining opts into the versioned convention. The same retained vector
+    // must now match even when the discarded prefix changes.
+    std::vector<float> training(dim * dim, 0.0F);
+    for (uint64_t i = 0; i < dim; ++i) {
+        training[i * dim + kept + i / 2] = i % 2 == 0 ? 1.0F : -1.0F;
+    }
+    REQUIRE(quantizer.ReTrain(training.data(), dim));
+    REQUIRE(quantizer.EncodeOne(x.data(), appended.data()));
+    x[0] = 0.0F;
+    computer->SetQuery(x.data());
+    REQUIRE(std::abs(quantizer.ComputeDist(*computer, appended.data())) < 1e-4F);
+}
+
+TEST_CASE("RaBitQ rejects unknown PCA norm versions and invalid centroid lengths",
+          "[ut][RaBitQuantizer][split_norms][pca_legacy]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_IP> quantizer(
+        64, 32, 32, 8, false, false, allocator.get());
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    if (GENERATE(false, true)) {
+        StreamWriter::WriteObj(writer, std::numeric_limits<uint64_t>::max());
+        StreamWriter::WriteObj(writer, uint64_t{99});
+    } else {
+        StreamWriter::WriteObj(writer, uint64_t{31});
+    }
+    IOStreamReader reader(stream);
+    REQUIRE_THROWS_AS(quantizer.DeserializeImpl(reader), VsagException);
+}
+
+TEST_CASE("RaBitQ Split keeps legacy small residuals until retraining",
+          "[ut][RaBitQuantizer][split_norms][split_legacy]") {
+    constexpr uint64_t dim = 32;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q(
+        dim,
+        dim,
+        32,
+        8,
+        false,
+        false,
+        allocator.get(),
+        RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+        RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+        3);
+    std::vector<float> center(dim, 0.0F);
+    std::vector<float> identity(dim * dim, 0.0F);
+    for (uint64_t i = 0; i < dim; ++i) {
+        identity[i * dim + i] = 1.0F;
+    }
+
+    // 9f973fa2, no PCA, zero centroid, identity rotation. For 0.001 e0 the
+    // legacy 3+5 code stores a unit divisor and the unnormalized corrections.
+    std::stringstream legacy;
+    IOStreamWriter writer(legacy);
+    StreamWriter::WriteObj(writer, dim);
+    StreamWriter::WriteObj(writer, MetricType::METRIC_TYPE_L2SQR);
+    StreamWriter::WriteObj(writer, uint64_t{52});
+    StreamWriter::WriteObj(writer, true);
+    StreamWriter::WriteVector(writer, center);
+    StreamWriter::WriteVector(writer, identity);
+    IOStreamReader reader(legacy);
+    q.Deserialize(reader);
+    std::vector<uint8_t> frozen(52, 0);
+    std::memset(frozen.data(), 0xff, 4);
+    const float metadata[] = {
+        2.828427076F, 1.0F, 0.000176774425199F, 0.179605305195F, 0.000176776724402F};
+    std::memcpy(frozen.data() + 32, metadata, sizeof(metadata));
+    auto x = center;
+    x[0] = 0.001F;
+    auto computer = q.FactoryComputer();
+    computer->SetQuery(x.data());
+    auto check_self = [&](const uint8_t* code) {
+        std::vector<uint8_t> filter(q.GetOneBitCodeSize());
+        std::vector<uint8_t> supplement(q.GetSupplementCodeSize());
+        q.SplitCode(code, filter.data(), supplement.data());
+        float distance = 0.0F;
+        REQUIRE(q.ComputeDistWithSplitCode(*computer, filter.data(), supplement.data(), &distance));
+        REQUIRE(std::abs(distance) < 1e-3F);
+        REQUIRE(std::abs(q.ComputeDist(*computer, code)) < 1e-3F);
+        REQUIRE(q.ComputeDistWithOneBitLowerBound(*computer, filter.data(), &distance, nullptr));
+        REQUIRE(std::abs(distance) < 1e-3F);
+    };
+    check_self(frozen.data());
+    std::vector<uint8_t> appended(q.GetCodeSize());
+    REQUIRE(q.EncodeOne(x.data(), appended.data()));
+    check_self(appended.data());
+    std::stringstream copy;
+    IOStreamWriter output(copy);
+    q.Serialize(output);
+    REQUIRE(copy.str() == legacy.str());
+
+    // Retraining without PCA must switch to true residual lengths. The new
+    // convention must survive a model round trip as well.
+    REQUIRE(q.ReTrain(center.data(), 1));
+    std::stringstream versioned;
+    IOStreamWriter new_writer(versioned);
+    q.Serialize(new_writer);
+    REQUIRE(versioned.str().size() == legacy.str().size() + 2 * sizeof(uint64_t));
+    IOStreamReader new_reader(versioned);
+    q.Deserialize(new_reader);
+    REQUIRE(q.EncodeOne(center.data(), appended.data()));
+    computer->SetQuery(x.data());
+    REQUIRE(std::abs(q.ComputeDist(*computer, appended.data()) - 1e-6F) < 3e-8F);
+}
+
+TEMPLATE_TEST_CASE_SIG("Standard RaBitQ PCA uses true residual lengths with projected norms",
+                       "[ut][RaBitQuantizer][split_norms][standard_pca]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    // The middle row is the centroid. Its projection before centering is
+    // nonzero, so substituting a unit residual can invert the cosine ranking.
+    constexpr float eps = 1.0F / 1024.0F;
+    const float training[] = {1.0F, -1.0F, 1.0F, eps, 1.0F, 1.0F + 2.0F * eps};
+    const float nearby[] = {1.0F, 2.0F * eps};
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<metric> q(2, 1, 32, 1, false, false, allocator.get());
+    REQUIRE(q.Train(training, 3));
+    const bool reload = GENERATE(false, true);
+    CAPTURE(reload);
+    if (reload) {
+        std::stringstream model;
+        IOStreamWriter writer(model);
+        q.Serialize(writer);
+        IOStreamReader reader(model);
+        q.Deserialize(reader);
+    }
+    auto distance = [&](const float* query, const float* base) {
+        std::vector<uint8_t> code(q.GetCodeSize());
+        REQUIRE(q.EncodeOne(base, code.data()));
+        auto computer = q.FactoryComputer();
+        computer->SetQuery(query);
+        return q.ComputeDist(*computer, code.data());
+    };
+    constexpr bool cosine = metric == MetricType::METRIC_TYPE_COSINE;
+    for (const float* x : {training + 2, nearby}) {
+        const float self = distance(x, x);
+        const float opposite = distance(x, training);
+        CAPTURE(x[1], self, opposite);
+        REQUIRE(self < opposite);
+        REQUIRE(std::abs(self - (cosine ? 0.0F : 1.0F - x[1] * x[1])) < 1e-6F);
+        REQUIRE(std::abs(opposite - (cosine ? 2.0F : 1.0F + x[1])) < 1e-5F);
+        REQUIRE(std::abs(distance(training, x) - opposite) < 1e-5F);
+    }
+
+    // Load an unversioned 1.0 model with the same projection. Its prefix norm
+    // and residual divisor are both 1, so the old self distance must stay 1.
+    std::stringstream legacy;
+    IOStreamWriter writer(legacy);
+    StreamWriter::WriteObj(writer, uint64_t{1});
+    StreamWriter::WriteObj(writer, MetricType::METRIC_TYPE_L2SQR);
+    StreamWriter::WriteObj(writer, q.GetCodeSize());
+    StreamWriter::WriteObj(writer, true);
+    StreamWriter::WriteVector(writer, std::vector<float>{0.0F});
+    StreamWriter::WriteVector(writer, std::vector<float>{1.0F});
+    StreamWriter::WriteVector(writer, std::vector<float>{0.0F, 1.0F});
+    StreamWriter::WriteVector(writer, std::vector<float>{1.0F, eps});
+    IOStreamReader reader(legacy);
+    q.Deserialize(reader);
+    REQUIRE(std::abs(distance(training + 2, training + 2) - 1.0F) < 1e-6F);
+}
+
+TEMPLATE_TEST_CASE_SIG("RaBitQ PCA preserves small distances far from the training mean",
+                       "[ut][RaBitQuantizer][split_norms][pca_shift]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    const bool split = GENERATE(false, true);
+    const bool use_mrq = GENERATE(false, true);
+    // MRQ uses the full input norm. Drop the constant offset in that variant
+    // so both modes have the same reference distances.
+    const float offset = use_mrq ? 0.0F : 1.0F;
+    CAPTURE(split, use_mrq);
+    const auto version = split ? RaBitQuantizerParameter::RABITQ_VERSION_SPLIT
+                               : RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<metric> q(2, 1, 32, 1, false, use_mrq, allocator.get(), version);
+    const float training[] = {offset, 0.0F, offset, 2048.0F};
+    REQUIRE(q.Train(training, 2));
+
+    // The one-dimensional residuals have identical direction and lengths near
+    // 1024. Their squared distance is exactly (36/64)^2, not 0.25.
+    const float a[] = {offset, 1.0F / 64.0F};
+    const float b[] = {offset, -35.0F / 64.0F};
+    auto check = [&](const float* query, const float* base, float expected) {
+        std::vector<uint8_t> code(q.GetCodeSize());
+        REQUIRE(q.EncodeOne(base, code.data()));
+        auto computer = q.FactoryComputer();
+        computer->SetQuery(query);
+        const float full = q.ComputeDist(*computer, code.data());
+        CAPTURE(query[1], base[1], expected, full);
+        REQUIRE(std::abs(full - expected) < 1e-5F);
+        if (split) {
+            std::vector<uint8_t> filter(q.GetOneBitCodeSize());
+            std::vector<uint8_t> supplement(q.GetSupplementCodeSize());
+            q.SplitCode(code.data(), filter.data(), supplement.data());
+            float d = 0.0F;
+            float bound = 0.0F;
+            REQUIRE(q.ComputeDistWithOneBitLowerBound(*computer, filter.data(), &d, &bound));
+            REQUIRE(std::abs(d - expected) < 1e-5F);
+            REQUIRE(bound <= d);
+            REQUIRE(q.ComputeDistWithSplitCode(*computer, filter.data(), supplement.data(), &d));
+            REQUIRE(std::abs(d - expected) < 1e-5F);
+        }
+    };
+    constexpr bool cosine = metric == MetricType::METRIC_TYPE_COSINE;
+    constexpr float opposite = cosine ? 2.0F : 1.0F + 35.0F / 4096.0F;
+    check(a, a, cosine ? 0.0F : 1.0F - 1.0F / 4096.0F);
+    check(a, b, opposite);
+    check(b, a, opposite);
+    check(a, training, 1.0F);  // Zero projected norm.
+    check(training, a, 1.0F);
+}
+
+TEST_CASE("Standard RaBitQ L2 keeps its unit divisor at the centroid",
+          "[ut][RaBitQuantizer][split_norms]") {
+    constexpr uint64_t dim = 64;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> quantizer(
+        dim, dim, 32, 8, false, false, allocator.get());
+    std::vector<float> center(dim, 0.0F);
+    REQUIRE(quantizer.TrainImpl(center.data(), 1));
+    std::vector<uint8_t> code(quantizer.GetCodeSize());
+    REQUIRE(quantizer.EncodeOne(center.data(), code.data()));
+    auto computer = quantizer.FactoryComputer();
+    computer->SetQuery(center.data());
+    // Both zero residuals keep the legacy divisor in the standard format.
+    REQUIRE(std::abs(quantizer.ComputeDist(*computer, code.data()) - 2.0F) <= 1e-5F);
 }
 
 TEST_CASE("RaBitQ Encode and Decode", "[ut][RaBitQuantizer]") {

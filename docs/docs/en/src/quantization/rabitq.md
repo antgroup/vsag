@@ -100,9 +100,26 @@ preprocessing (when `pca_dim > 0`) trains a projection matrix.
 
 ## Metric compatibility
 
-`l2`, `ip`, `cosine` — all supported. The binary distance kernel is a
-popcount over XORed code words; for `ip` / `cosine` the implementation
-also tracks a residual norm so the inner-product estimate is unbiased.
+RaBitQ supports `l2`, `ip` and `cosine`. With PCA reduction, the default index
+configuration estimates inner products and cosine similarities in the retained
+subspace. Both norms use the projection of the original vector before centering.
+A component outside that subspace cannot improve a candidate's score.
+
+## Snapshot compatibility
+
+Newly trained [RaBitQ Split](rabitq_split.md) models for all metrics and standard
+RaBitQ models with PCA reduction and `ip` or `cosine` carry a single 16-byte
+version header. The per-vector code size stays the same. Upgrade all readers
+before loading snapshots that use this header.
+
+These models use the true residual length, including zero at the centroid.
+Using a length of one instead can distort cosine rankings when the projected
+vector is short.
+
+Legacy snapshots keep the unit divisor for small residuals and, for PCA-reduced
+IP and cosine, the input prefix norm. Queries and inserts follow those rules
+even after saving and reloading. Rebuild the index to use the corrected norms.
+Avoid merging shards that use different conventions.
 
 ## Tips
 
