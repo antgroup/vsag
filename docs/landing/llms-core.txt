@@ -4538,6 +4538,8 @@ When custom-distance KNN combines `use_attribute_filter: true` and an external `
 | `buckets`, `candidates`, `batches`, `attr_ms`, `dist_ms` | Per-worker buckets scanned, callback candidate/batch counts, attribute executor time, and distance callback time. |
 | `attr_rejected` | Valid bucket entries rejected by the attribute predicate before scoring. Replicas count separately; invalid slots and post-filter rejections do not count. For a successful, non-timeout search, sum across workers and compute `sum(attr_rejected) / (sum(attr_rejected) + sum(candidates))` only if the denominator is nonzero. |
 
+Set `enable_gpu_search` to `true` in the `ivf` search parameters to opt into CUDA batch routing. `gpu_min_batch` defaults to 32. Eligible unfiltered FP32 residual RaBitQ batches also scan and refine candidates on the GPU when reordering is enabled, each vector belongs to one bucket and the candidate count is at most 64. Unsupported requests and unavailable CUDA operations fall back to CPU processing.
+
 ## How it works
 
 ![IVF overview](../figures/indexes/ivf-overview.svg)
