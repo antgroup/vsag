@@ -4414,6 +4414,7 @@ Place IVF build options inside `index_param`. Top-level common fields (`dtype`, 
 | `e_means_epochs` | int | `3` | Positive passes over the training sample when `ivf_train_type: "e_means"`. |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | Vectors sampled for centroid and quantizer training (`>= 512` when set explicitly). |
 | `use_route_graph` | bool | `true` | Build an HGraph over `"ivf"` centroids to accelerate large-bucket-count routing; ignored by `"gno_imi"`. |
+| `global_graph_degree` | int | `0` | Optional maximum degree for an in-memory cross-bucket graph on a fresh dense float32 `Build` (`0` disables, otherwise `2`–`256`). |
 | `graph_build_threshold` | int | `0` | Build an in-bucket graph (degree `64`) for buckets exceeding this size (`0` disables; unsupported with RaBitQ split). |
 | `thread_count` | int | `1` | Worker thread pool size created internally for IVF build operations. |
 | `use_residual` | bool | `false` | Encode vectors relative to their assigned centroid (`x - c`); standard RaBitQ residual encoding requires `rabitq_pca_dim: 0`. |
@@ -4537,6 +4538,18 @@ When custom-distance KNN combines `use_attribute_filter: true` and an external `
 | `start_ms`, `end_ms`, `wall_ms`, `cpu_ms` | Per-worker `[IVF_WORKER]` execution window relative to scan start and worker thread CPU consumed. |
 | `buckets`, `candidates`, `batches`, `attr_ms`, `dist_ms` | Per-worker buckets scanned, callback candidate/batch counts, attribute executor time, and distance callback time. |
 | `attr_rejected` | Valid bucket entries rejected by the attribute predicate before scoring. Replicas count separately; invalid slots and post-filter rejections do not count. For a successful, non-timeout search, sum across workers and compute `sum(attr_rejected) / (sum(attr_rejected) + sum(candidates))` only if the denominator is nonzero. |
+
+### Experimental candidate scoring budget
+
+Build with `global_graph_degree: 16` (integer `2`–`256`; `0` by default disables construction). This graph is independent of the intra-bucket graph and adds build time and memory.
+
+For single-query KNN with a custom batch scorer, attribute filtering, a request filter and no timeout, set `graph_score_budget` to `50000` under `ivf` to cap unique candidate scores, excluding medoid routing. The budget accepts integers from `0` to `4294967295`; omit it or set it to `0` for a normal scan. Traversal can cross an excluded neighbor without scoring it.
+
+For capacity planning, a fresh build temporarily copies all N × D FP32 values into a separate in-memory code store. Allow roughly `2 × N × D × 4` bytes for the input and copy alone, plus IVF buckets, the graph and construction scratch space. Each concurrent graph query also needs two N-bit maps, rounded to 64-bit words, even with a small score budget.
+
+Only attribute matches in the selected buckets are scored as candidates. A sufficient budget scores all unique matches; a smaller budget can reduce recall or return fewer than K results. The request filter still runs in score order over scored candidates. Test against a scan: graph traversal can increase latency and may miss good results when custom scores correlate poorly with vector distance.
+
+The budget is not a hard limit outside this path. Without a usable graph, including after adding data, removal, merging or loading a serialized index, search falls back to a scan that can exceed the budget. Rebuild to restore the graph.
 
 ## How it works
 

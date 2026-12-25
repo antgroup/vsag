@@ -23,6 +23,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -35,6 +36,7 @@
 #include "impl/inner_search_param.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "ivf.h"  // IWYU pragma: keep
+#include "ivf_graph_masks.h"
 #include "query_context.h"
 #include "utils/util_functions.h"
 
@@ -201,6 +203,135 @@ private:
     std::condition_variable ready_;
 };
 
+// Workers populate one shared eligibility bitmap. Only the coordinator changes
+// the frontier or reads eligibility after all workers have joined.
+class GraphWaves {
+    static constexpr uint64_t kEntryCount = 16;
+    static constexpr uint64_t kFrontierLimit = 128;
+
+public:
+    using Candidate = DistanceHeap::DistanceRecord;
+    GraphWaves(const GraphInterface& graph,
+               const InnerSearchParam& param,
+               uint64_t bucket_count,
+               uint64_t workers,
+               Allocator* alloc)
+        : graph_(graph),
+          param_(param),
+          seeds_(bucket_count, invalid, alloc),
+          pending_(alloc),
+          neighbors_(alloc),
+          second_(alloc),
+          masks_(graph.TotalCount(), workers, alloc) {
+    }
+
+    void
+    Allow(uint64_t cursor, InnerIdType id, bool medoid) {
+        masks_.Allow(id);
+        // Each bucket cursor is owned by exactly one worker.
+        if (seeds_[cursor] == invalid or medoid) {
+            seeds_[cursor] = id;
+        }
+    }
+
+    void
+    Start() {
+        const auto count = masks_.Count();
+        remaining_ = std::min(count, param_.graph_score_budget);
+        exhaustive_ = count == remaining_;
+    }
+
+    bool
+    Next(uint64_t width) {
+        pending_.clear();
+        if (remaining_ == 0) {
+            return false;
+        }
+        auto limit = std::min(width, remaining_);
+        if (!exhaustive_) {
+            while (next_neighbor_ < neighbors_.size() and pending_.size() < limit) {
+                Offer(neighbors_[next_neighbor_++]);
+            }
+            if (frontier_.empty() and pending_.empty()) {
+                // Also restart disconnected components when the frontier runs dry.
+                limit = std::min(limit, kEntryCount);
+                while (seed_ < seeds_.size() and pending_.size() < limit) {
+                    const auto id = seeds_[seed_++];
+                    if (id != invalid) {
+                        Offer(id);
+                    }
+                }
+            } else {
+                while (!frontier_.empty() and pending_.size() < limit) {
+                    auto best = frontier_.begin();
+                    graph_.GetNeighbors(best->second, neighbors_);
+                    frontier_.erase(best);
+                    next_neighbor_ = 0;
+                    while (next_neighbor_ < neighbors_.size() and pending_.size() < limit) {
+                        Offer(neighbors_[next_neighbor_++]);
+                    }
+                    // At most one excluded bridge per expanded point. Never score it.
+                    for (auto id : neighbors_) {
+                        if (pending_.size() == limit) {
+                            break;
+                        }
+                        if (!masks_.TryBridge(id)) {
+                            continue;
+                        }
+                        graph_.GetNeighbors(id, second_);
+                        for (auto next : second_) {
+                            if (pending_.size() == limit) {
+                                break;
+                            }
+                            Offer(next);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (exhaustive_ or pending_.empty()) {
+            while (fallback_ < graph_.TotalCount() and pending_.size() < limit) {
+                Offer(static_cast<InnerIdType>(fallback_++));
+            }
+        }
+        remaining_ -= pending_.size();
+        return !pending_.empty();
+    }
+
+    void
+    Admit(const Candidate& value) {
+        if (!exhaustive_ and remaining_ != 0) {
+            frontier_.insert(value);
+            if (frontier_.size() > kFrontierLimit) {
+                frontier_.erase(std::prev(frontier_.end()));
+            }
+        }
+    }
+
+    const Vector<InnerIdType>&
+    Pending() const {
+        return pending_;
+    }
+
+private:
+    void
+    Offer(InnerIdType id) {
+        if (masks_.TryVisit(id)) {
+            pending_.push_back(id);
+        }
+    }
+    static constexpr InnerIdType invalid = std::numeric_limits<InnerIdType>::max();
+    const GraphInterface& graph_;
+    const InnerSearchParam& param_;
+    Vector<InnerIdType> seeds_, pending_, neighbors_, second_;
+    IVFGraphMasks masks_;
+    std::set<Candidate> frontier_;
+    uint64_t next_neighbor_{0};
+    uint64_t seed_{0}, fallback_{0}, remaining_{0};
+    bool exhaustive_{false};
+};
+
 }  // namespace
 
 DistHeapPtr
@@ -296,16 +427,16 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
 
     // Both phases own their submitted tasks until all futures have been drained, even
     // on submission or callback failure. The filter phase also cancels further admission.
-    auto run_workers = [&](auto& func, auto&& cancel) {
-        if (worker_count == 1) {
+    auto run_workers = [&](auto& func, auto&& cancel, int64_t active_workers) {
+        if (active_workers == 1) {
             func(0);
             return;
         }
         std::vector<std::future<void>> futures;
-        futures.reserve(worker_count);
+        futures.reserve(active_workers);
         std::exception_ptr error;
         try {
-            for (int64_t worker = 0; worker < worker_count; ++worker) {
+            for (int64_t worker = 0; worker < active_workers; ++worker) {
                 futures.emplace_back(this->thread_pool_->GeneralEnqueue(func, worker));
             }
         } catch (...) {
@@ -335,6 +466,12 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
     std::atomic<uint64_t> next_bucket{0};
     ProfileTimer scan_timer(profile == nullptr ? nullptr : &profile->wall.scan_ns);
     const auto scan_start = scan_timer.Start();
+    std::optional<GraphWaves> waves;
+    auto topology = param.graph_score_budget ? std::atomic_load(&global_graph_) : nullptr;
+    if (topology != nullptr) {
+        waves.emplace(*topology, param, candidate_buckets.size(), worker_count, alloc);
+    }
+    const auto* medoids = waves ? partition_strategy_->MedoidLabels() : nullptr;
     auto score_worker = [&](int64_t worker_id) {
         auto* worker = profile == nullptr ? nullptr : &profile->workers[worker_id];
         ProfileWorkerGuard worker_guard(worker, scan_start);
@@ -408,6 +545,13 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
                     }
                     continue;
                 }
+                if (waves) {
+                    const bool medoid =
+                        medoids != nullptr and bucket_id < medoids->size() and
+                        (*medoids)[bucket_id] == label_table_->GetLabelById(origin_id);
+                    waves->Allow(cursor, origin_id, medoid);
+                    continue;
+                }
                 ids.push_back(origin_id);
                 labels.push_back(label_table_->GetLabelById(origin_id));
                 if (ids.size() == batch_capacity) {
@@ -422,7 +566,61 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
     };
     {
         ProfileTimer timer(stages == nullptr ? nullptr : &stages->score_ns);
-        run_workers(score_worker, []() {});
+        run_workers(score_worker, []() {}, worker_count);
+        if (waves) {
+            waves->Start();
+            const auto width = batch_capacity * static_cast<uint64_t>(worker_count);
+            Vector<float> wave_scores(alloc);
+            Vector<int64_t> wave_labels(alloc);
+            while (waves->Next(width)) {
+                const auto& pending = waves->Pending();
+                wave_scores.resize(pending.size());
+                wave_labels.clear();
+                for (auto id : pending) {
+                    wave_labels.push_back(label_table_->GetLabelById(id));
+                }
+                auto score_slice = [&](int64_t worker_id) {
+                    const uint64_t first = worker_id * batch_capacity;
+                    if (first >= pending.size()) {
+                        return;
+                    }
+                    const auto count = std::min<uint64_t>(batch_capacity, pending.size() - first);
+                    auto* worker = profile == nullptr ? nullptr : &profile->workers[worker_id];
+                    ProfileTimer callback(worker == nullptr ? nullptr
+                                                            : &worker->distance_callback_ns);
+                    if (worker != nullptr) {
+                        ++worker->distance_batches;
+                        worker->distance_candidates += count;
+                    }
+                    request.distance_batch_func_(
+                        wave_labels.data() + first, count, wave_scores.data() + first);
+                };
+                run_workers(score_slice, []() {}, 1 + (pending.size() - 1) / batch_capacity);
+                if (ctx.stats != nullptr) {
+                    ctx.stats->AddDistance(SearchStatistics::DistancePhase::APPROXIMATE,
+                                           DistanceEvaluationBackend::UNKNOWN,
+                                           pending.size());
+                }
+                for (uint64_t i = 0; i < pending.size(); ++i) {
+                    const auto score = wave_scores[i];
+                    CHECK_ARGUMENT(std::isfinite(score),
+                                   "custom query distance callback must return finite scores");
+                    const auto id = pending[i];
+                    waves->Admit({score, id});
+                    if (reasoning_ctx != nullptr) {
+                        reasoning_ctx->RecordVisit(id, score, 0);
+                    }
+                    if (!request.threshold_.has_value() or score <= *request.threshold_) {
+                        runs[i / batch_capacity].emplace_back(score, id);
+                    }
+                }
+            }
+            auto build_heap = [&](int64_t worker_id) {
+                auto& run = runs[worker_id];
+                std::make_heap(run.begin(), run.end(), std::greater<>());
+            };
+            run_workers(build_heap, []() {}, worker_count);
+        }
     }
 
     ProfileTimer merge_timer(stages == nullptr ? nullptr : &stages->merge_ns);
@@ -573,7 +771,7 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
             throw;
         }
     };
-    run_workers(filter_worker, cancel);
+    run_workers(filter_worker, cancel, worker_count);
     return result;
 }
 

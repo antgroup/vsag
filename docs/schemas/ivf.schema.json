@@ -80,6 +80,13 @@
           "description": "Build an HGraph over 'ivf' centroids to accelerate large-bucket-count routing.",
           "x-vsag-tier": 2
         },
+        "global_graph_degree": {
+          "type": "integer",
+          "oneOf": [{ "const": 0 }, { "minimum": 2, "maximum": 256 }],
+          "default": 0,
+          "description": "Degree of the optional in-memory global graph for budgeted custom scoring. Zero disables construction.",
+          "x-vsag-tier": 2
+        },
         "graph_build_threshold": {
           "type": "integer",
           "minimum": 0,
@@ -428,6 +435,14 @@
           "minimum": 1,
           "description": "Required number of nearest inverted-list buckets probed per query.",
           "x-vsag-tier": 1
+        },
+        "graph_score_budget": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "Limit unique candidate scores on the global graph path, excluding routing. Zero or an unavailable graph falls back to scanning.",
+          "x-vsag-tier": 2
         },
         "disable_bucket_scan": {
           "type": "boolean",

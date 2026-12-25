@@ -29,10 +29,12 @@
 #include "datacell/bucket_interface.h"
 #include "datacell/graph_datacell_parameter.h"
 #include "datacell/graph_interface.h"
+#include "impl/allocator/default_allocator.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "io/memory_io/memory_io_parameter.h"
 #include "ivf.h"
+#include "ivf_graph_masks.h"
 #include "parameter_test.h"
 #include "quantization/fp32_quantizer_parameter.h"
 #include "quantization/rabitq_quantization/rabitq_quantizer_parameter.h"
@@ -1779,5 +1781,56 @@ TEST_CASE("RaBitQSplitBucketSearcher covers fallback stats, executors, filters, 
             0, bucket, comp_near_four, param, 0, 1, 1, heap, dist_buf, scanned_ids, &reasoning_ctx);
         REQUIRE(heap->Size() == 1);
         REQUIRE(heap->Top().second == 4);
+    }
+}
+
+TEST_CASE("IVF graph parameter bounds", "[ut][ivf_global_graph]") {
+    auto json = vsag::JsonType::Parse(R"({"ivf":{"scan_buckets_count":1}})");
+    REQUIRE(vsag::IVFSearchParameters::FromJson(json.Dump()).graph_score_budget == 0);
+    auto budget = json["ivf"]["graph_score_budget"];
+    for (int64_t value : {0LL, 2147483648LL, 4294967295LL}) {
+        budget.SetInt64(value);
+        REQUIRE(vsag::IVFSearchParameters::FromJson(json.Dump()).graph_score_budget ==
+                static_cast<uint64_t>(value));
+    }
+    for (int64_t bad : {-1LL, 4294967296LL, 4294967301LL}) {
+        budget.SetInt64(bad);
+        REQUIRE_THROWS_AS(vsag::IVFSearchParameters::FromJson(json.Dump()), vsag::VsagException);
+    }
+    budget.SetDouble(0.5);
+    REQUIRE_THROWS_AS(vsag::IVFSearchParameters::FromJson(json.Dump()), vsag::VsagException);
+    auto build = vsag::JsonType::Parse(generate_ivf_param(IVFDefaultParam{}));
+    vsag::IVFParameter param;
+    build["global_graph_degree"].SetInt64(4294967301LL);
+    REQUIRE_THROWS_AS(param.FromJson(build), vsag::VsagException);
+    build["global_graph_degree"].SetDouble(2.5);
+    REQUIRE_THROWS_AS(param.FromJson(build), vsag::VsagException);
+}
+
+TEST_CASE("IVF graph bitmap allocation for a single score on a large index",
+          "[ut][ivf_global_graph]") {
+    class CountingAllocator : public vsag::DefaultAllocator {
+    public:
+        void*
+        Allocate(uint64_t size) override {
+            bytes += size;
+            return DefaultAllocator::Allocate(size);
+        }
+        uint64_t bytes{0};
+    };
+    constexpr uint64_t rows = 100000003;
+    for (auto workers : {1, 8}) {
+        CountingAllocator alloc;
+        vsag::IVFGraphMasks masks(rows, workers, &alloc);
+        masks.Allow(rows - 1);
+        masks.Allow(rows - 1);
+        REQUIRE(masks.Count() == 1);
+        REQUIRE(masks.TryVisit(rows - 1));
+        REQUIRE_FALSE(masks.TryVisit(rows - 1));
+        REQUIRE_FALSE(masks.TryBridge(rows - 1));
+        REQUIRE_FALSE(masks.TryVisit(0));
+        REQUIRE(masks.TryBridge(0));
+        REQUIRE_FALSE(masks.TryBridge(0));
+        REQUIRE(alloc.bytes == ((rows + 63) / 64) * sizeof(uint64_t) * 2);
     }
 }

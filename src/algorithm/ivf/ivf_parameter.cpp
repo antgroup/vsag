@@ -105,6 +105,14 @@ IVFParameter::FromJson(const JsonType& json) {
             std::max(static_cast<int64_t>(MAX_TRAIN_COUNT), bucket_sample_count);
     }
 
+    if (json.Contains("global_graph_degree")) {
+        CHECK_ARGUMENT(json["global_graph_degree"].IsNumberInteger(),
+                       "invalid global_graph_degree");
+        global_graph_degree = json["global_graph_degree"].GetInt();
+        CHECK_ARGUMENT(
+            global_graph_degree == 0 or (global_graph_degree >= 2 and global_graph_degree <= 256),
+            "global_graph_degree must be zero or in [2,256]");
+    }
     if (json.Contains(GRAPH_BUILD_THRESHOLD_KEY)) {
         this->graph_build_threshold = json[GRAPH_BUILD_THRESHOLD_KEY].GetInt();
         if (this->graph_build_threshold < 0) {
@@ -135,6 +143,9 @@ IVFParameter::ToJson() const {
         this->ivf_partition_strategy_parameter->ToJson());
     json[PRECISE_CODES_LAYOUT_KEY].SetString(this->precise_codes_layout);
     json[BUCKET_PER_DATA_KEY].SetInt(this->buckets_per_data);
+    if (global_graph_degree != 0) {
+        json["global_graph_degree"].SetInt(global_graph_degree);
+    }
     json[GRAPH_BUILD_THRESHOLD_KEY].SetInt(this->graph_build_threshold);
     return json;
 }
@@ -194,6 +205,13 @@ IVFSearchParameters::FromParsedJson(const JsonType& params) {
         }
     }
 
+    if (params[INDEX_TYPE_IVF].Contains("graph_score_budget")) {
+        const auto& budget = params[INDEX_TYPE_IVF]["graph_score_budget"];
+        CHECK_ARGUMENT(budget.IsNumberInteger(), "graph_score_budget must be an integer");
+        const auto value = budget.GetInt();
+        CHECK_ARGUMENT(value >= 0 and value <= UINT32_MAX, "invalid graph_score_budget");
+        obj.graph_score_budget = static_cast<uint64_t>(value);
+    }
     return obj;
 }
 }  // namespace vsag

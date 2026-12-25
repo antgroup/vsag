@@ -290,6 +290,7 @@ void
 IVF::read_streaming_body(StreamReader& reader,
                          const MetadataPtr& metadata,
                          const LoadParameters* load_parameters) {
+    std::atomic_store(&global_graph_, GraphInterfacePtr{});
     auto basic_info = metadata->Get(BASIC_INFO);
     this->total_elements_ = basic_info["total_elements"].GetInt();
     this->use_reorder_ = basic_info["use_reorder"].GetBool();
@@ -525,6 +526,7 @@ IVF::read_streaming_body(StreamReader& reader,
 
 void
 IVF::Deserialize(StreamReader& reader) {
+    std::atomic_store(&global_graph_, GraphInterfacePtr{});
     uint64_t magic = 0;
     if (reader.Length() >= sizeof(magic)) {
         const auto cursor = reader.GetCursor();

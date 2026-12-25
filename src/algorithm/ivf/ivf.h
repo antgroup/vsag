@@ -279,6 +279,9 @@ private:
     void
     build_bucket_graphs();
 
+    void
+    build_global_graph(const DatasetPtr& base);
+
     /**
      * @brief Decode the packed (bucket_id, local_inner_id) pair from
      *        location_map_[inner_id].
@@ -315,6 +318,9 @@ private:
     Vector<GraphInterfacePtr> bucket_graphs_;
     GraphInterfaceParamPtr graph_param_{nullptr};
     int64_t graph_build_threshold_{0};
+    // Optional, in-memory topology keyed by original IDs, not bucket posting IDs.
+    GraphInterfacePtr global_graph_{nullptr};
+    int64_t global_graph_degree_{0};
     IndexCommonParam common_param_;
 
     IVFPartitionStrategyPtr partition_strategy_{nullptr};  // centroid / partition logic

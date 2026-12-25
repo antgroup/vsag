@@ -264,6 +264,7 @@ IVF::create_search_param(const std::string& parameters, const FilterPtr& filter)
     param.enable_reorder = search_param.enable_reorder;
     param.first_order_scan_ratio = search_param.first_order_scan_ratio;
     param.parallel_search_thread_count = search_param.parallel_search_thread_count;
+    param.graph_score_budget = search_param.graph_score_budget;
     param.ef = static_cast<uint64_t>(search_param.ef_search);
     if (search_param.enable_time_record) {
         param.time_cost = std::make_shared<Timer>();

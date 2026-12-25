@@ -49,6 +49,7 @@ public:
     std::string precise_codes_layout{PRECISE_CODES_LAYOUT_VALUE_FLAT};
     BucketIdType buckets_per_data{1};
     GraphInterfaceParamPtr graph_param{nullptr};
+    int64_t global_graph_degree{0};
     int64_t graph_build_threshold{0};
 };
 
@@ -66,6 +67,7 @@ public:
     int64_t scan_buckets_count{DEFAULT_SCAN_BUCKETS_COUNT};
     bool disable_bucket_scan{false};
     float first_order_scan_ratio{1.0F};
+    uint64_t graph_score_budget{0};
     int64_t ef_search{100};
 
 private:
