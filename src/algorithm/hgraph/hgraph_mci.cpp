@@ -1525,12 +1525,26 @@ HGraph::build_mci_clique_index(const void* vectors) {
             std::atomic<uint64_t> seed_cursor{0};
             std::vector<std::future<void>> futures;
             futures.reserve(active_thread_count);
-            for (uint64_t thread_id = 0; thread_id < active_thread_count; ++thread_id) {
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(
-                    worker, thread_id, std::cref(batch_seeds), std::ref(seed_cursor)));
+            std::exception_ptr first_exception = nullptr;
+            try {
+                for (uint64_t thread_id = 0; thread_id < active_thread_count; ++thread_id) {
+                    futures.emplace_back(this->thread_pool_->GeneralEnqueue(
+                        worker, thread_id, std::cref(batch_seeds), std::ref(seed_cursor)));
+                }
+            } catch (...) {
+                first_exception = std::current_exception();
             }
             for (auto& future : futures) {
-                future.get();
+                try {
+                    future.get();
+                } catch (...) {
+                    if (first_exception == nullptr) {
+                        first_exception = std::current_exception();
+                    }
+                }
+            }
+            if (first_exception != nullptr) {
+                std::rethrow_exception(first_exception);
             }
             for (const auto& one_thread_cliques : thread_cliques) {
                 for (const auto& clique : one_thread_cliques) {
@@ -2543,15 +2557,29 @@ MciIncrementalAddExecutor::Run(const HGraph::AddBatch& batch,
                     plan_incremental_mci_clique(view, knn_ids, visible_total, degree_target, plan);
                 }
             };
-            for (uint64_t worker_id = 0; worker_id < workers_here; ++worker_id) {
-                if (hgraph_.thread_pool_ != nullptr) {
-                    workers.emplace_back(hgraph_.thread_pool_->GeneralEnqueue(plan_one_row));
-                } else {
-                    workers.emplace_back(std::async(std::launch::async, plan_one_row));
+            std::exception_ptr first_exception = nullptr;
+            try {
+                for (uint64_t worker_id = 0; worker_id < workers_here; ++worker_id) {
+                    if (hgraph_.thread_pool_ != nullptr) {
+                        workers.emplace_back(hgraph_.thread_pool_->GeneralEnqueue(plan_one_row));
+                    } else {
+                        workers.emplace_back(std::async(std::launch::async, plan_one_row));
+                    }
                 }
+            } catch (...) {
+                first_exception = std::current_exception();
             }
             for (auto& worker : workers) {
-                worker.get();
+                try {
+                    worker.get();
+                } catch (...) {
+                    if (first_exception == nullptr) {
+                        first_exception = std::current_exception();
+                    }
+                }
+            }
+            if (first_exception != nullptr) {
+                std::rethrow_exception(first_exception);
             }
         }
         const auto phase_t1 = std::chrono::steady_clock::now();

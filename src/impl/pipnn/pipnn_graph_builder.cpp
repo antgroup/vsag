@@ -4610,7 +4610,8 @@ PiPNNPipeline::parallel_for(uint64_t total,
     if (total == 0) {
         return;
     }
-    if (thread_pool_ == nullptr or thread_count_ <= 1 or total <= block_size) {
+    if (thread_pool_ == nullptr or thread_pool_->IsCurrentThread() or thread_count_ <= 1 or
+        total <= block_size) {
         task(0, total);
         return;
     }

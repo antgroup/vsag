@@ -18,3 +18,7 @@ set(HGRAPH_SRCS
 
 add_library(hgraph OBJECT ${HGRAPH_SRCS})
 target_link_libraries(hgraph PRIVATE coverage_config vsag_src_common)
+
+if (ENABLE_TESTS)
+    target_compile_definitions(hgraph PRIVATE VSAG_HGRAPH_TEST_TOPK)
+endif()

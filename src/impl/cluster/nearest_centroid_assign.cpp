@@ -59,10 +59,23 @@ NearestCentroidAssign(const float* centroids,
     std::vector<std::future<void>> futures;
 
     auto wait_futures_and_clear = [&]() {
+        std::exception_ptr first_exception = nullptr;
         for (auto& future : futures) {
-            future.wait();
+            if (not future.valid()) {
+                continue;
+            }
+            try {
+                future.get();
+            } catch (...) {
+                if (first_exception == nullptr) {
+                    first_exception = std::current_exception();
+                }
+            }
         }
         futures.clear();
+        if (first_exception != nullptr) {
+            std::rethrow_exception(first_exception);
+        }
     };
 
     const auto distance_batch_size = std::min(QUERY_BS, query_count);
@@ -76,13 +89,25 @@ NearestCentroidAssign(const float* centroids,
             y_sqr[i] = FP32ComputeIP(centroids + i * dim, centroids + i * dim, dim);
         }
     };
-    for (uint64_t i = 0; i < centroid_count; i += bs) {
-        if (thread_pool_ref->IsCurrentThread()) {
-            compute_ip_func(i, std::min(i + bs, centroid_count));
-        } else {
-            futures.emplace_back(thread_pool_ref->GeneralEnqueue(
-                compute_ip_func, i, std::min(i + bs, centroid_count)));
+    if (not thread_pool_ref->IsCurrentThread()) {
+        futures.reserve((centroid_count + bs - 1) / bs);
+    }
+    try {
+        for (uint64_t i = 0; i < centroid_count; i += bs) {
+            if (thread_pool_ref->IsCurrentThread()) {
+                compute_ip_func(i, std::min(i + bs, centroid_count));
+            } else {
+                futures.emplace_back(thread_pool_ref->GeneralEnqueue(
+                    compute_ip_func, i, std::min(i + bs, centroid_count)));
+            }
         }
+    } catch (...) {
+        const auto submit_error = std::current_exception();
+        try {
+            wait_futures_and_clear();
+        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        }
+        std::rethrow_exception(submit_error);
     }
     wait_futures_and_clear();
 
@@ -162,13 +187,25 @@ NearestCentroidAssign(const float* centroids,
                 error += thread_local_error;
             }
         };
-        for (uint64_t j = 0; j < cur_query_count; j += bs) {
-            if (thread_pool_ref->IsCurrentThread()) {
-                assign_labels_func(j, std::min(j + bs, cur_query_count));
-            } else {
-                futures.emplace_back(thread_pool_ref->GeneralEnqueue(
-                    assign_labels_func, j, std::min(j + bs, cur_query_count)));
+        if (not thread_pool_ref->IsCurrentThread()) {
+            futures.reserve((cur_query_count + bs - 1) / bs);
+        }
+        try {
+            for (uint64_t j = 0; j < cur_query_count; j += bs) {
+                if (thread_pool_ref->IsCurrentThread()) {
+                    assign_labels_func(j, std::min(j + bs, cur_query_count));
+                } else {
+                    futures.emplace_back(thread_pool_ref->GeneralEnqueue(
+                        assign_labels_func, j, std::min(j + bs, cur_query_count)));
+                }
             }
+        } catch (...) {
+            const auto submit_error = std::current_exception();
+            try {
+                wait_futures_and_clear();
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
+            std::rethrow_exception(submit_error);
         }
         wait_futures_and_clear();
     }

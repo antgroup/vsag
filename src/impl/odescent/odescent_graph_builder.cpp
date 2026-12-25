@@ -474,7 +474,7 @@ ODescent::prune_graph() {
 
 void
 ODescent::parallelize_task(const std::function<void(int64_t, int64_t)>& task) {
-    if (this->thread_pool_ != nullptr) {
+    if (this->thread_pool_ != nullptr and not this->thread_pool_->IsCurrentThread()) {
         Vector<std::future<void>> futures(allocator_);
         futures.reserve((data_num_ + odescent_param_->block_size - 1) /
                         odescent_param_->block_size);
