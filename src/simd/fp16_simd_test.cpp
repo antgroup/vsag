@@ -17,6 +17,8 @@
 
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include <catch2/catch_all.hpp>
+#include <cstring>
+#include <limits>
 
 #include "simd_status.h"
 #include "unittest.h"
@@ -44,6 +46,65 @@ TEST_CASE("Encode & Decode FP16", "[ut][simd]") {
         uint16_t fp16 = generic::FloatToFP16(item);
         float decode_fp32 = generic::FP16ToFloat(fp16);
         REQUIRE(std::abs(decode_fp32 - item) < 1);
+    }
+}
+
+TEST_CASE("Encode FP16 Special Values", "[ut][simd]") {
+    auto is_nan_bits = [](float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return ((bits & 0x7F800000U) == 0x7F800000U) && ((bits & 0x007FFFFFU) != 0U);
+    };
+
+    const uint16_t qnan_fp16 = generic::FloatToFP16(std::numeric_limits<float>::quiet_NaN());
+    const uint16_t neg_qnan_fp16 = generic::FloatToFP16(-std::numeric_limits<float>::quiet_NaN());
+    float snan_low_payload = 0.0F;
+    const uint32_t snan_bits = 0x7F800001U;
+    std::memcpy(&snan_low_payload, &snan_bits, sizeof(snan_low_payload));
+    const uint16_t snan_fp16 = generic::FloatToFP16(snan_low_payload);
+    const uint16_t pos_inf_fp16 = generic::FloatToFP16(std::numeric_limits<float>::infinity());
+    const uint16_t neg_inf_fp16 = generic::FloatToFP16(-std::numeric_limits<float>::infinity());
+
+    REQUIRE((qnan_fp16 & 0x7C00U) == 0x7C00U);
+    REQUIRE((qnan_fp16 & 0x03FFU) != 0U);
+    REQUIRE((neg_qnan_fp16 & 0x7C00U) == 0x7C00U);
+    REQUIRE((neg_qnan_fp16 & 0x03FFU) != 0U);
+    REQUIRE((snan_fp16 & 0x7C00U) == 0x7C00U);
+    REQUIRE((snan_fp16 & 0x03FFU) != 0U);
+    REQUIRE(pos_inf_fp16 == 0x7C00U);
+    REQUIRE(neg_inf_fp16 == 0xFC00U);
+
+    constexpr uint64_t dim = 64;
+    std::vector<float> valid_fp32(dim, 0.25F);
+    std::vector<float> nan_fp32(dim, std::numeric_limits<float>::quiet_NaN());
+    auto valid_codes = encode_fp16(valid_fp32, dim);
+    auto nan_codes = encode_fp16(nan_fp32, dim);
+
+    REQUIRE(is_nan_bits(generic::FP16ComputeIP(valid_codes.data(), nan_codes.data(), dim)));
+    REQUIRE(is_nan_bits(generic::FP16ComputeL2Sqr(valid_codes.data(), nan_codes.data(), dim)));
+    if (SimdStatus::SupportSSE()) {
+        REQUIRE(is_nan_bits(sse::FP16ComputeIP(valid_codes.data(), nan_codes.data(), dim)));
+        REQUIRE(is_nan_bits(sse::FP16ComputeL2Sqr(valid_codes.data(), nan_codes.data(), dim)));
+    }
+    if (SimdStatus::SupportAVXF16C()) {
+        REQUIRE(is_nan_bits(avx::FP16ComputeIP(valid_codes.data(), nan_codes.data(), dim)));
+        REQUIRE(is_nan_bits(avx::FP16ComputeL2Sqr(valid_codes.data(), nan_codes.data(), dim)));
+    }
+    if (SimdStatus::SupportAVX2F16C()) {
+        REQUIRE(is_nan_bits(avx2::FP16ComputeIP(valid_codes.data(), nan_codes.data(), dim)));
+        REQUIRE(is_nan_bits(avx2::FP16ComputeL2Sqr(valid_codes.data(), nan_codes.data(), dim)));
+    }
+    if (SimdStatus::SupportAVX512F16C()) {
+        REQUIRE(is_nan_bits(avx512::FP16ComputeIP(valid_codes.data(), nan_codes.data(), dim)));
+        REQUIRE(is_nan_bits(avx512::FP16ComputeL2Sqr(valid_codes.data(), nan_codes.data(), dim)));
+    }
+    if (SimdStatus::SupportNEON()) {
+        REQUIRE(is_nan_bits(neon::FP16ComputeIP(valid_codes.data(), nan_codes.data(), dim)));
+        REQUIRE(is_nan_bits(neon::FP16ComputeL2Sqr(valid_codes.data(), nan_codes.data(), dim)));
+    }
+    if (SimdStatus::SupportSVE()) {
+        REQUIRE(is_nan_bits(sve::FP16ComputeIP(valid_codes.data(), nan_codes.data(), dim)));
+        REQUIRE(is_nan_bits(sve::FP16ComputeL2Sqr(valid_codes.data(), nan_codes.data(), dim)));
     }
 }
 

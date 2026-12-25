@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <limits>
 #include <vector>
 
 #include "half_precision_quantizer.h"
@@ -110,4 +111,26 @@ TEST_CASE("FP16 storage decode preserves legacy bit mapping", "[ut][FP16Quantize
                     BitCast<uint32_t>(generic::FP16ToFloat(codes[i])));
         }
     }
+}
+
+TEST_CASE("FP16 Cosine NaN Vector Preserves NaN Distance", "[ut][FP16Quantizer]") {
+    constexpr uint64_t dim = 64;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    FP16Quantizer<MetricType::METRIC_TYPE_COSINE> quantizer(dim, allocator.get());
+
+    std::vector<float> valid_vec(dim, 0.5F);
+    std::vector<float> nan_vec(dim, 0.5F);
+    nan_vec[0] = std::numeric_limits<float>::quiet_NaN();
+
+    std::vector<uint8_t> valid_codes(quantizer.GetCodeSize());
+    std::vector<uint8_t> nan_codes(quantizer.GetCodeSize());
+    REQUIRE(quantizer.EncodeOne(valid_vec.data(), valid_codes.data()));
+    REQUIRE(quantizer.EncodeOne(nan_vec.data(), nan_codes.data()));
+
+    auto is_nan_bits = [](float v) {
+        const auto bits = BitCast<uint32_t>(v);
+        return ((bits & 0x7F800000U) == 0x7F800000U) && ((bits & 0x007FFFFFU) != 0U);
+    };
+    REQUIRE(is_nan_bits(quantizer.Compute(valid_codes.data(), nan_codes.data())));
+    REQUIRE(is_nan_bits(quantizer.Compute(nan_codes.data(), nan_codes.data())));
 }
