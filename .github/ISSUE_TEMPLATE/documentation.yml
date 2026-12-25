@@ -21,7 +21,7 @@ body:
     id: doc_url_or_path
     attributes:
       label: URL or repository path
-      description: e.g. `https://vsag.io/docs/en/indexes/hgraph` or `docs/hgraph.md:42`.
+      description: e.g. `https://vsag.io/docs/en/indexes/hgraph.html` or `docs/docs/en/src/indexes/hgraph.md:42`.
     validations:
       required: true
 

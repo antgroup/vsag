@@ -28,7 +28,7 @@ languages: cpp, python
 | 稀疏词项权重向量（BM25、SPLADE、BGE-M3） | [SINDI_V2](../indexes/sindi_v2.md)（`"sindi_v2"`） | Tier 1 | `sparse`；`ip`（`1 - inner_product`） | 按词项组织的倒排布局，倒排链与重排存储均支持纯内存或磁盘后端。 |
 | 多向量词元集合（ColBERT / MaxSim），生产规模 | [SIMQ](../indexes/simq.md)（`"simq"`） | Tier 1 | `float32`, `float16`；`ip`（仅 C++） | 代表向量图粗排路由（`coarse_k`）加候选文档 MaxSim 精排（`rerank_k`）。 |
 | 多向量词元集合，小规模语料或精确真值计算 | [WARP](../indexes/warp.md)（`"warp"`） | Tier 2 | `float32`, `float16`；`ip`, `l2`（仅 C++） | 多线程穷举计算全部文档的精确 MaxSim 得分，无图路由召回损失。 |
-| 多租户或 `/` 层级目录隔离检索 | [Pyramid](../indexes/pyramid.md)（`"pyramid"`） | Tier 2 | `float32`, `float16`, `bfloat16`, `int8`；`l2`, `ip`, `cosine`（C++ `Dataset::Paths`） | 共享单份编码向量并按路径前缀构建独立子图，避免低占比租户跨分区空跳。 |
+| 多租户或 `/` 层级目录隔离检索 | [Pyramid](../indexes/pyramid.md)（`"pyramid"`） | Tier 2 | `float32`, `float16`, `bfloat16`；`l2`, `ip`, `cosine`（C++ `Dataset::Paths`） | 共享单份编码向量并按路径前缀构建独立子图，避免低占比租户跨分区空跳。 |
 
 完整可运行示例请参考[稠密向量检索](../scenarios/dense_search.md)、[稀疏向量检索](../scenarios/sparse_search.md)、[多向量检索](../scenarios/multi_vector_search.md)与[多租户与分区检索](../scenarios/multi_tenant_search.md)。
 

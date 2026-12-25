@@ -32,7 +32,7 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
 
 当默认配置不满足特定数据分布或部署限制时，可按需选用以下专用能力：
 
-- **专用索引**：[LazyHGraph](indexes/lazy_hgraph.md) 在小规模 `float32` 数据集上先走精确扫描、达阈值后再转为图索引；[Pyramid](indexes/pyramid.md) 按 `/` 层级路径前缀隔离检索（详见[多租户与分区检索](scenarios/multi_tenant_search.md)）；[BruteForce](indexes/brute_force.md) 与 [WARP](indexes/warp.md) 分别提供单向量与多向量的精确检索基线。
+- **专用索引**：[LazyHGraph](indexes/lazy_hgraph.md) 在小规模 `float32`、`float16` 或 `bfloat16` 数据集上先走精确扫描、达阈值后再转为图索引；[Pyramid](indexes/pyramid.md) 按 `/` 层级路径前缀隔离检索（详见[多租户与分区检索](scenarios/multi_tenant_search.md)）；[BruteForce](indexes/brute_force.md) 与 [WARP](indexes/warp.md) 分别提供单向量与多向量的精确检索基线。
 - **高压缩比与变换量化**：[乘积量化（`pq`）](quantization/pq.md)、[PQ FastScan（`pqfs`）](quantization/pqfs.md)、[SAQ](quantization/saq.md) 与[量化变换（`tq`）](quantization/quantization_transform.md) 面向更严苛的内存预算或非均匀向量分布。
 - **评估与自动调参**：[AutoTune 工具](tuning/autotune_and_eval.md#autotune) 与[性能评估工具](tuning/autotune_and_eval.md#性能评估工具) 支持在目标召回率约束下搜索构建与查询参数组合。
 - **轻量运行时**：[VSAG Lite](development/lite_first.md)（`[Experimental]`）提供精简第三方依赖的独立 C++17 子集，适合资源受限环境集成。
@@ -60,10 +60,19 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
   - 轻量子集：[VSAG Lite](development/lite_first.md)（`[Experimental]`）。
 - **架构、贡献与项目资源** — 面向源码编译、二次开发、问题反馈与版本查阅：
   - 源码构建与工程结构：[编译构建](development/building.md)、[离线 / 内网环境构建](development/offline_build.md)、[代码目录结构](development/code_structure.md)与[运行测试](development/testing.md)。
-  - 社区贡献规范：[贡献到 VSAG](development/contributing.md)、[C++ 编码指南](development/coding_style.md)与[使用 AI Agent 创建 Issue](resources/filing_issues_with_agent.md)。
-  - 项目资料：[FAQ 常见问题](resources/faq.md)、[版本日志](resources/release_notes.md)、[科研论文](resources/research_papers.md)与[开源社区](resources/community.md)。
+  - 社区贡献规范：[贡献到 VSAG](development/contributing.md)、[C++ 编码指南](development/coding_style.md)、[新索引接入检查清单](development/new_index_checklist.md)与[使用 AI Agent 创建 Issue](resources/filing_issues_with_agent.md)。
+  - 项目资料：[FAQ 常见问题](resources/faq.md)、[版本日志](resources/release_notes.md)、[科研论文](resources/research_papers.md)、[关联项目](resources/related_projects.md)、[开源社区](resources/community.md)与[贡献者列表](misc/contributors.md)。
 
 首次评估或接入 VSAG 时，建议先完整读完**快速上手与核心概念**，再按需调整索引参数。若已在生产环境运行索引，需要进一步压缩内存、提升吞吐或对接宿主内存分配器与自定义 IO，可直接前往**选型、调优与生产集成**及对应的**参考手册**章节。
+
+## 配合 AI 编程助手使用
+
+VSAG 提供机器可读的文档索引、JSON Schema 以及随包分发的编程助手技能（Skill），方便在对话式大模型、IDE `@Docs` 检索与自动化配置校验中直接接入：
+
+- **文档爬虫与 IDE `@Docs` 索引**：抓取 <https://vsag.io/llms.txt>（按全书五部分组织的原始 `.md` 链接目录，附带 Tier 分级标签）；获取单页原始 Markdown 时，可直接点击页面顶栏的**复制 Markdown** 按钮，或将页面 URL 末尾的 `.html` 替换为 `.md`（以 `/` 或 `/index.html` 结尾的目录页对应 `README.md`）。
+- **单文件对话上下文**：直接向大模型提问时可挂载 <https://vsag.io/llms-core.txt>（聚合全部 Tier 1 完整文档与 Tier 2 核心快速上手摘要，剔除实验性或旧版功能及贡献者内部章节）。
+- **JSON 参数配置校验**：基于 Draft 2020-12 规范的 <https://vsag.io/docs/schemas/index-build.schema.json> 与 <https://vsag.io/docs/schemas/index-search.schema.json> 校验 `CreateIndex` 与 `KnnSearch` 的 JSON 参数。
+- **本地编程助手技能（`vsag-usage`）**：执行 `pip install pyvsag` 后，运行 `pyvsag skill --path`（或在 Python 中调用 `pyvsag.get_skill_path()`；运行 `pyvsag skill --print` 可将 `SKILL.md` 内容输出至标准输出），即可在 Claude Code、Cursor、Codex 或 Antigravity 中挂载内置技能包。
 
 ## 项目链接
 

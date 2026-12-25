@@ -88,7 +88,7 @@ int main() {
 }
 ```
 
-### Python (`pyvsag`)
+### Python（`pyvsag`）
 
 ```python
 import json
@@ -273,6 +273,7 @@ void RunProfiledIvfSearch(const vsag::IndexPtr& index, vsag::SearchRequest& requ
 | `score_wall_ms`、`merge_wall_ms`、`sort_wall_ms`、`filter_wall_ms` | 仅全局排序过滤路径：互不重叠的打分建堆、堆顶初始化、按需选优去重及并行过滤耗时（`dedup_wall_ms` 恒为 `0`，`sort_candidates` 为去重前候选数）。 |
 | `start_ms`、`end_ms`、`wall_ms`、`cpu_ms` | 单 worker（`[IVF_WORKER]`）相对扫描起点的起止时刻、执行时长与线程 CPU 耗时。 |
 | `buckets`、`candidates`、`batches`、`attr_ms`、`dist_ms` | 单 worker 扫描桶数、提交距离回调的候选数与批次数、属性过滤耗时及距离回调耗时。 |
+| `attr_rejected` | 评分前被属性条件拒绝的有效桶条目数。副本分别计数，不含无效槽位和后置过滤拒绝。对于成功且未超时的请求，先跨 worker 汇总，再按 `sum(attr_rejected) / (sum(attr_rejected) + sum(candidates))` 计算剪枝率；分母为零时不计算。 |
 
 ## 工作原理
 

@@ -16,6 +16,7 @@
       <path d="M0,0 L10,5 L0,10 z" fill="#3e3a39"/>
     </marker>
   </defs>
+  <rect width="720" height="220" rx="8" fill="#ffffff"/>
 
   <!-- title -->
   <text class="lbl" x="20" y="26">float 范围 &#x2192; 2&#x1D4F; 个 bin（此处 b = 3，共 8 个 bin）</text>

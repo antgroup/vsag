@@ -32,7 +32,7 @@ Start with the recommended Tier 1 defaults below unless your workload requires a
 
 Specialized options cover workloads outside those defaults:
 
-- **Specialized indexes**: [LazyHGraph](indexes/lazy_hgraph.md) starts small `float32` collections as exact scans before converting to a graph; [Pyramid](indexes/pyramid.md) scopes queries by `/` hierarchical path prefixes (see [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md)); [BruteForce](indexes/brute_force.md) and [WARP](indexes/warp.md) provide exact single-vector and multi-vector baselines.
+- **Specialized indexes**: [LazyHGraph](indexes/lazy_hgraph.md) starts small `float32`, `float16`, or `bfloat16` collections as exact scans before converting to a graph; [Pyramid](indexes/pyramid.md) scopes queries by `/` hierarchical path prefixes (see [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md)); [BruteForce](indexes/brute_force.md) and [WARP](indexes/warp.md) provide exact single-vector and multi-vector baselines.
 - **Specialized compression**: [Product Quantization (`pq`)](quantization/pq.md), [PQ FastScan (`pqfs`)](quantization/pqfs.md), [SAQ](quantization/saq.md), and [Transform Quantizer (`tq`)](quantization/quantization_transform.md) address tighter memory budgets or skewed vector distributions.
 - **Evaluation and auto-tuning**: [AutoTune](tuning/autotune_and_eval.md#autotune) and the [Evaluation Tool](tuning/autotune_and_eval.md#evaluation-tool) search build and query parameter combinations against target recall thresholds.
 - **Lightweight runtime**: [VSAG Lite](development/lite_first.md) (`[Experimental]`) builds a reduced-dependency standalone C++17 subset for resource-constrained deployments.
@@ -60,10 +60,19 @@ This documentation is organized into five parts matching the sidebar navigation:
   - Lightweight subset: [VSAG Lite](development/lite_first.md) (`[Experimental]`).
 - **Contributing and Project** — Build and test VSAG from source, contribute changes, or consult project records:
   - Source builds and layout: [Building](development/building.md), [Offline / Air-gapped Builds](development/offline_build.md), [Code Structure](development/code_structure.md), and [Running Tests](development/testing.md).
-  - Contribution workflow: [Contributing](development/contributing.md), [C++ Coding Guide](development/coding_style.md), and [Filing Issues with an AI Agent](resources/filing_issues_with_agent.md).
-  - Project resources: [FAQ](resources/faq.md), [Release Notes](resources/release_notes.md), [Research Papers](resources/research_papers.md), and [Community](resources/community.md).
+  - Contribution workflow: [Contributing](development/contributing.md), [C++ Coding Guide](development/coding_style.md), [New Index Integration Checklist](development/new_index_checklist.md), and [Filing Issues with an AI Agent](resources/filing_issues_with_agent.md).
+  - Project resources: [FAQ](resources/faq.md), [Release Notes](resources/release_notes.md), [Research Papers](resources/research_papers.md), [Related Projects](resources/related_projects.md), [Community](resources/community.md), and [Contributors](misc/contributors.md).
 
 If you are evaluating VSAG for the first time, complete **Start Here** end to end before tuning index parameters. If you already run an index in production and need higher throughput, lower memory usage, or custom host allocators and I/O readers, jump directly to **Selection, Tuning, and Production** and the corresponding **Reference Manual** page.
+
+## Using VSAG with AI assistants
+
+VSAG publishes machine-readable documentation, JSON Schemas, and a packaged coding-agent skill for LLM chat tools, IDE `@Docs` indexers, and automated validators:
+
+- **Doc crawlers and IDE `@Docs`**: index <https://vsag.io/llms.txt> (5-Part catalog of raw `.md` URLs with tier tags), or fetch any single page as raw Markdown via the top-bar **Copy Markdown** button or by replacing `.html` with `.md` (`README.md` for directory URLs ending in `/` or `/index.html`).
+- **Single-file chat context**: attach <https://vsag.io/llms-core.txt> when prompting an LLM directly (includes full Tier 1 pages and concise Tier 2 quick-starts while omitting experimental or legacy features and contributor internals).
+- **JSON configuration validation**: validate `CreateIndex` and `KnnSearch` JSON payloads against the Draft 2020-12 schemas at <https://vsag.io/docs/schemas/index-build.schema.json> and <https://vsag.io/docs/schemas/index-search.schema.json>.
+- **Local coding-agent skill (`vsag-usage`)**: after `pip install pyvsag`, run `pyvsag skill --path` (or `pyvsag.get_skill_path()` in Python; `pyvsag skill --print` outputs `SKILL.md`) to attach the bundled skill in Claude Code, Cursor, Codex, or Antigravity.
 
 ## Project links
 

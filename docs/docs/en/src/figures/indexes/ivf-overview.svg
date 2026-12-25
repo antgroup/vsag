@@ -42,6 +42,7 @@
 
     .note-box    { fill: #ffffff; stroke: #e2e8f0; stroke-width: 1; }
   </style>
+  <rect width="780" height="560" rx="8" fill="#ffffff"/>
 
   <!-- Header -->
   <text class="title"    x="40" y="34">IVF</text>

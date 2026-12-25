@@ -1,6 +1,6 @@
 <!-- agent-hints
 canonical: README.md
-purpose: VSAG project landing page (intro, index matrix, performance, installation, Quickstart, links)
+purpose: VSAG project landing page (intro, key capabilities, performance, installation, Quickstart, links)
 key-facts:
   - VSAG is a C++ vector indexing library with C++17 headers, C API, pyvsag (Python), and vsag (Node.js/TS) bindings
   - Tier 1 recommended defaults are hgraph and ivf (dense), sindi_v2 (sparse, in-memory & disk), and simq (multi-vector MaxSim)
@@ -49,37 +49,12 @@ Full user documentation is published at **[vsag.io/docs/en/](https://vsag.io/doc
 
 ### Key Capabilities
 
-#### Index Matrix ([overview](./docs/docs/en/src/indexes/README.md) · [selection guide](./docs/docs/en/src/tuning/selection_guide.md))
-
-| Index | Factory name | Tier | Modality & metrics | Primary workload |
-| --- | --- | --- | --- | --- |
-| [HGraph](./docs/docs/en/src/indexes/hgraph.md) | `"hgraph"` | **Tier 1** | Dense (`float32`/`float16`/`bfloat16`/`int8`; `l2`, `ip`, `cosine`) | Default proximity graph with quantized traversal, precise reorder, filtering, and online `Add` / `Remove`. |
-| [IVF](./docs/docs/en/src/indexes/ivf.md) | `"ivf"` | **Tier 1** | Dense (`float32`/`float16`/`bfloat16`; `l2`, `ip`, `cosine`) | Partitioned inverted lists (`kmeans`, `e_means`, `gno_imi`, optional CUDA training) for 100M+ tight-RAM and batch scans. |
-| [SINDI_V2](./docs/docs/en/src/indexes/sindi_v2.md) | `"sindi_v2"` | **Tier 1** | Sparse (`sparse`; `ip`) | Primary sparse inverted index for BM25 and learned sparse vectors across in-memory and disk I/O. |
-| [SIMQ](./docs/docs/en/src/indexes/simq.md) | `"simq"` | **Tier 1** | Multi-vector (`float32`/`float16`; `ip` MaxSim) | Two-stage representative-graph token routing plus MaxSim document reranking for ColBERT-style late interaction. |
-| [LazyHGraph](./docs/docs/en/src/indexes/lazy_hgraph.md) | `"lazy_hgraph"` | Tier 2 | Dense (`float32`/`float16`/`bfloat16`; `l2`, `ip`, `cosine`) | Starts small tables as exact flat scans and converts in place to `hgraph` at `transition_threshold`. |
-| [Pyramid](./docs/docs/en/src/indexes/pyramid.md) | `"pyramid"` | Tier 2 | Dense (`float32`/`float16`/`bfloat16`; `l2`, `ip`, `cosine`) | Multi-tenant and catalog search scoped by `/` hierarchical path prefixes ([guide](./docs/docs/en/src/scenarios/multi_tenant_search.md)). |
-| [BruteForce](./docs/docs/en/src/indexes/brute_force.md) / [WARP](./docs/docs/en/src/indexes/warp.md) | `"brute_force"`, `"warp"` | Tier 2 | Dense & Multi-vector | Exhaustive exact baselines for small collections and recall ground-truth evaluation. |
-| [SINDI Tiered (Experimental)](./docs/docs/en/src/indexes/sindi_tiered.md) | `"sindi_tiered"` | Tier 3 | Sparse (`sparse`; `ip`) | Build-once sparse search with tiered postings and optional in-memory (DMQ8, FP16, FP32) or disk (FP16, FP32) reranking. |
-| [SINDI (Legacy)](./docs/docs/en/src/indexes/sindi.md) | `"sindi"` | Tier 3 | Sparse (`sparse`; `ip`) | Legacy window-first in-memory sparse format retained for existing snapshots; use `"sindi_v2"` for new builds. |
-
-#### Quantization, Persistence & Tooling
-
-- **Quantization & Reorder** ([overview](./docs/docs/en/src/quantization/README.md)):
-  - **Tier 1 defaults**: `fp32`, training-free [`fp16`](./docs/docs/en/src/quantization/fp16_bf16.md), [`sq8`](./docs/docs/en/src/quantization/sq.md) / [`sq8_uniform`](./docs/docs/en/src/quantization/sq_uniform.md) with optional `fp16`/`fp32` reorder in RAM or on SSD, and [`rabitq`](./docs/docs/en/src/quantization/rabitq.md) (1-bit binary traversal plus multi-bit [`rabitq` `x+y` split](./docs/docs/en/src/quantization/rabitq_split.md) without keeping a float copy).
-  - **Tier 2 specialized**: `bf16`, `sq4` / `sq4_uniform`, [`pq`](./docs/docs/en/src/quantization/pq.md) / [`pqfs`](./docs/docs/en/src/quantization/pqfs.md), [`saq`](./docs/docs/en/src/quantization/saq.md), and [`tq`](./docs/docs/en/src/quantization/quantization_transform.md) transform chains.
-- **Persistence, Disk Search & Filtering**: Self-describing streaming snapshots (`SerializeStreaming` / `Index::Load`) alongside `BinarySet` and zero-copy `ReaderSet` ([persistence](./docs/docs/en/src/scenarios/persistence.md), [disk search](./docs/docs/en/src/scenarios/disk_search.md)), single-stage ID and `AttributeSet` predicates ([filtered search](./docs/docs/en/src/advanced/filtered_search.md)), range and iterator search ([query modes](./docs/docs/en/src/scenarios/query_modes.md)), and custom `Allocator`, `ThreadPool`, and `Reader` I/O ([runtime integration](./docs/docs/en/src/tuning/runtime_integration.md)).
-- **AutoTune, Evaluation & AI-Native Stack**: Offline `AutoTune` parameter search and `eval_performance` benchmarking ([automated tuning & evaluation](./docs/docs/en/src/tuning/autotune_and_eval.md)), online `Index::Tune` and `pyvsag-analyze-index` ([diagnostics](./docs/docs/en/src/tuning/diagnostics.md), [tools/](./tools/README.md)), Draft 2020-12 [JSON Schemas](./docs/schemas/README.md), [`llms.txt`](https://vsag.io/llms.txt), and [`skills/vsag-usage`](./skills/vsag-usage/SKILL.md) (discoverable in Python via `pyvsag.get_skill_path()`).
-
-### Documentation Map
-
-The [5-Part documentation](https://vsag.io/docs/en/) covers every workflow from first install to production integration:
-
-1. **Start Here**: [Installation](https://vsag.io/docs/en/guide/installation.html) · [5-Minute Quickstart](https://vsag.io/docs/en/guide/quickstart.html) · [Core Concepts](https://vsag.io/docs/en/guide/core_concepts.html)
-2. **Scenario Guides**: [Dense Search](https://vsag.io/docs/en/scenarios/dense_search.html) · [Sparse Search](https://vsag.io/docs/en/scenarios/sparse_search.html) · [Multi-Vector Search](https://vsag.io/docs/en/scenarios/multi_vector_search.html) · [Filtering](https://vsag.io/docs/en/advanced/filtered_search.html) · [Multi-Tenant Search](https://vsag.io/docs/en/scenarios/multi_tenant_search.html) · [Disk Search](https://vsag.io/docs/en/scenarios/disk_search.html) · [Persistence](https://vsag.io/docs/en/scenarios/persistence.html)
-3. **Selection, Tuning & Production**: [Selection Guide](https://vsag.io/docs/en/tuning/selection_guide.html) · [AutoTune & Evaluation](https://vsag.io/docs/en/tuning/autotune_and_eval.html) · [Diagnostics](https://vsag.io/docs/en/tuning/diagnostics.html) · [Runtime Integration](https://vsag.io/docs/en/tuning/runtime_integration.html)
-4. **Reference Manual**: [Indexes](https://vsag.io/docs/en/indexes/) · [Quantization](https://vsag.io/docs/en/quantization/) · [Index Parameters](https://vsag.io/docs/en/resources/index_parameters.html) · [C++ API](https://vsag.io/docs/en/api/) · [Python (`pyvsag`)](https://vsag.io/docs/en/guide/pyvsag.html) · [C API](https://vsag.io/docs/en/guide/c_api.html) · [Node.js / TypeScript](https://vsag.io/docs/en/api/typescript.html)
-5. **Contributing & Project**: [Building](https://vsag.io/docs/en/development/building.html) · [FAQ](https://vsag.io/docs/en/resources/faq.html) · [Release Notes](https://vsag.io/docs/en/resources/release_notes.html) · [Research Papers](https://vsag.io/docs/en/resources/research_papers.html)
+- **Index Families** ([overview](./docs/docs/en/src/indexes/README.md)):
+  - **Dense**: [HGraph](./docs/docs/en/src/indexes/hgraph.md), [LazyHGraph](./docs/docs/en/src/indexes/lazy_hgraph.md), [IVF](./docs/docs/en/src/indexes/ivf.md) (`kmeans`, `e_means`, `gno_imi`, and optional CUDA GPU construction), [Pyramid](./docs/docs/en/src/indexes/pyramid.md) (hierarchical/multi-tenant paths), and [BruteForce](./docs/docs/en/src/indexes/brute_force.md).
+  - **Sparse**: [SINDI](./docs/docs/en/src/indexes/sindi.md) and [SINDI_V2](./docs/docs/en/src/indexes/sindi_v2.md) support inverted-list search. Experimental [Tiered SINDI](./docs/docs/en/src/indexes/sindi_tiered.md) supports build-once sparse search with optional in-memory or disk-based reranking.
+  - **Multi-Vector**: [SIMQ](./docs/docs/en/src/indexes/simq.md) and [WARP](./docs/docs/en/src/indexes/warp.md) for ColBERT-style MaxSim retrieval.
+- **Quantization & Compression** ([overview](./docs/docs/en/src/quantization/README.md)): `fp32`, native `fp16` / `bf16`, `sq8` / `sq4` (including SIMD-friendly `sq8_uniform` / `sq4_uniform` and per-vector `sq8_local` / `sq4_local`), `pq` / `pqfs`, `rabitq` (1-bit and multi-bit x+y split), [`saq`](./docs/docs/en/src/quantization/saq.md), and transform chains (`tq`).
+- **Platforms & Tools**: Supports Linux (`x86_64` / `aarch64`) and macOS Apple Silicon (`arm64`, C++ and Python wheels). Includes benchmarking, auto-tuning, index analysis, and compatibility verification utilities under [tools/](./tools/README.md).
 
 ## Performance
 The VSAG algorithm SINDI for sparse vector search achieves a breakthrough in performance, substantially outperforming previous **state-of-the-art (SOTA)** solutions. In our internal tests on a 40-core Intel(R) Xeon(R) Silver 4210R CPU, VSAG's QPS exceeds that of the previous SOTA algorithm, Zilliz, by 166% on the sparse-full(8M) at 98% recall. While the official ann-benchmarks on sparse track runs on an Azure Standard D8lds v5 VM, we plan to submit our results under the official benchmark environment soon to formally validate this performance leap.

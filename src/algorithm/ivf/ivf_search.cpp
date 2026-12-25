@@ -689,6 +689,9 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
                 }
                 const auto origin_id = inner_id / buckets_per_data_;
                 if (attr_filter != nullptr and not attr_filter->CheckValid(offset)) {
+                    if (worker != nullptr) {
+                        ++worker->attr_rejected;
+                    }
                     if (reasoning_ctx != nullptr) {
                         reasoning_ctx->RecordFilterReject(origin_id);  // [reasoning]
                     }

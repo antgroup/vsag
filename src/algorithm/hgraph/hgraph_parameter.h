@@ -92,6 +92,8 @@ public:
     SparseGraphDatacellParamPtr hierarchical_graph_param{nullptr};
 
     ODescentParameterPtr odescent_param{nullptr};
+    bool use_d2graph{false};
+    int d2_dim{0};
     PiPNNGraphBuilderParameter pipnn_param{};
 
     std::string graph_type{GRAPH_TYPE_VALUE_NSW};
@@ -148,6 +150,7 @@ public:
     // costs time, so such searches run without it.
     static constexpr double DISTANCE_EARLY_STOP_MIN_EF_TO_K = 1.25;
 
+    int d2_rerank{0};
     int64_t ef_search{30};
     uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
     bool early_stop{false};

@@ -18,7 +18,7 @@ VSAG is an open-source vector indexing library initiated by Ant Group and develo
 ## Governance
 
 - Maintainers review pull requests, manage releases, and triage issues.
-- Every pull request targeting `main` requires at least one approving review and passing CI checks.
+- Every pull request targeting `main` requires maintainer authorization (`/approve`, or implicit on an allowlisted maintainer's own non-draft PR), approval from both review bots (`@vsag-bot` and `@vsag-lgtm`), passing `DCO`, `Mergify Merge Protections`, and `PR CI Gate` checks, and a passing `@vsag-bot` Risk Check before automatic squash merge.
 - Mergify requires both a `kind/*` label and a `version/*` label on every pull request targeting `main`; see [Contributing to VSAG](../development/contributing.md).
 
 ## Ways to Contribute

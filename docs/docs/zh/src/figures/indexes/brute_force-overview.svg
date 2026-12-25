@@ -40,6 +40,7 @@
     .step-badge  { fill: #e8590c; stroke: #ffffff; stroke-width: 2; }
     .step-num    { fill: #ffffff; font-weight: 700; font-size: 11px; }
   </style>
+  <rect width="780" height="560" rx="8" fill="#ffffff"/>
 
   <text class="title"    x="40" y="34">BruteForce</text>
   <text class="subtitle" x="40" y="52">精确线性扫描 · 与每个存储向量逐一比对 · 可选的查询内并行</text>

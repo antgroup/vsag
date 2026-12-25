@@ -12,7 +12,7 @@ Multi-tenant and partitioned search isolates tenant namespaces or hierarchical c
 | At a glance | Details |
 | --- | --- |
 | Recommended index | [Pyramid](../indexes/pyramid.md) (`"pyramid"`, Tier 2 — Specialized) |
-| Supported `dtype` | `float32`, `float16`, `bfloat16`, `int8` (`int8` with `int8` or `pq` base quantization, non-PiPNN) |
+| Supported `dtype` | `float32`, `float16`, `bfloat16` |
 | Metrics | `l2` (squared L2), `ip` (`1 - dot`), `cosine` (`1 - cosine_similarity`) |
 | Languages | C++17+ (`Dataset::Paths` in `include/vsag/dataset.h`; `Paths` is not yet exposed in `pyvsag` or the C API) |
 | Related | [Pyramid](../indexes/pyramid.md), [Filtering and Hybrid Search](../advanced/filtered_search.md), [Dense Vector Search](dense_search.md) |

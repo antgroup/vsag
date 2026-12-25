@@ -17,7 +17,7 @@ This chapter documents VSAG's public C++17 API installed under `include/vsag/`. 
 | Namespace & standard | `vsag` namespace, C++17 or newer |
 | Related | [5-Minute Quickstart](../guide/quickstart.md), [Core Concepts](../guide/core_concepts.md), [Indexes](../indexes/), [Index Parameters](../resources/index_parameters.md) |
 
-> To configure index build and search JSON keys (`index_param`, quantizers, and runtime options), see [Indexes](../indexes/), [Quantization](../quantization/), and [Index Parameters](../resources/index_parameters.md). For other language bindings, see [Python (`pyvsag`)](../guide/pyvsag.md) and [C API](../guide/c_api.md).
+> To configure index build and search JSON keys (`index_param`, quantizers, and runtime options), see [Indexes](../indexes/), [Quantization](../quantization/), and [Index Parameters](../resources/index_parameters.md). For other language bindings, see [Python (`pyvsag`)](../guide/pyvsag.md), [C API](../guide/c_api.md), and [Node.js / TypeScript (vsag)](typescript.md).
 
 ## Include and namespace
 

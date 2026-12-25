@@ -6,7 +6,7 @@ runs a k-NN search; pick one as a template and swap in your data.
 
 ## Prerequisites
 
-- Linux (`x86_64` or `aarch64`, glibc 2.28+) and CPython 3.10+. See the
+- Linux (`x86_64` or `aarch64`, glibc 2.28+) or macOS 15+ on Apple Silicon (`arm64`), with CPython 3.10+. See the
   [pyvsag guide](../../docs/docs/en/src/guide/pyvsag.md) for the full requirements.
 - `pyvsag` itself, which installs NumPy as a dependency:
   ```bash
@@ -52,4 +52,4 @@ across languages. Use the numbered examples for new code.
   are welcome — see
   [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
 - For deeper conceptual material, see the user guide at
-  [https://vsag.io/docs](https://vsag.io/docs).
+  [https://vsag.io/docs/en/](https://vsag.io/docs/en/).

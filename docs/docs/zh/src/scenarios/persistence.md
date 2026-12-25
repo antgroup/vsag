@@ -36,12 +36,12 @@ VSAG 提供两套独立的索引二进制持久化格式：面向单文件上线
 | [SINDI_V2](../indexes/sindi_v2.md)（`"sindi_v2"`） | 支持 (2) | 支持 (2) | 不支持 | 支持 |
 | [SIMQ](../indexes/simq.md)（`"simq"`） | 不支持 | 支持 | 不支持 | 仅 C++ (4) |
 | [LazyHGraph](../indexes/lazy_hgraph.md)（`"lazy_hgraph"`） | 不支持 (3) | 支持 | 不支持 | 支持 |
-| [Pyramid](../indexes/pyramid.md)（`"pyramid"`） | 支持 | 支持 | 不支持 | 支持 (4) |
+| [Pyramid](../indexes/pyramid.md)（`"pyramid"`） | 支持 (1) | 支持 | 不支持 | 支持 (4) |
 | [BruteForce](../indexes/brute_force.md)（`"brute_force"`） | 支持 | 支持 | 不支持 | 支持 |
 | [WARP](../indexes/warp.md)（`"warp"`） | 支持 | 支持 | 不支持 | 仅 C++ (4) |
 | [SINDI](../indexes/sindi.md)（`"sindi"`）`[Legacy]` | 支持 (2) | 支持 (2) | 不支持 | 支持 |
 
-1. HGraph 默认支持流式序列化；若开启 MCI（`use_mci` 或 MCI 构建参数）或处于增量 PiPNN 状态，则必须改用 `Serialize` / `Deserialize`。
+1. HGraph 与 Pyramid 默认支持流式序列化；若 HGraph 开启 MCI（`use_mci` 或 MCI 构建参数），或 HGraph / Pyramid 处于增量 PiPNN 状态（`pipnn_incremental_add: true`），则必须改用 `Serialize` / `Deserialize`。
 2. 可变（mutable）与只读（immutable）`sindi_v2`、`sindi` 均支持流式与 footer 两种格式；开启时间路由的可变稀疏索引在反序列化恢复后可正常查询，但拒绝继续增量 `Add()`。
 3. `"lazy_hgraph"` 及通用懒加载包装（`"lazy": {"enabled": true}`）不支持流式序列化，请使用 `Serialize` / `Deserialize`。
 4. 虽然 `pyvsag` 的 `save()` 与 `load()` 封装了通用文件流 C ABI，但多向量数据集（`simq` 与 `warp` 使用的 `Dataset::MultiVectors`）仅提供 C++ 接口，且 `pyramid` 层级分区依赖的 `Dataset::Paths` 尚未在 `pyvsag` 中暴露。

@@ -17,6 +17,7 @@ include (CheckCXXCompilerFlag)
 include (CheckCXXSourceCompiles)
 
 set (SIMD_SRCS
+        d2_simd.cpp
         generic.cpp
         sse.cpp
         avx.cpp
@@ -126,9 +127,9 @@ if (DIST_CONTAINS_AVX512)
         }" PIPNN_COMPILER_AVX512_VNNI_SUPPORTED)
     set (CMAKE_REQUIRED_FLAGS "${_saved_req_flags}")
     if (PIPNN_COMPILER_AVX512_VNNI_SUPPORTED)
-        list (APPEND SIMD_SRCS pipnn_sq8_avx512_vnni.cpp)
+        list (APPEND SIMD_SRCS pipnn_sq8_avx512_vnni.cpp d2_avx512_vnni.cpp)
         set_source_files_properties (
-                pipnn_sq8_avx512_vnni.cpp
+                pipnn_sq8_avx512_vnni.cpp d2_avx512_vnni.cpp
                 PROPERTIES
                 COMPILE_FLAGS
                 "${PIPNN_AVX512_FLAGS} -mavx512vnni"

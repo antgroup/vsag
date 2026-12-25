@@ -43,7 +43,7 @@ Start with the recommended Tier 1 defaults below unless your workload requires a
 
 Specialized options cover workloads outside those defaults:
 
-- **Specialized indexes**: [LazyHGraph](indexes/lazy_hgraph.md) starts small `float32` collections as exact scans before converting to a graph; [Pyramid](indexes/pyramid.md) scopes queries by `/` hierarchical path prefixes (see [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md)); [BruteForce](indexes/brute_force.md) and [WARP](indexes/warp.md) provide exact single-vector and multi-vector baselines.
+- **Specialized indexes**: [LazyHGraph](indexes/lazy_hgraph.md) starts small `float32`, `float16`, or `bfloat16` collections as exact scans before converting to a graph; [Pyramid](indexes/pyramid.md) scopes queries by `/` hierarchical path prefixes (see [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md)); [BruteForce](indexes/brute_force.md) and [WARP](indexes/warp.md) provide exact single-vector and multi-vector baselines.
 - **Specialized compression**: [Product Quantization (`pq`)](quantization/pq.md), [PQ FastScan (`pqfs`)](quantization/pqfs.md), [SAQ](quantization/saq.md), and [Transform Quantizer (`tq`)](quantization/quantization_transform.md) address tighter memory budgets or skewed vector distributions.
 - **Evaluation and auto-tuning**: [AutoTune](tuning/autotune_and_eval.md#autotune) and the [Evaluation Tool](tuning/autotune_and_eval.md#evaluation-tool) search build and query parameter combinations against target recall thresholds.
 - **Lightweight runtime**: [VSAG Lite](development/lite_first.md) (`[Experimental]`) builds a reduced-dependency standalone C++17 subset for resource-constrained deployments.
@@ -71,10 +71,19 @@ This documentation is organized into five parts matching the sidebar navigation:
   - Lightweight subset: [VSAG Lite](development/lite_first.md) (`[Experimental]`).
 - **Contributing and Project** — Build and test VSAG from source, contribute changes, or consult project records:
   - Source builds and layout: [Building](development/building.md), [Offline / Air-gapped Builds](development/offline_build.md), [Code Structure](development/code_structure.md), and [Running Tests](development/testing.md).
-  - Contribution workflow: [Contributing](development/contributing.md), [C++ Coding Guide](development/coding_style.md), and [Filing Issues with an AI Agent](resources/filing_issues_with_agent.md).
-  - Project resources: [FAQ](resources/faq.md), [Release Notes](resources/release_notes.md), [Research Papers](resources/research_papers.md), and [Community](resources/community.md).
+  - Contribution workflow: [Contributing](development/contributing.md), [C++ Coding Guide](development/coding_style.md), [New Index Integration Checklist](development/new_index_checklist.md), and [Filing Issues with an AI Agent](resources/filing_issues_with_agent.md).
+  - Project resources: [FAQ](resources/faq.md), [Release Notes](resources/release_notes.md), [Research Papers](resources/research_papers.md), [Related Projects](resources/related_projects.md), [Community](resources/community.md), and [Contributors](misc/contributors.md).
 
 If you are evaluating VSAG for the first time, complete **Start Here** end to end before tuning index parameters. If you already run an index in production and need higher throughput, lower memory usage, or custom host allocators and I/O readers, jump directly to **Selection, Tuning, and Production** and the corresponding **Reference Manual** page.
+
+## Using VSAG with AI assistants
+
+VSAG publishes machine-readable documentation, JSON Schemas, and a packaged coding-agent skill for LLM chat tools, IDE `@Docs` indexers, and automated validators:
+
+- **Doc crawlers and IDE `@Docs`**: index <https://vsag.io/llms.txt> (5-Part catalog of raw `.md` URLs with tier tags), or fetch any single page as raw Markdown via the top-bar **Copy Markdown** button or by replacing `.html` with `.md` (`README.md` for directory URLs ending in `/` or `/index.html`).
+- **Single-file chat context**: attach <https://vsag.io/llms-core.txt> when prompting an LLM directly (includes full Tier 1 pages and concise Tier 2 quick-starts while omitting experimental or legacy features and contributor internals).
+- **JSON configuration validation**: validate `CreateIndex` and `KnnSearch` JSON payloads against the Draft 2020-12 schemas at <https://vsag.io/docs/schemas/index-build.schema.json> and <https://vsag.io/docs/schemas/index-search.schema.json>.
+- **Local coding-agent skill (`vsag-usage`)**: after `pip install pyvsag`, run `pyvsag skill --path` (or `pyvsag.get_skill_path()` in Python; `pyvsag skill --print` outputs `SKILL.md`) to attach the bundled skill in Claude Code, Cursor, Codex, or Antigravity.
 
 ## Project links
 
@@ -119,7 +128,7 @@ See [Python (pyvsag)](pyvsag.md) for TestPyPI installation, local wheel builds, 
 npm install vsag
 ```
 
-The `vsag` npm package targets Node.js 16.0.0+ (Node-API v8) and includes TypeScript type definitions (`dist/index.d.ts`). The binding source lives under `typescript/`. See [Node.js / TypeScript (vsag)](../api/typescript.md) for exported classes, source build steps, and API details.
+The `vsag` npm package targets Node.js 16.0.0+ (C++17 Node-API v8 via [node-addon-api](https://github.com/nodejs/node-addon-api) and `cmake-js`) and includes TypeScript type definitions (`dist/index.d.ts`). The binding source lives under `node_bindings/` and `typescript/`. See [Node.js / TypeScript (vsag)](../api/typescript.md) for exported classes, source build steps, and API details.
 
 ### Standalone C++ and C archives
 
@@ -1316,12 +1325,12 @@ See `examples/cpp/114_index_simq.cpp` and `examples/cpp/110_index_warp.cpp` for 
 
 VSAG converts MaxSim into a distance so results sort in **ascending** order (smaller distance means a closer match):
 
-- **Inner product (`"ip"`, supported by `simq` and `warp`)**: for each query token $q_i$ ($i = 1 \dots |Q|$), VSAG takes the minimum token distance $\min_{d_j \in D}(1 - \langle q_i, d_j \rangle) = 1 - \max_{d_j \in D}\langle q_i, d_j \rangle$ and sums across query tokens:
+- **Inner product (`"ip"`, supported by `simq` and `warp`)**: for each query token `q_i` (`i = 1..|Q|`), VSAG takes the minimum token distance `min_{j=1..|D|}(1 - dot(q_i, d_j)) = 1 - max_{j=1..|D|} dot(q_i, d_j)` and sums across query tokens:
   `distance = sum_{i=1..|Q|} (1 - max_{j=1..|D|} dot(q_i, d_j))`. When dot products exceed `1.0`, the returned distance can be negative.
 - **Squared Euclidean (`"l2"`, supported by `warp` only)**: sums the nearest squared L2 token distance per query token:
   `distance = sum_{i=1..|Q|} min_{j=1..|D|} ||q_i - d_j||^2` (non-negative).
 
-Because total distance sums $|Q|$ per-token terms, its magnitude scales linearly with the query token count $|Q|$. Account for $|Q|$ whenever choosing a `RangeSearch` `radius` or a root-level `"threshold"` on `KnnSearch`.
+Because total distance sums `|Q|` per-token terms, its magnitude scales linearly with the query token count `|Q|`. Account for `|Q|` whenever choosing a `RangeSearch` `radius` or a root-level `"threshold"` on `KnnSearch`.
 
 ### Tuning SIMQ recall, memory, and I/O
 
@@ -2128,7 +2137,7 @@ CalcDistancesById(const DatasetPtr& query, const int64_t* ids, int64_t count,
 | --- | --- | --- |
 | Dense `"float32"` (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) | `const float*` or 1-row `DatasetPtr` (`Float32Vectors`) | `DatasetPtr` with `Float32Vectors` |
 | Dense `"float16"`, `"bfloat16"`, `"int8"` | 1-row `DatasetPtr` (`Float16Vectors` or `Int8Vectors`) | `DatasetPtr` (`Float16Vectors` or `Int8Vectors`) |
-| Sparse `"sparse"` (`sindi_v2`, `sindi`, sparse `hgraph`) | 1-row `DatasetPtr` (`SparseVectors`) | `DatasetPtr` with `SparseVectors` |
+| Sparse `"sparse"` (`sindi_v2`, `sindi`) | 1-row `DatasetPtr` (`SparseVectors`) | `DatasetPtr` with `SparseVectors` |
 | Multi-vector (`simq`, `warp`) | 1-row `DatasetPtr` (`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`) | `DatasetPtr` (`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`) |
 
 - **Missing or removed IDs (no `-1` sentinel)**: VSAG never uses `-1` to signal missing IDs (negative distances are valid under `"ip"` when `dot > 1`). Single-ID `CalcDistanceById` returns `tl::unexpected` (`ErrorType::INVALID_ARGUMENT`). Batch `CalcDistancesById` marks each output slot in `const bool* result->GetValids()` (`nullptr` only when `count == 0`): missing IDs have `GetValids()[i] == false` and `GetDistances()[i]` set to `quiet_NaN()`.
@@ -2220,7 +2229,7 @@ Multi-tenant and partitioned search isolates tenant namespaces or hierarchical c
 | At a glance | Details |
 | --- | --- |
 | Recommended index | [Pyramid](../indexes/pyramid.md) (`"pyramid"`, Tier 2 — Specialized) |
-| Supported `dtype` | `float32`, `float16`, `bfloat16`, `int8` (`int8` with `int8` or `pq` base quantization, non-PiPNN) |
+| Supported `dtype` | `float32`, `float16`, `bfloat16` |
 | Metrics | `l2` (squared L2), `ip` (`1 - dot`), `cosine` (`1 - cosine_similarity`) |
 | Languages | C++17+ (`Dataset::Paths` in `include/vsag/dataset.h`; `Paths` is not yet exposed in `pyvsag` or the C API) |
 | Related | [Pyramid](../indexes/pyramid.md), [Filtering and Hybrid Search](../advanced/filtered_search.md), [Dense Vector Search](dense_search.md) |
@@ -2655,12 +2664,12 @@ VSAG persists built indexes in two distinct binary formats: a header-first **str
 | [SINDI_V2](../indexes/sindi_v2.md) (`"sindi_v2"`) | Yes (2) | Yes (2) | No | Yes |
 | [SIMQ](../indexes/simq.md) (`"simq"`) | No | Yes | No | C++ only (4) |
 | [LazyHGraph](../indexes/lazy_hgraph.md) (`"lazy_hgraph"`) | No (3) | Yes | No | Yes |
-| [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Yes | Yes | No | Yes (4) |
+| [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Yes (1) | Yes | No | Yes (4) |
 | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Yes | Yes | No | Yes |
 | [WARP](../indexes/warp.md) (`"warp"`) | Yes | Yes | No | C++ only (4) |
 | [SINDI](../indexes/sindi.md) (`"sindi"`) `[Legacy]` | Yes (2) | Yes (2) | No | Yes |
 
-1. HGraph supports streaming serialization unless MCI (`use_mci` or MCI build keys) or incremental PiPNN state is active; those configurations require `Serialize` / `Deserialize`.
+1. HGraph and Pyramid support streaming serialization unless HGraph MCI (`use_mci` or MCI build keys) or incremental PiPNN state (`pipnn_incremental_add: true`) is active; those configurations require `Serialize` / `Deserialize`.
 2. Both mutable and immutable `sindi_v2` and `sindi` indexes round-trip through streaming and footer serialization. A restored mutable time-aware sparse index serves queries normally but rejects incremental `Add()`.
 3. Neither `"lazy_hgraph"` nor generic lazy wrappers (`"lazy": {"enabled": true}`) support streaming serialization; persist them with `Serialize` / `Deserialize`.
 4. While `pyvsag` `save()` and `load()` wrap the generic file-stream C ABI, multi-vector datasets (`Dataset::MultiVectors` on `simq` and `warp`) are C++-only, and `Dataset::Paths` for hierarchical `pyramid` partitioning is not yet exposed in `pyvsag`.
@@ -3356,7 +3365,7 @@ Select the index family first from your vector representation and query pattern:
 | Sparse lexical or learned term-weight vectors (BM25, SPLADE, BGE-M3) | [SINDI_V2](../indexes/sindi_v2.md) (`"sindi_v2"`) | Tier 1 | `sparse`; `ip` (`1 - inner_product`) | Term-first inverted index supporting both in-memory and disk-backed posting and rerank I/O. |
 | Multi-vector token sets (ColBERT / MaxSim), production scale | [SIMQ](../indexes/simq.md) (`"simq"`) | Tier 1 | `float32`, `float16`; `ip` (C++ only) | Two-stage representative-graph token routing (`coarse_k`) plus MaxSim candidate reranking (`rerank_k`). |
 | Multi-vector token sets, small corpora or exact ground truth | [WARP](../indexes/warp.md) (`"warp"`) | Tier 2 | `float32`, `float16`; `ip`, `l2` (C++ only) | Exhaustive parallel MaxSim scan over every document without graph routing loss. |
-| Multi-tenant or hierarchical `/` path catalogs | [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Tier 2 | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` (C++ `Dataset::Paths`) | Builds dedicated sub-graphs per path prefix inside one shared vector store, avoiding low-selectivity cross-tenant hops. |
+| Multi-tenant or hierarchical `/` path catalogs | [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` (C++ `Dataset::Paths`) | Builds dedicated sub-graphs per path prefix inside one shared vector store, avoiding low-selectivity cross-tenant hops. |
 
 See [Dense Vector Search](../scenarios/dense_search.md), [Sparse Vector Search](../scenarios/sparse_search.md), [Multi-Vector Search](../scenarios/multi_vector_search.md), and [Multi-Tenant and Partitioned Search](../scenarios/multi_tenant_search.md) for runnable end-to-end examples.
 
@@ -3949,9 +3958,9 @@ Start every new deployment with a Tier 1 index matched to your vector representa
 
 | Index | Factory name | Supported `dtype` & `metric_type` | Bindings | Primary workload |
 | --- | --- | --- | --- | --- |
-| [HGraph](hgraph.md) | `"hgraph"` | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` | C++, Python | General-purpose dense proximity graph with quantized traversal, precise reranking, and online `Add` / `Remove`. |
-| [IVF](ivf.md) | `"ivf"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Centroid-partitioned inverted lists for high-throughput batch scans and tight-RAM corpora at 100M+ scale. |
-| [SINDI_V2](sindi_v2.md) | `"sindi_v2"` | `sparse`; `ip` (`1 - inner_product`) | C++, Python | Term-first sparse inverted index for BM25 and learned sparse vectors across memory and disk I/O. |
+| [HGraph](hgraph.md) | `"hgraph"` | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js | General-purpose dense proximity graph with quantized traversal, precise reranking, and online `Add` / `Remove`. |
+| [IVF](ivf.md) | `"ivf"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js | Centroid-partitioned inverted lists for high-throughput batch scans and tight-RAM corpora at 100M+ scale. |
+| [SINDI_V2](sindi_v2.md) | `"sindi_v2"` | `sparse`; `ip` (`1 - inner_product`) | C++, Python, C | Term-first sparse inverted index for BM25 and learned sparse vectors across memory and disk I/O. |
 | [SIMQ](simq.md) | `"simq"` | `float32`, `float16`; `ip` (MaxSim) | C++ | Two-stage representative-graph token routing plus MaxSim document reranking for ColBERT-style multi-vector sets. |
 
 ### Tier 2 — Specialized indexes
@@ -3960,10 +3969,12 @@ Choose a Tier 2 index when table growth thresholds, hierarchical path prefixes, 
 
 | Index | Factory name | Supported `dtype` & `metric_type` | Bindings | When to choose over Tier 1 |
 | --- | --- | --- | --- | --- |
-| [LazyHGraph](lazy_hgraph.md) | `"lazy_hgraph"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Tiny collections that serve exact flat scans initially and convert in place to HGraph at `transition_threshold`. |
+| [LazyHGraph](lazy_hgraph.md) | `"lazy_hgraph"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js | Tiny collections that serve exact flat scans initially and convert in place to HGraph at `transition_threshold`. |
 | [Pyramid](pyramid.md) | `"pyramid"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++ | Multi-tenant or catalog workloads where every query scopes strictly to `/` hierarchical path prefixes (`Dataset::Paths`). |
-| [BruteForce](brute_force.md) | `"brute_force"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Exhaustive linear scan for recall ground-truth generation or small tables (up to tens of thousands of vectors). |
+| [BruteForce](brute_force.md) | `"brute_force"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js | Exhaustive linear scan for recall ground-truth generation or small tables (up to tens of thousands of vectors). |
 | [WARP](warp.md) | `"warp"` | `float32`, `float16`; `ip`, `l2` (MaxSim) | C++ | Exhaustive parallel MaxSim baseline for small multi-vector collections and exact recall evaluation against SIMQ. |
+
+Note on binding input types: C++ and the [C API](../guide/c_api.md) accept all dense (`float32`, `float16`, `bfloat16`, `int8`) and CSR `sparse` inputs; [Python (`pyvsag`)](../guide/pyvsag.md) accepts dense `float32`, `float16`, `bfloat16`, and CSR `sparse`; and [Node.js / TypeScript (`vsag`)](../api/typescript.md) accepts dense `float32` (`Float32Array`). Multi-vector datasets (`simq`, `warp`) and `Dataset::Paths` (`pyramid`) are C++-only.
 
 ## Parameter conventions
 
@@ -4526,6 +4537,7 @@ When custom-distance KNN combines `use_attribute_filter: true` and an external `
 | `score_wall_ms`, `merge_wall_ms`, `sort_wall_ms`, `filter_wall_ms` | Score-ordered filter path only: non-overlapping scoring, heap-head merge init, selection/dedup, and parallel filter stages (`dedup_wall_ms` is `0`; `sort_candidates` counts pre-dedup entries). |
 | `start_ms`, `end_ms`, `wall_ms`, `cpu_ms` | Per-worker `[IVF_WORKER]` execution window relative to scan start and worker thread CPU consumed. |
 | `buckets`, `candidates`, `batches`, `attr_ms`, `dist_ms` | Per-worker buckets scanned, callback candidate/batch counts, attribute executor time, and distance callback time. |
+| `attr_rejected` | Valid bucket entries rejected by the attribute predicate before scoring. Replicas count separately; invalid slots and post-filter rejections do not count. For a successful, non-timeout search, sum across workers and compute `sum(attr_rejected) / (sum(attr_rejected) + sum(candidates))` only if the denominator is nonzero. |
 
 ## How it works
 
@@ -4556,7 +4568,7 @@ SINDI_V2 is VSAG's default sparse-vector inverted index for lexical BM25 and lea
 | Supported `dtype` | `sparse` (top-level `dim` is optional and defaults to `4096`) |
 | Supported `metric_type` | `ip` (`distance = 1 - inner_product`) |
 | Storage & reranking | Postings: `fp32`, `fp16`, or `sq8` (`use_quantization`); Rerank (`use_reorder: true`): `fp32`, `fp16`, or `dmq8` |
-| Operations | `Build`, `Add` (mutable in-memory `term_io` without `dmq8`), `UpdateId`, `UpdateExtraInfo`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone`, `EstimateMemory`, `SetImmutable` |
+| Operations | `Build`, `Add` (mutable in-memory `term_io` without `dmq8`), `UpdateId`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone`, `EstimateMemory`, `SetImmutable` |
 | Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (term-first format; not interchangeable with `"sindi"`) |
 
 ## When to choose
@@ -4762,7 +4774,7 @@ Pass search options under `"sindi_v2"`. An optional root-level `"threshold"` flo
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `n_candidate` | uint32 | `0` | Coarse candidate pool size before reranking (`0` uses the `topk`-derived index default). |
+| `n_candidate` | uint32 | `0` | Coarse candidate pool size before reranking (`0` uses `500 * topk`; explicit values must be `<= 500 * topk`). |
 | `query_prune_ratio` | float | `0.0` | Fraction of lowest-weight query terms skipped before scanning postings, in `[0.0, 1.0)`. |
 | `term_prune_ratio` | float | `0.0` | Fraction of lowest-weight postings skipped at the tail of each queried term list, in `[0.0, 1.0)`. |
 | `term_retain_threshold` | uint64 | `0` | Global scan cap per term; positive values scan at most `max(1, floor(threshold / window_count))` postings per non-empty window. |
@@ -6814,7 +6826,7 @@ Pass the Search JSON string to `KnnSearch`, `RangeSearch`, `SearchWithRequest`, 
 | --- | --- | --- | --- |
 | `"hgraph"`, `"lazy_hgraph"` | `{"hgraph": {...}}` | `ef_search` | `"lazy_hgraph"` uses `"hgraph"` across both flat and graph phases. |
 | `"ivf"` | `{"ivf": {...}}` | `scan_buckets_count` | Controls probed centroid buckets and coarse `factor` pool size. |
-| `"sindi_v2"` | `{"sindi_v2": {...}}` | none (`n_candidate` defaults to `0`) | `n_candidate: 0` defaults the coarse pool to `topk`. |
+| `"sindi_v2"` | `{"sindi_v2": {...}}` | none (`n_candidate` defaults to `0`) | `n_candidate: 0` defaults the coarse pool to `500 * topk` (`<= 500 * topk`). |
 | `"simq"` | `{"simq": {...}}` | none (`coarse_k` / `rerank_k` inherit build values) | Positive values override build-time `coarse_k` and `rerank_k`. |
 | `"pyramid"` | `{"pyramid": {...}}` | `ef_search` | Enforces `1 <= ef_search <= max(100 * topk, 1000)` on `KnnSearch`. |
 | `"brute_force"`, `"warp"` | root `{"parallelism": 4}` or `{"brute_force": {...}}` | none (`{}` uses defaults) | Do **not** nest WARP search options under `"warp"`. |
@@ -6995,7 +7007,7 @@ Term-first sparse inverted index for BM25 and learned sparse vectors across memo
 | `remap_term_ids` | build | bool | `false` | Map wide or sparse external `uint32` term IDs into compact internal IDs. |
 | `term_io` | build | object | `{"type": "reader_io"}` | Posting backend: set `"memory_io"` or file-backed `"async_io"` / `"mmap_io"` / `"buffer_io"` when building. |
 | `rerank_io` | build | object | `{"type": "block_memory_io"}` | Forward rerank backend (`block_memory_io`, `reader_io`, `mmap_io`, `buffer_io`, `async_io`). |
-| `n_candidate` | search (`"sindi_v2"`) | uint32 | `0` | Coarse candidate pool before reranking (`0` uses `topk`). |
+| `n_candidate` | search (`"sindi_v2"`) | uint32 | `0` | Coarse candidate pool before reranking (`0` uses `500 * topk`; must be `<= 500 * topk`). |
 | `query_prune_ratio` | search (`"sindi_v2"`) | float | `0.0` | Lowest-weight query term mass skipped before scanning postings, in `[0.0, 1.0)`. |
 | `filter_callback_limit` | search (`"sindi_v2"`) | uint64 | `0` | Maximum `Filter::CheckValid` calls per filtered query (`0` means unlimited). |
 | `window_parallelism` | search (`"sindi_v2"`) | uint32 | `1` | Parallel KNN slots (`[1, 16]`) on immutable in-memory indexes with `SearchResource`. |
@@ -7158,7 +7170,7 @@ This chapter documents VSAG's public C++17 API installed under `include/vsag/`. 
 | Namespace & standard | `vsag` namespace, C++17 or newer |
 | Related | [5-Minute Quickstart](../guide/quickstart.md), [Core Concepts](../guide/core_concepts.md), [Indexes](../indexes/), [Index Parameters](../resources/index_parameters.md) |
 
-> To configure index build and search JSON keys (`index_param`, quantizers, and runtime options), see [Indexes](../indexes/), [Quantization](../quantization/), and [Index Parameters](../resources/index_parameters.md). For other language bindings, see [Python (`pyvsag`)](../guide/pyvsag.md) and [C API](../guide/c_api.md).
+> To configure index build and search JSON keys (`index_param`, quantizers, and runtime options), see [Indexes](../indexes/), [Quantization](../quantization/), and [Index Parameters](../resources/index_parameters.md). For other language bindings, see [Python (`pyvsag`)](../guide/pyvsag.md), [C API](../guide/c_api.md), and [Node.js / TypeScript (vsag)](typescript.md).
 
 ## Include and namespace
 
@@ -8170,7 +8182,7 @@ Pre-parse repeated attribute expressions once with `AstParse` (declared in `incl
 
 ```cpp
 // ExprPtr AstParse(const std::string& filter_condition_str, const AttrTypeSchema* schema = nullptr);
-auto expr = vsag::AstParse("category = 'electronics' AND price != 1000",
+auto expr = vsag::AstParse(R"(category = "electronics" AND price != 1000)",
                            index->GetAttrTypeSchema());
 ```
 
@@ -8648,7 +8660,7 @@ public:
     explicit Resource(Allocator* allocator, ThreadPool* thread_pool);
     explicit Resource(const std::shared_ptr<Allocator>& allocator,
                       const std::shared_ptr<ThreadPool>& thread_pool);
-    explicit Resource();  // default allocator, no thread pool
+    explicit Resource();  // default allocator and default thread pool
     virtual ~Resource() = default;
 
     virtual std::shared_ptr<Allocator> GetAllocator() const;
@@ -8658,10 +8670,10 @@ public:
 
 | Constructor / method | Description |
 | --- | --- |
-| `Resource(Allocator*, ThreadPool*)` | Wraps caller-owned raw pointers (`nullptr` allocator creates a default; `nullptr` pool disables pooling). |
-| `Resource(shared_ptr, shared_ptr)` | Shares ownership of `allocator` and `thread_pool` (same null fallbacks). |
-| `Resource()` | Creates and owns a default allocator with no thread pool. |
-| `GetAllocator()` | Returns the active allocator (`std::shared_ptr<Allocator>`). |
+| `Resource(Allocator*, ThreadPool*)` | Borrows caller-owned raw pointers (`nullptr` leaves that resource unset without creating a default; pass `Engine::CreateDefaultAllocator()` when binding only a custom pool). |
+| `Resource(shared_ptr, shared_ptr)` | Shares ownership of `allocator` and `thread_pool` (`nullptr` leaves that resource unset without creating a default). |
+| `Resource()` | Creates and owns both a default allocator and a default thread pool. |
+| `GetAllocator()` | Returns the bound allocator (`std::shared_ptr<Allocator>`), or `nullptr` when none was configured. |
 | `GetThreadPool()` | Returns the bound thread pool, or `nullptr` when none was configured. |
 
 ```cpp
@@ -8730,10 +8742,10 @@ configure_global_options(vsag::Logger* my_logger) {
 
 | Setting | Accessors | Default | Meaning |
 | --- | --- | --- | --- |
-| Build threads | `num_threads_building()` / `set_num_threads_building(n)` | `4` | Default worker threads for single-index construction. |
-| Block size limit | `block_size_limit()` / `set_block_size_limit(bytes)` | `128 MB` | Maximum bytes per internal memory block (`> 2 MB`). |
-| Direct-IO alignment | `direct_IO_object_align_bit()` / `set_direct_IO_object_align_bit(bits)` | `9` | Direct-IO alignment exponent in bits (`< 21`, set at most once). |
-| Logger | `logger()` / `set_logger(Logger*)` | `nullptr` | Active process-wide [`Logger`](#logger) (`set_logger` returns `true`). |
+| Build threads | `num_threads_building()` / `set_num_threads_building(n)` | `4` | Default worker threads for disk-backed build stages (`1`–`200`). |
+| Block size limit | `block_size_limit()` / `set_block_size_limit(bytes)` | `128 MiB` | Maximum bytes per internal memory block (`>= 256 KiB`, i.e., `262144` bytes). |
+| Direct-IO alignment | `direct_IO_object_align_bit()` / `set_direct_IO_object_align_bit(bits)` | `9` | Direct-IO alignment exponent in bits (`<= 21`, up to `2 MiB`; set at most once). |
+| Logger | `logger()` / `set_logger(Logger*)` | Built-in default logger | Active process-wide [`Logger`](#logger); `logger()` lazily initializes and returns the built-in default logger (pass `nullptr` to restore it; `set_logger` returns `true`). |
 
 ## `Logger`
 
@@ -9088,7 +9100,7 @@ Source: https://vsag.io/docs/en/guide/pyvsag.md | [Tier 1 - Recommended] | Part:
 | Python & runtime | CPython 3.10+ (verified on 3.10–3.14); installs `numpy` and `cffi>=1.15` automatically with bundled OpenMP |
 | Prebuilt wheels | Linux `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64` (glibc 2.28+), and macOS 15+ `macosx_15_0_arm64` (Apple Silicon) |
 | Vector modalities | Dense (`float32`, `float16`, `bfloat16` as `uint16` bits) and sparse CSR (`uint32` pointers/indices, `float32` values) |
-| CLI entry points | `pyvsag` (`pyvsag analyze`, `pyvsag eval`), `pyvsag-analyze-index`, `pyvsag-eval` |
+| CLI entry points | `pyvsag` (`pyvsag analyze`, `pyvsag eval`, `pyvsag skill`), `pyvsag-analyze-index`, `pyvsag-eval` |
 | Related | [Installation](installation.md), [5-Minute Quickstart](quickstart.md), [Online Optimization and Diagnostics](../tuning/diagnostics.md) |
 
 ## Installation
@@ -9265,6 +9277,7 @@ index = pyvsag.Index("sindi_v2", {
         "use_quantization": "fp16",
         "use_reorder": True,
         "rerank_type": "fp32",
+        "term_io": {"type": "memory_io"},
     },
 })
 index.build(index_pointers=ptrs, indices=cols, values=vals, ids=ids)
@@ -9281,13 +9294,15 @@ For sparse HDF5 benchmark datasets used by `eval_performance`, `pyvsag.sparse` e
 
 ## Diagnostics, evaluation, and CLI entry points
 
-`pyvsag` includes programmatic modules and console commands for index health diagnosis (`pyvsag.analyze`) and benchmark evaluation (`pyvsag.eval`).
+`pyvsag` includes programmatic modules and console commands for index health diagnosis (`pyvsag.analyze`), benchmark evaluation (`pyvsag.eval`), and locating the bundled `vsag-usage` AI coding-agent skill.
 
 | Entry point | Scope | Description |
 | --- | --- | --- |
 | `pyvsag analyze <index_path> [options]` | CLI | Inspects an `hgraph` snapshot, optionally runs query recall/attribution analysis, and renders text, JSON, Markdown, or HTML reports. |
 | `pyvsag-analyze-index` / `python -m pyvsag.analyze` | CLI | Legacy diagnosis command preserving the original CLI option defaults. |
 | `pyvsag eval <job.yaml>` / `pyvsag-eval` | CLI | Executes `eval_performance`-compatible YAML evaluation jobs (`python -m pyvsag.eval`; requires `pyvsag[eval]`). |
+| `pyvsag skill [--path \| --print]` | CLI | Prints the directory containing the bundled `vsag-usage` `SKILL.md` (`--path`, default) or writes `SKILL.md` to stdout (`--print`). |
+| `pyvsag.get_skill_path()` | Python | Returns a `pathlib.Path` to the bundled `vsag-usage` skill directory containing `SKILL.md`. |
 | `pyvsag.analyze.inspect_file(path)` | Python | Reads footer metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`) from any serialized index file. |
 | `pyvsag.analyze.build_report(...)` / `render_report(...)` | Python | Evaluates diagnostic rules (`lang="en"` or `"zh"`) and formats findings as `"text"`, `"json"`, `"markdown"`, or `"html"`. |
 | `pyvsag.eval` (`EvalDataset`, `evaluate_build`, `evaluate_search`, `run_job`) | Python | Measures build throughput, memory, recall, and QPS from NumPy arrays or HDF5 datasets using the native evaluation core. |

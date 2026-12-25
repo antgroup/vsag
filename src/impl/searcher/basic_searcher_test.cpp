@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "attr/executor/executor.h"
+#include "basic_searcher_traversal.h"
 #include "datacell/attribute_inverted_interface.h"
 #include "datacell/dense_duplicate_tracker.h"
 #include "datacell/flatten_interface.h"
@@ -35,6 +36,246 @@
 #include "utils/timer.h"
 #include "utils/visited_list.h"
 using namespace vsag;
+
+namespace {
+struct CountingAccess {
+    InnerIdType target;
+    mutable uint64_t preparations{0};
+    mutable uint64_t scores{0};
+    mutable uint64_t bounds{0};
+    bool expect_custom{false};
+
+    bool
+    IsValid() const {
+        return true;
+    }
+
+    struct Scorer {
+        const CountingAccess& counts;
+
+        void
+        Score(float* out, const InnerIdType* ids, uint64_t count) const {
+            counts.scores += count;
+            for (uint64_t i = 0; i < count; ++i) {
+                out[i] = std::abs(static_cast<float>(ids[i]) - counts.target);
+            }
+        }
+
+        void
+        Bounds(float* out, float* lower, const InnerIdType* ids, uint64_t count) const {
+            counts.bounds += count;
+            Score(out, ids, count);
+            if (lower != nullptr) {
+                std::copy_n(out, count, lower);
+            }
+        }
+
+        void
+        Prefetch(InnerIdType) const {
+        }
+
+        auto
+        Matcher(InnerIdType) const {
+            return [this](InnerIdType id) { return id == counts.target; };
+        }
+    };
+
+    Scorer
+    Prepare(bool custom) const {
+        REQUIRE(custom == expect_custom);
+        ++preparations;
+        return {*this};
+    }
+};
+}  // namespace
+
+TEST_CASE("BasicSearcher workspace sizes query buffers", "[ut][BasicSearcher]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    graph_search_detail::SearchWorkspace workspace(allocator.get());
+    REQUIRE(workspace.candidates.Empty());
+    auto plain = workspace.MakeBuffers(8, false, false, 16);
+    REQUIRE(plain.visit_ids.size() == 8);
+    REQUIRE(plain.neighbors.size() == 8);
+    REQUIRE(plain.second_neighbors.empty());
+    REQUIRE(plain.distances.size() == 8);
+    REQUIRE(plain.lower_bounds.size() == 8);
+    REQUIRE(plain.custom_labels.empty());
+    REQUIRE(plain.deferred_ids.empty());
+
+    auto two_hop = workspace.MakeBuffers(8, true, true, 16);
+    REQUIRE(two_hop.visit_ids.size() == 16);
+    REQUIRE(two_hop.neighbors.size() == 8);
+    REQUIRE(two_hop.second_neighbors.size() == 8);
+    REQUIRE(two_hop.distances.size() == 16);
+    REQUIRE(two_hop.lower_bounds.size() == 16);
+    REQUIRE(two_hop.custom_labels.size() == 8);
+    REQUIRE(workspace.MakeBuffers(8, false, true, 3).custom_labels.size() == 3);
+    REQUIRE(workspace.MakeBuffers(8, false, true, 0).custom_labels.size() == 1);
+}
+
+TEST_CASE("Graph expansion bounds oversized lists before marking visited", "[ut][BasicSearcher]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto graph = std::make_shared<MockGraphDataCell>(
+        std::vector<std::vector<InnerIdType>>{{1, 2, 3}, {}, {}, {}});
+    graph_search_detail::SearchWorkspace workspace(allocator.get());
+    auto visited = std::make_shared<VisitedList>(4, allocator.get());
+    FilterPtr filter;
+    SECTION("unfiltered compaction") {
+    }
+    SECTION("filtered expansion") {
+        filter = std::make_shared<BlackListFilter>([](LabelType) { return false; });
+    }
+    for (uint32_t capacity : {0U, 2U, 3U}) {
+        CAPTURE(capacity);
+        visited->Reset();
+        auto buffers = workspace.MakeBuffers(capacity, false, false, 0);
+        auto count = graph_search_detail::expand_neighbors(graph,
+                                                           nullptr,
+                                                           0,
+                                                           visited,
+                                                           filter,
+                                                           nullptr,
+                                                           1,
+                                                           buffers.visit_ids,
+                                                           buffers.neighbors,
+                                                           nullptr);
+        REQUIRE(count == capacity);
+        for (uint32_t i = 0; i < count; ++i) {
+            REQUIRE(buffers.visit_ids[i] == i + 1);
+        }
+        REQUIRE(visited->Get(3) == (capacity == 3));
+    }
+}
+
+TEST_CASE("BasicSearcher scores two hops before the next expansion",
+          "[ut][BasicSearcher][pathseer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    BasicSearcher searcher(allocator.get());
+    auto graph = std::make_shared<MockGraphDataCell>(
+        std::vector<std::vector<InnerIdType>>{{1, 2}, {3, 4}, {}, {}, {}});
+    auto visited = std::make_shared<VisitedList>(5, allocator.get());
+    visited->Reset();
+    InnerSearchParam params;
+    params.ep = 0;
+    params.ef = 5;
+    params.topk = 1;
+    params.hops_limit = 2;  // Only expand the entry point.
+    params.use_pathseer = true;
+    params.pathseer_valid_count = 5;
+    CountingAccess access{4};
+    auto labels = std::make_shared<LabelTable>(allocator.get());
+    std::vector<uint64_t> batches;
+    SECTION("two-hop batch") {
+    }
+    SECTION("custom scoring splits the expanded batch and maps labels") {
+        access.expect_custom = true;
+        for (InnerIdType i = 0; i < 5; ++i) {
+            labels->Insert(i, 100 + i);
+        }
+        params.distance_batch_size = 2;
+        params.distance_batch_func = [&](const int64_t* ids, uint64_t n, float* scores) {
+            batches.push_back(n);
+            for (uint64_t i = 0; i < n; ++i) {
+                scores[i] = static_cast<float>(104 - ids[i]);
+            }
+        };
+    }
+    auto result = BasicTraversal::Search<KNN_SEARCH>(
+        searcher, graph, visited, params, labels, nullptr, nullptr, access);
+    REQUIRE(result->Size() == 1);
+    REQUIRE(result->Top().second == 4);
+    REQUIRE(result->Top().first == 0.0F);
+    REQUIRE(access.scores == (access.expect_custom ? 0 : 5));
+    if (access.expect_custom) {
+        const std::vector<uint64_t> expected{1, 2, 2};
+        REQUIRE(batches == expected);
+    }
+}
+
+TEST_CASE("BasicSearcher page resumes discarded ids without repeating one-bit scoring",
+          "[ut][BasicSearcher][iterator]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    BasicSearcher searcher(allocator.get());
+    auto graph =
+        std::make_shared<MockGraphDataCell>(std::vector<std::vector<InnerIdType>>{{1, 2}, {}, {}});
+    auto visited = std::make_shared<VisitedList>(3, allocator.get());
+    InnerSearchParam params;
+    params.ep = 0;
+    params.ef = 2;
+    params.topk = 1;
+    params.enable_rabitq_one_bit_search = true;
+    IteratorFilterContext page;
+    page.init(3, 2, allocator.get());
+    CountingAccess access{2};
+    for (InnerIdType expected : {2U, 1U, 0U}) {
+        visited->Reset();
+        auto result = BasicTraversal::SearchPage(
+            searcher, graph, visited, params, page, nullptr, nullptr, access);
+        REQUIRE(result->Size() == 1);
+        REQUIRE(result->Top().second == expected);
+        REQUIRE(page.GetDiscardElementNum() == expected);
+        page.SetPoint(expected);
+        page.SetOFFFirstUsed();
+        params.hops_limit = 1;  // Isolate rescoring from new expansions on subsequent pages.
+    }
+    REQUIRE(access.preparations == 3);
+    REQUIRE(access.scores == 6);
+    REQUIRE(access.bounds == 3);
+}
+
+TEST_CASE("BasicSearcher traversal accepts independent scoring", "[ut][BasicSearcher]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    BasicSearcher searcher(allocator.get());
+    auto graph = std::make_shared<MockGraphDataCell>(
+        std::vector<std::vector<InnerIdType>>{{1, 2}, {2, 3}, {0, 3}, {0, 1}});
+    auto visited = std::make_shared<VisitedList>(4, allocator.get());
+    visited->Reset();
+    InnerSearchParam params;
+    params.ep = 0;
+    params.ef = 4;
+    params.topk = 4;
+    params.radius = 1.5F;
+    params.find_duplicate = true;
+    params.search_mode = KNN_SEARCH;
+    CountingAccess access{2};
+    SECTION("ordinary distances") {
+    }
+    SECTION("lower bound scoring") {
+        params.enable_rabitq_one_bit_search = true;
+    }
+    SECTION("range excludes the distant entry point") {
+        params.search_mode = RANGE_SEARCH;
+    }
+    SECTION("empty PathSeer filter avoids scorer preparation") {
+        params.use_pathseer = true;
+        params.pathseer_valid_count = 0;
+    }
+    auto result = params.search_mode == KNN_SEARCH
+                      ? BasicTraversal::Search<KNN_SEARCH>(
+                            searcher, graph, visited, params, nullptr, nullptr, nullptr, access)
+                      : BasicTraversal::Search<RANGE_SEARCH>(
+                            searcher, graph, visited, params, nullptr, nullptr, nullptr, access);
+    if (params.use_pathseer) {
+        REQUIRE(result->Empty());
+        REQUIRE(access.preparations == 0);
+        return;
+    }
+    REQUIRE(access.preparations == 1);
+    REQUIRE(access.scores == 4);
+    REQUIRE(access.bounds == (params.enable_rabitq_one_bit_search ? 4 : 0));
+    REQUIRE(params.duplicate_id == access.target);
+    std::set<InnerIdType> expected{1, 2, 3};
+    if (params.search_mode == KNN_SEARCH) {
+        expected.insert(0);
+    }
+    while (not result->Empty()) {
+        const auto [distance, id] = result->Top();
+        REQUIRE(expected.erase(id) == 1);
+        REQUIRE(distance == std::abs(static_cast<float>(id) - access.target));
+        result->Pop();
+    }
+    REQUIRE(expected.empty());
+}
 
 TEST_CASE("BasicSearcher finds duplicate codes beyond the nearest SQ cosine candidate",
           "[ut][BasicSearcher][duplicate]") {

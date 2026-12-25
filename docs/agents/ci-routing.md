@@ -611,7 +611,7 @@ conservatively select Python. Branch Summary rejects missing, failed, cancelled 
 unexpectedly skipped selected Python jobs. Version/manual routing keeps its scope.
 No OpenMP dependency requirement is added to the main PR or Branch primary lane.
 
-See [the Nightly Linux matrix](daily-regression.md#linux-python-matrix) for mandatory
+See [the Nightly Python installed-wheel matrix](daily-regression.md#python-installed-wheel-matrix) for mandatory
 Python/NumPy compatibility and OpenMP environments. The independent `pyvsag TestPyPI`
 workflow builds macOS arm64 wheels with `make pyvsag`, audits Mach-O contents and tests
 one provenance-verified artifact in ten clean environments on `macos-15`: eight ordinary
@@ -889,4 +889,3 @@ python3 -m unittest \
   tests/scripts/test_pr_test_counts.py
 node .github/scripts/check-docs.mjs
 ```
-

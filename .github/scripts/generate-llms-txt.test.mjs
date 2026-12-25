@@ -10,10 +10,13 @@ import vm from 'node:vm';
 import {
     DEFAULT_REPOSITORY_ROOT,
     LLMS_CORE_TXT_REL_PATH,
+    LLMS_CORE_TXT_URL,
     LLMS_TXT_REL_PATH,
+    LLMS_TXT_URL,
     checkLlmsBundles,
     extractFirstSentence,
     extractTier2Excerpt,
+    formatTierTag,
     generateLlmsBundles,
     parseSummaryParts,
     stripDocMetadataComment,
@@ -197,6 +200,47 @@ describe('extractFirstSentence and extractTier2Excerpt', () => {
         assert.doesNotMatch(excerpt, /## Build parameters/);
         assert.doesNotMatch(excerpt, /Experimental knob omitted/);
         assert.match(excerpt, /https:\/\/vsag\.io\/docs\/en\/indexes\/lazy_hgraph\.md/);
+    });
+});
+
+describe('formatTierTag', () => {
+    it('maps project pages to [Part 5 - Project] and specialized Tier 3 guides to [Tier 3 - Specialized]', () => {
+        assert.equal(
+            formatTierTag({
+                tier: '3',
+                category: 'project',
+                status: 'specialized',
+                isContributingPart: true
+            }),
+            '[Part 5 - Project]'
+        );
+        assert.equal(
+            formatTierTag({
+                tier: '3',
+                category: 'guide',
+                status: 'specialized',
+                isContributingPart: false
+            }),
+            '[Tier 3 - Specialized]'
+        );
+        assert.equal(
+            formatTierTag({
+                tier: '3',
+                category: 'index',
+                status: 'legacy',
+                isContributingPart: false
+            }),
+            '[Tier 3 - Legacy]'
+        );
+        assert.equal(
+            formatTierTag({
+                tier: '3',
+                category: 'index',
+                status: 'experimental',
+                isContributingPart: false
+            }),
+            '[Tier 3 - Experimental]'
+        );
     });
 });
 
@@ -398,6 +442,34 @@ describe('live repository SUMMARY.md contract', () => {
 
         assert.doesNotMatch(result.llmsCoreTxt, /<!--\s*vsag-doc/);
         assert.doesNotMatch(result.llmsCoreTxt, /^## Experimental .*\(Tier 3\)/m);
+        assert.match(result.llmsCoreTxt, /^## Using VSAG with AI assistants$/m);
+
+        for (const projectPage of [
+            'development/building.md',
+            'development/contributing.md',
+            'resources/release_notes/v1.1.md',
+            'misc/contributors.md'
+        ]) {
+            assert.match(
+                result.llmsTxt,
+                new RegExp(
+                    `\\(https://vsag\\.io/docs/en/${projectPage.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\): \\[Part 5 - Project\\]`
+                ),
+                `Expected ${projectPage} to carry [Part 5 - Project] in llms.txt`
+            );
+        }
+        assert.match(
+            result.llmsTxt,
+            /\(https:\/\/vsag\.io\/docs\/en\/resources\/autotune_api_v1\.md\): \[Tier 3 - Specialized\]/
+        );
+        assert.match(
+            result.llmsTxt,
+            /\(https:\/\/vsag\.io\/docs\/en\/resources\/faq\.md\): \[Tier 2 - Specialized\]/
+        );
+        assert.match(
+            result.llmsTxt,
+            /\(https:\/\/vsag\.io\/docs\/en\/development\/contributing\.md\): \[Part 5 - Project\] Thank you for contributing to VSAG — this guide covers how to report issues/
+        );
     });
 });
 
@@ -430,6 +502,71 @@ describe('synced theme/head.hbs Copy Markdown toolbar button', () => {
         }
     });
 
+    it('declares rel="alternate" type="text/plain" LLM discovery links in all 4 head.hbs files and docs/landing/index.html', () => {
+        function parseLinkTags(htmlFragment) {
+            return [...htmlFragment.matchAll(/<link\b([^>]*?)\/?>/gi)].map(match => {
+                const attrs = {};
+                for (const attr of match[1].matchAll(/([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*"([^"]*)"/g)) {
+                    attrs[attr[1].toLowerCase()] = attr[2];
+                }
+                return { raw: match[0], attrs };
+            });
+        }
+
+        const expectedAlternateLinks = [
+            { title: 'LLM Context', href: LLMS_TXT_URL },
+            { title: 'LLM Core Context', href: LLMS_CORE_TXT_URL }
+        ];
+
+        for (const relPath of HEAD_HBS_REL_PATHS) {
+            const content = readFileSync(path.join(DEFAULT_REPOSITORY_ROOT, relPath), 'utf8');
+            const links = parseLinkTags(content);
+            for (const expected of expectedAlternateLinks) {
+                const matched = links.find(
+                    link =>
+                        link.attrs.rel === 'alternate' &&
+                        link.attrs.type === 'text/plain' &&
+                        link.attrs.title === expected.title &&
+                        link.attrs.href === expected.href
+                );
+                assert.ok(
+                    matched,
+                    `Expected ${relPath} to declare <link rel="alternate" type="text/plain" title="${expected.title}" href="${expected.href}">`
+                );
+            }
+        }
+
+        const landingHtml = readFileSync(
+            path.join(DEFAULT_REPOSITORY_ROOT, 'docs/landing/index.html'),
+            'utf8'
+        );
+        const headMatch = landingHtml.match(/<head>([\s\S]*?)<\/head>/i);
+        assert.ok(headMatch, 'Expected <head>...</head> in docs/landing/index.html');
+        const headContent = headMatch[1];
+        assert.match(headContent, /https:\/\/www\.googletagmanager\.com\/gtag\/js\?id=G-2VKGDGDEQV/);
+        assert.match(headContent, /location\.hostname\s*===\s*'vsag\.io'/);
+
+        const landingLinks = parseLinkTags(headContent);
+        for (const expected of expectedAlternateLinks) {
+            const matched = landingLinks.find(
+                link =>
+                    link.attrs.rel === 'alternate' &&
+                    link.attrs.type === 'text/plain' &&
+                    link.attrs.title === expected.title &&
+                    link.attrs.href === expected.href
+            );
+            assert.ok(
+                matched,
+                `Expected docs/landing/index.html <head> to declare <link rel="alternate" type="text/plain" title="${expected.title}" href="${expected.href}" />`
+            );
+            assert.match(
+                matched.raw,
+                /\/>$/,
+                `Expected XHTML-style self-closing <link ... /> in docs/landing/index.html: ${matched.raw}`
+            );
+        }
+    });
+
     it('maps pathname variants to raw .md URLs and copies Markdown with localized feedback', async () => {
         const headHbs = readFileSync(
             path.join(DEFAULT_REPOSITORY_ROOT, HEAD_HBS_REL_PATHS[0]),
@@ -437,9 +574,15 @@ describe('synced theme/head.hbs Copy Markdown toolbar button', () => {
         );
         const toolbarScript = [...headHbs.matchAll(/<script>([\s\S]*?)<\/script>/g)][1][1];
 
-        async function runToolbarScenario({ pathname, docLang = 'en', failClipboardApi = false }) {
+        async function runToolbarScenario({
+            pathname,
+            docLang = 'en',
+            failClipboardApi = false,
+            notFoundUrls = []
+        }) {
             const elementsById = new Map();
             const fetchedCalls = [];
+            const notFoundSet = new Set(notFoundUrls);
             let clipboardWritten = null;
             let execCommandCopied = null;
 
@@ -552,6 +695,20 @@ describe('synced theme/head.hbs Copy Markdown toolbar button', () => {
                 clearTimeout() {},
                 fetch(url, opts) {
                     fetchedCalls.push({ url, opts });
+                    if (notFoundSet.has(url)) {
+                        return Promise.resolve({
+                            ok: false,
+                            status: 404,
+                            headers: {
+                                get() {
+                                    return 'text/html; charset=utf-8';
+                                }
+                            },
+                            text() {
+                                return Promise.resolve('Not Found');
+                            }
+                        });
+                    }
                     return Promise.resolve({
                         ok: true,
                         status: 200,
@@ -574,7 +731,9 @@ describe('synced theme/head.hbs Copy Markdown toolbar button', () => {
             const langBtn = elementsById.get('lang-toggle') ?? null;
             if (copyBtn) {
                 copyBtn.click();
-                await new Promise(resolve => setImmediate(resolve));
+                for (let i = 0; i < 4; i += 1) {
+                    await new Promise(resolve => setImmediate(resolve));
+                }
             }
             return { copyBtn, langBtn, bar, fetchedCalls, clipboardWritten, execCommandCopied };
         }
@@ -602,19 +761,48 @@ describe('synced theme/head.hbs Copy Markdown toolbar button', () => {
         const pageEn = await runToolbarScenario({ pathname: '/docs/en/indexes/hgraph.html' });
         assert.equal(pageEn.fetchedCalls[0].url, '/docs/en/indexes/hgraph.md');
 
-        // 4. Local mdBook preview (/guide/quickstart.html) hides both #lang-toggle and #copy-md
+        // 4. Extensionless GitHub Pages URLs: try pathname + '.md' first, falling back to pathname + '/README.md' on 404
+        const extensionlessPage = await runToolbarScenario({
+            pathname: '/docs/en/guide/quickstart'
+        });
+        assert.equal(extensionlessPage.fetchedCalls.length, 1);
+        assert.equal(extensionlessPage.fetchedCalls[0].url, '/docs/en/guide/quickstart.md');
+        assert.equal(
+            extensionlessPage.clipboardWritten,
+            '# Raw Markdown for /docs/en/guide/quickstart.md\n'
+        );
+
+        const extensionlessDir = await runToolbarScenario({
+            pathname: '/docs/en/indexes',
+            notFoundUrls: ['/docs/en/indexes.md']
+        });
+        assert.equal(extensionlessDir.fetchedCalls.length, 2);
+        assert.equal(extensionlessDir.fetchedCalls[0].url, '/docs/en/indexes.md');
+        assert.equal(extensionlessDir.fetchedCalls[1].url, '/docs/en/indexes/README.md');
+        assert.equal(
+            extensionlessDir.clipboardWritten,
+            '# Raw Markdown for /docs/en/indexes/README.md\n'
+        );
+
+        // 5. Local mdBook preview (/guide/quickstart.html) hides both #lang-toggle and #copy-md
         // because mdbook serve does not stage raw .md sources into its HTML output directory.
         const localBook = await runToolbarScenario({ pathname: '/guide/quickstart.html' });
         assert.equal(localBook.langBtn, null);
         assert.equal(localBook.copyBtn, null);
 
-        // 5. Deployed blog path (/blogs/en/release.html) enables both #lang-toggle and #copy-md
-        const blogEn = await runToolbarScenario({ pathname: '/blogs/en/release.html' });
+        // 6. Deployed blog path (/blogs/en/...) renders <a id="lang-toggle"> with _en <-> _zh swap and skips #copy-md
+        const blogEn = await runToolbarScenario({
+            pathname: '/blogs/en/2025-07-16-rabitq-intro/rabitq_intro_en.html'
+        });
         assert.ok(blogEn.langBtn);
-        assert.ok(blogEn.copyBtn);
-        assert.equal(blogEn.fetchedCalls[0].url, '/blogs/en/release.md');
+        assert.equal(blogEn.langBtn.tagName, 'A');
+        assert.equal(
+            blogEn.langBtn.getAttribute('href'),
+            '/blogs/zh/2025-07-16-rabitq-intro/rabitq_intro_zh.html'
+        );
+        assert.equal(blogEn.copyBtn, null);
 
-        // 6. Synthetic mdBook print.html omits #copy-md
+        // 7. Synthetic mdBook print.html omits #copy-md
         const printPage = await runToolbarScenario({ pathname: '/docs/en/print.html' });
         assert.equal(printPage.copyBtn, null);
     });

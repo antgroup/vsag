@@ -32,7 +32,7 @@ cd vsag
 make release
 ```
 
-The dependency script picks the installer for your Linux distribution or macOS. macOS support covers the arm64 C++ build; published archives and wheels are Linux-first. A plain `make release` writes `build-release/src/libvsag.{a,so}`.
+The dependency script picks the installer for your Linux distribution or macOS. Prebuilt `pyvsag` wheels are published for Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`) and Apple Silicon macOS 15+ (`macosx_15_0_arm64`), while standalone C++ and C release archives target Linux `x86_64`. A plain `make release` writes `build-release/src/libvsag.{a,so}` (`.dylib` on macOS).
 
 ## Makefile targets
 
@@ -131,8 +131,8 @@ pip install wheelhouse/pyvsag-*.whl
 
 - The wheel is `py3-none`: one build per architecture serves every CPython 3.10+.
 - `make pyvsag` runs `scripts/python/local_build_wheel.sh` and writes to `wheelhouse/`.
-- With Docker, cibuildwheel builds in the `manylinux_2_28` image and runs part of `tests/python`. Then `scripts/python/check_wheel_libs.py` fails if the wheel bundles or links libgfortran, libquadmath, libaio, or liburing. The check is skipped unless `VSAG_USE_SYSTEM_DEPS=OFF`.
-- Without Docker, the script runs `python -m build`, installs the wheel into the active virtual environment (or a new `.venv/`), and runs `tests/python`. That wheel has a `linux_<arch>` tag.
+- On Linux with Docker, cibuildwheel builds in the `manylinux_2_28` image and runs part of `tests/python`. Then `scripts/python/check_wheel_libs.py` fails if the wheel bundles or links libgfortran, libquadmath, libaio, or liburing. The check is skipped unless `VSAG_USE_SYSTEM_DEPS=OFF`.
+- On Linux without Docker, or on Apple Silicon macOS 15+ (`arm64`), the script builds a native wheel (`linux_<arch>` on Linux, `macosx_15_0_arm64` on macOS with statically linked OpenBLAS and LLVM OpenMP 20.1.8), installs the wheel into the active virtual environment (or a new `.venv/`), and runs `tests/python`.
 - The wheel ships `libvsag_c`, built with `ENABLE_PYBINDS=ON` and `ENABLE_LIBAIO=OFF`. A non-Docker build accepts `VSAG_ENABLE_LIBAIO=ON python -m build --wheel python`.
 
 See [pyvsag](../guide/pyvsag.md) for installation and runtime behavior.
