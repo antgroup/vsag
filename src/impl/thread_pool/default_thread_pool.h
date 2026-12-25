@@ -33,12 +33,12 @@ class DefaultThreadPool : public ThreadPool {
 public:
     explicit DefaultThreadPool(std::uint64_t threads);
 
-    // When destroyed from any thread outside this pool, drains queued tasks and joins all
-    // active and retired worker threads synchronously before returning. If the final shared
-    // owner is destroyed from inside one of this pool's own workers, joins are handed off to
-    // an internal reaper (so the running task can finish without self- or peer-future
-    // deadlock) while already-queued tasks finish draining on the shared worker state; call
-    // FlushDeferredWorkerJoins() when a synchronous post-destruction barrier is required.
+    // When destroyed from any non-worker thread, drains queued tasks and joins all active and
+    // retired worker threads synchronously before returning. If the final shared owner is
+    // destroyed from any DefaultThreadPool worker (of this or another pool), joins are handed
+    // off to an internal reaper (avoiding self-joins, peer-future deadlocks, and cross-pool
+    // join cycles) while queued tasks finish draining; call FlushDeferredWorkerJoins() when a
+    // synchronous post-destruction barrier is required.
     ~DefaultThreadPool() override;
 
     DefaultThreadPool(const DefaultThreadPool&) = delete;

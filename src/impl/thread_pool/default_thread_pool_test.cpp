@@ -584,6 +584,61 @@ TEST_CASE("DefaultThreadPool Worker Releasing Last Shared Owner Avoids Self-And-
             g_early_static_pool_holder.armed_pool = std::move(entry);
         }
     }
+
+    SECTION(
+        "Three pools whose workers cyclically release each other's final owners do not deadlock") {
+        std::atomic<uint64_t> cyclic_tls_exited{0};
+        auto pool_a = std::make_shared<DefaultThreadPool>(1);
+        auto pool_b = std::make_shared<DefaultThreadPool>(1);
+        auto pool_c = std::make_shared<DefaultThreadPool>(1);
+
+        std::promise<void> started_a;
+        std::promise<void> started_b;
+        std::promise<void> started_c;
+        std::promise<void> common_release;
+        auto common_gate = common_release.get_future().share();
+
+        auto fut_a = pool_a->Enqueue(
+            [owned_b = pool_b, &cyclic_tls_exited, &started_a, common_gate]() mutable {
+                arm_thread_exit_probe(cyclic_tls_exited);
+                started_a.set_value();
+                common_gate.wait();
+                owned_b.reset();
+            });
+        auto fut_b = pool_b->Enqueue(
+            [owned_c = pool_c, &cyclic_tls_exited, &started_b, common_gate]() mutable {
+                arm_thread_exit_probe(cyclic_tls_exited);
+                started_b.set_value();
+                common_gate.wait();
+                owned_c.reset();
+            });
+        auto fut_c = pool_c->Enqueue(
+            [owned_a = pool_a, &cyclic_tls_exited, &started_c, common_gate]() mutable {
+                arm_thread_exit_probe(cyclic_tls_exited);
+                started_c.set_value();
+                common_gate.wait();
+                owned_a.reset();
+            });
+
+        started_a.get_future().wait();
+        started_b.get_future().wait();
+        started_c.get_future().wait();
+
+        pool_a.reset();
+        pool_b.reset();
+        pool_c.reset();
+        common_release.set_value();
+
+        REQUIRE(fut_a.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        REQUIRE(fut_b.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        REQUIRE(fut_c.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        fut_a.get();
+        fut_b.get();
+        fut_c.get();
+
+        DefaultThreadPool::FlushDeferredWorkerJoins();
+        REQUIRE(cyclic_tls_exited.load(std::memory_order_acquire) == 3);
+    }
 }
 
 namespace {

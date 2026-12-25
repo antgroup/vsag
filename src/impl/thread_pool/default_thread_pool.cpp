@@ -707,7 +707,8 @@ DefaultThreadPool::join_worker_noexcept(std::shared_ptr<WorkerHandle>& worker) n
         worker.reset();
         return;
     }
-    if (worker->thread.get_id() == std::this_thread::get_id()) {
+    if (current_worker_ != nullptr || current_pool_id != 0 ||
+        worker->thread.get_id() == std::this_thread::get_id()) {
         DeferredWorkerReaper::Instance().Enqueue(worker);
         return;
     }
@@ -753,11 +754,11 @@ DefaultThreadPool::shutdown() noexcept {
     state->condition_consumers.notify_all();
     state->condition_producers.notify_all();
 
-    // When destruction originates on one of this pool's own workers, hand off peer workers as
-    // well as the current worker to the external reaper so the initiating task can return and
-    // make its future ready without deadlocking against a peer waiting on that future.
+    // When destruction originates on any DefaultThreadPool worker (whether of this pool or
+    // another pool), hand off worker joins to the external reaper so running worker tasks never
+    // block on self-joins, peer futures, or cyclic cross-pool destruction joins.
     const auto self_id = std::this_thread::get_id();
-    bool initiated_on_pool_worker = (current_pool_id == state->pool_id);
+    bool initiated_on_pool_worker = (current_worker_ != nullptr || current_pool_id != 0);
     if (!initiated_on_pool_worker) {
         auto matches_self = [self_id](const std::shared_ptr<WorkerHandle>& worker) {
             return worker && worker->thread.get_id() == self_id;
@@ -846,7 +847,7 @@ DefaultThreadPool::SetPoolSize(std::uint64_t limit) {
         if (state->stop) {
             return;
         }
-        if (!state->retired_workers.empty() && current_pool_id != state->pool_id) {
+        if (!state->retired_workers.empty() && current_worker_ == nullptr && current_pool_id == 0) {
             exited_retired.workers.reserve(state->retired_workers.size());
             const auto self_id = std::this_thread::get_id();
             auto it = state->retired_workers.begin();
