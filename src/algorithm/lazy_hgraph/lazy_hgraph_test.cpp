@@ -556,10 +556,23 @@ TEST_CASE("LazyHGraph preserves marked deletions in graph phase", "[ut][lazy_hgr
     std::vector<int64_t> ids;
     REQUIRE(index->Build(MakeDataset(8, 1000, vectors, ids)).empty());
     REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
-    REQUIRE(index->Remove({1000}, vsag::RemoveMode::MARK_REMOVE) == 1);
+    const bool mark_all = GENERATE(false, true);
+    const auto removed = mark_all ? ids : std::vector<int64_t>{1000};
+    REQUIRE(index->Remove(removed, vsag::RemoveMode::MARK_REMOVE) == removed.size());
     auto binary = static_cast<vsag::InnerIndexInterface*>(index.get())->Serialize();
     auto restored = make_index();
     static_cast<vsag::InnerIndexInterface*>(restored.get())->Deserialize(binary);
+    if (mark_all) {
+        REQUIRE(restored->GetNumElements() == 0);
+        REQUIRE(restored->GetNumberRemoved() == 8);
+        REQUIRE(restored->Build(MakeDataset(2, 2000, vectors, ids)).empty());
+        REQUIRE(restored->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
+        REQUIRE(restored->GetNumElements() == 2);
+        REQUIRE(restored->GetNumberRemoved() == 0);
+        REQUIRE_FALSE(restored->CheckIdExist(1000));
+        REQUIRE(restored->CheckIdExist(2000));
+        return;
+    }
     REQUIRE(restored->GetNumElements() == 7);
     REQUIRE(restored->GetNumberRemoved() == 1);
     REQUIRE_FALSE(restored->CheckIdExist(1000));

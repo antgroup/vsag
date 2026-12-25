@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "dataset_impl.h"
@@ -154,8 +155,17 @@ LazyHGraph::Build(const DatasetPtr& data) {
     std::unique_lock lock(this->phase_mutex_);
     CHECK_ARGUMENT(ActiveIndex()->GetNumElements() == 0, "index is not empty");
     if (static_cast<uint64_t>(data->GetNumElements()) < transition_threshold_) {
+        if (flat_index_ != nullptr) {
+            return flat_index_->Build(data);
+        }
+        // A graph with no live rows has already released its flat index.
+        auto flat = std::make_shared<BruteForce>(flat_param_, common_param_);
+        flat->InitFeatures();
+        auto failed_ids = flat->Build(data);
+        flat_index_ = std::move(flat);
+        graph_index_.reset();
         phase_.store(Phase::FLAT, std::memory_order_release);
-        return flat_index_->Build(data);
+        return failed_ids;
     }
     graph_index_ = std::make_shared<HGraph>(graph_param_, this->common_param_);
     graph_index_->InitFeatures();

@@ -204,6 +204,9 @@ public:
     void
     Serialize(StreamWriter& writer) const override;
 
+    void
+    SerializeStreaming(std::ostream& out_stream) const override;
+
     /// Set the number of threads used during Build().
     void
     SetBuildThreadsCount(uint64_t count) {
@@ -355,10 +358,10 @@ public:
 
 private:
     MetadataPtr
-    collect_streaming_header() const override;
+    make_streaming_header(bool has_deleted_ids) const;
 
     void
-    serialize_streaming_body(StreamWriter& writer) const override;
+    write_streaming_body(StreamWriter& writer, const Vector<InnerIdType>& deleted_ids) const;
 
     void
     deserialize_streaming_body(StreamReader& reader, const MetadataPtr& metadata) override;

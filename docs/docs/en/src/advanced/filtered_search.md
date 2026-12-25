@@ -210,7 +210,8 @@ brute-force scan as well.
 ### Upgrading HGraph snapshots
 
 - Upgrade readers before writing non-MCI snapshots with marked deletions. Older readers
-  may return deleted labels or reject the snapshot. The v0.14 writer rejects indexes
+  reject streaming snapshots with the critical `hgraph_deleted_ids` block. With BinarySet
+  or ordinary streams, they may return deleted labels. The v0.14 writer rejects indexes
   with marked deletions.
 - New readers can load older snapshots. If the previous writer omitted deletion marks,
   replay the deletions from your records or rebuild from live rows before serving queries.

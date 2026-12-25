@@ -37,6 +37,7 @@
 #include "simd/fp16_simd.h"
 #include "storage/serialization.h"
 #include "storage/stream_reader.h"
+#include "storage/streaming_serialization_test_utils.h"
 #include "unittest.h"
 #include "vsag/bitset.h"
 #include "vsag/options.h"
@@ -1068,6 +1069,53 @@ TEST_CASE("HGraph duplicate snapshots exclude spare label slots",
     REQUIRE(reloaded->CheckIdExist(1));
 }
 
+TEST_CASE("HGraph split RaBitQ preserves mixed removals across reload",
+          "[ut][hgraph][rabitq_split][serialize][remove]") {
+    BlockSizeLimitGuard default_block_size(512ULL * 1024);
+    constexpr int64_t dim = 128;
+    auto common = MakeCommonParam(dim);
+    auto params = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "rabitq",
+        "precise_quantization_type": "rabitq",
+        "rabitq_bits_per_dim_base": 3,
+        "rabitq_bits_per_dim_precise": 5,
+        "use_reorder": true,
+        "reorder_source": "base",
+        "graph_type": "nsw",
+        "graph_storage_type": "flat",
+        "max_degree": 8,
+        "ef_construction": 32,
+        "build_thread_count": 1,
+        "use_mci": false,
+        "use_reverse_edges": true,
+        "support_force_remove": true
+    })");
+    // Two rows isolate tail compaction from RaBitQ pairwise neighbor pruning.
+    std::vector<int64_t> ids{0, 1};
+    std::vector<float> vectors(2 * dim, 0.0F);
+    vectors[0] = 1.0F;
+    vectors[dim + 1] = 1.0F;
+    auto index = MakeHGraphIndex(params, common);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, 2)).value().empty());
+    REQUIRE(index->Remove({ids.front()}, vsag::RemoveMode::MARK_REMOVE).value() == 1);
+    REQUIRE(index->Remove({ids.back()}, vsag::RemoveMode::FORCE_REMOVE).value() == 1);
+    auto restored = MakeHGraphIndex(params, common);
+    SECTION("BinarySet") {
+        auto binary = index->Serialize();
+        REQUIRE(binary.has_value());
+        REQUIRE(restored->Deserialize(binary.value()).has_value());
+    }
+    SECTION("streaming") {
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        REQUIRE(restored->DeserializeStreaming(stream).has_value());
+    }
+    REQUIRE(restored->GetNumElements() == 0);
+    REQUIRE(restored->GetNumberRemoved() == 1);
+    REQUIRE_FALSE(restored->CheckIdExist(ids.front()));
+    REQUIRE_FALSE(restored->CheckIdExist(ids.back()));
+}
+
 TEST_CASE("HGraph preserves marked deletions without MCI", "[ut][hgraph][serialize][remove]") {
     BlockSizeLimitGuard default_block_size(512 * 1024);
     constexpr int64_t dim = 4;
@@ -1106,10 +1154,33 @@ TEST_CASE("HGraph preserves marked deletions without MCI", "[ut][hgraph][seriali
         REQUIRE(index->Remove(ids).value() == count - 8);
         std::stringstream stream;
         REQUIRE(index->SerializeStreaming(stream).has_value());
+        std::istringstream header(stream.str());
+        auto metadata = vsag::Index::GetStreamingMetadata(header);
+        REQUIRE(metadata.has_value());
+        const auto& blocks = metadata->blocks;
+        REQUIRE(blocks.size() >= 2);
+        REQUIRE(blocks[0].name == "label_table");
+        REQUIRE(blocks[0].version == 1);
+        REQUIRE(blocks[1].name == "hgraph_deleted_ids");
+        REQUIRE(blocks[1].critical);
         REQUIRE(restored->DeserializeStreaming(stream).has_value());
         REQUIRE(restored->GetNumElements() == 0);
         REQUIRE(restored->GetNumberRemoved() == count);
         REQUIRE_FALSE(restored->CheckIdExist(0));
+        return;
+    }
+    SECTION("marked snapshots require a supported deletion block") {
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        constexpr auto tag = vsag::StreamSerializationTag::HGRAPH_DELETED_IDS;
+        std::istringstream missing(vsag::test::EraseStreamingBlock(stream.str(), tag));
+        auto result = restored->DeserializeStreaming(missing);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+        std::istringstream newer(vsag::test::SetStreamingBlockVersion(stream.str(), tag, 99));
+        result = MakeHGraphIndex(params, common_param)->DeserializeStreaming(newer);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
         return;
     }
     SECTION("v0.14 cannot persist deletion marks") {
