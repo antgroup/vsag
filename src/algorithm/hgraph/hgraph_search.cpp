@@ -34,6 +34,7 @@
 #include "impl/query_computer_pool.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "impl/searcher/hgraph_rabitq_searcher.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "utils/search_lock.h"
 #include "utils/search_threshold.h"
 #include "utils/util_functions.h"
@@ -309,6 +310,27 @@ struct HGraphVisitedListGuard {
     }
 };
 
+void
+apply_gdaq_pruning_default(HGraphSearchParameters& params,
+                           bool reorder_by_base,
+                           const FlattenInterfacePtr& base) {
+    if (reorder_by_base and params.enable_reorder and not params.has_rabitq_one_bit_search and
+        base->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        params.rabitq_one_bit_search = true;
+    }
+}
+
+// These paths finalize scores without the ordinary FlattenReorder pass. Only GDAQ
+// uses the distance phase to select its shared prefix + supplement representation.
+DistanceEvaluationPhase
+final_score_phase(const FlattenInterfacePtr& codes, const QueryContext& ctx) {
+    if (ctx.enable_rabitq_reorder and codes != nullptr and
+        codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        return DistanceEvaluationPhase::RERANK;
+    }
+    return ctx.distance_phase;
+}
+
 // Reorder decision extracted as a pure function to eliminate 3 copy-paste sites.
 // Returns which flatten to use for reorder. NONE means skip reorder.
 enum class ReorderTarget : uint8_t { NONE = 0, REORDER_FLATTEN = 1, BASIC_FLATTEN = 2 };
@@ -445,6 +467,10 @@ HGraph::KnnSearch(const DatasetPtr& query,
         }
         shared_lock = this->acquire_global_read_lock();
     }
+    apply_gdaq_pruning_default(params, reorder_by_base_, basic_flatten_codes_);
+    const bool joint_pages =
+        reorder_by_base_ and use_reorder_ and params.enable_reorder and
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ;
     k = std::min(k, GetNumElements());
 
     // Iterator state is maintained per query, so this overload remains single-query only.
@@ -486,8 +512,22 @@ HGraph::KnnSearch(const DatasetPtr& query,
             while (!iter_filter_ctx->Empty()) {
                 uint32_t cur_inner_id = iter_filter_ctx->GetTopID();
                 float cur_dist = iter_filter_ctx->GetTopDist();
-                search_result->Push(cur_dist, cur_inner_id);
+                if (not joint_pages or iter_filter_ctx->CheckPoint(cur_inner_id)) {
+                    search_result->Push(cur_dist, cur_inner_id);
+                }
                 iter_filter_ctx->PopDiscard();
+            }
+            if (joint_pages and not search_result->Empty()) {
+                // Traversal evictions may still carry prefix scores. Materialize every
+                // joint distance before applying the threshold and splitting the drain.
+                this->reorder(query_data,
+                              basic_flatten_codes_,
+                              search_result,
+                              static_cast<int64_t>(search_result->Size()),
+                              iter_filter_ctx,
+                              ctx,
+                              nullptr,
+                              threshold);
             }
         } else {
             InnerSearchParam search_param;
@@ -546,12 +586,19 @@ HGraph::KnnSearch(const DatasetPtr& query,
             auto reorder_target_itr = choose_reorder_target(
                 use_reorder_, search_param.enable_reorder, params.rabitq_one_bit_search);
             if (reorder_target_itr != ReorderTarget::NONE) {
+                // An iterator must retain candidates even when they cannot beat this
+                // page's kth hit. The common page trim below saves all eligible extras.
+                int64_t page_candidates = k;
+                if (joint_pages) {
+                    page_candidates = static_cast<int64_t>(search_result->Size()) +
+                                      static_cast<int64_t>(rabitq_candidates.generic.size());
+                }
                 this->reorder(query_data,
                               reorder_target_itr == ReorderTarget::REORDER_FLATTEN
                                   ? this->get_reorder_codes()
                                   : this->basic_flatten_codes_,
                               search_result,
-                              k,
+                              page_candidates,
                               iter_filter_ctx,
                               ctx,
                               reorder_target_itr == ReorderTarget::REORDER_FLATTEN
@@ -561,6 +608,41 @@ HGraph::KnnSearch(const DatasetPtr& query,
             }
         }
 
+        if (joint_pages) {
+            // An eviction may also have been reranked. Joint scores always win
+            // over traversal scores; within each source keep the smaller distance
+            // independent of heap order. Each ID consumes at most one slot.
+            struct Candidate {
+                float distance;
+                bool joint;
+            };
+            UnorderedMap<InnerIdType, Candidate> best(ctx.alloc);
+            const auto retain = [&](InnerIdType id, float distance, bool joint) {
+                auto [it, inserted] = best.emplace(id, Candidate{distance, joint});
+                if (!inserted && it->second.joint == joint) {
+                    it.value().distance = std::fmin(it->second.distance, distance);
+                }
+            };
+            while (!search_result->Empty()) {
+                const auto record = search_result->Top();
+                retain(record.second, record.first, true);
+                search_result->Pop();
+            }
+            while (!iter_filter_ctx->Empty()) {
+                const auto id = iter_filter_ctx->GetTopID();
+                if (iter_filter_ctx->CheckPoint(id)) {
+                    retain(id, iter_filter_ctx->GetTopDist(), false);
+                }
+                iter_filter_ctx->PopDiscard();
+            }
+            for (const auto& [id, candidate] : best) {
+                if (candidate.joint) {
+                    search_result->Push(candidate.distance, id);
+                } else {
+                    iter_filter_ctx->AddDiscardNode(candidate.distance, id);
+                }
+            }
+        }
         if (threshold.has_value()) {
             DistanceRecordVector valid_records(ctx.alloc);
             valid_records.reserve(search_result->Size());
@@ -812,6 +894,10 @@ HGraph::brute_force_search(const void* query,
     auto computer_lease = AcquireQueryComputer(flatten, query, ctx);
     const auto& computer = computer_lease.computer;
 
+    std::optional<ScopedDistancePhase> phase;
+    if (ctx != nullptr) {
+        phase.emplace(*ctx, final_score_phase(flatten, *ctx));
+    }
     constexpr InnerIdType brute_force_batch_size = 64;
     Vector<InnerIdType> batch_ids(brute_force_batch_size, alloc);
     Vector<float> batch_dists(brute_force_batch_size, alloc);
@@ -1324,6 +1410,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         }
         shared_lock = this->acquire_global_read_lock();
     }
+    apply_gdaq_pruning_default(params, reorder_by_base_, basic_flatten_codes_);
     const auto element_count = GetNumElements();
     if (use_custom_distance && query != nullptr) {
         CHECK_ARGUMENT(query->GetNumElements() == 1,
@@ -1413,6 +1500,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             computer_lease = AcquireQueryComputer(precise_flatten, get_data(query), &ctx);
             computer = computer_lease.computer;
         }
+        ScopedDistancePhase phase(ctx, final_score_phase(precise_flatten, ctx));
         for (const auto& pair : label_to_inner_id) {
             float dist = 0.0F;
             const auto inner_id = pair.second;
@@ -2009,6 +2097,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                 return (ft == nullptr or ft->CheckValid(inner_id)) and
                        (attribute_filter == nullptr or attribute_filter->CheckValid(inner_id));
             };
+            ScopedDistancePhase phase(ctx, final_score_phase(flatten, ctx));
             const auto distance_of_label = [&](int64_t label) {
                 const auto [found, inner_id] = this->label_table_->TryGetIdByLabel(label, true);
                 if (not found or not is_allowed(inner_id)) {

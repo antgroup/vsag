@@ -10,6 +10,7 @@
 #include "datacell/flatten_code_writer.h"
 #include "hgraph_fast_build.h"
 #include "pipnn_storage_build.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "utils/byte_buffer.h"
 
 namespace vsag {
@@ -162,108 +163,137 @@ HGraph::PiPNNAdd::Add(HGraph& graph, const DatasetPtr& data) {
                                                !graph.use_conjugate_graph_;
     CHECK_ARGUMENT(supports_incremental_mutation,
                    "unsupported mutation mode for incremental PiPNN");
-    auto batch = graph.prepare_add_batch(data, true);
-    if (batch.rows.empty()) {
-        return batch.failed_ids;
-    }
-    Vector<InnerIdType> ids(graph.allocator_);
-    Vector<const float*> vectors(graph.allocator_);
-    graph.prepare_build_codes(data, batch.rows);
-    for (const auto& row : batch.rows) {
-        const auto* v = static_cast<const float*>(graph.get_data(data, row.input_idx));
-        ids.push_back(row.inner_id);
-        vectors.push_back(v);
-        if (graph.extra_infos_) {
-            graph.extra_infos_->InsertExtraInfo(
-                data->GetExtraInfos() + row.input_idx * graph.extra_info_size_, row.inner_id);
+    const bool joint =
+        graph.basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ;
+    // Add calls are serialized by pipnn_initial_build_mutex_. Release the
+    // batch's unpublished reservations on every exit, including partial prepare.
+    struct Reservations {
+        HGraph& owner;
+        bool active;
+        ~Reservations() {
+            if (active) {
+                std::unique_lock lock(owner.label_lookup_mutex_);
+                owner.pending_pipnn_labels_.clear();
+            }
         }
-        if (graph.use_attribute_filter_ && (data->GetAttributeSets() != nullptr)) {
-            graph.attr_filter_index_->Insert(data->GetAttributeSets()[row.input_idx], row.inner_id);
+    } reservations{graph, joint};
+    AddBatch batch(graph.allocator_);
+    try {
+        graph.prepare_add_batch(data, true, batch);
+        if (batch.rows.empty()) {
+            return batch.failed_ids;
         }
-    }
-    if (!graph.using_dedup_storage() && !TryWriteRaBitQCodes(graph, ids, vectors)) {
-        for (size_t i = 0; i < ids.size(); ++i) {
-            graph.insert_persistent_codes(vectors[i], ids[i]);
-        }
-    }
-    std::unique_lock global(graph.global_mutex_);
-    auto parameters = graph.pipnn_param_;
-    parameters.alpha = graph.alpha_;
-    PiPNNGraphBuilder builder(parameters,
-                              graph.dim_,
-                              graph.metric_,
-                              graph.allocator_,
-                              graph.thread_pool_.get(),
-                              graph.build_thread_count_);
-    auto distance_codes = DistanceCodes(graph);
-    // ReaderSet attaches its reader after deserialization. A v3 snapshot may
-    // refer to that store; fetch old rows on the first writable Add if necessary.
-    if (exact_rows && !exact_rows->Store()->CanBorrowRowsUntilResize()) {
-        exact_rows->Materialize(state, graph.dim_, graph.allocator_);
-        exact_rows.reset();
-    }
-    if (parameters.add_use_codes) {
-        builder.UpdateWithCodes(graph.bottom_graph_, ids, vectors, state, *distance_codes);
-    } else if (exact_rows) {
-        auto rows = exact_rows->Prepare(state, ids, graph.max_capacity_.load());
-        builder.UpdateFromSharedRows(graph.bottom_graph_, ids, rows, state);
-    } else {
-        builder.Update(graph.bottom_graph_, ids, vectors, state);
-    }
-    if (graph.using_dedup_storage()) {
-        Vector<int64_t> positions(graph.allocator_);
+        Vector<InnerIdType> ids(graph.allocator_);
+        Vector<const float*> vectors(graph.allocator_);
+        graph.prepare_build_codes(data, batch.rows);
         for (const auto& row : batch.rows) {
-            positions.push_back(row.input_idx);
-        }
-        materialize_pipnn_storage(
-            ids,
-            positions,
-            graph.bottom_graph_,
-            *graph.code_slot_map_,
-            graph.allocator_,
-            graph.thread_pool_.get(),
-            graph.build_thread_count_,
-            [&](auto n) { graph.ensure_physical_code_capacity_unlocked(n); },
-            [&](auto i, auto slot) {
-                graph.insert_persistent_codes_to_slot(graph.get_data(data, i), slot);
-            });
-    }
-    AddContext context;
-    if (parameters.add_use_codes) {
-        context.graph_read_codes = distance_codes;
-    } else {
-        context.need_temporary_sq8_build_data = graph.need_temporary_sq8_build_data_for_add();
-        graph.prepare_graph_read_codes(data, context);
-    }
-    DuplicateGroupResolver duplicate_resolver(graph.bottom_graph_.get(), graph.allocator_);
-    for (const auto& row : batch.rows) {
-        if (row.level >= 0 && duplicate_resolver.Resolve(row.inner_id) == row.inner_id) {
-            bool highest = row.level >= static_cast<int>(graph.route_graphs_.size());
-            graph.ensure_route_graphs_for_level(row.level);
-            InnerSearchParam param;
-            param.ep = graph.entry_point_id_;
-            param.ef = graph.ef_construct_;
-            param.topk = static_cast<int64_t>(graph.ef_construct_);
-            graph.publish_unique_to_route_graphs(graph.get_data(data, row.input_idx),
-                                                 row.level,
-                                                 row.inner_id,
-                                                 param,
-                                                 context.graph_read_codes);
-            if (highest) {
-                graph.entry_point_id_ = row.inner_id;
+            const auto* v = static_cast<const float*>(graph.get_data(data, row.input_idx));
+            ids.push_back(row.inner_id);
+            vectors.push_back(v);
+            if (graph.extra_infos_) {
+                graph.extra_infos_->InsertExtraInfo(
+                    data->GetExtraInfos() + row.input_idx * graph.extra_info_size_, row.inner_id);
+            }
+            if (graph.use_attribute_filter_ && (data->GetAttributeSets() != nullptr)) {
+                graph.attr_filter_index_->Insert(data->GetAttributeSets()[row.input_idx],
+                                                 row.inner_id);
             }
         }
-        const auto* source_ids = data->GetSourceID();
-        {
-            std::scoped_lock label_lock(graph.label_lookup_mutex_);
-            graph.label_table_->Insert(row.inner_id, data->GetIds()[row.input_idx]);
-            if ((source_ids != nullptr) && !source_ids[row.input_idx].empty()) {
-                graph.label_table_->InsertSourceId(row.inner_id, source_ids[row.input_idx]);
+        if (!graph.using_dedup_storage() && !TryWriteRaBitQCodes(graph, ids, vectors)) {
+            for (size_t i = 0; i < ids.size(); ++i) {
+                graph.insert_persistent_codes(vectors[i], ids[i]);
             }
         }
-        graph.PublishNode(row.inner_id);
+        std::unique_lock global(graph.global_mutex_);
+        auto parameters = graph.pipnn_param_;
+        parameters.alpha = graph.alpha_;
+        PiPNNGraphBuilder builder(parameters,
+                                  graph.dim_,
+                                  graph.metric_,
+                                  graph.allocator_,
+                                  graph.thread_pool_.get(),
+                                  graph.build_thread_count_);
+        auto distance_codes = DistanceCodes(graph);
+        // ReaderSet attaches its reader after deserialization. A v3 snapshot may
+        // refer to that store; fetch old rows on the first writable Add if necessary.
+        if (exact_rows && !exact_rows->Store()->CanBorrowRowsUntilResize()) {
+            exact_rows->Materialize(state, graph.dim_, graph.allocator_);
+            exact_rows.reset();
+        }
+        if (parameters.add_use_codes) {
+            builder.UpdateWithCodes(graph.bottom_graph_, ids, vectors, state, *distance_codes);
+        } else if (exact_rows) {
+            auto rows = exact_rows->Prepare(state, ids, graph.max_capacity_.load());
+            builder.UpdateFromSharedRows(graph.bottom_graph_, ids, rows, state);
+        } else {
+            builder.Update(graph.bottom_graph_, ids, vectors, state);
+        }
+        if (graph.using_dedup_storage()) {
+            Vector<int64_t> positions(graph.allocator_);
+            for (const auto& row : batch.rows) {
+                positions.push_back(row.input_idx);
+            }
+            materialize_pipnn_storage(
+                ids,
+                positions,
+                graph.bottom_graph_,
+                *graph.code_slot_map_,
+                graph.allocator_,
+                graph.thread_pool_.get(),
+                graph.build_thread_count_,
+                [&](auto n) { graph.ensure_physical_code_capacity_unlocked(n); },
+                [&](auto i, auto slot) {
+                    graph.insert_persistent_codes_to_slot(graph.get_data(data, i), slot);
+                });
+        }
+        AddContext context;
+        if (parameters.add_use_codes) {
+            context.graph_read_codes = distance_codes;
+        } else {
+            context.need_temporary_sq8_build_data = graph.need_temporary_sq8_build_data_for_add();
+            graph.prepare_graph_read_codes(data, context);
+        }
+        DuplicateGroupResolver duplicate_resolver(graph.bottom_graph_.get(), graph.allocator_);
+        for (const auto& row : batch.rows) {
+            if (row.level >= 0 && duplicate_resolver.Resolve(row.inner_id) == row.inner_id) {
+                bool highest = row.level >= static_cast<int>(graph.route_graphs_.size());
+                graph.ensure_route_graphs_for_level(row.level);
+                InnerSearchParam param;
+                param.ep = graph.entry_point_id_;
+                param.ef = graph.ef_construct_;
+                param.topk = static_cast<int64_t>(graph.ef_construct_);
+                graph.publish_unique_to_route_graphs(graph.get_data(data, row.input_idx),
+                                                     row.level,
+                                                     row.inner_id,
+                                                     param,
+                                                     context.graph_read_codes);
+                if (highest) {
+                    graph.entry_point_id_ = row.inner_id;
+                }
+            }
+            const auto* source_ids = data->GetSourceID();
+            {
+                std::scoped_lock label_lock(graph.label_lookup_mutex_);
+                graph.label_table_->Insert(row.inner_id, data->GetIds()[row.input_idx]);
+                if ((source_ids != nullptr) && !source_ids[row.input_idx].empty()) {
+                    graph.label_table_->InsertSourceId(row.inner_id, source_ids[row.input_idx]);
+                }
+            }
+            graph.PublishNode(row.inner_id);
+            if (joint) {
+                std::unique_lock codes_lock(graph.persistent_codes_mutex_);
+                graph.finish_code_write(row.inner_id, HGraph::INSERT_PENDING);
+            }
+        }
+        graph.mark_memory_usage_dirty();
+    } catch (...) {
+        // Release the graph lock and join any workers before retiring only
+        // rows that never reached label and graph publication.
+        if (joint) {
+            graph.retire_gdaq_batch(batch);
+        }
+        throw;
     }
-    graph.mark_memory_usage_dirty();
     return batch.failed_ids;
 }
 

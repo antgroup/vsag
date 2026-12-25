@@ -52,6 +52,7 @@
 #include "inner_string_params.h"
 #include "json_wrapper.h"
 #include "metric_type.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "storage/serialization.h"
 #include "storage/serialization_tags.h"
 #include "storage/stream_reader.h"
@@ -191,6 +192,39 @@ apply_hgraph_streaming_load_parameters(JsonType& index_param, const std::string&
                                   RAW_VECTOR_KEY,
                                   nullptr,
                                   load_json[RAW_VECTOR_FILE_PATH].GetString().c_str());
+    }
+    // A snapshot's supplement path may still back a live index. Never open it as
+    // the writable destination of a streamed GDAQ restore.
+    if (index_param.Contains(BASE_CODES_KEY)) {
+        const auto& base = index_param[BASE_CODES_KEY];
+        if (base.Contains(QUANTIZATION_PARAMS_KEY) &&
+            base[QUANTIZATION_PARAMS_KEY].Contains(TYPE_KEY) &&
+            base[QUANTIZATION_PARAMS_KEY][TYPE_KEY].IsString() &&
+            base[QUANTIZATION_PARAMS_KEY][TYPE_KEY].GetString() == QUANTIZATION_TYPE_VALUE_GDAQ &&
+            base.Contains(SUPPLEMENT_IO_PARAMS_KEY)) {
+            const auto& source = base[SUPPLEMENT_IO_PARAMS_KEY];
+            CHECK_ARGUMENT(
+                source.IsObject() && source.Contains(TYPE_KEY) && source[TYPE_KEY].IsString(),
+                "gdaq supplement_io_params requires a string type");
+            if (source[TYPE_KEY].GetString() == IO_TYPE_VALUE_ASYNC_IO) {
+                CHECK_ARGUMENT(load_json.Contains(HGRAPH_BASE_SUPPLEMENT_FILE_PATH),
+                               "async gdaq load requires a new base_supplement_file_path");
+                require_string_load_parameter(load_json, HGRAPH_BASE_SUPPLEMENT_FILE_PATH);
+                const auto path = load_json[HGRAPH_BASE_SUPPLEMENT_FILE_PATH].GetString();
+                CHECK_ARGUMENT(!path.empty() && path.find('\0') == std::string::npos &&
+                                   (!source.Contains(IO_FILE_PATH_KEY) ||
+                                    (source[IO_FILE_PATH_KEY].IsString() &&
+                                     source[IO_FILE_PATH_KEY].GetString() != path)),
+                               "async gdaq load requires an unused base_supplement_file_path");
+                // Validate the fully overridden component paths against the live
+                // supplement before replacing its path. The ordinary construction
+                // pass separately validates those paths against the new file.
+                HGraphParameter original_storage;
+                original_storage.FromJson(index_param);
+                index_param[BASE_CODES_KEY][SUPPLEMENT_IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetString(
+                    path);
+            }
+        }
     }
 }
 

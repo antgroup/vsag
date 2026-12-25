@@ -119,6 +119,11 @@ public:
         graph.PublishNode(id);
     }
 
+    static FlattenInterfacePtr
+    SwapRaw(HGraph& graph, FlattenInterfacePtr raw) {
+        return std::exchange(graph.raw_vector_, std::move(raw));
+    }
+
     static void
     SetPrecise(HGraph& graph, const FlattenInterfacePtr& codes) {
         graph.high_precise_codes_ = codes;
@@ -3790,4 +3795,166 @@ TEST_CASE("HGraph fused predicate preparation preserves the query deadline",
     CHECK(result.value()->GetStatistics({"is_timeout"})[0] == "true");
     CHECK(vsag::JsonType::Parse(result.value()->GetStatistics())["distance_evaluations"]
               .GetUint64() == 0);
+}
+
+namespace {
+using Cell = vsag::FlattenDataCell<vsag::FP32Quantizer<vsag::MetricType::METRIC_TYPE_L2SQR>,
+                                   vsag::FixedLayout<vsag::MemoryIO>>;
+class RacingRawCell : public Cell {
+public:
+    using Cell::Cell;
+    void
+    InsertVector(const void* data, vsag::InnerIdType id) override {
+        original->InsertVector(data, id);
+        // The joint streams are written but the new label is not published yet.
+        std::async(std::launch::async, rename).get();
+    }
+    vsag::FlattenInterfacePtr original;
+    std::function<void()> rename;
+};
+}  // namespace
+
+TEST_CASE("GDAQ preserves the winning label during code publication", "[ut][hgraph][gdaq]") {
+    auto common = MakeCommonParam(32);
+    auto params = MakeFp32HGraphJson(false);
+    params["base_quantization_type"].SetString("gdaq");
+    params["store_raw_vector"].SetBool(true);
+    auto index = MakeHGraphIndex(params, common);
+    std::vector<float> x(64, 1);
+    x[32] = -1;
+    std::vector<int64_t> labels{10, 20}, next{30};
+    REQUIRE(index->Build(MakeFloatDataset(x, labels, 32, 2)).has_value());
+    auto g = std::static_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    using Access = vsag::HGraphCodeWriteTestAccess;
+    const auto winning = Access::InnerId(*g, 20);
+    auto hook = std::make_shared<RacingRawCell>(std::make_shared<vsag::FP32QuantizerParameter>(),
+                                                std::make_shared<vsag::MemoryIOParameter>(),
+                                                common);
+    bool renamed = false;
+    hook->rename = [&] { renamed = index->UpdateId(20, 30).value(); };
+    hook->original = Access::SwapRaw(*g, hook);
+    auto result = index->Add(MakeFloatDataset(x, next, 32, 1));
+    Access::SwapRaw(*g, hook->original);
+    REQUIRE(renamed);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value() == next);
+    REQUIRE(Access::InnerId(*g, 30) == winning);
+    REQUIRE(index->GetNumElements() == 2);
+    auto saved = index->Serialize();
+    REQUIRE(saved.has_value());
+    auto restored = MakeHGraphIndex(params, common);
+    REQUIRE(restored->Deserialize(saved.value()).has_value());
+    REQUIRE(restored->GetNumElements() == 2);
+    REQUIRE(Access::InnerId(*std::static_pointer_cast<vsag::HGraph>(restored->GetInnerIndex()),
+                            30) == winning);
+}
+
+TEST_CASE("GDAQ rejects legacy snapshots after enqueue failure", "[ut][hgraph][gdaq]") {
+    const bool legacy = GENERATE(false, true);
+    auto common = MakeCommonParam(32);
+    common.use_old_serial_format_ = legacy;
+    auto pool = std::make_shared<ArmableRejectingThreadPool>();
+    common.thread_pool_ = std::make_shared<vsag::SafeThreadPool>(pool);
+    auto params = MakeFp32HGraphJson(false, 2);
+    params["base_quantization_type"].SetString("gdaq");
+    auto index = MakeHGraphIndex(params, common);
+    std::vector<float> x(64, 1);
+    x[32] = -1;
+    std::vector<int64_t> labels{10, 20}, next{30};
+    REQUIRE(index->Build(MakeFloatDataset(x, labels, 32, 2)).has_value());
+    pool->SetRejectSubmissions(true);
+    auto failed = index->Add(MakeFloatDataset(x, next, 32, 1));
+    pool->SetRejectSubmissions(false);
+    REQUIRE_FALSE(failed.has_value());
+    REQUIRE(failed.error().type == vsag::ErrorType::NO_ENOUGH_MEMORY);
+    REQUIRE(index->GetNumElements() == 2);
+    std::stringstream stream;
+    auto snapshot = index->Serialize(stream);
+    if (legacy) {
+        REQUIRE_FALSE(snapshot.has_value());
+        REQUIRE(stream.str().empty());
+        REQUIRE_FALSE(index->Serialize().has_value());
+    } else {
+        REQUIRE(snapshot.has_value());
+        auto restored = MakeHGraphIndex(params, common);
+        REQUIRE(restored->Deserialize(stream).has_value());
+        REQUIRE(restored->GetNumElements() == 2);
+        REQUIRE(restored->Add(MakeFloatDataset(x, next, 32, 1)).value().empty());
+        REQUIRE(restored->GetNumElements() == 3);
+    }
+}
+
+TEST_CASE("GDAQ incremental Add allows filter renames without waiting on the graph writer",
+          "[ut][hgraph][gdaq]") {
+    auto common = MakeCommonParam(64);
+    auto params = vsag::JsonType::Parse(
+        R"({"base_quantization_type":"gdaq","graph_type":"pipnn","pipnn_incremental_add":true,"store_raw_vector":true,"max_degree":16,"ef_construction":64,"build_thread_count":1})");
+    auto index = MakeHGraphIndex(params, common);
+    std::vector<float> x(32 * 64, 0), extra(64, 0);
+    extra[32] = 1;
+    std::vector<int64_t> labels(32), next{200};
+    std::iota(labels.begin(), labels.end(), 100);
+    for (int i = 0; i < 32; i++) x[i * 64 + i] = 1;
+    REQUIRE(index->Build(MakeFloatDataset(x, labels, 64, 32)).has_value());
+    auto graph = std::static_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    auto hook = std::make_shared<RacingRawCell>(std::make_shared<vsag::FP32QuantizerParameter>(),
+                                                std::make_shared<vsag::MemoryIOParameter>(),
+                                                common);
+    using Access = vsag::HGraphCodeWriteTestAccess;
+    std::promise<void> written, entered;
+    auto ready = written.get_future();
+    auto start = entered.get_future();
+    hook->rename = [&] { written.set_value(); };
+    hook->original = Access::SwapRaw(*graph, hook);
+    struct Filter : vsag::Filter {
+        mutable bool invoked{false};
+        std::function<void()> action;
+        bool
+        CheckValid(int64_t) const override {
+            if (!invoked) {
+                invoked = true;
+                action();
+            }
+            return true;
+        }
+        bool
+        CheckValid(const char*) const override {
+            return true;
+        }
+        float
+        ValidRatio() const override {
+            return 1;
+        }
+    };
+    auto filter = std::make_shared<Filter>();
+    bool reserved = false, source_reserved = false, renamed = false;
+    filter->action = [&] {
+        entered.set_value();
+        if (ready.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            return;
+        auto conflict = index->UpdateId(100, 200);
+        reserved =
+            !conflict.has_value() && conflict.error().type == vsag::ErrorType::INVALID_ARGUMENT;
+        auto source = index->UpdateId(200, 400);
+        source_reserved =
+            !source.has_value() && source.error().type == vsag::ErrorType::INVALID_ARGUMENT;
+        renamed = index->UpdateId(100, 300).value();
+    };
+    auto add = std::async(std::launch::async, [&] {
+        if (start.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            return false;
+        return index->Add(MakeFloatDataset(extra, next, 64, 1)).value().empty();
+    });
+    auto hits =
+        index->KnnSearch(MakeFloatQuery(x, 64), 5, R"({"hgraph":{"ef_search":32}})", filter);
+    REQUIRE(add.get());
+    Access::SwapRaw(*graph, hook->original);
+    REQUIRE(hits.has_value());
+    REQUIRE(reserved);
+    REQUIRE(source_reserved);
+    REQUIRE(renamed);
+    REQUIRE(Access::InnerId(*graph, 300) == 0);
+    REQUIRE(Access::InnerId(*graph, 200) == 32);
+    REQUIRE(index->UpdateId(200, 400).value());
+    REQUIRE(Access::InnerId(*graph, 400) == 32);
 }

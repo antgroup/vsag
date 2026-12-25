@@ -18,6 +18,7 @@
 #include "common.h"
 #include "dataset_impl.h"
 #include "hgraph.h"  // IWYU pragma: keep
+#include "quantization/gdaq/gdaq_parameter.h"
 
 namespace vsag {
 
@@ -151,7 +152,18 @@ HGraph::UpdateId(int64_t old_id, int64_t new_id) {
     }
 
     bool updated = false;
-    if (this->rabitq_fused_datacell_ == nullptr) {
+    // First Add installs pipnn_add_ concurrently. Use only the configured
+    // incremental mode here, never the mutable routing state.
+    if (pipnn_param_.incremental_add && reorder_by_base_ &&
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        // A search filter may hold a graph read lock here. Never wait for Add,
+        // which needs the graph write lock to publish its reserved labels.
+        std::scoped_lock label_lock(label_lookup_mutex_);
+        CHECK_ARGUMENT(pending_pipnn_labels_.count(old_id) == 0, "source label reserved by Add");
+        CHECK_ARGUMENT(pending_pipnn_labels_.count(new_id) == 0, "target label reserved by Add");
+        label_table_->UpdateLabel(old_id, new_id);
+        updated = true;
+    } else if (this->rabitq_fused_datacell_ == nullptr) {
         updated = InnerIndexInterface::UpdateId(old_id, new_id);
     } else {
         std::scoped_lock fused_write_lock(this->global_mutex_);

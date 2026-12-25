@@ -25,6 +25,7 @@
 #include "algorithm/hgraph/hgraph_continue_session_routing.h"
 #include "impl/query_computer_pool.h"
 #include "impl/searcher/searcher_utils.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "utils/search_lock.h"
 #include "utils/search_threshold.h"
 #include "vsag_exception.h"
@@ -297,6 +298,13 @@ HGraphContinueSession::NextImpl(const SearchSessionNextOptions& options, uint64_
             state.coarse = state.computers.Acquire(hgraph_->basic_flatten_codes_, data);
         }
         const bool reorder = hgraph_->use_reorder_ and params.enable_reorder;
+        // GDAQ shares the owner and prepared query, but its joint score is not
+        // the prefix score cached for traversal.
+        const bool joint = hgraph_->reorder_by_base_ and
+                           state.coarse.owner->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ;
+        const bool alternate =
+            hgraph_->use_reorder_ and
+            (joint or hgraph_->get_reorder_codes().get() != state.coarse.owner.get());
         // Retain the precise lease across toggles to reuse the prepared computer.
         if (reorder and state.precise.computer == nullptr) {
             const void* data = hgraph_->get_data(query_);
@@ -325,9 +333,6 @@ HGraphContinueSession::NextImpl(const SearchSessionNextOptions& options, uint64_
             }
             // NaN cannot be returned under any threshold. Retire only when no
             // alternate output cell can rescue it; it remains a traversal bridge.
-            const bool alternate =
-                hgraph_->use_reorder_ and
-                hgraph_->get_reorder_codes().get() != hgraph_->basic_flatten_codes_.get();
             // When reorder is off but alternate codes exist, coarse NaN with no precise
             // score yet is still unrescuable: the per-call reorder flag prevents scoring.
             const bool coarse_nan = is_nan_distance(coarse);
@@ -342,10 +347,19 @@ HGraphContinueSession::NextImpl(const SearchSessionNextOptions& options, uint64_
                 return;
             }
             float distance = coarse;
-            if (reorder and state.precise.owner.get() != state.coarse.owner.get()) {
+            if (reorder and alternate) {
                 if (state.precisely_scored[id] == 0) {
-                    state.precise.owner->Query(
-                        &state.precise_scores[id], state.precise.computer, &id, 1);
+                    if (joint) {
+                        state.precise.owner->QueryWithDistanceHint(&state.precise_scores[id],
+                                                                   nullptr,
+                                                                   state.precise.computer,
+                                                                   &id,
+                                                                   1,
+                                                                   nullptr);
+                    } else {
+                        state.precise.owner->Query(
+                            &state.precise_scores[id], state.precise.computer, &id, 1);
+                    }
                     state.precisely_scored[id] = 1;
                     ++state.precise_count;
                 }
