@@ -608,6 +608,8 @@ TEST_CASE("Same-pool parallel operations run inline and partial submission failu
             auto hg_res = hgraph.value()->KnnSearch(
                 make_queries(1), 2, R"({"hgraph":{"ef_search":16,"parallelism":3}})");
             REQUIRE(hg_res.has_value());
+            REQUIRE(hg_res.value()->GetStatistics({"parallel_search_fallback_count"}) ==
+                    std::vector<std::string>{"0"});
         });
         REQUIRE(fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
         fut.get();
