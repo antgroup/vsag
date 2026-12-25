@@ -43,6 +43,13 @@ public:
     DeserializeSupplement(StreamReader& reader, uint64_t expected_size) = 0;
     virtual bool
     SupplementInMemory() const = 0;
+
+    // Exclusive maintenance only. File-backed and borrowed stores cannot be
+    // permuted in place.
+    virtual uint8_t*
+    MutableMemorySupplement(InnerIdType) {
+        return nullptr;
+    }
 };
 
 struct RaBitQFusedCodeView {

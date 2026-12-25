@@ -18,11 +18,15 @@
 #include <atomic>
 #include <future>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <memory>
+#include <new>
 #include <sstream>
 #include <thread>
 #include <vector>
 
+#include "allocator/memory_record_allocator.h"
 #include "datacell/dense_duplicate_tracker.h"
 #include "impl/allocator/default_allocator.h"
 #include "unittest.h"
@@ -290,6 +294,174 @@ TEST_CASE("LabelTable Supports Configurable Remap Implementation", "[ut][LabelTa
         REQUIRE(label_table.GetRemapSize() == 1);
         REQUIRE(label_table.GetIdByLabel(100) == 0);
     }
+}
+
+TEST_CASE("Compact label remaps keep only the entries needed by each layout", "[ut][LabelTable]") {
+    const auto type = GENERATE(LabelRemapType::PG, LabelRemapType::ROBIN);
+    fixtures::MemoryRecordAllocator allocator;
+    LabelRemap remap(&allocator, type);
+    constexpr InnerIdType count = 128;
+    remap.Reserve(count);
+    CHECK(remap.GetMemoryUsage() > count * sizeof(InnerIdType));
+    CHECK(remap.GetMemoryUsage() == allocator.GetCurrentMemory());
+    remap.ResetCompact(count);
+    remap.Reserve(count);
+    InnerIdType id = 0;
+    for (InnerIdType i = 0; i < count; ++i) {
+        CHECK_FALSE(remap.Find(i, id));
+        remap.Emplace(i, i);
+    }
+    CHECK(remap.Size() == count);
+    CHECK(remap.GetMemoryUsage() == 0);
+    remap.Emplace(3, 9);
+    REQUIRE(remap.Find(3, id));
+    CHECK(id == 3);
+    REQUIRE(remap.Erase(3));
+    CHECK_FALSE(remap.Erase(3));
+    CHECK_FALSE(remap.Find(3, id));
+    CHECK(remap.GetMemoryUsage() == count * sizeof(InnerIdType));
+    remap.InsertOrAssign(3, 7);
+    REQUIRE(remap.Find(3, id));
+    CHECK(id == 7);
+    remap.InsertOrAssign(3, 3);
+    CHECK(remap.GetMemoryUsage() == 0);
+
+    remap.ResetCompact(count);
+    for (InnerIdType i = count; i > 0; --i) {
+        remap.Emplace(i - 1, i - 1);
+    }
+    CHECK(remap.GetMemoryUsage() == 0);
+    uint64_t visited = 0;
+    remap.ForEach([&](LabelType label, InnerIdType value) {
+        CHECK(label == value);
+        ++visited;
+    });
+    CHECK(visited == count);
+
+    remap.ResetCompact(count);
+    for (InnerIdType i = 0; i < count; ++i) {
+        remap.Emplace(i, count - 1 - i);
+    }
+    CHECK(remap.GetMemoryUsage() == count * sizeof(InnerIdType));
+    for (InnerIdType i = 0; i < count; ++i) {
+        REQUIRE(remap.Find(i, id));
+        CHECK(id == count - 1 - i);
+    }
+    remap.Emplace(-1, 77);
+    remap.Emplace(std::numeric_limits<LabelType>::max(), 23);
+    remap.Emplace(std::numeric_limits<LabelType>::min(), 24);
+    remap.Emplace(count, 25);
+    CHECK(remap.Size() == count + 4);
+    const auto allocated = remap.GetMemoryUsage();
+    CHECK(allocated > count * sizeof(InnerIdType));
+    CHECK(allocated == allocator.GetCurrentMemory());
+    std::map<LabelType, InnerIdType> snapshot;
+    remap.ForEach([&](LabelType label, InnerIdType value) {
+        REQUIRE(snapshot.emplace(label, value).second);
+    });
+    CHECK(snapshot.size() == remap.Size());
+    CHECK(snapshot.at(-1) == 77);
+    CHECK(snapshot.at(std::numeric_limits<LabelType>::max()) == 23);
+    CHECK(snapshot.at(std::numeric_limits<LabelType>::min()) == 24);
+    CHECK(snapshot.at(count) == 25);
+    remap.Clear();
+    CHECK(remap.Size() == 0);
+    CHECK(remap.GetMemoryUsage() == allocated);
+    CHECK(remap.GetMemoryUsage() == allocator.GetCurrentMemory());
+    CHECK_FALSE(remap.Find(0, id));
+    CHECK_FALSE(remap.Find(-1, id));
+    remap.Reset();
+    CHECK(remap.GetMemoryUsage() == 0);
+    CHECK(allocator.GetCurrentMemory() == 0);
+}
+
+TEST_CASE("LabelTable compact reverse lookup survives relabel, deletion and remap reload",
+          "[ut][LabelTable]") {
+    DefaultAllocator allocator;
+    LabelTable table(&allocator);
+    table.ResetCompactRemap(4);
+    table.Insert(0, 2);
+    table.Insert(1, 0);
+    table.Insert(2, 3);
+    table.Insert(3, 1);
+    CHECK_FALSE(table.IsIdentityMapping());
+    CHECK(table.GetIdByLabel(2) == 0);
+    table.UpdateLabel(0, -1);
+    CHECK(table.HasActivePaddingLabel());
+    CHECK_FALSE(table.TryGetIdByLabel(0).first);
+    CHECK(table.GetIdByLabel(-1) == 1);
+    REQUIRE(table.MarkRemove(3) == 1);
+    CHECK_FALSE(table.TryGetIdByLabel(3).first);
+    CHECK(table.GetIdByLabel(3, true) == 2);
+
+    LabelTable restored(&allocator);
+    restored.label_table_ = table.label_table_;
+    restored.ResetCompactRemap(table.GetRemapSize());
+    table.ForEachRemap([&](LabelType label, InnerIdType id) { restored.InsertRemap(label, id); });
+    restored.RestoreDeletedIds(table.GetAllDeletedIds(&allocator), 4);
+    CHECK(restored.GetRemapSize() == 4);
+    CHECK(restored.GetIdByLabel(-1) == 1);
+    CHECK(restored.GetLabelById(1) == -1);
+    CHECK(restored.HasActivePaddingLabel());
+    CHECK_FALSE(restored.TryGetIdByLabel(3).first);
+    CHECK(restored.GetIdByLabel(3, true) == 2);
+    restored.Insert(4, 3);
+    CHECK(restored.GetIdByLabel(3) == 4);
+    restored.UpdateLabel(-1, 0);
+    CHECK_FALSE(restored.HasActivePaddingLabel());
+    CHECK(restored.GetIdByLabel(0) == 1);
+    restored.Insert(5, 9000000000LL);
+    CHECK(restored.GetIdByLabel(9000000000LL) == 5);
+}
+
+TEST_CASE("Compact label remap allocation failures preserve the identity prefix",
+          "[ut][LabelTable]") {
+    struct FailingAllocator final : DefaultAllocator {
+        int remaining{-1};
+        void*
+        Allocate(uint64_t bytes) override {
+            if (remaining == 0) {
+                throw std::bad_alloc();
+            }
+            if (remaining > 0) {
+                --remaining;
+            }
+            return DefaultAllocator::Allocate(bytes);
+        }
+    } allocator;
+    LabelRemap remap(&allocator);
+    remap.ResetCompact(3);
+    remap.Emplace(0, 0);
+    remap.Emplace(1, 1);
+    allocator.remaining = 0;
+    REQUIRE_THROWS_AS(remap.InsertOrAssign(0, 2), std::bad_alloc);
+    REQUIRE_THROWS_AS(remap.Erase(0), std::bad_alloc);
+    REQUIRE_THROWS_AS(remap.Emplace(-1, 2), std::bad_alloc);
+    allocator.remaining = -1;
+    CHECK(remap.Size() == 2);
+    InnerIdType id = 0;
+    REQUIRE(remap.Find(1, id));
+    CHECK(id == 1);
+    REQUIRE(remap.Find(0, id));
+    CHECK(id == 0);
+    remap.Emplace(2, 2);
+    CHECK(remap.GetMemoryUsage() == 0);
+
+    LabelTable labels(&allocator);
+    labels.ResetCompactRemap(2);
+    labels.Insert(0, 0);
+    labels.Insert(1, 1);
+    for (int allowed : {0, 1}) {
+        // Fail either the dense materialization or the first out-of-domain hash insertion.
+        allocator.remaining = allowed;
+        REQUIRE_THROWS_AS(labels.UpdateLabel(0, 9), std::bad_alloc);
+        allocator.remaining = -1;
+        REQUIRE(labels.GetLabelById(0) == 0);
+        REQUIRE(labels.GetIdByLabel(0) == 0);
+        REQUIRE_FALSE(labels.TryGetIdByLabel(9).first);
+    }
+    labels.UpdateLabel(0, 9);
+    CHECK(labels.GetIdByLabel(9) == 0);
 }
 
 TEST_CASE("LabelTable Memory Management", "[ut][LabelTable]") {

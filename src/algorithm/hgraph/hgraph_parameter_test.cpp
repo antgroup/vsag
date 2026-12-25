@@ -22,6 +22,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <future>
 #include <limits>
 #include <numeric>
@@ -966,6 +967,13 @@ TEST_CASE("HGraphSearchParameters picks the early-stop alpha for a search",
         R"({"hgraph":{"ef_search":64,"early_stop":{"type":"distance","alpha":1.25}}})");
     const auto omitted = HGraphSearchParameters::FromJson(
         R"({"hgraph":{"ef_search":64,"early_stop":{"type":"distance"}}})");
+    const auto disabled =
+        HGraphSearchParameters::FromJson(R"({"hgraph":{"ef_search":64,"early_stop":false}})");
+    REQUIRE_FALSE(off.has_early_stop);
+    REQUIRE(disabled.has_early_stop);
+    REQUIRE_FALSE(disabled.early_stop);
+    REQUIRE(disabled.DistanceEarlyStopAlpha(126, 100) == 0.0F);
+    REQUIRE(given.has_early_stop);
     REQUIRE(off.DistanceEarlyStopAlpha(126, 100) == 0.0F);
     REQUIRE(given.DistanceEarlyStopAlpha(126, 100) == 1.25F);
     REQUIRE(omitted.DistanceEarlyStopAlpha(126, 100) == 1.15F);
@@ -1184,6 +1192,166 @@ TEST_CASE("HGraph maps and validates fused RaBitQ split datacell", "[ut][HGraphP
         }
         REQUIRE(rejected);
     };
+
+    SECTION("Ginger CSR round-trips and only the graph layout affects compatibility") {
+        auto param = make_param();
+        const auto map = [&]() {
+            return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+                vsag::HGraph::CheckAndMappingExternalParam(param, common_param));
+        };
+        const auto original = typed_param->ToJson();
+        CHECK_FALSE(original.Contains("rabitq_fused_graph_storage"));
+        CHECK_FALSE(original.Contains("rabitq_fused_csr_buffer_size"));
+        param["rabitq_fused_graph_storage"].SetString("inline");
+        CHECK(typed_param->CheckCompatibility(map()));
+
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        const auto csr = map();
+        REQUIRE(csr->fused_ginger_csr);
+        CHECK(csr->fused_csr_buffer_size == 4096);
+        CHECK_FALSE(csr->CheckCompatibility(typed_param));
+        CHECK_FALSE(typed_param->CheckCompatibility(csr));
+        param["rabitq_fused_csr_buffer_size"].SetInt(1);
+        const auto eager = map();
+        CHECK(eager->fused_csr_buffer_size == 1);
+        CHECK(csr->CheckCompatibility(eager));
+        CHECK(eager->CheckCompatibility(csr));
+
+        auto restored = std::make_shared<vsag::HGraphParameter>();
+        restored->FromJson(eager->ToJson());
+        CHECK(restored->fused_ginger_csr);
+        CHECK(restored->fused_csr_buffer_size == 1);
+        CHECK(restored->CheckCompatibility(eager));
+        restored->FromJson(original);
+        CHECK_FALSE(restored->fused_ginger_csr);
+        CHECK(restored->fused_csr_buffer_size == 4096);
+        CHECK(restored->CheckCompatibility(typed_param));
+    }
+
+    SECTION("Ginger CSR supports external supplements with or without PCA") {
+        auto param = make_param();
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        param["rabitq_fused_layout"].SetString("external_supplement");
+        param["rabitq_bits_per_dim_base"].SetInt(4);
+        param["rabitq_bits_per_dim_precise"].SetInt(4);
+        param["graph_type"].SetString("pipnn");
+        param["pipnn_cng_reverse"].SetBool(true);
+        for (const uint64_t dim : {0, 240}) {
+            param["rabitq_fused_pca_dim"].SetUint64(dim);
+            const auto csr = std::dynamic_pointer_cast<vsag::HGraphParameter>(
+                vsag::HGraph::CheckAndMappingExternalParam(param, common_param));
+            REQUIRE(csr->fused_ginger_csr);
+            CHECK(csr->external_fused_supplement);
+            CHECK(csr->rabitq_fused_pca_dim == dim);
+        }
+    }
+
+    SECTION("fused PCA distinguishes Ginger auto, Ginger fixed and legacy SQ8 Local") {
+        auto param = make_param();
+        param["rabitq_fused_layout"].SetString("external_supplement");
+        param["rabitq_bits_per_dim_base"].SetInt(4);
+        param["rabitq_bits_per_dim_precise"].SetInt(4);
+        param["graph_type"].SetString("pipnn");
+        param["pipnn_cng_reverse"].SetBool(true);
+        const auto map = [&]() {
+            return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+                vsag::HGraph::CheckAndMappingExternalParam(param, common_param));
+        };
+        const auto disabled = map();
+        CHECK_FALSE(disabled->UsesFusedPca());
+        CHECK_FALSE(disabled->ToJson().Contains("rabitq_fused_pca_type"));
+
+        param["rabitq_fused_pca_type"].SetString("ginger");
+        const auto automatic = map();
+        REQUIRE(automatic->fused_pca_ginger);
+        CHECK(automatic->UsesFusedPca());
+        CHECK(automatic->rabitq_fused_pca_dim == 0);
+        CHECK_FALSE(automatic->CheckCompatibility(disabled));
+        param["rabitq_fused_pca_dim"].SetInt(0);
+        CHECK(automatic->CheckCompatibility(map()));
+
+        param["rabitq_fused_pca_dim"].SetInt(240);
+        const auto fixed = map();
+        CHECK(fixed->fused_pca_ginger);
+        CHECK(fixed->rabitq_fused_pca_dim == 240);
+        CHECK_FALSE(fixed->CheckCompatibility(automatic));
+        param["rabitq_fused_pca_type"].SetString("sq8_local");
+        const auto legacy = map();
+        CHECK_FALSE(legacy->fused_pca_ginger);
+        CHECK(legacy->UsesFusedPca());
+        CHECK_FALSE(legacy->CheckCompatibility(fixed));
+        CHECK_FALSE(fixed->CheckCompatibility(legacy));
+        param["rabitq_fused_pca_dim"].SetInt(0);
+        CHECK(disabled->CheckCompatibility(map()));
+
+        auto restored = std::make_shared<vsag::HGraphParameter>();
+        restored->data_type = common_param.data_type_;
+        for (const auto& original : {fixed, automatic, legacy, disabled}) {
+            restored->FromJson(original->ToJson());
+            CHECK(restored->CheckCompatibility(original));
+            CHECK(restored->UsesFusedPca() == original->UsesFusedPca());
+        }
+    }
+
+    SECTION("validate the fused PCA type and apply all PCA rules to automatic Ginger") {
+        auto param = make_param();
+        param["rabitq_fused_pca_type"].SetBool(true);
+        require_invalid_argument(param, "rabitq_fused_pca_type must be a string");
+        param["rabitq_fused_pca_type"].SetString("other");
+        require_invalid_argument(param, "rabitq_fused_pca_type must be sq8_local or ginger");
+        param["rabitq_fused_pca_type"].SetString("ginger");
+        param["rabitq_fused_datacell"].SetBool(false);
+        require_invalid_argument(param, "rabitq_fused_pca_type requires rabitq_fused_datacell");
+        param["rabitq_fused_datacell"].SetBool(true);
+        require_invalid_argument(param,
+                                 "fused PCA requires rabitq_fused_layout=external_supplement");
+        param["rabitq_fused_layout"].SetString("external_supplement");
+        require_invalid_argument(param, "fused PCA requires PiPNN with pipnn_cng_reverse=true");
+        param["graph_type"].SetString("pipnn");
+        param["pipnn_cng_reverse"].SetBool(true);
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        const auto map = [&]() {
+            return vsag::HGraph::CheckAndMappingExternalParam(param, common_param);
+        };
+        REQUIRE_NOTHROW(map());
+        common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FP16;
+        CHECK_THROWS_AS(map(), vsag::VsagException);
+        common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+        common_param.metric_ = vsag::MetricType::METRIC_TYPE_IP;
+        CHECK_THROWS_AS(map(), vsag::VsagException);
+        common_param.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+        param["reorder_source"].SetString("precise");
+        CHECK_THROWS_AS(map(), vsag::VsagException);
+        param["reorder_source"].SetString("base");
+        param["pipnn_build_quantization_type"].SetString("rabitq");
+        CHECK_THROWS_AS(map(), vsag::VsagException);
+    }
+
+    SECTION("reject invalid fused graph storage") {
+        auto param = make_param();
+        param["rabitq_fused_graph_storage"].SetBool(true);
+        require_invalid_argument(param, "rabitq_fused_graph_storage must be a string");
+        param["rabitq_fused_graph_storage"].SetString("csr");
+        require_invalid_argument(param, "rabitq_fused_graph_storage must be inline or ginger_csr");
+        param["rabitq_fused_datacell"].SetBool(false);
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        require_invalid_argument(param,
+                                 "rabitq_fused_graph_storage requires rabitq_fused_datacell");
+    }
+
+    SECTION("CSR buffer size requires a positive row count and Ginger CSR") {
+        auto param = make_param();
+        param["rabitq_fused_csr_buffer_size"].SetUint64(4096);
+        require_invalid_argument(
+            param, "rabitq_fused_csr_buffer_size requires rabitq_fused_graph_storage=ginger_csr");
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        for (const auto* value : {"0", "-1", "1.5", "true", R"("2")", "null"}) {
+            CAPTURE(value);
+            param["rabitq_fused_csr_buffer_size"].SetJson(vsag::JsonType::Parse(value));
+            require_invalid_argument(param,
+                                     "rabitq_fused_csr_buffer_size must be a positive integer");
+        }
+    }
 
     SECTION("accept filter widths one through four") {
         for (int32_t filter_bits = 1; filter_bits <= 4; ++filter_bits) {
@@ -1693,6 +1861,11 @@ TEST_CASE("D2Graph static KNN handles small expansion budgets", "[ut][hgraph][d2
                    "rabitq_bits_per_dim_base":3,"rabitq_bits_per_dim_precise":5,
                    "rabitq_fused_datacell":true,"rabitq_use_fht":true,"fast_encode_rabitq":true,
                    "support_duplicate":false,"store_raw_vector":false,"use_reorder":true)";
+        const bool compressed = GENERATE(false, true);
+        CAPTURE(compressed);
+        if (compressed) {
+            codes += R"(,"rabitq_fused_graph_storage":"ginger_csr")";
+        }
     }
     auto result = vsag::Factory::CreateIndex(
         "hgraph",
@@ -1824,6 +1997,177 @@ TEST_CASE("D2Graph static KNN handles small expansion budgets", "[ut][hgraph][d2
     REQUIRE_FALSE(idx->Add(data).has_value());
     REQUIRE_FALSE(idx->Remove(ids[0]).has_value());
     REQUIRE(idx->GetNumElements() == n);
+}
+
+TEST_CASE("Fused TQ4 CSR stops on a distance gap", "[ut][hgraph][distance_early_stop]") {
+    constexpr int n = 512, d = 256, k = 10;
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 7000);
+    std::mt19937 rng(439);
+    std::vector<float> vectors(n * d);
+    std::generate(vectors.begin(), vectors.end(), [&] {
+        return static_cast<float>(static_cast<int>(rng() % 2048) - 1024) / 1024.0F;
+    });
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(n)
+                    ->Dim(d)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Owner(false);
+    auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(d)->Float32Vectors(vectors.data())->Owner(false);
+    auto created = vsag::Factory::CreateIndex("hgraph", R"({
+        "dtype":"float32","metric_type":"l2","dim":256,"index_param":{
+            "graph_type":"pipnn","graph_storage_type":"flat","max_degree":16,
+            "ef_construction":100,"build_thread_count":1,"pipnn_cng_reverse":true,
+            "use_mci":false,"use_reorder":true,"reorder_source":"base",
+            "base_io_type":"memory_io","base_supplement_io_type":"memory_io",
+            "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
+            "rabitq_use_fht":true,"fast_encode_rabitq":true,"rabitq_fused_datacell":true,
+            "rabitq_fused_layout":"external_supplement","rabitq_fused_graph_storage":"ginger_csr",
+            "rabitq_bits_per_dim_base":4,"rabitq_bits_per_dim_precise":4,
+            "rabitq_fused_pca_type":"ginger","rabitq_fused_pca_dim":240,
+            "support_duplicate":false,"store_raw_vector":false
+        }})");
+    REQUIRE(created.has_value());
+    const auto& index = created.value();
+    REQUIRE(index->Build(data).has_value());
+    const auto params = [](const std::string& extra) {
+        return std::string(R"({"hgraph":{"ef_search":40,"search_no_lock":true)") + extra + "}}";
+    };
+    const auto early = params(R"(,"early_stop":{"type":"distance","alpha":1})");
+    const auto defaults = R"({"hgraph":{"ef_search":40}})";
+    const auto before = index->KnnSearch(query, k, defaults);
+    REQUIRE(before.has_value());
+    CHECK_FALSE(
+        vsag::JsonType::Parse(before.value()->GetStatistics()).Contains("early_stop_count"));
+    REQUIRE_FALSE(index->KnnSearch(query, k, early).has_value());
+    REQUIRE(index->SetImmutable().has_value());
+    const std::function<bool(int64_t)> exclude = [&](int64_t id) { return id == ids.front(); };
+    const auto filtered = index->KnnSearch(query, k, defaults, exclude);
+    REQUIRE(filtered.has_value());
+    CHECK_FALSE(
+        vsag::JsonType::Parse(filtered.value()->GetStatistics()).Contains("early_stop_count"));
+    REQUIRE_FALSE(index->KnnSearch(query, k, early, exclude).has_value());
+
+    const auto search = [&](const std::string& options) {
+        auto result = index->KnnSearch(query, k, options);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == k);
+        for (int i = 0; i < k; ++i) {
+            const auto score = index->CalcDistanceById(query, result.value()->GetIds()[i], true);
+            REQUIRE(score.has_value());
+            CHECK(result.value()->GetDistances()[i] == Catch::Approx(score.value()).margin(1e-5F));
+        }
+        return vsag::JsonType::Parse(result.value()->GetStatistics());
+    };
+    const auto automatic = search(defaults);
+    CHECK(automatic.Contains("early_stop_count"));
+    const auto unguarded = search(params(""));
+    const auto repeated = search(params(""));
+    const auto explicit_default =
+        search(params(R"(,"early_stop":{"type":"distance","alpha":1.5})"));
+    const auto fixed = search(params(R"(,"early_stop":{"type":"distance"})"));
+    for (const auto* key : {"early_stop_count", "hops", "dist_cmp"}) {
+        CHECK(unguarded[key].GetUint64() == repeated[key].GetUint64());
+        CHECK(fixed[key].GetUint64() == explicit_default[key].GetUint64());
+    }
+    const auto narrow = search(R"({"hgraph":{"ef_search":12}})");
+    CHECK_FALSE(narrow.Contains("early_stop_count"));
+    const auto baseline = search(params(R"(,"early_stop":false)"));
+    CHECK_FALSE(baseline.Contains("early_stop_count"));
+    CHECK(baseline["distance_evaluations_by_phase"]["approximate"].GetUint64() ==
+          baseline["dist_cmp"].GetUint64());
+    const auto stopped = search(early);
+    CHECK(stopped["distance_evaluations_by_phase"]["approximate"].GetUint64() ==
+          stopped["dist_cmp"].GetUint64());
+    CHECK(stopped["early_stop_count"].GetUint64() == 1);
+    const auto wide = search(params(R"(,"early_stop":{"type":"distance","alpha":1e30})"));
+    CHECK(wide["early_stop_count"].GetUint64() == 0);
+    CHECK(wide["hops"].GetUint64() == baseline["hops"].GetUint64());
+    CHECK(wide["dist_cmp"].GetUint64() == baseline["dist_cmp"].GetUint64());
+    CHECK(stopped["hops"].GetUint64() >= 12);
+    CHECK(stopped["hops"].GetUint64() < baseline["hops"].GetUint64());
+}
+
+TEST_CASE("D2Graph reranks external in-memory 4+4 codes by label",
+          "[ut][hgraph][d2graph][external_supplement]") {
+    constexpr int n = 256, d = 128;
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 41000);
+    std::mt19937 rng(439);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    std::vector<float> vectors(n * d);
+    std::uniform_real_distribution<float> sample(-1, 1);
+    std::generate(vectors.begin(), vectors.end(), [&] { return sample(rng); });
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(n)
+                    ->Dim(d)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Owner(false);
+    auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(d)->Float32Vectors(vectors.data())->Owner(false);
+    auto config = vsag::JsonType::Parse(R"({
+        "dtype":"float32","metric_type":"l2","dim":128,"index_param":{
+            "graph_type":"pipnn","graph_storage_type":"flat","max_degree":32,
+            "ef_construction":160,"build_thread_count":2,"use_d2graph":true,
+            "pipnn_cng_reverse":true,"use_mci":false,"base_io_type":"memory_io",
+            "base_supplement_io_type":"memory_io","base_quantization_type":"rabitq",
+            "precise_quantization_type":"rabitq","rabitq_use_fht":true,"fast_encode_rabitq":true,
+            "use_reorder":true,"reorder_source":"base","rabitq_fused_datacell":true,
+            "rabitq_fused_layout":"external_supplement","rabitq_bits_per_dim_base":4,
+            "rabitq_bits_per_dim_precise":4,"support_duplicate":false,"store_raw_vector":false
+        }})");
+    auto options = config["index_param"];
+    fixtures::TempDir dir("d2_external");
+    std::string rejection;
+    SECTION("compressed graph with independent Ginger PCA") {
+        options["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        options["rabitq_fused_pca_type"].SetString("ginger");
+        options["rabitq_fused_pca_dim"].SetInt(48);
+    }
+    SECTION("flat graph without additional PCA") {
+    }
+    SECTION("external 3+5 remains unsupported") {
+        options["rabitq_bits_per_dim_base"].SetInt(3);
+        options["rabitq_bits_per_dim_precise"].SetInt(5);
+        rejection = "fused 4+4";
+    }
+    SECTION("disk supplement remains unsupported") {
+        options["base_io_type"].SetString("block_memory_io");
+        options["base_supplement_io_type"].SetString("async_io");
+        options["base_supplement_file_path"].SetString(dir.GenerateRandomFile(false));
+        rejection = "in-memory external";
+    }
+    auto created = vsag::Factory::CreateIndex("hgraph", config.Dump());
+    REQUIRE(created.has_value());
+    const auto& index = created.value();
+    REQUIRE(index->Build(data).has_value());
+    const std::string search = R"({"hgraph":{"ef_search":128,"d2_rerank":192}})";
+    auto hits = index->KnnSearch(query, 10, search);
+    if (!rejection.empty()) {
+        REQUIRE_FALSE(hits.has_value());
+        CHECK(hits.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        CHECK(hits.error().message.find(rejection) != std::string::npos);
+        return;
+    }
+    REQUIRE(hits.has_value());
+    REQUIRE(hits.value()->GetDim() == 10);
+    CHECK(hits.value()->GetIds()[0] == ids.front());
+    for (int j = 0; j < 10; ++j) {
+        auto score = index->CalcDistanceById(query, hits.value()->GetIds()[j], true);
+        REQUIRE(score.has_value());
+        CHECK(hits.value()->GetDistances()[j] == Catch::Approx(score.value()).margin(1e-5F));
+    }
+    const std::function<bool(int64_t)> exclude = [&](int64_t id) { return id == ids.front(); };
+    CHECK_FALSE(index->KnnSearch(query, 10, search, exclude).has_value());
+    auto ordinary = index->KnnSearch(query, 10, R"({"hgraph":{"ef_search":128}})", exclude);
+    REQUIRE(ordinary.has_value());
+    REQUIRE(ordinary.value()->GetDim() == 10);
+    const auto* labels = ordinary.value()->GetIds();
+    CHECK(std::find(labels, labels + 10, ids.front()) == labels + 10);
+    CHECK_FALSE(index->Remove(ids.front()).has_value());
 }
 
 TEST_CASE("D2Graph compact navigation supports short and long prefixes", "[ut][hgraph][d2graph]") {

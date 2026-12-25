@@ -138,10 +138,11 @@ int main() {
 
 | Mode | Required configuration | Storage & snapshot behavior |
 | --- | --- | --- |
-| `RemoveMode::MARK_REMOVE` (default) | None (`support_remove: true` on `hgraph` adds edge-record delete version bits at `remove_flag_bit`). | Fast label-table tombstone; skips deleted IDs during search without freeing memory. On ordinary (non-MCI) `hgraph`, tombstones stay in memory only and do **not** survive serialized snapshots. |
+| `RemoveMode::MARK_REMOVE` (default) | None (`support_remove: true` on `hgraph` adds edge-record delete version bits at `remove_flag_bit`). | Search skips marked IDs without freeing their storage. HGraph preserves these markers in snapshots with MCI or `"ginger_csr"`. |
 | `RemoveMode::FORCE_REMOVE` | `"support_force_remove": true` on `hgraph`; no flag needed on `brute_force` (without `use_attribute_filter`). | Physically removes vectors, repairs `hgraph` neighbor edges, compacts trailing slots, and persists cleanly across snapshots. Takes an exclusive write lock; batch IDs off the hot query path. |
 
-- **Snapshot caveat for `MARK_REMOVE` on `hgraph`**: Because ordinary `hgraph` stores `MARK_REMOVE` tombstones only in memory, saving and reloading an index can make tombstoned IDs searchable again (and promoted generic `lazy` HGraph rejects `Serialize` and `Clone` when marked deletions exist). Use `RemoveMode::FORCE_REMOVE` (`"support_force_remove": true`), rebuild from live rows before saving, or reapply tombstones after loading.
+- **Fused HGraph with [Ginger CSR](../quantization/rabitq_split.md#ginger-csr)** preserves marked deletions even with MCI disabled. After loading, searches still exclude the deleted ID. On a mutable index, you can reuse it by calling `Add` with a new vector. Only the new vector is eligible for results under that ID.
+- **HGraph without MCI or Ginger CSR** keeps deletion markers only in memory. Marked IDs may reappear after saving and loading. Rebuild from live rows before saving, reapply deletions after loading, or use `RemoveMode::FORCE_REMOVE` with `support_force_remove: true` where supported. Fused HGraph does not support physical removal. Promoted generic `lazy` HGraph rejects `Serialize` and `Clone` when marked deletions exist.
 - **Other index rules**: `ivf`, `pyramid`, `warp`, and `sindi` support `MARK_REMOVE` only (`ivf` rejects deleting partition medoid IDs). `lazy_hgraph` forces physical `FORCE_REMOVE` while in its flat phase so later graph promotion skips deleted slots, then delegates `mode` to `hgraph` after promotion.
 
 ### In-place vector, ID, and attribute updates

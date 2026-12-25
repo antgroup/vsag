@@ -50,6 +50,16 @@ public:
                             : std::numeric_limits<uint64_t>::max() / records_per_block_ + 1) {
     }
 
+    // Include alignment slack and the unused suffix of each physical block.
+    [[nodiscard]] static uint64_t
+    EstimateBlockBytes(uint64_t record_size, uint64_t count) {
+        const auto limit =
+            std::min<uint64_t>(2 * 1024 * 1024, Options::Instance().block_size_limit());
+        const auto bytes = ChooseBlockSize(record_size, limit, K_ALIGNMENT);
+        const auto per_block = (bytes - (K_ALIGNMENT - 1)) / record_size;
+        return count == 0 ? 0 : ((count - 1) / per_block + 1) * bytes;
+    }
+
     void
     Reserve(uint64_t count) {
         const uint64_t required = count == 0 ? 0 : (count - 1) / records_per_block_ + 1;

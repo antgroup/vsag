@@ -31,6 +31,7 @@ namespace vsag {
 
 DEFINE_POINTER(Filter);
 DEFINE_POINTER(Executor);
+DEFINE_POINTER(GraphInterface);
 struct QueryContext;
 class ReasoningContext;
 
@@ -53,6 +54,7 @@ public:
     InnerIdType ep{0};
     uint64_t ef{10};
     uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
+    float rabitq_stop_ratio{0.0F};  // Set only after successful immutable TQ4 calibration.
     FilterPtr is_inner_id_allowed{nullptr};
     // Optional invocation-owned cancellation; cancellable scanners poll after admission.
     std::function<bool()> scan_cancelled;
@@ -68,6 +70,9 @@ public:
     SearchDistanceBatchFunc distance_batch_func{nullptr};
     uint64_t distance_batch_size{1};
     ComputerInterfacePtr rabitq_fused_computer{nullptr};
+    // Borrowed from HGraph for the duration of the search. The packed PCA query
+    // stays local to each fused traversal, including each row of a batch.
+    const Vector<GraphInterfacePtr>* rabitq_pca_routes{nullptr};
 
     // for ivf
     int scan_bucket_size{1};

@@ -21,6 +21,7 @@
 #include <future>
 #include <limits>
 #include <new>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -188,7 +189,7 @@ void
 HGraph::Train(const DatasetPtr& base) {
     auto d2_guard = lock_d2_mutation();
     this->check_fused_mutation_supported("Train");
-    this->train_codes_with_dataset(this->sample_train_dataset(base));
+    this->train_codes_with_dataset(this->sample_train_dataset(base), base);
 }
 
 DatasetPtr
@@ -204,17 +205,26 @@ HGraph::sample_train_dataset(const DatasetPtr& base) const {
 }
 
 void
-HGraph::train_codes_with_dataset(const DatasetPtr& train_data) {
+HGraph::train_codes_with_dataset(const DatasetPtr& train_data, const DatasetPtr& full_data) {
     const auto* data_ptr = get_data(train_data);
     this->basic_flatten_codes_->Train(data_ptr, train_data->GetNumElements());
     if (rabitq_fused_datacell_ != nullptr) {
         CHECK_ARGUMENT(rabitq_split_codes_ != nullptr, "fused HGraph lost its RaBitQ split codes");
         Vector<float> train_scratch(allocator_);
+        const auto count = train_data->GetNumElements();
+        const auto* sample = fused_float_input(data_ptr, count, train_scratch);
         rabitq_split_codes_->TrainFusedCodec(
-            fused_float_input(data_ptr, train_data->GetNumElements(), train_scratch),
-            train_data->GetNumElements(),
+            sample,
+            count,
             K_FUSED_CLUSTER_COUNT,
             std::static_pointer_cast<HGraphParameter>(create_param_ptr_)->fused_use_e_means);
+        if (rabitq_fused_datacell_->UsesGingerPca()) {
+            // PCA uses all training rows. Keep the RaBitQ training sample unchanged.
+            rabitq_fused_datacell_->TrainPca(full_data->GetFloat32Vectors(),
+                                             full_data->GetNumElements());
+        } else {
+            rabitq_fused_datacell_->TrainPca(sample, count);
+        }
         rabitq_fused_datacell_->SetCodecModel(rabitq_split_codes_->ExportFusedCodec());
     }
     if (has_precise_reorder()) {
@@ -336,6 +346,11 @@ HGraph::build_impl(const DatasetPtr& data) {
     if (use_elp_optimizer_) {
         elp_optimize();
     }
+    if (rabitq_fused_datacell_ && rabitq_fused_datacell_->UsesGingerCsr()) {
+        rabitq_fused_datacell_->FlushCsr();
+        reorder_fused_csr();
+        mark_memory_usage_dirty();
+    }
     if (this->mci_parameters_.enabled and
         (using_build_cache or graph_type_ != GRAPH_TYPE_VALUE_NSW)) {
         this->build_mci_clique_index(ret.empty() ? this->get_data(data) : nullptr);
@@ -397,6 +412,9 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
     auto pipnn_parameter = this->pipnn_param_;
     if (use_pipnn) {
         pipnn_parameter.alpha = this->alpha_;
+        pipnn_parameter.diversify_cng = rabitq_fused_datacell_ != nullptr and
+                                        rabitq_fused_datacell_->UsesGingerPca() and
+                                        rabitq_fused_datacell_->UsesGingerCsr();
         pipnn_parameter.duplicate_distance_threshold = this->duplicate_distance_threshold_;
         pipnn_parameter.Validate(bottom_graph_->MaximumDegree());
     }
@@ -459,7 +477,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
 
     bool defer_persistent_codes = temporary_sq8_build_data != nullptr;
     if (not defer_persistent_codes or this->rabitq_fused_datacell_ != nullptr) {
-        this->train_codes_with_dataset(this->sample_train_dataset(data));
+        this->train_codes_with_dataset(this->sample_train_dataset(data), data);
     }
     // Validate every encoding before publishing IDs, and retain it for the actual code write.
     auto fused_codes = this->prepare_fused_codes(data);
@@ -572,6 +590,11 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         for (uint64_t begin = 0; begin < inner_ids.size(); begin += batch_size) {
             const auto end = std::min<uint64_t>(begin + batch_size, inner_ids.size());
             auto publish_batch = [this, data, &inner_ids, &fused_codes, begin, end]() {
+                std::optional<HGraphRaBitQFusedDataCell::PcaWorkspace> workspace;
+                const auto dim = this->rabitq_fused_datacell_->PcaDim();
+                if (fused_codes != nullptr and dim != 0) {
+                    workspace.emplace(*this->rabitq_fused_datacell_, allocator_);
+                }
                 for (uint64_t i = begin; i < end; ++i) {
                     if (fused_codes != nullptr) {
                         const auto view = fused_codes->View(i);
@@ -580,7 +603,10 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                             label_table_->GetLabelById(inner_ids[i]),
                             view.cluster_id,
                             view.one_bit_code,
-                            view.supplement_code);
+                            view.supplement_code,
+                            false,
+                            get_data(data, static_cast<int64_t>(i)),
+                            workspace ? &*workspace : nullptr);
                     } else {
                         this->sync_fused_node_codes(inner_ids[i],
                                                     get_data(data, static_cast<int64_t>(i)));
@@ -747,7 +773,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         build_data.reset();
         temporary_sq8_build_data.reset();
         if (this->rabitq_fused_datacell_ == nullptr) {
-            this->train_codes_with_dataset(this->sample_train_dataset(data));
+            this->train_codes_with_dataset(this->sample_train_dataset(data), data);
         }
         if (this->using_dedup_storage()) {
             materialize_storage();
@@ -768,6 +794,14 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
 
 std::vector<int64_t>
 HGraph::Add(const DatasetPtr& data) {
+    // Only compact after the whole batch (including reverse-edge repairs) has finished.
+    const auto finish = [this](std::vector<int64_t> failed) {
+        if (rabitq_fused_datacell_ && rabitq_fused_datacell_->UsesGingerCsr()) {
+            rabitq_fused_datacell_->MaybeFlushCsr();
+            mark_memory_usage_dirty();
+        }
+        return failed;
+    };
     if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
         std::unique_lock<std::mutex> initial_build_lock(pipnn_initial_build_mutex_);
         if (this->total_count_.load() == 0) {
@@ -775,10 +809,10 @@ HGraph::Add(const DatasetPtr& data) {
         }
         CHECK_ARGUMENT(!use_d2graph_, "D2Graph is read-only after build");
         if (pipnn_add_) {
-            return pipnn_add_->Add(*this, data);
+            return finish(pipnn_add_->Add(*this, data));
         }
     }
-    return this->add_impl(data);
+    return finish(this->add_impl(data));
 }
 
 std::vector<int64_t>
@@ -1004,7 +1038,7 @@ HGraph::prepare_add_context(const DatasetPtr& data) {
                 context.train_data = data;
             } else {
                 context.train_data = this->sample_train_dataset(data);
-                this->train_codes_with_dataset(context.train_data);
+                this->train_codes_with_dataset(context.train_data, data);
             }
         }
     }
@@ -1223,7 +1257,9 @@ HGraph::insert_persistent_codes_unlocked(const void* data,
                                                    label_table_->GetLabelById(inner_id),
                                                    preencoded->cluster_id,
                                                    preencoded->one_bit_code,
-                                                   preencoded->supplement_code);
+                                                   preencoded->supplement_code,
+                                                   false,
+                                                   data);
     } else if (!(optimized_build_codes_ && pipnn_param_.UsesRaBitQ())) {
         this->sync_fused_node_codes(inner_id, data);
     }
@@ -1276,7 +1312,7 @@ HGraph::sync_fused_node_codes(InnerIdType inner_id, const void* data, bool repla
             fused_float_input(data, 1, scratch), one_bit.data, supplement.data, &cluster_id),
         "failed to encode fused RaBitQ node codes");
     rabitq_fused_datacell_->SetNodeCodes(
-        inner_id, label, cluster_id, one_bit.data, supplement.data, replacing);
+        inner_id, label, cluster_id, one_bit.data, supplement.data, replacing, data);
 }
 
 void

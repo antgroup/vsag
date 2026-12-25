@@ -416,7 +416,8 @@ D2Graph::Candidates(const float* y,
         std::pop_heap(heap.begin(), heap.end(), std::greater<>());
         heap.pop_back();
         neighbors.clear();
-        if (fused != nullptr) {
+        // Compressed rows decode into the reusable neighbor buffer below.
+        if (fused != nullptr && !fused->UsesGingerCsr()) {
             auto view = fused->GetNodeView(node);
             if (view.neighbor_count > graph.MaximumDegree() || view.neighbor_count > 64) {
                 throw VsagException(ErrorType::INTERNAL_ERROR, "bad degree");

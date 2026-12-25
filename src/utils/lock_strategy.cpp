@@ -15,6 +15,8 @@
 
 #include "lock_strategy.h"
 
+#include <algorithm>
+
 #include "utils/search_lock.h"
 
 namespace vsag {
@@ -25,8 +27,50 @@ PointsMutex::PointsMutex(uint32_t element_num, Allocator* allocator)
 }
 
 void
-PointsMutex::MutexBlockDeleter::operator()(MutexBlock* block) const {
-    allocator->Delete(block);
+PointsMutex::ResizeForLoad(uint32_t count,
+                           const std::shared_ptr<std::atomic<bool>>& memory_changed) {
+    if (not memory_changed) {
+        Resize(count);
+        return;
+    }
+    // The initial capacity may already own a block. Replace it only after
+    // allocating the complete directory, before the restored graph is visible.
+    const auto block_count =
+        (static_cast<uint64_t>(count) + kMutexesPerBlock - 1) / kMutexesPerBlock;
+    Vector<Slot> slots(allocator_);
+    slots.reserve(block_count);
+    while (slots.size() < block_count) {
+        slots.emplace_back(allocator_, nullptr);
+    }
+    mutex_blocks_.swap(slots);
+    memory_changed_ = memory_changed;
+}
+
+PointsMutex::MutexBlock*
+PointsMutex::allocate_block() {
+    AllocatorWrapper<MutexBlock> blocks(allocator_);
+    auto* block = blocks.allocate(1);
+    try {
+        blocks.construct(block);
+    } catch (...) {
+        blocks.deallocate(block, 1);
+        throw;
+    }
+    return block;
+}
+
+PointsMutex::MutexBlock*
+PointsMutex::materialize(Slot& slot) {
+    // Only first touches contend here. Never hold this mutex while taking a
+    // point lock. An allocation failure leaves the slot empty for a later retry.
+    std::lock_guard lock(allocation_mutex_);
+    auto* block = slot.block.load(std::memory_order_relaxed);
+    if (block == nullptr) {
+        block = allocate_block();
+        slot.block.store(block, std::memory_order_release);
+        memory_changed_->store(true, std::memory_order_release);
+    }
+    return block;
 }
 
 void
@@ -57,26 +101,26 @@ void
 PointsMutex::Resize(uint32_t new_element_num) {
     const auto required_blocks =
         (static_cast<uint64_t>(new_element_num) + kMutexesPerBlock - 1) / kMutexesPerBlock;
-    if (new_element_num > element_num_) {
-        if (required_blocks > mutex_blocks_.size()) {
-            mutex_blocks_.reserve(required_blocks);
-            while (mutex_blocks_.size() < required_blocks) {
-                mutex_blocks_.emplace_back(allocator_->New<MutexBlock>(),
-                                           MutexBlockDeleter{allocator_});
-            }
-        }
-    } else if (new_element_num < element_num_) {
-        while (mutex_blocks_.size() > required_blocks) {
-            mutex_blocks_.pop_back();
+    if (required_blocks > mutex_blocks_.size()) {
+        mutex_blocks_.reserve(required_blocks);
+        while (mutex_blocks_.size() < required_blocks) {
+            mutex_blocks_.emplace_back(allocator_, memory_changed_ ? nullptr : allocate_block());
         }
     }
-    element_num_ = new_element_num;
+    while (mutex_blocks_.size() > required_blocks) {
+        mutex_blocks_.pop_back();
+    }
 }
 
 uint64_t
 PointsMutex::GetMemoryUsage() {
-    return mutex_blocks_.size() * sizeof(MutexBlock) +
-           mutex_blocks_.capacity() * sizeof(MutexBlockPtr);
+    auto count = mutex_blocks_.size();
+    if (memory_changed_) {
+        count = std::count_if(mutex_blocks_.begin(), mutex_blocks_.end(), [](const Slot& slot) {
+            return slot.block.load(std::memory_order_acquire) != nullptr;
+        });
+    }
+    return count * sizeof(MutexBlock) + mutex_blocks_.capacity() * sizeof(Slot);
 }
 
 }  // namespace vsag

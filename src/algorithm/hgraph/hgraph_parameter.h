@@ -38,6 +38,13 @@ DEFINE_POINTER(ODescentParameter);
 
 DEFINE_POINTER(HGraphParameter);
 
+inline constexpr char HGRAPH_RABITQ_FUSED_PCA_DIM_KEY[] = "rabitq_fused_pca_dim";
+inline constexpr char HGRAPH_RABITQ_FUSED_PCA_TYPE_KEY[] = "rabitq_fused_pca_type";
+inline constexpr char HGRAPH_RABITQ_FUSED_GRAPH_STORAGE_KEY[] = "rabitq_fused_graph_storage";
+inline constexpr char HGRAPH_RABITQ_FUSED_GRAPH_REORDER_KEY[] = "rabitq_fused_graph_reorder";
+inline constexpr char HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY[] = "rabitq_fused_csr_buffer_size";
+inline constexpr uint64_t HGRAPH_DEFAULT_FUSED_CSR_BUFFER_SIZE = 4096;
+
 struct HGraphMCIParameters {
     bool enabled{false};
     uint64_t mcs{200};
@@ -83,6 +90,12 @@ public:
     bool
     CheckCompatibility(const ParamPtr& other) const override;
 
+    [[nodiscard]] bool
+    UsesFusedPca() const {
+        // Zero selects automatic dimensionality for Ginger and disables SQ8 Local PCA.
+        return fused_pca_ginger or rabitq_fused_pca_dim != 0;
+    }
+
 public:
     std::string merge_strategy{"odescent"};
     uint64_t fgim_refinement_iterations{4};
@@ -104,6 +117,13 @@ public:
     bool rabitq_fused_datacell{false};
     bool fused_use_e_means{false};
     bool external_fused_supplement{false};
+    bool fused_ginger_csr{false};
+    bool fused_graph_reorder{false};
+    // Number of distinct pending adjacency rows that triggers a merge after an update batch.
+    uint64_t fused_csr_buffer_size{HGRAPH_DEFAULT_FUSED_CSR_BUFFER_SIZE};
+    // A separate navigation code. The fused split codec always retains the input dimension.
+    bool fused_pca_ginger{false};
+    uint64_t rabitq_fused_pca_dim{0};
 
     uint64_t ef_construction{400};
     uint64_t resize_increase_count_bit{DEFAULT_RESIZE_INCREASE_COUNT_BIT};
@@ -154,6 +174,7 @@ public:
     int64_t ef_search{30};
     uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
     bool early_stop{false};
+    bool has_early_stop{false};    // Distinguish an explicit false from the index default.
     float early_stop_alpha{0.0F};  // 0 when early_stop omits alpha
     bool use_reorder{false};
     bool use_extra_info_filter{false};

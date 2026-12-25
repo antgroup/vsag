@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <optional>
 
 #include "attr/argparse.h"
 #include "d2_graph.h"
@@ -41,6 +43,33 @@
 namespace vsag {
 namespace {
 constexpr uint64_t ORDINARY_SCAN_ID_LIMIT = 1024;
+
+struct KnnParameters {
+    std::optional<float> threshold;
+    HGraphSearchParameters search;
+};
+
+KnnParameters
+parse_knn_parameters(const std::string& parameters) {
+    // Only retain one small, successfully parsed request per thread. Return a copy:
+    // search can change defaults per index or invoke a filter that re-enters KNN.
+    constexpr uint64_t max_cached_bytes = 4096;
+    struct Entry {
+        std::string key;
+        KnnParameters value;
+    };
+    static thread_local std::optional<Entry> last;
+    if (last && last->key == parameters) {
+        return last->value;
+    }
+    const auto json = JsonType::Parse(parameters);
+    KnnParameters parsed{ParseSearchThresholdFromJson(json),
+                         HGraphSearchParameters::FromParsedJson(json)};
+    if (parameters.size() <= max_cached_bytes) {
+        last.emplace(Entry{parameters, parsed});
+    }
+    return parsed;
+}
 
 // Only bypass heap replay when every returned rank is unambiguous. Include the
 // first discarded candidate so a tie across the top-k boundary also falls back.
@@ -399,10 +428,10 @@ HGraph::KnnSearch(const DatasetPtr& query,
     req.query_ = query;
     req.topk_ = k;
     req.filter_ = filter;
-    req.params_str_ = parameters;
-    req.threshold_ = ParseSearchThreshold(parameters);
+    const auto params = parse_knn_parameters(parameters);
+    req.threshold_ = params.threshold;
     req.search_allocator_ = allocator;
-    return this->SearchWithRequest(req);
+    return this->search_with_params(req, params.search);
 }
 
 DatasetPtr
@@ -1177,13 +1206,7 @@ HGraph::validate_search_request(const SearchRequest& request) const {
 
     if (is_range) {
         // Range search remains single-query only (validate_range_args enforces NumElements==1).
-        if (not use_custom_distance) {
-            this->validate_range_args(query, request.radius_, request.limited_size_);
-        } else {
-            CHECK_ARGUMENT(query != nullptr, "query dataset cannot be null");
-            CHECK_ARGUMENT(query->GetNumElements() == 1,
-                           "HGraph range search only supports a single query");
-        }
+        this->validate_range_args(query, request.radius_, request.limited_size_);
     } else {
         // KNN search supports multi-query batch: validate_knn_args enforces NumElements==1,
         // so use inline checks that allow NumElements >= 1.
@@ -1245,8 +1268,22 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         return this->search_iterator_with_request(request);
     }
 
-    SearchStatistics stats;
+    return this->search_with_params(request, HGraphSearchParameters::FromJson(request.params_str_));
+}
+
+DatasetPtr
+HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters params) const {
+    auto counters = std::make_shared<SearchStatistics>();
+    auto& stats = *counters;
     QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
+    const auto defer_statistics = [&counters](const DatasetPtr& dataset,
+                                              MCIHybridSearchResult&& mci) {
+        // The result can outlive the query, its scratch allocator and the index.
+        // Keep only counters and routing metadata, never a candidate heap.
+        mci.result.reset();
+        static_cast<DatasetImpl&>(*dataset).SetDeferredStatistics(
+            [counters, route = std::move(mci)] { return route.MakeStatistics(*counters).Dump(); });
+    };
     if (request.search_allocator_ != nullptr) {
         ctx.alloc = request.search_allocator_;
     }
@@ -1257,7 +1294,6 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     const bool use_custom_distance = request.distance_batch_func_ != nullptr;
 
     validate_search_request(request);
-    auto params = HGraphSearchParameters::FromJson(request.params_str_);
     if (request.enable_attribute_filter_) {
         CHECK_ARGUMENT(this->attr_filter_index_ != nullptr,
                        "attribute filtering requires use_attribute_filter at build time");
@@ -1266,7 +1302,8 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         rabitq_fused_datacell_ != nullptr and rabitq_fused_datacell_->HasExternalSupplement();
     const bool conjugate_enhancement = use_conjugate_graph_ and params.use_conjugate_graph_search;
     if (params.d2_rerank != 0) {
-        CHECK_ARGUMENT(!external, "d2_rerank does not support external_supplement");
+        CHECK_ARGUMENT(!external || rabitq_fused_datacell_->HasMemorySupplement(),
+                       "d2_rerank requires in-memory external supplements");
         CHECK_ARGUMENT(!conjugate_enhancement,
                        "d2_rerank requires use_conjugate_graph_search=false when a conjugate graph "
                        "is enabled");
@@ -1293,16 +1330,31 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     ctx.rabitq_error_rate = params.rabitq_error_rate;
     ctx.enable_rabitq_reorder = params.enable_reorder;
 
+    // Resolve the default on this request's parameter copy. The same cached JSON
+    // can be used for a different index, a filtered query, or before SetImmutable.
+    const bool distance_metric =
+        metric_ == MetricType::METRIC_TYPE_L2SQR or metric_ == MetricType::METRIC_TYPE_COSINE;
+    if (rabitq_fused_datacell_ != nullptr and (params.early_stop or not params.has_early_stop)) {
+        const bool supported =
+            external and params.d2_rerank == 0 and
+            this->immutable_.load(std::memory_order_acquire) and
+            rabitq_fused_datacell_->UsesGingerCsr() and
+            rabitq_fused_datacell_->PcaCodec() != nullptr and rabitq_split_codes_ and
+            rabitq_split_codes_->FusedFilterBits() == 4 and
+            rabitq_split_codes_->FusedSupplementBits() == 4 and not request.filter_ and
+            not request.enable_attribute_filter_ and not request.enable_bitset_filter_ and
+            not request.threshold_ and request.expected_labels_.empty() and not support_duplicate_;
+        CHECK_ARGUMENT(not params.early_stop or supported,
+                       "distance early stop on fused RaBitQ split storage requires immutable "
+                       "unfiltered external TQ4 CSR 4+4 KNN with support_duplicate=false");
+        if (not params.has_early_stop) {
+            params.early_stop = supported and distance_metric;
+        }
+    }
     if (params.early_stop) {
         const bool supported_mode = not is_range and not use_custom_distance;
         CHECK_ARGUMENT(supported_mode, "distance early stop requires built-in KNN distance");
-        // The rule compares distances by ratio, which needs non-negative distances; inner-product
-        // distances of unnormalized vectors can be negative.
-        const bool supported_metric =
-            metric_ == MetricType::METRIC_TYPE_L2SQR or metric_ == MetricType::METRIC_TYPE_COSINE;
-        CHECK_ARGUMENT(supported_metric, "distance early stop requires l2 or cosine");
-        CHECK_ARGUMENT(rabitq_fused_datacell_ == nullptr,
-                       "distance early stop does not support fused RaBitQ split storage");
+        CHECK_ARGUMENT(distance_metric, "distance early stop requires l2 or cosine");
     }
 
     if (use_custom_distance) {
@@ -1367,6 +1419,16 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             !request.threshold_ && request.expected_labels_.empty() && params.d2_rerank >= k &&
             params.ef_search > 0 && params.ef_search <= 10000000;
         CHECK_ARGUMENT(supported_request, "unsupported D2 request");
+        if (external) {
+            // D2 owns the shortlist. Only the fused base scorer can read both
+            // halves through VisitScoringViews without a second reorder stage.
+            const bool fused_44 = use_reorder_ && reorder_by_base_ && rabitq_split_codes_ &&
+                                  rabitq_split_codes_->FusedFilterBits() == 4 &&
+                                  rabitq_split_codes_->FusedSupplementBits() == 4;
+            CHECK_ARGUMENT(fused_44,
+                           "d2_rerank requires fused 4+4 with base reranking for "
+                           "external_supplement");
+        }
         return search_d2(*d2, query->GetFloat32Vectors(), params, k, ctx);
     }
     if (!is_range && query_count > 1 && k == 0) {
@@ -1692,6 +1754,14 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     // reused across queries avoids copying the base_search_param (including its
     // `executors` vector) on every iteration.
     InnerSearchParam search_param = base_search_param;
+    // Route with the same TQ4 query that the bottom traversal encodes. Timed
+    // searches keep the existing boundary between routing and the search budget.
+    if (external and not route_graphs_.empty() and search_param.time_cost == nullptr and
+        rabitq_fused_datacell_->PcaCodec() != nullptr and rabitq_split_codes_ != nullptr and
+        rabitq_split_codes_->FusedFilterBits() == 4 and
+        rabitq_split_codes_->FusedSupplementBits() == 4) {
+        search_param.rabitq_pca_routes = &route_graphs_;
+    }
     RaBitQSearchCandidateBuffers rabitq_candidates(ctx.alloc);
     auto* rabitq_candidates_ptr = search_param.enable_rabitq_one_bit_search and use_reorder_ and
                                           search_param.enable_reorder and reorder_by_base_
@@ -1807,14 +1877,17 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             if (not use_custom_distance and rabitq_fused_datacell_ != nullptr and
                 split_codes != nullptr) {
                 search_param.rabitq_fused_computer = split_codes->FactoryFusedComputer(raw_query);
-                for (auto i = static_cast<int64_t>(this->route_graphs_.size() - 1); i >= 0; --i) {
-                    ep_search_param.ep =
-                        rabitq_fused_searcher_->Route(this->route_graphs_[i],
-                                                      rabitq_fused_datacell_,
-                                                      basic_flatten_codes_,
-                                                      search_param.rabitq_fused_computer,
-                                                      ep_search_param.ep,
-                                                      ep_search_param.enable_rabitq_one_bit_search);
+                if (search_param.rabitq_pca_routes == nullptr) {
+                    for (auto i = static_cast<int64_t>(this->route_graphs_.size() - 1); i >= 0;
+                         --i) {
+                        ep_search_param.ep = rabitq_fused_searcher_->Route(
+                            this->route_graphs_[i],
+                            rabitq_fused_datacell_,
+                            basic_flatten_codes_,
+                            search_param.rabitq_fused_computer,
+                            ep_search_param.ep,
+                            ep_search_param.enable_rabitq_one_bit_search);
+                    }
                 }
             } else {
                 for (auto i = static_cast<int64_t>(this->route_graphs_.size() - 1); i >= 0; --i) {
@@ -1918,7 +1991,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                 if (mci_result.route == "mci") {
                     search_result = std::move(mci_result.result);
                 } else {
-                    if (params.early_stop and early_stop_alpha == 0.0F) {
+                    if (params.has_early_stop and params.early_stop and early_stop_alpha == 0.0F) {
                         std::call_once(this->early_stop_skip_warned_, [&]() {
                             logger::warn(fmt::format(
                                 "hgraph: early_stop is skipped while the search width (ef_search, "
@@ -1933,6 +2006,15 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                         mci_result.route = "pathseer";
                     }
                     // Only the bottom-graph traversal runs the distance early stop.
+                    // Explicit distance settings keep their original ratio semantics.
+                    // Never spend a time-limited query's budget on calibration.
+                    if (external and early_stop_alpha > 0 and not params.has_early_stop and
+                        search_param.time_cost == nullptr and
+                        search_param.hops_limit == std::numeric_limits<uint32_t>::max() and
+                        ctx.reasoning_ctx == nullptr and vt != nullptr) {
+                        search_param.rabitq_stop_ratio = rabitq_fused_searcher_->CalibrateEarlyStop(
+                            rabitq_fused_datacell_, search_param, *vt);
+                    }
                     ctx.distance_early_stop_alpha = early_stop_alpha;
                     search_result = this->search_one_graph(raw_query,
                                                            this->bottom_graph_,
@@ -2052,7 +2134,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         // Single-query preserves the original contract: an empty result returns an empty dataset.
         if (query_count == 1 && search_result->Empty()) {
             auto dataset_result = DatasetImpl::MakeEmptyDataset();
-            dataset_result->Statistics(mci_result.MakeStatistics(stats).Dump());
+            defer_statistics(dataset_result, std::move(mci_result));
             if (reasoning_ctx) {
                 reasoning_ctx->DiagnoseExpectedTargets();
                 dataset_result->Reasoning(reasoning_ctx->GenerateReport());
@@ -2128,7 +2210,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             }
         }
         if (query_count == 1) {
-            dataset_results->Statistics(mci_result.MakeStatistics(stats).Dump());
+            defer_statistics(dataset_results, std::move(mci_result));
         }
     }
 

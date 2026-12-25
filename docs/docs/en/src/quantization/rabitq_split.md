@@ -147,7 +147,7 @@ See `examples/cpp/323_index_hgraph_rabitq_split.cpp` for a complete runnable dem
 | `rabitq_bits_per_dim_query` | int | `32` | Query quantization width; split storage requires `32`. |
 | `rabitq_error_rate` | float | `1.9` | Positive default multiplier on the `x`-bit lower-bound error term. |
 | `rabitq_use_fht` | bool | `false` | Use Fast Hadamard rotation (`O(dim log dim)`) instead of a dense orthogonal matrix. |
-| `rabitq_pca_dim` | int | `0` | Optional PCA reduction dimension (`0` disables PCA; unsupported with Tier 3 `rabitq_fused_datacell`). |
+| `rabitq_pca_dim` | int | `0` | PCA dimension for RaBitQ encoding. Keep this at `0` for fused layouts, including those with PCA navigation. |
 | `fast_encode_rabitq` | bool | `true` | Accelerate multi-bit build encoding via CAQ rounds and scalar SIMD graph construction. |
 | `fast_encode_rabitq_rounds` | int | `6` | CAQ coordinate-adjustment rounds in `[1, 32]` when `fast_encode_rabitq` is `true`. |
 | `base_io_type` | string | `"block_memory_io"` | IO backend for the `x`-bit filter store (and `y`-bit supplement when `base_supplement_io_type` is unset). |
@@ -210,13 +210,18 @@ Each `B = x + y` unsigned code `u_i = 2^y * f_i + s_i` is split into its top `x`
 
 ### Fused graph and split-code layouts (`rabitq_fused_*`) `[Experimental]`
 
-On [HGraph](../indexes/hgraph.md) and [Pyramid](../indexes/pyramid.md), opt-in fused layouts co-locate bottom-layer or root-layer graph neighbor lists with split RaBitQ codes inside 64-byte-aligned records so a single cache-line prefetch brings in adjacency links and filter bits together:
+On [HGraph](../indexes/hgraph.md) and [Pyramid](../indexes/pyramid.md), fused layouts store split RaBitQ codes in 64-byte-aligned records. By default, each record also holds a neighbor list from the bottom graph on HGraph or the root graph on Pyramid. HGraph can store those lists separately.
 
 | Parameter | Location | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | `rabitq_fused_datacell` | `index_param` | bool | `false` | `[Experimental]` Enable fused graph + split RaBitQ storage on `hgraph` or `pyramid`. |
-| `rabitq_fused_layout` | `index_param` | string | `"inline"` (`hgraph`), `"external_supplement"` (`pyramid`) | `[Experimental]` `"inline"` co-locates neighbors, `x` bits, and `y` bits in RAM (`hgraph` only); `"external_supplement"` stores `y` bits separately in RAM or on disk. |
+| `rabitq_fused_layout` | `index_param` | string | `"inline"` (`hgraph`), `"external_supplement"` (`pyramid`) | `[Experimental]` Store `y` bits with the `x` bits in RAM (`"inline"`, HGraph only) or separately in RAM or on disk (`"external_supplement"`). |
+| `rabitq_fused_graph_storage` | `index_param` | string | `"inline"` | `[Experimental]` Fused HGraph only. Select inline neighbors or a separate compressed graph (`"ginger_csr"`). |
+| `rabitq_fused_graph_reorder` | `index_param` | bool | `false` | Reorder physical rows by graph partition at build or first load. Requires Ginger CSR, Ginger PCA and an in-memory external supplement. |
+| `rabitq_fused_csr_buffer_size` | `index_param` | uint64 | `4096` | `[Experimental]` Positive merge threshold in distinct pending adjacency rows. Requires `rabitq_fused_graph_storage: "ginger_csr"`. |
 | `rabitq_fused_train_type` | `index_param` | string | `"kmeans"` | `[Experimental]` Residual 16-cluster training algorithm (`"kmeans"` or `"e_means"`). |
+| `rabitq_fused_pca_type` | `index_param` | string | `"sq8_local"` | `[Experimental]` Choose `"sq8_local"` or `"ginger"` for [HGraph PCA navigation](#pca-navigation). |
+| `rabitq_fused_pca_dim` | `index_param` | int | `0` | `[Experimental]` Fix the navigation dimension between `1` and `dim - 1`. Zero disables PCA for `"sq8_local"` and selects the dimension automatically for `"ginger"`. |
 | `rabitq_rerank_candidates` | `hgraph` search | int | unset | `[Experimental]` Hard cap (`>= topk`) on full `x+y` evaluations per query for `external_supplement`. |
 
 Fused layout constraints:
@@ -224,6 +229,71 @@ Fused layout constraints:
 - **Bit widths and metrics:** requires `1 <= x <= 4`, `y >= 1`, `x + y <= 8`, `metric_type` in `{"l2", "ip"}` (`cosine` and `rabitq_pca_dim > 0` are unsupported), and in-memory flat graph storage.
 - **HGraph `"inline"` lifecycle:** keeps graph, `x`-bit filter, and `y`-bit supplement in RAM; supports post-build `Add`, `MARK_REMOVE`, updates, range/iterator/filtered search, and optional [HGraph MCI Companion](../indexes/hgraph_mci_companion.md) (`use_mci: true`; see [HGraph fused MCI routing](../indexes/hgraph.md#fused-rabitq-with-mci-selectivity-routing)). Call `SetImmutable()` to drop per-node locks for read-only serving. `FORCE_REMOVE`, `deduplicate_storage`, `use_reverse_edges`, `Merge`, `Tune`, and `Clone` are unsupported.
 - **`"external_supplement"` lifecycle:** keeps fused neighbors and `x`-bit filter codes in RAM while placing `y`-bit supplements in memory or on disk (`base_supplement_io_type: "async_io"`). On HGraph, `external_supplement` requires `use_reorder: true`, runs single-thread graph expansion per query, does not support range or iterator search, and requires `SetImmutable()` plus `parallelism: 1` before setting `search_no_lock: true` (set `use_conjugate_graph_search: false` if a conjugate graph is present). For Pyramid's fused root configuration and `examples/cpp/115_index_pyramid_fused_split.cpp`, see [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split).
+
+<a id="ginger-csr"></a>
+
+### Compressed adjacency on HGraph `[Experimental]`
+
+Set `rabitq_fused_datacell: true` and `rabitq_fused_graph_storage: "ginger_csr"` in `index_param`. Keep `graph_storage_type: "flat"`. Either supplement layout works, and PCA is optional. Changing the graph layout requires a rebuild.
+
+HGraph sorts each bottom-layer neighbor list by internal ID, computes gaps between IDs and compresses the gaps adaptively using Ginger’s default compressed sparse row (CSR) encoding. This saves space for unused neighbor slots and adds decoding work when expanding a node. Sorting can change traversal order, so check recall and latency on your data.
+
+HGraph writes the initial CSR graph after the first build. Each update replaces a whole adjacency row in a buffer that queries can read immediately. Repeated changes to one row count once. After each `Add` batch, HGraph checks whether the number of distinct pending rows has reached `rabitq_fused_csr_buffer_size` (default `4096`). Set the threshold to `1` to merge after every batch with pending rows.
+
+Each merge rewrites the entire CSR graph, blocks adjacency reads and needs temporary memory for the replacement graph. Raising the threshold can reduce merge frequency at the cost of more buffer memory. If an automatic merge cannot allocate memory, pending changes remain readable and HGraph can retry after the next batch.
+
+Snapshots include pending updates and preserve `RemoveMode::MARK_REMOVE` even when MCI is disabled. A marked node remains available for graph traversal but cannot appear in results. After loading a mutable snapshot, you can reuse its external ID by calling `Add` with a new vector. The old node stays marked. You can also load a CSR snapshot with a different merge threshold. Calling `SetImmutable()` merges remaining rows before the index becomes read-only.
+
+#### Read-only loading and node reordering
+
+When restoring a fused CSR snapshot, HGraph allocates point locks on first use in blocks of 1,024 nodes. For read-only serving, call `SetImmutable()` after loading. Ordinary builds still allocate write locks. An identity mapping of labels 0 through N−1 needs no reverse array. Permuted labels in that range use a 32-bit reverse table. Other labels use the configured hash table.
+
+Set `rabitq_fused_graph_reorder: true` to group connected nodes at build time or on first loading an existing snapshot. Use `ginger_csr`, `rabitq_fused_pca_type: "ginger"`, `rabitq_fused_layout: "external_supplement"` and `base_supplement_io_type: "memory_io"`. Use a standalone fused index without MCI, duplicate labels, attributes, extra information or a separate raw vector store. Run build and load exclusively.
+
+The built-in implementation follows Ginger's recursive partitioning scheme with deterministic region growth and label propagation. Set `VSAG_GINGER_RGP_LIBRARY` at compile time to use upstream Ginger with KaMinPar. See `tools/ginger_reorder/README.md` in the repository for build instructions. Both implementations operate on the current VSAG graph, preserve directed edges and external labels, and keep the fixed-stride PCA codes separate. New internal IDs can change tie breaking and traversal order.
+
+Reordering needs a temporary symmetric graph and a replacement CSR. Budget extra memory and time for the first load. Save the converted snapshot to skip this step on subsequent loads. The snapshot uses the existing CSR encoding. A mutable index continues to buffer and merge updates.
+
+<a id="pca-navigation"></a>
+
+### PCA navigation on HGraph `[Experimental]`
+
+HGraph uses PCA to score neighbors in the bottom graph. Graph construction and RaBitQ reranking use the original dimension. PCA works with inline and [compressed adjacency lists](#ginger-csr).
+
+With Ginger PCA and a 4+4 split, HGraph projects and encodes each query once. Upper-layer routing and bottom-layer traversal share the TQ4 query code. This can change the entry point and recall at a given `ef_search`. Other split widths, SQ8 Local PCA and requests with `hgraph.timeout_ms` keep full-dimensional upper-layer routing.
+
+On AVX-512 VNNI machines with the D²Graph projection kernel enabled, HGraph also uses that kernel for Ginger PCA when the input dimension is a multiple of 64 up to 2,048 and the output has at least 64 dimensions. At training or load time, HGraph expands the TQ4 axes into tiles of 64 axes each. The tiles and scales take 257 KiB per index for a 1,024-to-240 projection and are omitted from snapshots. This optimization works without `use_d2graph` or `d2_rerank`. Other configurations keep the packed TQ4 projection. The two kernels can round the scale multiplications differently. AVX-512 builds also vectorize the int8 query quantization before projection on CPUs with AVX-512F for input dimensions of at least 64 divisible by 16.
+
+This HGraph build configuration enables Ginger's automatic dimension selection with a 4+4 split. PCA requires `float32` vectors, `l2`, PiPNN Alpha-CNG and external supplements. Use `"fp32"` or `"sq8_local"` for `pipnn_build_quantization_type`. Keep `rabitq_pca_dim` at `0` so the split codes retain all input dimensions.
+
+```json
+{
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 960,
+    "index_param": {
+        "graph_type": "pipnn",
+        "pipnn_cng_reverse": true,
+        "base_quantization_type": "rabitq",
+        "precise_quantization_type": "rabitq",
+        "rabitq_bits_per_dim_base": 4,
+        "rabitq_bits_per_dim_precise": 4,
+        "use_reorder": true,
+        "reorder_source": "base",
+        "rabitq_fused_datacell": true,
+        "rabitq_fused_layout": "external_supplement",
+        "rabitq_fused_pca_type": "ginger"
+    }
+}
+```
+
+**Automatic selection.** With `"ginger"`, omit `rabitq_fused_pca_dim` or set it to `0`. For inputs with at least 512 dimensions, HGraph finds the smallest number of principal components that explain at least 90% of the training variance. It rounds that count up to the next value of the form `128 × k − 16` (112, 240, 368, 496, …). HGraph uses PCA only if the result is strictly below half the input dimension. Otherwise, or for inputs below 512 dimensions, traversal uses the original RaBitQ filter codes. For 960-dimensional input, a count of 200 becomes 240. A count of 370 becomes 496, so HGraph skips PCA.
+
+**Fixed dimension.** Set `index_param.rabitq_fused_pca_dim` to an integer from `1` through `dim - 1` to bypass the automatic rules. For example, set it to `240` in the configuration above. The default type `"sq8_local"` also accepts a fixed dimension. With this type, omitting the dimension or setting it to `0` disables PCA. A 240-dimensional SQ8 Local code adds 256 bytes per node including metadata and alignment.
+
+**Training and scoring.** Ginger PCA uses every vector in the initial `Build` or first `Add` batch, regardless of `train_sample_count`. Provide at least two training vectors. Later updates reuse the trained projection. HGraph centers the data to estimate covariance and projects raw vectors without subtracting the mean. HGraph quantizes each projection axis to 4 bits per coefficient. Bottom-layer traversal scores an 8-bit projected query against 4-bit projected database vectors (TQ4). These widths are independent of the RaBitQ split. Keep `rabitq_bits_per_dim_query` at `32` for RaBitQ. The reranker recomputes filter distances and bounds for the final candidates before reading supplements. Tune `hgraph.ef_search` for recall and `hgraph.rabitq_rerank_candidates` to cap full-code evaluations.
+
+**Persistence.** In memory, HGraph stores Ginger PCA codes in separate blocks so traversal can read them without loading the full-dimensional filters. Each snapshot keeps the navigation code in its original position in the node record. This memory layout change requires no rebuild. VSAG saves the trained projection and selected dimension in its own snapshot format. Upstream Ginger and VSAG snapshots are binary-incompatible. Rebuild when changing the PCA type, switching between automatic and fixed dimensions or changing the fixed dimension.
 
 ## Related pages
 

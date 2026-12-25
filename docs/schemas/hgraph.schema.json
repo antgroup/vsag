@@ -26,6 +26,32 @@
         }
       }
     },
+    "fused_pca_enabled": {
+      "description": "Ginger requests automatic projection even when the dimension is omitted or zero. A positive dimension requests fixed projection for either type.",
+      "x-vsag-tier": 3,
+      "anyOf": [
+        {
+          "required": ["rabitq_fused_pca_type"],
+          "properties": {
+            "rabitq_fused_pca_type": {
+              "const": "ginger",
+              "description": "Request Ginger PCA with automatic or fixed dimensionality.",
+              "x-vsag-tier": 3
+            }
+          }
+        },
+        {
+          "required": ["rabitq_fused_pca_dim"],
+          "properties": {
+            "rabitq_fused_pca_dim": {
+              "minimum": 1,
+              "description": "Request a fixed PCA navigation dimension.",
+              "x-vsag-tier": 3
+            }
+          }
+        }
+      ]
+    },
     "index_param": {
       "type": "object",
       "additionalProperties": false,
@@ -203,7 +229,7 @@
           "type": "integer",
           "minimum": 512,
           "default": 65536,
-          "description": "Maximum vectors sampled for quantizer training (>= 512 when specified).",
+          "description": "Maximum vectors sampled for quantizer training (>= 512 when specified). Ginger PCA uses the entire HGraph training input.",
           "x-vsag-tier": 2
         },
         "base_io_type": {
@@ -684,7 +710,41 @@
           "type": "string",
           "enum": ["inline", "external_supplement"],
           "default": "inline",
-          "description": "[Experimental] Fused RaBitQ storage layout (requires rabitq_fused_datacell=true).",
+          "description": "[Experimental] Fused RaBitQ supplement placement (requires rabitq_fused_datacell=true).",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_graph_storage": {
+          "type": "string",
+          "enum": ["inline", "ginger_csr"],
+          "default": "inline",
+          "description": "[Experimental] Store bottom-layer neighbors in each fused record or in a separate Ginger compressed sparse row graph. Requires rabitq_fused_datacell=true.",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_graph_reorder": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Renumber fused CSR nodes by recursive graph partitioning on build or first load. Requires Ginger PCA and a MemoryIO external supplement.",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_csr_buffer_size": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4096,
+          "description": "[Experimental] Merge buffered updates after a batch reaches this number of distinct pending adjacency rows. Requires rabitq_fused_graph_storage=ginger_csr.",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_pca_type": {
+          "type": "string",
+          "enum": ["sq8_local", "ginger"],
+          "default": "sq8_local",
+          "description": "[Experimental] Fused HGraph navigation codec. Ginger uses 4-bit projection axes, 8-bit projected queries and 4-bit TQ4 database vectors. PCA requires float32 L2, PiPNN Alpha-CNG and external supplements.",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_pca_dim": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "[Experimental] A positive dimension below dim fixes the navigation dimension. Zero or omission disables SQ8 Local PCA. For Ginger it selects the 90% variance dimension rounded up to 128*k-16, skipping PCA for dim < 512 or a result >= dim/2.",
           "x-vsag-tier": 3
         },
         "use_mci": {
@@ -786,6 +846,80 @@
         }
       },
       "allOf": [
+        {
+          "if": {
+            "required": ["rabitq_fused_graph_storage"]
+          },
+          "then": {
+            "required": ["rabitq_fused_datacell"],
+            "properties": {
+              "rabitq_fused_datacell": { "const": true },
+              "graph_storage_type": { "const": "flat" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["rabitq_fused_graph_reorder"],
+            "properties": {
+              "rabitq_fused_graph_reorder": { "const": true }
+            }
+          },
+          "then": {
+            "required": ["rabitq_fused_graph_storage", "rabitq_fused_pca_type", "rabitq_fused_layout"],
+            "properties": {
+              "rabitq_fused_graph_storage": { "const": "ginger_csr" },
+              "rabitq_fused_pca_type": { "const": "ginger" },
+              "rabitq_fused_layout": { "const": "external_supplement" },
+              "base_supplement_io_type": { "const": "memory_io" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["rabitq_fused_csr_buffer_size"]
+          },
+          "then": {
+            "required": ["rabitq_fused_graph_storage"],
+            "properties": {
+              "rabitq_fused_graph_storage": { "const": "ginger_csr" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["rabitq_fused_pca_type"]
+          },
+          "then": {
+            "required": ["rabitq_fused_datacell"],
+            "properties": {
+              "rabitq_fused_datacell": { "const": true }
+            }
+          }
+        },
+        {
+          "if": { "$ref": "#/$defs/fused_pca_enabled" },
+          "then": {
+            "required": [
+              "rabitq_fused_datacell",
+              "rabitq_fused_layout",
+              "rabitq_bits_per_dim_precise",
+              "graph_type",
+              "pipnn_cng_reverse"
+            ],
+            "properties": {
+              "rabitq_fused_datacell": { "const": true },
+              "rabitq_fused_layout": { "const": "external_supplement" },
+              "rabitq_pca_dim": { "const": 0 },
+              "graph_storage_type": { "const": "flat" },
+              "graph_type": { "const": "pipnn" },
+              "pipnn_cng_reverse": { "const": true },
+              "pipnn_build_quantization_type": { "enum": ["fp32", "sq8_local"] },
+              "ignore_reorder": { "const": false },
+              "reorder_source": { "const": "base" }
+            }
+          }
+        },
         {
           "if": {
             "anyOf": [
@@ -905,6 +1039,19 @@
         },
         "index_param": {
           "$ref": "#/$defs/index_param"
+        }
+      },
+      "if": {
+        "required": ["index_param"],
+        "properties": {
+          "index_param": { "$ref": "#/$defs/fused_pca_enabled" }
+        }
+      },
+      "then": {
+        "properties": {
+          "dtype": { "const": "float32" },
+          "metric_type": { "const": "l2" },
+          "dim": { "minimum": 2 }
         }
       }
     },

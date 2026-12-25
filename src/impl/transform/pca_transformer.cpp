@@ -18,8 +18,10 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <random>
 
 #include "common.h"
@@ -27,8 +29,57 @@
 #include "vsag_exception.h"
 
 namespace vsag {
+namespace {
+
+bool
+solve_pca(int32_t dim, float* eigen_vectors, float* eigen_values) {
+    const auto status = BlasFunction::Ssyev(BlasFunction::RowMajor,
+                                            BlasFunction::JobV,
+                                            BlasFunction::Upper,
+                                            dim,
+                                            eigen_vectors,
+                                            dim,
+                                            eigen_values);
+    if (status != 0) {
+        logger::error(fmt::format("Error in ssyev: {}", status));
+        return false;
+    }
+    return true;
+}
+
+void
+copy_principal_axes(const float* eigen_vectors, uint64_t dim, uint64_t axes, float* matrix) {
+    // LAPACKE returns columns in increasing order of variance, even in row-major storage.
+    for (uint64_t i = 0; i < axes; ++i) {
+        for (uint64_t j = 0; j < dim; ++j) {
+            matrix[i * dim + j] = eigen_vectors[j * dim + (dim - 1 - i)];
+        }
+    }
+}
+
+uint64_t
+ginger_output_dim(const Vector<float>& eigen_values) {
+    // Ginger's squared-L2 layout packs two 4-bit values per byte with an 8-byte row tail.
+    constexpr uint64_t alignment = 128;
+    constexpr uint64_t tail = 16;
+    const double target = 0.9F * std::accumulate(eigen_values.begin(), eigen_values.end(), 0.0);
+    const uint64_t dim = eigen_values.size();
+    double sum = 0.0;
+    for (uint64_t i = 1; i <= dim; ++i) {
+        sum += eigen_values[dim - i];
+        if (sum >= target) {
+            const auto aligned = ((i + tail + alignment - 1) / alignment) * alignment - tail;
+            return 2 * aligned < dim ? aligned : 0;
+        }
+    }
+    return 0;
+}
+
+}  // namespace
+
 PCATransformer::PCATransformer(Allocator* allocator, int64_t input_dim, int64_t output_dim)
     : VectorTransformer(allocator, input_dim, output_dim),
+      configured_output_dim_(output_dim),
       pca_matrix_(allocator),
       mean_(allocator) {
     pca_matrix_.resize(output_dim * input_dim);
@@ -63,7 +114,84 @@ PCATransformer::Train(const float* data, uint64_t count) {
     ComputeCovarianceMatrix(centralized_data.data(), count, covariance_matrix.data());
 
     // 4. eigen decomposition (stored in pca_matrix_)
-    PerformEigenDecomposition(covariance_matrix.data());
+    CHECK_ARGUMENT(PerformEigenDecomposition(covariance_matrix.data()),
+                   "PCA eigen decomposition failed");
+}
+
+uint64_t
+PCATransformer::TrainGinger(const float* data, uint64_t count, bool automatic) {
+    const bool valid_input_dim =
+        input_dim_ > 0 and input_dim_ <= std::numeric_limits<int32_t>::max();
+    CHECK_ARGUMENT(valid_input_dim, "invalid Ginger PCA input dimension");
+    if (automatic and input_dim_ < 512) {
+        return 0;
+    }
+    const bool valid_output_dim =
+        automatic or (configured_output_dim_ > 0 and configured_output_dim_ <= input_dim_);
+    CHECK_ARGUMENT(valid_output_dim, "invalid Ginger PCA output dimension");
+    const bool has_training_data = data != nullptr and count >= 2;
+    CHECK_ARGUMENT(has_training_data, "Ginger PCA requires at least two vectors");
+    const auto dim = static_cast<uint64_t>(input_dim_);
+    const auto max_floats = static_cast<uint64_t>(PTRDIFF_MAX) / sizeof(float);
+    CHECK_ARGUMENT(std::max(count, dim) <= max_floats / dim, "Ginger PCA allocation overflow");
+
+    // Accumulate the mean in double precision. Only covariance estimation uses this mean.
+    Vector<double> sums(dim, 0.0, allocator_);
+    for (uint64_t i = 0; i < count; ++i) {
+        for (uint64_t j = 0; j < dim; ++j) {
+            sums[j] += data[i * dim + j];
+        }
+    }
+    Vector<float> center(dim, allocator_);
+    for (uint64_t j = 0; j < dim; ++j) {
+        center[j] = static_cast<float>(sums[j] / static_cast<double>(count));
+    }
+
+    // Bound scratch space independently of the training set size. SSYEV overwrites
+    // this covariance matrix with its eigenvectors.
+    const uint64_t block_rows = std::min<uint64_t>(count, 4096);
+    Vector<float> centered(block_rows * dim, allocator_);
+    Vector<float> covariance(dim * dim, allocator_);
+    const auto d = static_cast<int32_t>(dim);
+    for (uint64_t start = 0; start < count; start += block_rows) {
+        const auto rows = std::min(block_rows, count - start);
+        for (uint64_t i = 0; i < rows; ++i) {
+            for (uint64_t j = 0; j < dim; ++j) {
+                centered[i * dim + j] = data[(start + i) * dim + j] - center[j];
+            }
+        }
+        // The eigensolver only reads the upper triangle of X^T X.
+        BlasFunction::Ssyrk(BlasFunction::RowMajor,
+                            BlasFunction::CblasUpper,
+                            BlasFunction::Trans,
+                            d,
+                            static_cast<int32_t>(rows),
+                            1.0F / static_cast<float>(count - 1),
+                            centered.data(),
+                            d,
+                            start == 0 ? 0.0F : 1.0F,
+                            covariance.data(),
+                            d);
+    }
+    const auto finite = [](float value) { return std::isfinite(value); };
+    CHECK_ARGUMENT(std::all_of(covariance.begin(), covariance.end(), finite),
+                   "non-finite Ginger PCA covariance");
+    Vector<float> eigen_values(dim, allocator_);
+    CHECK_ARGUMENT(solve_pca(d, covariance.data(), eigen_values.data()) and
+                       std::all_of(eigen_values.begin(), eigen_values.end(), finite),
+                   "Ginger PCA eigen decomposition failed");
+    const auto axes =
+        automatic ? ginger_output_dim(eigen_values) : static_cast<uint64_t>(configured_output_dim_);
+    if (axes == 0) {
+        return 0;
+    }
+
+    Vector<float> matrix(axes * dim, allocator_);
+    copy_principal_axes(covariance.data(), dim, axes, matrix.data());
+    pca_matrix_.swap(matrix);
+    output_dim_ = static_cast<int64_t>(axes);
+    std::fill(mean_.begin(), mean_.end(), 0.0F);
+    return axes;
 }
 
 void
@@ -147,8 +275,16 @@ PCATransformer::Serialize(StreamWriter& writer) const {
 
 void
 PCATransformer::Deserialize(StreamReader& reader) {
-    StreamReader::ReadVector(reader, this->pca_matrix_);
-    StreamReader::ReadVector(reader, this->mean_);
+    // The constructor fixes both extents. Never let a serialized length change the
+    // leading dimension or shorten the mean vector used by Transform.
+    const auto read_fixed = [&reader](Vector<float>& values) {
+        uint64_t size = 0;
+        StreamReader::ReadObj(reader, size);
+        CHECK_ARGUMENT(size == values.size(), "invalid serialized PCA model shape");
+        reader.Read(reinterpret_cast<char*>(values.data()), size * sizeof(float));
+    };
+    read_fixed(pca_matrix_);
+    read_fixed(mean_);
 }
 
 void
@@ -209,28 +345,11 @@ PCATransformer::PerformEigenDecomposition(const float* covariance_matrix) {
     std::copy(
         covariance_matrix, covariance_matrix + input_dim_ * input_dim_, eigen_vectors.begin());
 
-    // 1. decomposition
-    int32_t ssyev_result = BlasFunction::Ssyev(BlasFunction::RowMajor,
-                                               BlasFunction::JobV,
-                                               BlasFunction::Upper,
-                                               static_cast<int32_t>(input_dim_),
-                                               eigen_vectors.data(),
-                                               static_cast<int32_t>(input_dim_),
-                                               eigen_values.data());
-
-    if (ssyev_result != 0) {
-        logger::error(fmt::format("Error in ssyev: {}", ssyev_result));
+    if (not solve_pca(
+            static_cast<int32_t>(input_dim_), eigen_vectors.data(), eigen_values.data())) {
         return false;
     }
-
-    // LAPACKE stores eigenvectors column-wise even when the matrix buffer is row-major. The
-    // eigenvalues are ascending, while PCA needs the eigenvectors as descending rows so that a
-    // row-major matrix-vector product emits principal components in decreasing-variance order.
-    for (uint64_t i = 0; i < output_dim_; ++i) {
-        for (uint64_t j = 0; j < input_dim_; ++j) {
-            pca_matrix_[i * input_dim_ + j] = eigen_vectors[j * input_dim_ + (input_dim_ - 1 - i)];
-        }
-    }
+    copy_principal_axes(eigen_vectors.data(), input_dim_, output_dim_, pca_matrix_.data());
     return true;
 }
 

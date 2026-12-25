@@ -158,7 +158,7 @@ print(hit_ids, hit_dists)
 | `build_by_base` | bool | `false` | 开启 `use_reorder: true` 时，改用基础编码而非精排编码构图。 |
 | `ignore_reorder` | bool | `false` | 存储中保留精排编码，但检索时跳过精排读取。 |
 | `store_raw_vector` | bool | `false` | 在量化编码之外额外保留未量化的原始输入向量。 |
-| `train_sample_count` | int | `65536` | 量化器训练的最大采样条数（显式设置时须 `>= 512`）。 |
+| `train_sample_count` | int | `65536` | 量化器训练的最大采样条数（显式设置时须 `>= 512`）。Ginger PCA 使用传给 HGraph 训练的全部向量。 |
 | `base_io_type`, `precise_io_type`, `graph_io_type`, `raw_vector_io_type` | string | `"block_memory_io"` | 各组件 IO 后端：`block_memory_io`、`memory_io`、`buffer_io`、`async_io`、`uring_io` 或 `mmap_io`（`precise_io_type` 还支持 `user_defined_io`）。 |
 | `base_file_path`, `precise_file_path`, `graph_file_path`, `raw_vector_file_path` | string | `"./default_file_path"` | 对应 `*_io_type` 使用磁盘后端时的落盘路径；详见[磁盘与低内存检索](../scenarios/disk_search.md)。 |
 | `base_direct_read`, `precise_direct_read` | bool | `false` | 使用 `uring_io` 时开启 Direct I/O，绕过操作系统页缓存。 |
@@ -179,7 +179,7 @@ print(hit_ids, hit_dists)
 | `rabitq_bits_per_dim_base` | int | `1` | RaBitQ 每维基础位宽（`[1, 8]`），或 [RaBitQ x+y 拆分](../quantization/rabitq_split.md) 中的过滤位宽 `x`。 |
 | `rabitq_bits_per_dim_precise` | int | 未设置 | RaBitQ `x+y` 拆分的补充位宽 `y`（要求 `x + y <= 8`、`use_reorder: true` 且精排为 `"rabitq"`）。 |
 | `rabitq_bits_per_dim_query` | int | `32` | RaBitQ 查询向量每维量化位宽（`4` 或 `32`；拆分存储要求 `32`）。 |
-| `rabitq_pca_dim` | int | `0` | RaBitQ PCA 降维目标维度（`0` 关闭 PCA；fused RaBitQ 不支持）。 |
+| `rabitq_pca_dim` | int | `0` | RaBitQ 编码使用的 PCA 维度。融合布局要求此项为 `0`，开启 PCA 导航时也要保持该值。 |
 | `rabitq_use_fht` | bool | `false` | 在 RaBitQ 内启用快速 Hadamard 变换（FHT）。 |
 | `rabitq_error_rate` | float | `1.9` | 编码写入的 RaBitQ 距离下界正数误差倍率；可在查询时按请求覆盖。 |
 | `saq_avg_bits` | float | `4.0` | `saq` 每维平均位预算，范围 `[1.0, 8.0]`。 |
@@ -193,7 +193,7 @@ print(hit_ids, hit_dists)
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `use_attribute_filter` | bool | `false` | 构建结构化属性倒排索引以支持谓词下推；详见[过滤与混合搜索](../advanced/filtered_search.md)。 |
-| `support_remove` | bool | `false` | 在图边记录中启用节点版本标记位用于删除跟踪（不会跨序列化快照持久化 `MARK_REMOVE` 标记删除）。 |
+| `support_remove` | bool | `false` | 在图边记录中启用节点版本位，用于跟踪删除。快照能否保留删除标记取决于图存储方式。 |
 | `remove_flag_bit` | uint32 | `8` | 图记录内删除标记的 bit 偏移；恢复已有快照时不可更改。 |
 | `support_force_remove` | bool | `false` | 启用 `RemoveMode::FORCE_REMOVE` 物理删除与图连接修复。 |
 | `support_duplicate` | bool | `false` | 将相同或近似重复向量合并到同一图节点，同时保留各自独立的 ID。 |
@@ -219,7 +219,7 @@ print(hit_ids, hit_dists)
 | `enable_reorder` | bool | `true` | 在 `use_reorder: true` 的索引上使用精排编码重打分；设为 `false` 直接返回粗排结果。 |
 | `factor` | float | `0.0` | 精排候选池倍率上限；`> 1.0` 时将参与精排的候选数限制在 `floor(topk * factor)` 以内。 |
 | `hops_limit` | uint32 | 不限 | 图扩展最大跳数上限；仅当严格大于 `ef_search` 时生效。 |
-| `early_stop` | object | 未设置 | 基于距离比的早停配置：`{"type": "distance", "alpha": <float>}`。 |
+| `early_stop` | object / `false` | 仅符合条件的融合 TQ4 默认开启 | 传 `{"type":"distance","alpha":1.19}` 配置距离早停，传 `false` 关闭。 |
 | `use_extra_info_filter` | bool | `false` | 基于向量绑定的 `extra_info` 字节载荷而非 ID 执行查询过滤。 |
 | `skip_ratio` | float | `0.2` | 带过滤图遍历时跳过无效候选过滤检查的比例（范围 `[0.0, 1.0]`）。 |
 | `skip_strategy` | string | `"deterministic_accumulative"` | 过滤跳过调度策略：`"deterministic_accumulative"`（确定性累积）或 `"random"`（随机）。 |
@@ -242,9 +242,22 @@ print(hit_ids, hit_dists)
 {"hgraph": {"ef_search": 400, "early_stop": {"type": "distance", "alpha": 1.15}}}
 ```
 
-- 省略 `alpha` 时自动按 `k` 选取偏保守的默认值（`k = 1` 为 `1.85`，`k = 10` 为 `1.5`，`k >= 100` 为 `1.15`，中间按 `log10(k)` 线性插值）；也可在独立验证集上校准更接近 `1.0` 的阈值换取更高吞吐。
-- 支持 `l2` 与 `cosine` 度量下的 `KnnSearch`（含过滤与 `use_reorder`）；在 `ip`、`RangeSearch`、迭代器检索、搜索会话、自定义距离回调及 fused RaBitQ 上会直接报错拒绝。
+- 显式配置 `early_stop` 对象并省略 `alpha` 时，自动按 `k` 选取偏保守的默认值（`k = 1` 为 `1.85`，`k = 10` 为 `1.5`，`k >= 100` 为 `1.15`，中间按 `log10(k)` 线性插值）；也可在独立验证集上校准更接近 `1.0` 的阈值换取更高吞吐。
+- 支持 `l2` 与 `cosine` 度量下的 `KnnSearch`（含过滤与 `use_reorder`）；在 `ip`、`RangeSearch`、迭代器检索、搜索会话、自定义距离回调上会直接报错拒绝。融合 RaBitQ 的适用条件见下文。
 - 当 `ef_search <= 1.25 * k` 或查询由 MCI / 暴搜路径接管时自动跳过；实际运行该规则的查询会在统计信息中输出 `early_stop_count`。
+
+#### 融合 RaBitQ 的 TQ4 导航
+
+符合以下条件的融合 RaBitQ 检索默认使用自适应早停。索引已调用 `SetImmutable()`，使用 Ginger PCA、压缩 CSR、外置 4+4 和 `support_duplicate: false`，查询为无过滤的 L2 KNN，未指定距离阈值、推理目标或 `d2_rerank`。保留读锁和使用 `search_no_lock: true` 时均可启用。其他索引和不符合条件的查询保留原有默认行为。
+
+```json
+{"hgraph":{"ef_search":174}}
+```
+
+- 省略 `early_stop` 即可。每个 `(k, ef_search)` 组合首次使用时，从索引内分层采样至多 256 个节点，把旋转后的 TQ4 导航码还原为查询码，路由和底层搜索均排除采样节点自身。校准只使用导航码和图，不读取外置补充码。各样本记录搜索过程中经量化误差修正的最大距离比，取有效样本的中位数。每个索引在内存中缓存最近写入的 16 个组合。首次查询会有额外耗时，可在加载后按常用组合预热。阈值不写入索引文件。
+- 底层导航比较查询到候选的近似平方 L2 距离。至少展开 12 个节点，队列已满，前 `k` 均已展开，且第 `k` 名距离为正、连续 `ceil(sqrt(k × ef_search))` 步保持稳定时，才会尝试早停。最近未展开候选的距离既要超过校准阈值乘以第 `k` 名距离，两者之差也要大于最近两个搜索块内的最大单步距离回落。随后正常执行 4+4 精排。
+- 少于 512 个节点、搜索宽度超过 1024 或不小于节点数、限时或限制跳数、有效样本不足等情况沿用按 `k` 取值的固定规则。搜索宽度不超过 `1.25 × k` 时跳过早停。显式传入 `"early_stop":{"type":"distance"}` 使用原固定规则，仍可指定已有的 `alpha`。传入 `"early_stop":false` 关闭早停。
+- 自适应规则可能改变召回率。建议用独立查询集检验 `ef_search`，并按应用需要调整搜索宽度。
 
 ### 高选择性过滤下的暴搜回退（`brute_force_threshold`）
 
@@ -270,7 +283,7 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 - **度数与构图队列范围限制**：`max_degree` 必须位于 `[4, max(dim, 128)]`，`ef_construction` 必须位于 `[max_degree, max(1000, 100 * max_degree)]`。
 - **重复 ID 会被跳过而非覆盖**：`Build` 与 `Add` 遇到索引中已存在（或同批次重复出现）的 ID 时会跳过该向量，并将其放入失败 ID 列表返回；如需更新向量，请调用 `UpdateVector` 或先 `Remove` 再 `Add`。
 - **只读服务建议调用 `SetImmutable()`**：调用后永久关闭写入与 `Tune` 接口，同时移除逐节点检索互斥锁开销；`external_supplement` 布局启用 `search_no_lock: true` 前必须先调用 `SetImmutable()`。
-- **标记删除不会跨快照保留**：普通（非 MCI）HGraph 的 `Remove(..., RemoveMode::MARK_REMOVE)` 仅在内存中记录删除标记（即使开启了 `support_remove: true`），保存并重新加载后已标记删除的 ID 可能再次被检索命中（晋升后的通用 `lazy` HGraph 若仍存在标记删除，调用 `Serialize` 或 `Clone` 会返回 `UNSUPPORTED_INDEX_OPERATION`）。请在保存前用存活数据重建索引、加载后重新执行删除，或改用 `RemoveMode::FORCE_REMOVE`（需开启 `support_force_remove: true`）。
+- **保存前确认删除标记能否保留**。使用 [Ginger CSR](../quantization/rabitq_split.md#ginger-csr) 时，HGraph 快照会保留 `RemoveMode::MARK_REMOVE` 的删除标记。重新加载可写索引后，可通过 `Add` 复用已删除的外部 ID。若既未启用 MCI，也未使用 Ginger CSR，HGraph 仅在内存中记录删除标记，即使开启 `support_remove: true`，重新加载后仍可能检索到已删除的 ID。可在保存前用存活数据重建索引，或在加载后重新执行删除。支持物理删除的配置也可使用 `RemoveMode::FORCE_REMOVE`。通用 `lazy` 索引升级为 HGraph 后，若仍有删除标记，调用 `Serialize` 或 `Clone` 会返回 `UNSUPPORTED_INDEX_OPERATION`。
 - **`SerializeStreaming` / `Index::Load` 限制**：开启 `use_mci: true` 或 `pipnn_incremental_add: true` 的索引不支持流式序列化，请改用 `Serialize` / `Deserialize`（`pyvsag` 中为 `save` / `load`）。
 - **磁盘后端路径隔离**：磁盘 IO 后端默认共用 `"./default_file_path"`；多组件或多索引落盘时务必显式配置互不冲突的 `*_file_path`。
 
@@ -299,6 +312,16 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 | `pipnn_adaptive_pruning` | bool | `false` | 在首次 PiPNN 批量构图的最终剪枝中启用仅限 L2 的逐点动态 `alpha`。 |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | `pipnn_adaptive_pruning` 的 `alpha` 调整步长（`>= 0` 且 `alpha - 2 * step > 0`）。 |
 
+启用 `pipnn_cng_reverse` 且 `max_degree` 不超过 35 时，Alpha-CNG 会等距抽取最多 256 个本地 ID，跳过非代表节点。如果前向剪枝后至少四分之三的抽样行已满，就为反向边预留空间。以最大出度 32 为例，此时前向剪枝的目标是 24 个邻居，优先保留其中最近的至多 16 个。只有这些受保护的边会生成反向候选。每行一次性合并反向候选，再用其余前向邻居补齐空位。
+
+批量合并时不再做第二轮 Alpha 剪枝。这样能保留更多反向边，但也可能选入与受保护邻居很接近的节点，降低邻居的多样性。没有收到受保护前向边的源节点，可以在竞争最少的目标节点上为一个反向候选设置优先级。多个源节点可以选择同一目标。空位不足时，优先候选先参与竞争，再考虑普通候选。同组内距离较近者优先，距离相等时优先选本地 ID 较小的节点。优先级不能保证候选入选，也不能保证所有节点都可达。
+
+同时配置 Ginger PCA 和 `ginger_csr` 时，设 M 为 `max_degree`。如果 M 在 2 到 35 之间，且抽样满行比例大于零、低于四分之三，Alpha-CNG 可以在构建期间放宽临时图的出度限制。临时上限取 `2 * M` 和有效候选池容量（至少为 M）中的较小值。例如，M=32 且候选池容量为 64 时，前向剪枝和反向插边阶段每行最多可保留 64 个候选。
+
+反向插边结束后，超过 M 条边的行先按候选点到源点的距离升序排列，保留最近邻。对其余每个候选点，用它到源点的平方 L2 距离，减去它到排在它之前的所有候选点的最小平方 L2 距离。保留得分最低的 M−1 个候选。两次排序遇到同分时都优先选择本地 ID 较小的点。这样能优先保留较难通过近邻到达的点。构建时间和峰值内存可能增加，写入索引时每行仍最多 M 条边。
+
+其他未采用批量合并的情况仍以前向剪枝目标 `min(max_degree, 35)` 构图，插入反向边时对满行重新剪枝。已有索引需重建才能应用新的构图策略。
+
 ### 实验性自适应剪枝
 
 **[Experimental]** 为 `graph_type: "nsw"` 的底层构图（含 `Build` 与 `Add`）启用多轮 L2 动态选边策略（不支持 `ip`、`cosine`、`odescent` 及缓存导入构建）。重新加载快照时必须保持相同的 `adaptive_pruning*` 与 `alpha` 配置。完整多轮规则见[自适应剪枝算法文档](adaptive_pruning.md)。
@@ -312,15 +335,22 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 
 ### Fused RaBitQ 与 MCI 按通过率路由
 
-**[Experimental]** `rabitq_fused_datacell: true` 将内存 `flat` 底层图邻接表与 RaBitQ `x+y` 拆分编码（`x` 位于 `[1, 4]`、`x + y <= 8`、`rabitq_pca_dim: 0`，仅限 `l2` 或 `ip`）融合进同一条缓存对齐记录，仅面向只读索引（构建后不支持增删改与 `Tune`）。在内联 fused HGraph 或普通 HGraph 上设置 `use_mci: true` 可额外构建最大团伴随索引（MCI）：携带 ID 过滤且 `ValidRatio() < hgraph_valid_ratio_threshold` 的非迭代 KNN 查询自动路由至 MCI，其余查询继续走 HGraph 或内联 fused 默认的 `0.02` 扫描回退。详见 [RaBitQ x+y 拆分](../quantization/rabitq_split.md) 与 [HGraph MCI 伴随索引](hgraph_mci_companion.md)。
+**[Experimental]** `rabitq_fused_datacell: true` 启用内存 `flat` 底层图与 RaBitQ `x+y` 拆分编码的融合存储（`x` 取值为 `[1, 4]`、`x + y <= 8`、`rabitq_pca_dim: 0`，仅支持 `l2` 或 `ip`）。默认将邻居与编码存入同一条按缓存行对齐的记录。也可单独存储[压缩邻接表](../quantization/rabitq_split.md#ginger-csr)。融合索引不支持 `Tune`。
+
+普通 HGraph 或 `rabitq_fused_layout: "inline"` 的融合索引可设置 `use_mci: true` 构建最大团伴随索引（MCI）。携带 ID 过滤且 `ValidRatio() < hgraph_valid_ratio_threshold` 的非迭代 KNN 查询会路由至 MCI，其余查询继续走 HGraph 或采用内联融合布局默认的 `0.02` 扫描回退。详见 [RaBitQ x+y 拆分](../quantization/rabitq_split.md) 与 [HGraph MCI 伴随索引](hgraph_mci_companion.md)。
 
 #### Fused RaBitQ 与 MCI 构建参数（`index_param`）
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `rabitq_fused_datacell` | bool | `false` | 将内存 `flat` 底层图与 RaBitQ `x+y` 拆分码融合存储（仅限 `l2` / `ip` 只读索引）。 |
+| `rabitq_fused_datacell` | bool | `false` | 启用内存 `flat` 底层图与 RaBitQ `x+y` 拆分码的融合存储（仅限 `l2` / `ip`）。 |
 | `rabitq_fused_train_type` | string | `"kmeans"` | 融合质心训练方式：`"kmeans"` 或 `"e_means"`（需开启 `rabitq_fused_datacell: true`）。 |
-| `rabitq_fused_layout` | string | `"inline"` | `"inline"` 或 `"external_supplement"`（图与过滤码留内存、补充码外置独立存储；需关闭 `use_mci`）。 |
+| `rabitq_fused_layout` | string | `"inline"` | 将补充码与过滤码存放在一起（`"inline"`），或将补充码单独存放（`"external_supplement"`）。后者需关闭 `use_mci`。 |
+| `rabitq_fused_graph_storage` | string | `"inline"` | 将邻居与过滤码存放在一起（`"inline"`），或单独存储[压缩邻接表](../quantization/rabitq_split.md#ginger-csr)（`"ginger_csr"`）。需开启 `rabitq_fused_datacell`。 |
+| `rabitq_fused_graph_reorder` | bool | `false` | 构建或首次加载时按图分区重排物理行，复用原版压缩 CSR。要求 Ginger PCA 和内存外置补充码。 |
+| `rabitq_fused_csr_buffer_size` | uint64 | `4096` | `"ginger_csr"` 的合并阈值，按待合并的不同邻接行数计，取正整数。设为 `1` 时，每批 `Add` 结束后只要有待合并行就执行全表合并，期间会阻塞邻接表读取并占用额外内存。 |
+| `rabitq_fused_pca_type` | string | `"sq8_local"` | [底层图 PCA 导航](../quantization/rabitq_split.md#pca-navigation)可选 `"sq8_local"` 或 `"ginger"`。启用 PCA 需使用 FP32、L2、PiPNN Alpha-CNG 和 `"external_supplement"`。 |
+| `rabitq_fused_pca_dim` | int | `0` | 取 `1` 至 `dim - 1` 可固定导航维度。省略或设为 `0` 时，`"sq8_local"` 关闭 PCA，`"ginger"` 自动选维。 |
 | `fast_encode_rabitq` | bool | `true` | 多比特 RaBitQ 使用快速坐标微调编码器（设为 `false` 切回精确编码器）。 |
 | `fast_encode_rabitq_rounds` | int | `6` | `fast_encode_rabitq` 的坐标微调迭代轮数，范围 `[1, 32]`。 |
 | `use_mci` | bool | `false` | 构建 MCI 最大团伴随索引（显式设置任意非零 `mci_*` 构建参数也会自动开启）。 |
@@ -373,6 +403,8 @@ D²Graph 要求训练向量与查询向量均为有限值。为 FP32 协方差�
 
 自动模式对至少 1024 条训练样本、原始维度不低于 384 且采样范数近似恒定的数据使用 384 槽 INT4 记录，其他情况和显式 `d2_dim` 使用 INT8。记录的前 8 字节保存缩放系数和原空间范数，因此有效维度比槽位数少 16（INT4）或 8（INT8）。投影矩阵使用 INT8。紧凑模式下，低预算查询可能只读取 256 槽前缀，Top10 还可按距离间隔提前停止。`ef_search` 是上限而非保证扩展次数；请在目标查询集上验证召回。
 
-设置 `d2_rerank` 后，`hgraph` 内只允许同时指定 `ef_search`、`search_no_lock` 和 `use_conjugate_graph_search: false`。启用共轭图的索引必须显式关闭共轭搜索。不支持外置补充码和普通 HGraph 调优参数。结果按返回顺序携带已存储的附加信息。
+设置 `d2_rerank` 后，`hgraph` 内只允许同时指定 `ef_search`、`search_no_lock` 和 `use_conjugate_graph_search: false`。启用共轭图的索引必须显式关闭共轭搜索。不支持普通 HGraph 调优参数。结果按返回顺序携带已存储的附加信息。
+
+融合 RaBitQ 使用 `rabitq_fused_layout: "external_supplement"` 时，D²Graph 要求 4+4 拆分、`use_reorder: true` 和 `reorder_source: "base"`，且两部分编码均在内存中。将 `base_io_type` 与 `base_supplement_io_type` 同时设为 `memory_io` 或同时设为 `block_memory_io`。D²Graph 使用自己的导航码生成候选，再读取前后两组 4 位编码精排。补充码落盘时不能使用 `d2_rerank`。只有调用 `SetImmutable()` 后才能设 `search_no_lock: true`。
 
 仅支持 FP32、L2、64 的倍数维度（64–2048）、出度不超过 64、唯一标签、最多一千万条、无构建缓存、单查询无过滤 KNN。训练后仅支持静态索引。序列化不保存 D²Graph 编码；加载后要使用 `d2_rerank`，须用原始向量重新建库。

@@ -1360,9 +1360,78 @@ RaBitQFloatThreeBitCenteredIPBatch4(const float* vector,
 #endif
 }
 
+#if defined(ENABLE_AVX512)
+namespace {
+
+// Recover 64 four-bit values at a time. Filter planes are MSB first, supplements LSB first.
+template <bool centered>
+inline __m512i
+DecodeFourBitBlock(const uint8_t* code, uint64_t plane_bytes) {
+    uint64_t masks[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+        std::memcpy(masks + i, code + i * plane_bytes, sizeof(uint64_t));
+    }
+    const auto high = _mm512_maskz_set1_epi8(masks[centered ? 0 : 3], 8);
+    const auto mid = _mm512_maskz_set1_epi8(masks[centered ? 1 : 2], 4);
+    const auto low = _mm512_maskz_set1_epi8(masks[centered ? 2 : 1], 2);
+    const auto even = _mm512_ternarylogic_epi32(high, mid, low, 0xfe);  // high | mid | low
+    return _mm512_mask_add_epi8(even, masks[centered ? 3 : 0], even, _mm512_set1_epi8(1));
+}
+
+template <bool centered, uint32_t count>
+inline void
+FourBitIP(const float* query, const uint8_t* const (&codes)[count], uint64_t dim, float* out) {
+    static constexpr float kCentered[16] = {-7.5F,
+                                            -6.5F,
+                                            -5.5F,
+                                            -4.5F,
+                                            -3.5F,
+                                            -2.5F,
+                                            -1.5F,
+                                            -0.5F,
+                                            0.5F,
+                                            1.5F,
+                                            2.5F,
+                                            3.5F,
+                                            4.5F,
+                                            5.5F,
+                                            6.5F,
+                                            7.5F};
+    const auto values = _mm512_loadu_ps(kCentered);
+    __m512 sums[count]{};
+    for (uint64_t d = 0; d < dim; d += 64) {
+        for (uint32_t i = 0; i < count; ++i) {
+            auto block = DecodeFourBitBlock<centered>(codes[i] + (d >> 3), dim >> 3);
+            // Keep the original 16-lane accumulation order, including for batched scores.
+            const auto accumulate = [&](const __m128i bytes, uint64_t offset) {
+                const auto index = _mm512_cvtepu8_epi32(bytes);
+                const auto weights =
+                    centered ? _mm512_permutexvar_ps(index, values) : _mm512_cvtepi32_ps(index);
+                sums[i] = _mm512_fmadd_ps(weights, _mm512_loadu_ps(query + d + offset), sums[i]);
+            };
+            accumulate(_mm512_castsi512_si128(block), 0);
+            accumulate(_mm512_extracti32x4_epi32(block, 1), 16);
+            accumulate(_mm512_extracti32x4_epi32(block, 2), 32);
+            accumulate(_mm512_extracti32x4_epi32(block, 3), 48);
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        out[i] = _mm512_reduce_add_ps(sums[i]);
+    }
+}
+
+}  // namespace
+#endif
+
 float
 RaBitQFloatFourBitCenteredIP(const float* vector, const uint8_t* bits, uint64_t dim) {
 #if defined(ENABLE_AVX512)
+    if (dim % 64 == 0) {
+        const uint8_t* codes[] = {bits};
+        float result;
+        FourBitIP<true>(vector, codes, dim, &result);
+        return result;
+    }
     return simd::RaBitQFloatFourBitCenteredIPImpl<simd::RaBitQTraits<simd::Avx512RaBitQTag>>(
         vector, bits, dim, &generic::RaBitQFloatFourBitCenteredIP);
 #else
@@ -1379,6 +1448,11 @@ RaBitQFloatFourBitCenteredIPBatch4(const float* vector,
                                    uint64_t dim,
                                    float* results) {
 #if defined(ENABLE_AVX512)
+    if (dim % 64 == 0) {
+        const uint8_t* codes[] = {bits1, bits2, bits3, bits4};
+        FourBitIP<true>(vector, codes, dim, results);
+        return;
+    }
     simd::RaBitQFloatFourBitCenteredIPBatch4Impl<simd::RaBitQTraits<simd::Avx512RaBitQTag>>(
         vector,
         bits1,
@@ -1724,6 +1798,12 @@ RaBitQFloatSupplementCodeIP(const float* vector,
                             uint64_t dim,
                             uint32_t supplement_bits) {
 #if defined(ENABLE_AVX512)
+    if (supplement_bits == 4 and dim % 64 == 0) {
+        const uint8_t* codes[] = {supplement_code};
+        float result;
+        FourBitIP<false>(vector, codes, dim, &result);
+        return result;
+    }
     if (supplement_bits == 5) {
         // The common 3+5 split needs five fixed planes. Decode directly into the
         // running code vector instead of materializing and adding each selected bit.

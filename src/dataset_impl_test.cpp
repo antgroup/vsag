@@ -15,6 +15,9 @@
 
 #include "dataset_impl.h"
 
+#include <atomic>
+#include <future>
+
 #include "allocator/memory_record_allocator.h"
 #include "framework/test_budget_context.h"
 #include "impl/allocator/default_allocator.h"
@@ -23,6 +26,51 @@
 #include "vsag/dataset.h"
 #include "vsag/engine.h"
 #include "vsag_exception.h"
+
+TEST_CASE("Dataset renders deferred JSON statistics once", "[ut][dataset][deferred_statistics]") {
+    auto source = std::make_shared<vsag::DatasetImpl>();
+    std::atomic<int> renders{0};
+    source->SetDeferredStatistics([&renders] {
+        ++renders;
+        return std::string(R"({"hops":17})");
+    });
+    REQUIRE_FALSE(source->GetSearchMetricsInternal().has_value());
+    REQUIRE(renders.load() == 0);
+
+    SECTION("move and concurrent whole and selected reads") {
+        vsag::DatasetImpl moved(std::move(*source));
+        CHECK(source->GetStatistics() == "{}");
+        CHECK(renders.load() == 0);
+        std::vector<std::future<std::string>> readers;
+        for (int i = 0; i < 8; ++i) {
+            readers.emplace_back(std::async(std::launch::async, [&moved, i] {
+                return i % 2 == 0 ? moved.GetStatistics() : moved.GetStatistics({"hops"}).at(0);
+            }));
+        }
+        for (int i = 0; i < 8; ++i) {
+            CHECK(readers[i].get() == (i % 2 == 0 ? R"({"hops":17})" : "17"));
+        }
+        CHECK(renders.load() == 1);
+    }
+
+    SECTION("explicit statistics discard pending work") {
+        source->Statistics("{}");
+        CHECK(source->GetStatistics() == "{}");
+        CHECK(renders.load() == 0);
+    }
+
+    SECTION("typed and deferred statistics replace one another") {
+        vsag::SearchResultMetrics metrics;
+        metrics.distance_evaluations = 42;
+        source->SetSearchMetricsInternal(metrics);
+        CHECK(source->GetStatistics() == metrics.Dump());
+        CHECK(renders.load() == 0);
+        source->SetDeferredStatistics([] { return std::string("{}"); });
+        CHECK_FALSE(source->GetSearchMetricsInternal().has_value());
+        CHECK(source->GetStatistics() == "{}");
+    }
+}
+
 TEST_CASE("Dataset Implement Test", "[ut][dataset]") {
     vsag::DefaultAllocator allocator;
     SECTION("allocator") {

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <sstream>
 #include <vector>
@@ -28,8 +29,10 @@
 #include "datacell/attribute_inverted_interface.h"
 #include "datacell/flatten_datacell.h"
 #include "datacell/flatten_datacell_parameter.h"
+#include "datacell/ginger_pca_codec.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/rabitq_split_datacell.h"
+#include "datacell/sparse_graph_datacell_parameter.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/filter/white_list_filter.h"
 #include "impl/heap/standard_heap.h"
@@ -983,6 +986,21 @@ public:
     }
 };
 
+class CountingSupplementCodes final
+    : public RaBitQSplitDataCell<MetricType::METRIC_TYPE_L2SQR, MemoryIO> {
+public:
+    using Base = RaBitQSplitDataCell<MetricType::METRIC_TYPE_L2SQR, MemoryIO>;
+    using Base::Base;
+
+    void
+    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const override {
+        rows_read += count;
+        Base::ReadSupplements(ids, count, codes);
+    }
+
+    mutable uint64_t rows_read{0};
+};
+
 struct FusedGraphFixture {
     FlattenInterfacePtr flatten;
     std::shared_ptr<RaBitQSplitDataCellInterface> split;
@@ -1001,7 +1019,9 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
                    InnerIdType node_count,
                    bool support_duplicate,
                    bool external_supplement,
-                   bool force_fallback_traversal) {
+                   bool force_fallback_traversal,
+                   uint64_t pca_dim = 0,
+                   bool ginger_pca = false) {
     constexpr InnerIdType train_count = 256;
     constexpr uint32_t cluster_count = 16;
     FusedGraphFixture fixture;
@@ -1028,6 +1048,10 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
         auto io_param = std::make_shared<MemoryIOParameter>();
         fixture.flatten =
             std::make_shared<FallbackTraversalSplitDataCell>(quant_param, io_param, common_param);
+    } else if (external_supplement) {
+        auto quant_param = QuantizerParameter::GetQuantizerParameterByJson(quant_json);
+        fixture.flatten = std::make_shared<CountingSupplementCodes>(
+            quant_param, std::make_shared<MemoryIOParameter>(), common_param);
     } else {
         auto param_json = JsonType::Parse(R"({
             "codes_type": "rabitq_split",
@@ -1056,7 +1080,12 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
                                                                 fixture.split->OneBitCodeSize(),
                                                                 fixture.split->SupplementCodeSize(),
                                                                 common_param,
-                                                                ext_storage);
+                                                                ext_storage,
+                                                                false,
+                                                                pca_dim,
+                                                                0,
+                                                                ginger_pca);
+    fixture.graph->TrainPca(fixture.vectors.data(), train_count);
     fixture.filters.resize(node_count);
     fixture.supplements.resize(node_count);
     fixture.clusters.resize(node_count);
@@ -1071,7 +1100,9 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
                                     static_cast<LabelType>(id),
                                     fixture.clusters[id],
                                     fixture.filters[id].data(),
-                                    fixture.supplements[id].data());
+                                    fixture.supplements[id].data(),
+                                    false,
+                                    fixture.vectors.data() + id * dim);
     }
 
     // Build a 2-hop graph with >5 neighbors from node 0 so both Batch4 and tail loops execute.
@@ -1108,6 +1139,301 @@ init_reasoning_targets(ReasoningContext& reasoning, InnerIdType node_count, Allo
 }
 
 }  // namespace
+
+TEST_CASE("Fused TQ4 calibrates from the graph without self matches or supplement reads",
+          "[ut][HGraphRaBitQSearcher][distance_early_stop]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 512;
+    const auto fx = make_fused_fixture(allocator, dim, 8, 4, 12, false, true, false, 16, true);
+    auto codes = std::dynamic_pointer_cast<CountingSupplementCodes>(fx.flatten);
+    REQUIRE(codes != nullptr);
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    param->max_degree_ = count;
+    param->init_max_capacity_ = count;
+    auto graph = std::make_shared<HGraphRaBitQFusedDataCell>(param,
+                                                             fx.split->OneBitCodeSize(),
+                                                             fx.split->SupplementCodeSize(),
+                                                             common,
+                                                             codes,
+                                                             false,
+                                                             16,
+                                                             32,
+                                                             true);
+    auto data = fixtures::generate_vectors(count, dim, false, 1024);
+    graph->TrainPca(data.data(), count);
+    Vector<InnerIdType> row(allocator.get());
+    // Every pseudo-query source is reachable from the first row. For k=1
+    // including that source would give a nonpositive k-th score on every probe.
+    for (InnerIdType id = 1; id < count; ++id) {
+        row.push_back(id);
+    }
+    for (InnerIdType id = 0; id < count; ++id) {
+        graph->SetNodeCodes(id,
+                            id,
+                            fx.clusters[0],
+                            fx.filters[0].data(),
+                            fx.supplements[0].data(),
+                            false,
+                            data.data() + id * dim);
+        graph->InsertNeighborsById(id, row);
+        row.clear();
+    }
+    graph->FlushCsr();
+    REQUIRE(graph->CsrRowCount() == count);
+    codes->rows_read = 0;
+    HGraphRaBitQSearcher searcher(common, nullptr);
+    InnerSearchParam search;
+    search.ep = 0;
+    search.ef = 32;
+    search.rerank_topk = 1;
+    const auto compute = [&] {
+        VisitedList visited(count, allocator.get());
+        return searcher.CalibrateEarlyStop(graph, search, visited);
+    };
+    auto concurrent = std::async(std::launch::async, compute);
+    const float narrow = compute();
+    REQUIRE(narrow > 1.0F);
+    CHECK(narrow == concurrent.get());
+    search.ef = 64;
+    CHECK(compute() > narrow);
+    search.rerank_topk = 10;
+    CHECK(compute() > 1.0F);
+    search.rerank_topk = 1;
+    search.ef = 32;
+    CHECK(compute() == narrow);
+    search.ef = count;
+    CHECK(compute() == 0.0F);
+    CHECK(codes->rows_read == 0);
+}
+
+TEST_CASE("External 4+4 route preserves full-dimensional scoring and first ties with Ginger PCA",
+          "[ut][HGraphRaBitQSearcher][route][fused_pca][external_supplement]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 12;
+    const bool ginger_pca = GENERATE(false, true);
+    CAPTURE(ginger_pca);
+    auto fx = make_fused_fixture(
+        allocator, dim, 8, 4, count, false, true, false, ginger_pca ? 16 : 0, ginger_pca);
+    REQUIRE((fx.graph->PcaCodec() != nullptr) == ginger_pca);
+    auto codes = std::dynamic_pointer_cast<CountingSupplementCodes>(fx.flatten);
+    REQUIRE(codes != nullptr);
+    codes->rows_read = 0;
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto mutexes = std::make_shared<PointsMutex>(count, allocator.get());
+    HGraphRaBitQSearcher searcher(common, mutexes);
+
+    // Use the same route graph and filter codes for both layouts. Inline routing
+    // still calls the single-vector kernel for every neighbor.
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    param->max_degree_ = 8;
+    param->init_max_capacity_ = count;
+    auto route = std::make_shared<HGraphRaBitQFusedDataCell>(
+        param, fx.split->OneBitCodeSize(), fx.split->SupplementCodeSize(), common);
+    Vector<InnerIdType> empty(allocator.get());
+    for (InnerIdType id = 0; id < count; ++id) {
+        route->SetNodeCodes(
+            id, id, fx.clusters[id], fx.filters[id].data(), fx.supplements[id].data());
+        route->InsertNeighborsById(id, empty);
+    }
+    Vector<InnerIdType> row({8, 3, 1, 6, 5, 2, 7, 4}, allocator.get());
+    for (uint64_t degree = row.size(); degree != 0; --degree) {
+        CAPTURE(degree);
+        row.resize(degree);
+        route->InsertNeighborsById(0, row);
+        for (InnerIdType q = 0; q < count; ++q) {
+            CAPTURE(q);
+            auto computer = fx.split->FactoryFusedComputer(fx.vectors.data() + q * dim);
+            CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) ==
+                  searcher.Route(route, route, fx.flatten, computer, 0, true));
+        }
+    }
+
+    // A finite distance with an invalid bound must win even when a later
+    // neighbor in the scalar tail has the same distance and a smaller ID.
+    auto computer = fx.split->FactoryFusedComputer(fx.vectors.data());
+    RaBitQFusedTraversalQuery query;
+    REQUIRE(fx.split->GetFusedTraversalQuery(computer, &query));
+    REQUIRE(query.affine);
+    REQUIRE(fx.graph->HasExternalSupplement());
+    REQUIRE(query.filter_bits == 4);
+    REQUIRE(query.supplement_bits == 4);
+    auto supplement = fx.supplements[0];
+    const float full_metadata[] = {-500.0F, 0.0F};
+    std::memcpy(
+        supplement.data() + query.supplement_metadata_offset, full_metadata, sizeof(full_metadata));
+    const auto set_score = [&](InnerIdType id, float distance, float error) {
+        auto filter = fx.filters[0];
+        const float metadata[] = {distance, 0.0F, error};
+        std::memcpy(filter.data() + query.one_bit_metadata_offset, metadata, sizeof(metadata));
+        fx.graph->SetFusedCodes(id, fx.clusters[0], filter.data(), supplement.data());
+        route->SetFusedCodes(id, fx.clusters[0], filter.data(), supplement.data());
+    };
+    const auto check_route = [&](InnerIdType expected, InnerIdType expected_inline) {
+        CAPTURE(expected, expected_inline);
+        row = {8, 3, 1, 6, 5, 2, 7};
+        route->InsertNeighborsById(0, row);
+        const auto batch = searcher.Route(route, fx.graph, fx.flatten, computer, 0, true);
+        CHECK(batch == expected);
+        CHECK(searcher.Route(route, route, fx.flatten, computer, 0, true) == expected_inline);
+
+        // Move 8 to the scalar tail, then score both contenders entirely in the scalar loop.
+        // Preserve their relative order so an equal score must still favor 8.
+        row = {3, 1, 6, 5, 8, 2, 7};
+        route->InsertNeighborsById(0, row);
+        CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) == batch);
+        row = {8, 7};
+        route->InsertNeighborsById(0, row);
+        CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) == batch);
+    };
+    const auto invalid = std::numeric_limits<float>::quiet_NaN();
+    for (InnerIdType id = 0; id <= 6; ++id) {
+        set_score(id, 1000.0F, 0.0F);
+    }
+    set_score(8, -1000.0F, invalid);
+    set_score(7, -1000.0F, 0.0F);
+    check_route(8, 8);
+    set_score(8, invalid, 0.0F);
+    check_route(7, 7);
+
+    // Only an inline view can rescue 8 with its full score of -500 plus the common cluster term.
+    REQUIRE(fx.graph->GetCodeView(8).supplement_code == nullptr);
+    REQUIRE(route->GetCodeView(8).supplement_code != nullptr);
+    set_score(7, -100.0F, 0.0F);
+    check_route(7, 8);
+    CHECK(codes->rows_read == 0);
+}
+
+TEST_CASE("Fused TQ4 descends sparse layers before visiting the bottom graph",
+          "[ut][HGraphRaBitQSearcher][route][fused_pca][external_supplement]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr uint64_t pca_dim = 16;
+    constexpr InnerIdType count = 12;
+    auto fx = make_fused_fixture(allocator, dim, 8, 4, count, false, true, false, pca_dim, true);
+    const auto* codec = fx.graph->PcaCodec();
+    REQUIRE(codec != nullptr);
+    const auto* query = fx.vectors.data();
+    float projection[pca_dim];
+    uint8_t packed[GingerPcaCodec::QuerySize(pca_dim)];
+    fx.graph->Project(query, projection);
+    codec->EncodeQuery(projection, packed);
+
+    // Give the bottom graph no edges, so its only candidate must be the
+    // winner of the upper descent. Rank the rows independently with scalar TQ4.
+    // An upper row may refer to a reserved bottom ID that is not published yet.
+    fx.graph->Resize(count + 1);
+    REQUIRE_FALSE(fx.graph->CheckIdExists(count));
+    Vector<InnerIdType> ids(allocator.get());
+    for (InnerIdType id = 0; id < count; ++id) {
+        fx.graph->InsertNeighborsById(id, Vector<InnerIdType>(allocator.get()));
+        ids.push_back(id);
+    }
+    const auto score = [&](InnerIdType id) {
+        return codec->Distance(packed, fx.graph->PcaCode(id));
+    };
+    std::sort(
+        ids.begin(), ids.end(), [&](InnerIdType a, InnerIdType b) { return score(a) > score(b); });
+    REQUIRE(score(ids[0]) > score(ids[4]));
+    REQUIRE(score(ids[4]) > score(ids[9]));
+    REQUIRE(score(ids[9]) > score(ids[11]));
+
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto graph_param = std::make_shared<SparseGraphDatacellParameter>();
+    graph_param->max_degree_ = 8;
+    graph_param->support_delete_ = false;
+    Vector<GraphInterfacePtr> layers(allocator.get());
+    layers.push_back(GraphInterface::MakeInstance(graph_param, common));
+    layers.push_back(GraphInterface::MakeInstance(graph_param, common));
+    // The first winner is in a group of four, the next is in the scalar tail.
+    // Both layers omit the final row and the lower one requires a second hop.
+    layers[1]->InsertNeighborsById(
+        ids[0], Vector<InnerIdType>({ids[2], count, ids[4], ids[3], ids[1]}, allocator.get()));
+    layers[0]->InsertNeighborsById(
+        ids[4], Vector<InnerIdType>({ids[6], ids[7], ids[5], ids[8], ids[9]}, allocator.get()));
+    layers[0]->InsertNeighborsById(ids[9], Vector<InnerIdType>({ids[11]}, allocator.get()));
+
+    auto codes = std::dynamic_pointer_cast<CountingSupplementCodes>(fx.flatten);
+    REQUIRE(codes != nullptr);
+    codes->rows_read = 0;
+    HGraphRaBitQSearcher searcher(common, std::make_shared<PointsMutex>(count, allocator.get()));
+    InnerSearchParam param;
+    param.ep = ids[0];
+    param.ef = 1;
+    param.topk = 1;
+    param.rerank_topk = 1;
+    param.enable_rabitq_one_bit_search = true;
+    param.rabitq_pca_routes = &layers;
+    auto visited = std::make_shared<VisitedList>(count, allocator.get());
+    visited->Reset();
+    SearchStatistics stats;
+    QueryContext ctx{.alloc = allocator.get(), .stats = &stats};
+    const auto result = searcher.Search(fx.graph, fx.flatten, visited, query, param, &ctx, nullptr);
+    REQUIRE(result != nullptr);
+    REQUIRE(result->Size() == 1);
+    CHECK(result->Top().second == ids[11]);
+    CHECK(codes->rows_read == 1);
+    for (const auto id : ids) {
+        CHECK(visited->Get(id) == (id == ids[11]));
+    }
+}
+
+TEST_CASE("Fused PCA bounds read supplements only for full reranking",
+          "[ut][HGraphRaBitQSearcher][fused_pca][external_supplement]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr InnerIdType count = 12;
+    constexpr uint64_t dim = 64;
+    const auto bits = GENERATE(1U, 3U);
+    auto fx = make_fused_fixture(allocator, dim, 8, bits, count, false, true, false, 16);
+    REQUIRE(fx.split->UsesLegacyHnswFusedCodec() == (bits == 1));
+    auto codes = std::dynamic_pointer_cast<CountingSupplementCodes>(fx.flatten);
+    REQUIRE(codes != nullptr);
+    codes->rows_read = 0;
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    HGraphRaBitQSearcher searcher(common, nullptr);
+    InnerSearchParam param;
+    param.ep = 0;
+    param.ef = count;
+    param.topk = 3;
+    param.rerank_topk = 3;
+    param.rabitq_rerank_candidates = 3;
+    param.enable_rabitq_one_bit_search = true;
+    param.enable_reorder = true;
+    auto visited = std::make_shared<VisitedList>(count, allocator.get());
+    SearchStatistics stats;
+    QueryContext ctx{.alloc = allocator.get(), .stats = &stats};
+    const auto result =
+        searcher.Search(fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, nullptr);
+    REQUIRE(result != nullptr);
+    REQUIRE(result->Size() == 3);
+    CHECK(stats.reorder_lower_bound_probe_count.load() == count);
+    CHECK(stats.reorder_distance_count.load() == 3);
+    CHECK(codes->rows_read == 3);
+
+    // A cached finite scorer query must not mask a non-finite original PCA input.
+    param.rabitq_fused_computer = fx.split->FactoryFusedComputer(fx.vectors.data());
+    std::vector<float> invalid(dim, 0.0F);
+    invalid.back() = std::numeric_limits<float>::quiet_NaN();
+    CHECK(searcher.Search(fx.graph, fx.flatten, visited, invalid.data(), param, &ctx, nullptr) ==
+          nullptr);
+    CHECK(codes->rows_read == 3);
+}
 
 TEST_CASE("HGraph RaBitQ searcher AffineScorer<1> and LegacyOneBitScorer",
           "[ut][HGraphRaBitQSearcher]") {

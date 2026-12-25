@@ -17,11 +17,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <random>
 
 #include "attr/executor/executor.h"
+#include "datacell/ginger_pca_codec.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "hash_types.h"
 #include "impl/heap/standard_heap.h"
@@ -30,6 +33,8 @@
 #include "index_common_param.h"
 #include "simd/rabitq_lane.h"
 #include "simd/rabitq_simd.h"
+#include "simd/sq8_local_simd.h"
+#include "utils/search_lock.h"
 #include "vsag/allocator.h"
 
 namespace vsag {
@@ -93,6 +98,11 @@ public:
     BoundedResults(uint64_t capacity, Allocator* allocator)
         : data_(capacity == 0 ? 0 : capacity + 1, allocator), capacity_(capacity) {
     }
+
+    BoundedResults(BoundedResults&&) = default;
+
+    BoundedResults&
+    operator=(BoundedResults&&) noexcept(false) = default;
 
     void
     Insert(InnerIdType id,
@@ -592,6 +602,29 @@ public:
         return id;
     }
 
+    void
+    Reset() {
+        size_ = current_ = 0;
+    }
+
+    [[nodiscard]] float
+    NextDistance() const {
+        return data_[current_].distance;
+    }
+
+    [[nodiscard]] bool
+    TopExpanded(uint64_t k) const {
+        return current_ >= k;
+    }
+
+    // Checked entries remain in the sorted frontier. Once the first k have
+    // all been expanded, entry k-1 is also the k-th best expanded distance.
+    [[nodiscard]] bool
+    ShouldStop(uint64_t k, float alpha) const {
+        return current_ >= k and
+               data_[current_].distance > alpha * std::max(0.0F, data_[k - 1].distance);
+    }
+
     [[nodiscard]] InnerIdType
     NextId() const {
         return data_[current_].id;
@@ -621,15 +654,15 @@ public:
 private:
     [[nodiscard]] uint64_t
     binary_search(float distance) const {
-        uint64_t lo = 0;
+        const auto* first = data_.data();
         uint64_t length = size_;
-        // Advance by a conditionally selected half to keep this hot search branchless.
         while (length > 1) {
             const auto half = length >> 1U;
+            const auto* next = first + half;
+            first = next[-1].distance < distance ? next : first;
             length -= half;
-            lo += static_cast<uint64_t>(data_[lo + half - 1].distance < distance) * half;
         }
-        return lo < size_ and data_[lo].distance < distance ? lo + 1 : lo;
+        return (first - data_.data()) + (length != 0 and first->distance < distance);
     }
 
     Vector<SearchBufferRecord> data_;
@@ -776,6 +809,223 @@ private:
     uint64_t deferred_cursor_{0};
 };
 
+// Greedy descent over the sparse upper layers. Only the winning ID and
+// distance cross layers. Filtering and visited state belong to the bottom graph.
+template <bool sampling = false>
+void
+route_tq4(const Vector<GraphInterfacePtr>& layers,
+          const HGraphRaBitQFusedDataCell& graph,
+          const GingerPcaCodec& codec,
+          const uint8_t* packed_query,
+          const MutexArrayPtr& neighbors_mutex,
+          Allocator* allocator,
+          InnerIdType& entry,
+          float& best,
+          InnerIdType excluded = 0) {
+    Vector<InnerIdType> neighbors(allocator);
+    const auto consider = [&](InnerIdType id, float distance) {
+        // Same greedy tie rule as the full-dimensional route.
+        if (distance < best) {
+            entry = id;
+            best = distance;
+        }
+    };
+    for (uint64_t level = layers.size(); level > 0; --level) {
+        const auto& layer = layers[level - 1];
+        if (layer == nullptr) {
+            continue;
+        }
+        InnerIdType current;
+        do {
+            current = entry;
+            // A missing sparse row may leave the output buffer untouched.
+            neighbors.clear();
+            {
+                MaybeSharedLock node_lock(neighbors_mutex, current);
+                layer->GetNeighbors(current, neighbors);
+            }
+            // Capacity can include reserved rows. Only score published PCA codes,
+            // preserving adjacency order just as in the bottom traversal.
+            const auto total = graph.TotalCount();
+            uint64_t kept = 0;
+            for (const auto id : neighbors) {
+                CHECK_ARGUMENT(id < graph.Capacity(), "invalid fused record id");
+                if constexpr (sampling) {
+                    if (id == excluded) {
+                        continue;
+                    }
+                }
+                if (id < total) {
+                    graph.PrefetchPca(id);
+                    neighbors[kept++] = id;
+                }
+            }
+            neighbors.resize(kept);
+            uint64_t i = 0;
+            for (; i + 4 <= neighbors.size(); i += 4) {
+                const uint8_t* codes[4];
+                for (uint32_t lane = 0; lane < 4; ++lane) {
+                    codes[lane] = graph.PcaCode(neighbors[i + lane]);
+                }
+                float distances[4];
+                codec.DistanceBatch4(packed_query, codes, distances);
+                for (uint32_t lane = 0; lane < 4; ++lane) {
+                    consider(neighbors[i + lane], distances[lane]);
+                }
+            }
+            for (; i < neighbors.size(); ++i) {
+                const auto id = neighbors[i];
+                consider(id, codec.Distance(packed_query, graph.PcaCode(id)));
+            }
+        } while (entry != current);
+    }
+}
+
+// The graph is immutable here. Reconstruct only the navigation query, never
+// decode a full vector or access the external supplement. Each probe uses
+// the normal entry point and excludes its source ID on every layer.
+float
+calibrate_tq4(const HGraphRaBitQFusedDataCell& graph,
+              const InnerSearchParam& param,
+              VisitedList& visited,
+              Allocator* allocator,
+              const MutexArrayPtr& mutexes) {
+    const uint64_t total = graph.TotalCount();
+    const uint64_t ef = param.ef;
+    const auto k = static_cast<uint64_t>(param.rerank_topk);
+    const auto* codec = graph.PcaCodec();
+    if (codec == nullptr or total < 512 or total <= ef or graph.CsrRowCount() != total or
+        graph.BufferedRowCount() != 0 or not graph.CheckIdExists(param.ep) or k == 0 or k >= ef or
+        ef > 1024) {
+        return 0.0F;
+    }
+    // Bound the cold work at wide ef. One reproducible sample in each stratum
+    // avoids clustering the probes when neighboring graph nodes were reordered.
+    constexpr uint64_t max_samples = 256;
+    const auto samples = ef <= 512 ? max_samples : max_samples / 2;
+    std::array<float, max_samples> peaks{};
+    size_t valid = 0;
+    std::minstd_rand rng(42);
+    Vector<uint8_t> query(GingerPcaCodec::QuerySize(graph.PcaDim()), allocator);
+    Vector<InnerIdType> scratch(allocator);
+    SearchBuffer<false> queue(ef, allocator);
+    for (uint64_t i = 0; i < samples; ++i) {
+        const auto begin = i * total / samples;
+        const auto end = (i + 1) * total / samples;
+        const auto sample = static_cast<InnerIdType>(begin + rng() % (end - begin));
+        float regularizer = 0;
+        if (sample == param.ep or
+            not codec->EncodePseudoQuery(graph.PcaCode(sample), query.data(), regularizer)) {
+            continue;
+        }
+        auto entry = param.ep;
+        float best = codec->Distance(query.data(), graph.PcaCode(entry));
+        if (param.rabitq_pca_routes != nullptr) {
+            route_tq4<true>(*param.rabitq_pca_routes,
+                            graph,
+                            *codec,
+                            query.data(),
+                            mutexes,
+                            allocator,
+                            entry,
+                            best,
+                            sample);
+        }
+        visited.Reset();
+        visited.Set(sample);
+        visited.Set(entry);
+        queue.Reset();
+        queue.Insert(entry, best, true);
+        float peak = 0;
+        uint64_t hops = 0;
+        // Skip pathological probes rather than calibrating on truncated ratios.
+        while (queue.HasNext() and hops < 4 * ef) {
+            if (hops >= 12 and queue.Size() == ef and queue.TopExpanded(k)) {
+                const float kth = queue[k - 1].distance;
+                if (kth > 0) {
+                    // Near duplicates can make the k-th score arbitrarily
+                    // small. Shrink the excess ratio towards one at that scale.
+                    peak =
+                        std::max(peak, 1.0F + (queue.NextDistance() - kth) / (kth + regularizer));
+                }
+            }
+            ++hops;
+            const auto id = queue.Pop();
+            const auto [ids, count] = graph.GetNeighborView(id, &scratch);
+            CHECK_ARGUMENT(count <= graph.MaximumDegree(), "invalid TQ4 calibration row");
+            uint32_t n = 0;
+            for (uint32_t j = 0; j < count; ++j) {
+                const auto neighbor = ids[j];
+                if (neighbor < total and not visited.TestAndSet(neighbor)) {
+                    graph.PrefetchPca(neighbor);
+                    scratch[n++] = neighbor;
+                }
+            }
+            uint32_t j = 0;
+            for (; j + 4 <= n; j += 4) {
+                const uint8_t* codes[4];
+                for (int lane = 0; lane < 4; ++lane) {
+                    codes[lane] = graph.PcaCode(scratch[j + lane]);
+                }
+                float distances[4];
+                codec->DistanceBatch4(query.data(), codes, distances);
+                for (int lane = 0; lane < 4; ++lane) {
+                    queue.Insert(scratch[j + lane], distances[lane], true);
+                }
+            }
+            for (; j < n; ++j) {
+                queue.Insert(
+                    scratch[j], codec->Distance(query.data(), graph.PcaCode(scratch[j])), true);
+            }
+        }
+        if (not queue.HasNext() and peak > 1 and IsFiniteRaBitQValue(peak) and
+            queue[k - 1].distance > 0) {
+            peaks[valid++] = peak;
+        }
+    }
+    if (valid < samples / 4) {
+        return 0.0F;
+    }
+    std::sort(peaks.begin(), peaks.begin() + valid);
+    return 0.5F * peaks[(valid - 1) / 2] + 0.5F * peaks[valid / 2];
+}
+
+// Delay stopping while the k-th score is moving, or when a recent expansion
+// improved the next candidate by more than the current distance gap.
+struct Tq4StopState {
+    uint32_t block{0};
+    uint32_t boundary{0};
+    uint32_t changed{0};
+    float kth{0};
+    float previous{0};
+    float drop{0};
+    float last_drop{0};
+
+    bool
+    ShouldStop(
+        const SearchBuffer<false>& queue, uint64_t k, uint64_t ef, uint32_t hops, float ratio) {
+        const float next = queue.NextDistance();
+        if (hops == boundary) {
+            boundary += block;
+            last_drop = drop;
+            drop = 0;
+        }
+        drop = std::max(drop, previous - next);
+        previous = next;
+        if (queue.Size() < k) {
+            return false;
+        }
+        const auto d = queue[k - 1].distance;
+        if (kth != d) {
+            kth = d;
+            changed = hops;
+        }
+        return hops >= 12 and hops - changed >= block and queue.Size() == ef and
+               queue.TopExpanded(k) and d > 0 and next > ratio * d and
+               next - d > std::max(last_drop, drop);
+    }
+};
+
 template <bool filtered, typename Scorer>
 DistHeapPtr
 search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
@@ -785,11 +1035,31 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                     RaBitQCandidateVector* lower_bound_candidates,
                     Allocator* allocator,
                     const MutexArrayPtr& neighbors_mutex,
-                    const Scorer& scorer) {
+                    const Scorer& scorer,
+                    const float* projected_query) {
     if (search_param.ef == 0 or not graph->CheckIdExists(search_param.ep)) {
         return std::make_shared<StandardHeap<true, false>>(allocator, -1);
     }
     const bool external = graph->HasExternalSupplement();
+    const bool use_pca = projected_query != nullptr;
+    uint32_t duplicate_pca_count = 0;
+    const auto* pca_codec = graph->PcaCodec();
+    Vector<uint8_t> packed_query(allocator);
+    if (use_pca and pca_codec != nullptr) {
+        packed_query.resize(GingerPcaCodec::QuerySize(graph->PcaDim()));
+        pca_codec->EncodeQuery(projected_query, packed_query.data());
+    }
+    const auto pca_distance = [&](InnerIdType id) {
+        if (pca_codec != nullptr) {
+            return pca_codec->Distance(packed_query.data(), graph->PcaCode(id));
+        }
+        return SQ8LocalComputeL2Sqr(projected_query, graph->PcaCode(id), graph->PcaDim());
+    };
+    if (use_pca) {
+        // PCA estimates are not full-dimensional bounds or reusable RaBitQ inner products.
+        // Only the final ef survivors may enter the full-dimensional reranker.
+        lower_bound_candidates = nullptr;
+    }
     if (lower_bound_candidates != nullptr) {
         lower_bound_candidates->clear();
         const uint64_t reserve_hint =
@@ -950,6 +1220,16 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                 continue;
             }
             float duplicate_distance = 0.0F;
+            if (use_pca) {
+                duplicate_distance = pca_distance(duplicate);
+                ++duplicate_pca_count;
+                if constexpr (filtered) {
+                    best_alias_distance = std::min(best_alias_distance, duplicate_distance);
+                }
+                results.Insert(
+                    duplicate, duplicate_distance, std::numeric_limits<float>::quiet_NaN(), false);
+                continue;
+            }
             if (external) {
                 float bound = 0.0F;
                 float hint = 0.0F;
@@ -992,19 +1272,33 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         }
     };
 
-    const auto entry_node = graph->GetCodeView(search_param.ep);
+    auto entry_point = search_param.ep;
     float entry_distance = 0.0F;
     float entry_lower_bound = 0.0F;
     float entry_filter_ip = std::numeric_limits<float>::quiet_NaN();
     bool entry_full_distance_available = false;
-    if (not score_node(entry_node,
-                       &entry_distance,
-                       &entry_lower_bound,
-                       &entry_filter_ip,
-                       &entry_full_distance_available)) {
+    if (use_pca) {
+        entry_distance = pca_distance(entry_point);
+        if (pca_codec != nullptr and search_param.rabitq_pca_routes != nullptr) {
+            route_tq4(*search_param.rabitq_pca_routes,
+                      *graph,
+                      *pca_codec,
+                      packed_query.data(),
+                      neighbors_mutex,
+                      allocator,
+                      entry_point,
+                      entry_distance);
+        }
+    }
+    const auto entry_node = graph->GetCodeView(entry_point);
+    if (not use_pca and not score_node(entry_node,
+                                       &entry_distance,
+                                       &entry_lower_bound,
+                                       &entry_filter_ip,
+                                       &entry_full_distance_available)) {
         return std::make_shared<StandardHeap<true, false>>(allocator, -1);
     }
-    const bool entry_allowed = filter.IsAllowed(search_param.ep);
+    const bool entry_allowed = filter.IsAllowed(entry_point);
     if (not external and should_rerank and entry_allowed and not entry_full_distance_available) {
         if (not refine_node(entry_node, entry_filter_ip, &entry_distance)) {
             return std::make_shared<StandardHeap<true, false>>(allocator, -1);
@@ -1012,30 +1306,44 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         entry_full_distance_available = true;
     }
     const auto entry_candidate_index = record_lower_bound(
-        search_param.ep,
+        entry_point,
         entry_lower_bound,
         entry_filter_ip,
         entry_allowed,
         entry_full_distance_available ? entry_distance : std::numeric_limits<float>::quiet_NaN());
     candidate_set.Insert(
-        search_param.ep,
+        entry_point,
         not external and should_rerank and not entry_allowed ? entry_lower_bound : entry_distance,
         entry_allowed,
         entry_candidate_index != K_INVALID_CANDIDATE_INDEX);
-    visited_list->Set(search_param.ep);
+    visited_list->Set(entry_point);
     if (not share_candidates and entry_allowed and result_eligible(entry_distance)) {
         results.Insert(
-            search_param.ep,
+            entry_point,
             entry_distance,
             Scorer::K_EXACT_FILTER_HINT ? entry_filter_ip : std::numeric_limits<float>::quiet_NaN(),
             entry_full_distance_available,
             entry_candidate_index);
     }
-    insert_duplicates(search_param.ep, entry_allowed);
+    insert_duplicates(entry_point, entry_allowed);
 
     uint32_t hops = 0;
     uint32_t distance_computations = 1;
     auto* reasoning = ctx == nullptr ? nullptr : ctx->reasoning_ctx;
+    const bool stable_pca = use_pca and SearchLockScope::IsNoLock();
+    const auto* csr_offsets = stable_pca ? graph->CsrSearchOffsets() : nullptr;
+    const bool can_stop = use_pca and pca_codec != nullptr and share_candidates and
+                          reasoning == nullptr and ctx != nullptr;
+    const float stop_alpha = can_stop ? ctx->distance_early_stop_alpha : 0.0F;
+    const float stop_ratio = search_param.rabitq_stop_ratio;
+    Tq4StopState adaptive;
+    if (stop_ratio > 0) {
+        adaptive.block = static_cast<uint32_t>(
+            std::ceil(std::sqrt(static_cast<double>(search_param.ef) * rerank_topk)));
+    }
+    if (stop_alpha > 0 and ctx->stats != nullptr) {
+        ctx->stats->early_stop_armed.store(true, std::memory_order_relaxed);
+    }
     InnerIdType last_prefetched_candidate = std::numeric_limits<InnerIdType>::max();
     const auto prefetch_next_candidate = [&]() {
         if (not candidate_set.HasNext()) {
@@ -1127,9 +1435,74 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         prefetch_next_candidate();
     };
 
+    // Preserve the order of candidate insertion, including ties. For CSR, wait
+    // for all four scores before resolving an offset and prefetching the row.
+    const auto score_pca_candidates = [&](const InnerIdType* ids,
+                                          uint32_t count,
+                                          bool compressed,
+                                          const uint8_t* const* cached = nullptr) {
+        distance_computations += count;
+        uint64_t i = 0;
+        if (pca_codec != nullptr) {
+            for (; i + 4 <= count; i += 4) {
+                const uint8_t* codes[4];
+                float distances[4];
+                for (uint32_t j = 0; j < 4; ++j) {
+                    codes[j] = cached != nullptr ? cached[i + j] : graph->PcaCode(ids[i + j]);
+                }
+                pca_codec->DistanceBatch4(packed_query.data(), codes, distances);
+                if (compressed) {
+                    // The cutoff can only tighten while inserting this group.
+                    // Discard definite misses now and recheck survivors in lane order.
+                    uint32_t lanes = 0;
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        lanes |= static_cast<uint32_t>(not candidate_set.IsFull(distances[j])) << j;
+                    }
+                    if (lanes == 0) {
+                        continue;
+                    }
+                    do {
+                        const auto j = std::countr_zero(lanes);
+                        candidate_set.Insert(ids[i + j], distances[j], true);
+                        lanes &= lanes - 1;
+                    } while (lanes != 0);
+                    prefetch_next_candidate();
+                } else {
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        candidate_set.Insert(ids[i + j], distances[j], true);
+                        prefetch_next_candidate();
+                    }
+                }
+            }
+        }
+        for (; i < count; ++i) {
+            const auto id = ids[i];
+            candidate_set.Insert(id,
+                                 cached != nullptr
+                                     ? pca_codec->Distance(packed_query.data(), cached[i])
+                                     : pca_distance(id),
+                                 true);
+            prefetch_next_candidate();
+        }
+    };
+
+    Vector<InnerIdType> csr_neighbors(allocator);
     Vector<InnerIdType> fresh_neighbors(allocator);
     Vector<uint8_t> fresh_allowed(allocator);
     while (candidate_set.HasNext() or filter.HasDeferred()) {
+        if constexpr (not filtered) {
+            // Use the gap on squared TQ4 distances before charging the next hop.
+            if (stop_alpha > 0 and
+                (stop_ratio > 0
+                     ? adaptive.ShouldStop(
+                           candidate_set, rerank_topk, search_param.ef, hops, stop_ratio)
+                     : hops >= 12 and candidate_set.ShouldStop(rerank_topk, stop_alpha))) {
+                if (ctx->stats != nullptr) {
+                    ctx->stats->early_stop_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                break;
+            }
+        }
         const bool recovering = filtered and not candidate_set.HasNext();
         if (not recovering) {
             ++hops;
@@ -1163,12 +1536,80 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
             }
             return candidate_set.Pop();
         }();
+        // Overlap the next offset lookup with decoding this row. Looking up
+        // the byte range immediately would stall on a cold offset block.
+        if (csr_offsets != nullptr) {
+            if (candidate_set.HasNext()) {
+                csr_offsets->Prefetch(candidate_set.NextId());
+            }
+        } else if (use_pca) {
+            prefetch_next_candidate();
+        }
         MaybeSharedLock node_lock(neighbors_mutex, current_id);
-        const auto current_node = graph->GetNodeView(current_id);
-        const auto neighbor_count = recovering ? 1U : current_node.neighbor_count;
+        const auto [row, count] = graph->GetNeighborView(current_id, &csr_neighbors);
+        if (csr_offsets != nullptr) {
+            prefetch_next_candidate();
+        }
+        const auto neighbor_count = recovering ? 1U : count;
         CHECK_ARGUMENT(neighbor_count <= graph->MaximumDegree(),
                        "corrupt fused graph neighbor count");
-        const auto* neighbors = recovering ? &current_id : current_node.neighbors;
+        const auto* neighbors = recovering ? &current_id : row;
+        if constexpr (not filtered) {
+            if (stable_pca and share_candidates and reasoning == nullptr) {
+                // Under the no-mutation contract, the publication limit is stable
+                // across the entire row. Inline edges remain in the graph and
+                // are unsorted, so check each ID and write to separate scratch.
+                if (csr_offsets == nullptr) {
+                    const auto total = graph->TotalCount();
+                    fresh_neighbors.resize(graph->MaximumDegree());
+                    uint32_t kept = 0;
+                    for (uint32_t i = 0; i < neighbor_count; ++i) {
+                        const auto id = neighbors[i];
+                        if (id < total and not visited_list->TestAndSet(id)) {
+                            graph->PrefetchPca(id);
+                            fresh_neighbors[kept++] = id;
+                        }
+                    }
+                    score_pca_candidates(fresh_neighbors.data(), kept, false);
+                    continue;
+                }
+                // The decoded row is sorted and belongs to this query. Clip any
+                // unpublished suffix once, then compact fresh IDs in place.
+                const auto total = graph->TotalCount();
+                auto valid = neighbor_count;
+                if (valid != 0 and neighbors[valid - 1] >= total) {
+                    valid = std::lower_bound(neighbors, neighbors + valid, total) - neighbors;
+                }
+                uint32_t kept = 0;
+                const uint8_t* rows[64];
+                const bool cache = pca_codec != nullptr and
+                                   GingerPcaCodec::CodeSize(graph->PcaDim()) == 128 and
+                                   valid <= std::size(rows);
+                if (cache) {
+                    // Issue both cache-line requests independently of the visited bits.
+                    // An already-seen id has a published, usually hot code as well.
+                    for (uint32_t i = 0; i < valid; ++i) {
+                        const auto id = neighbors[i];
+                        const auto* code = graph->PcaCode(id);
+                        __builtin_prefetch(code, 0, 3);
+                        __builtin_prefetch(code + 64, 0, 3);
+                        rows[kept] = code;
+                        csr_neighbors[kept] = id;
+                        kept += static_cast<uint32_t>(not visited_list->TestAndSet(id));
+                    }
+                } else {
+                    for (uint32_t i = 0; i < valid; ++i) {
+                        const auto id = neighbors[i];
+                        if (not visited_list->TestAndSet(id)) {
+                            graph->PrefetchPca(id);
+                            csr_neighbors[kept++] = id;
+                        }
+                    }
+                }
+                score_pca_candidates(csr_neighbors.data(), kept, true, cache ? rows : nullptr);
+                continue;
+            }
+        }
         fresh_neighbors.clear();
         fresh_neighbors.reserve(neighbor_count);
         if constexpr (filtered) {
@@ -1188,9 +1629,35 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                     }
                     fresh_allowed.push_back(allowed);
                 }
-                graph->PrefetchFusedFilter(neighbor);
+                if (use_pca) {
+                    graph->PrefetchPca(neighbor);
+                } else {
+                    graph->PrefetchFusedFilter(neighbor);
+                }
                 fresh_neighbors.push_back(neighbor);
             }
+        }
+        if (use_pca) {
+            if constexpr (not filtered) {
+                // Plain external KNN keeps its ef survivors in candidate_set alone. PCA
+                // provides neither a saved bound nor an IP hint. Preserve insertion order.
+                if (share_candidates and reasoning == nullptr) {
+                    score_pca_candidates(fresh_neighbors.data(), fresh_neighbors.size(), false);
+                    continue;
+                }
+            }
+            for (uint64_t i = 0; i < fresh_neighbors.size(); ++i) {
+                const auto id = fresh_neighbors[i];
+                process_scored_node(id,
+                                    {},
+                                    pca_distance(id),
+                                    0.0F,
+                                    std::numeric_limits<float>::quiet_NaN(),
+                                    false,
+                                    false,
+                                    not filtered or fresh_allowed[i]);
+            }
+            continue;
         }
         for (uint64_t begin = 0; begin < fresh_neighbors.size(); begin += 4) {
             const auto* batch_ids = fresh_neighbors.data() + begin;
@@ -1278,7 +1745,7 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         }
     }
 
-    if (external) {
+    if (external and not use_pca) {
         // Supply the final ef survivors as well as the traversal's lower-bound candidates.
         // Probe only survivors without a saved hint, using the hot filter even for disk layouts.
         const auto probe_survivor = [&](InnerIdType id) {
@@ -1305,7 +1772,7 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                 }
             }
         }
-    } else if (deferred_rerank) {
+    } else if (not external and deferred_rerank) {
         BoundedResults refined(rerank_topk, allocator);
         const auto has_valid_full_distance = [](float distance) {
             return IsFiniteRaBitQValue(distance) and distance < std::numeric_limits<float>::max();
@@ -1393,12 +1860,24 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     }
 
     auto output = std::make_shared<StandardHeap<true, false>>(allocator, -1);
-    if (not external) {
+    if constexpr (not filtered) {
+        if (use_pca and share_candidates) {
+            for (uint64_t i = 0; i < candidate_set.Size(); ++i) {
+                output->Push(candidate_set[i].distance, candidate_set[i].id);
+            }
+        }
+    }
+    if (not external or (use_pca and not share_candidates)) {
         for (uint64_t i = 0; i < results.Size(); ++i) {
             output->Push(results[i].distance, results[i].id);
         }
     }
     if (ctx != nullptr and ctx->stats != nullptr) {
+        if (use_pca and ctx->track_distance_evaluations) {
+            ctx->stats->AddDistance(DistanceEvaluationPhase::APPROXIMATE,
+                                    DistanceEvaluationBackend::SQ8,
+                                    distance_computations + duplicate_pca_count);
+        }
         ctx->stats->dist_cmp.fetch_add(distance_computations, std::memory_order_relaxed);
         ctx->stats->hops.fetch_add(hops, std::memory_order_relaxed);
         ctx->stats->rabitq_filter_count.fetch_add(rabitq_filter_count, std::memory_order_relaxed);
@@ -1420,7 +1899,7 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     return output;
 }
 
-template <typename Scorer>
+template <bool batch_filter = false, typename Scorer>
 InnerIdType
 route_direct_fused(const GraphInterfacePtr& route_graph,
                    const HGraphRaBitQFusedDataCellPtr& fused_graph,
@@ -1428,15 +1907,19 @@ route_direct_fused(const GraphInterfacePtr& route_graph,
                    Allocator* allocator,
                    const MutexArrayPtr& neighbors_mutex,
                    const Scorer& scorer) {
-    const auto score = [&fused_graph, &scorer](InnerIdType id, float* distance) {
+    const auto recover_score = [&scorer](const HGraphRaBitQFusedDataCell::CodeView& node,
+                                         float* distance) {
+        // An unusable bound can still leave a valid filter distance. Only inline views
+        // expose a supplement for full scoring. Routing never fetches external records.
+        return scorer.HasValidFilterDistance(node, *distance) or
+               (node.supplement_code != nullptr and scorer.FullDirect(node, distance));
+    };
+    const auto score = [&](InnerIdType id, float* distance) {
         const auto node = fused_graph->GetCodeView(id);
         float lower_bound = 0.0F;
         float filter_inner_product = 0.0F;
-        if (scorer.Estimate(node, distance, &lower_bound, &filter_inner_product) or
-            scorer.HasValidFilterDistance(node, *distance)) {
-            return true;
-        }
-        return node.supplement_code != nullptr and scorer.FullDirect(node, distance);
+        return scorer.Estimate(node, distance, &lower_bound, &filter_inner_product) or
+               recover_score(node, distance);
     };
     float current_distance = 0.0F;
     if (not score(entry_point, &current_distance)) {
@@ -1450,7 +1933,43 @@ route_direct_fused(const GraphInterfacePtr& route_graph,
             MaybeSharedLock node_lock(neighbors_mutex, entry_point);
             route_graph->GetNeighbors(entry_point, neighbors);
         }
-        for (const auto neighbor : neighbors) {
+        uint64_t i = 0;
+        if constexpr (batch_filter) {
+            // Upper layers use full-dimensional filters even when the bottom graph uses PCA.
+            // Keep the next batch warm while scoring this one, outside the adjacency lock.
+            const auto prefetch = [&](uint64_t begin) {
+                const auto end = std::min<uint64_t>(begin + 4, neighbors.size());
+                for (uint64_t j = begin; j < end; ++j) {
+                    CHECK_ARGUMENT(neighbors[j] < fused_graph->Capacity(),
+                                   "invalid fused record id");
+                    fused_graph->PrefetchFusedFilter(neighbors[j]);
+                }
+            };
+            prefetch(0);
+            for (; i + 4 <= neighbors.size(); i += 4) {
+                prefetch(i + 4);
+                HGraphRaBitQFusedDataCell::CodeView nodes[4];
+                for (uint32_t lane = 0; lane < 4; ++lane) {
+                    nodes[lane] = fused_graph->GetCodeView(neighbors[i + lane]);
+                }
+                float distances[4]{};
+                float bounds[4];
+                float ips[4];
+                bool valid[4];
+                scorer.EstimateBatch4(nodes, distances, bounds, ips, valid);
+                // Keep the first minimum in adjacency order, including ties with the scalar tail.
+                for (uint32_t lane = 0; lane < 4; ++lane) {
+                    if ((valid[lane] or recover_score(nodes[lane], distances + lane)) and
+                        distances[lane] < current_distance) {
+                        current_distance = distances[lane];
+                        entry_point = neighbors[i + lane];
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (; i < neighbors.size(); ++i) {
+            const auto neighbor = neighbors[i];
             float distance = 0.0F;
             if (score(neighbor, &distance) and distance < current_distance) {
                 current_distance = distance;
@@ -1467,6 +1986,37 @@ route_direct_fused(const GraphInterfacePtr& route_graph,
 HGraphRaBitQSearcher::HGraphRaBitQSearcher(const IndexCommonParam& common_param,
                                            MutexArrayPtr neighbors_mutex)
     : allocator_(common_param.allocator_.get()), neighbors_mutex_(std::move(neighbors_mutex)) {
+}
+
+float
+HGraphRaBitQSearcher::CalibrateEarlyStop(const HGraphRaBitQFusedDataCellPtr& graph,
+                                         const InnerSearchParam& param,
+                                         VisitedList& visited) const {
+    const auto k = static_cast<uint64_t>(param.rerank_topk);
+    std::shared_ptr<Calibration> current;
+    {
+        std::lock_guard<std::mutex> guard(calibration_mutex_);
+        for (const auto& item : calibrations_) {
+            if (item and item->ef == param.ef and item->k == k and item->graph.lock() == graph) {
+                current = item;
+                break;
+            }
+        }
+        if (not current) {
+            current = std::make_shared<Calibration>();
+            current->graph = graph;
+            current->k = k;
+            current->ef = param.ef;
+            calibrations_[next_calibration_] = current;
+            next_calibration_ = (next_calibration_ + 1) % calibrations_.size();
+        }
+    }
+    // Do not hold the cache lock across calibration. Concurrent readers of a
+    // single key share the result, and eviction cannot invalidate their entry.
+    std::call_once(current->once, [&] {
+        current->ratio = calibrate_tq4(*graph, param, visited, allocator_, neighbors_mutex_);
+    });
+    return current->ratio;
 }
 
 InnerIdType
@@ -1516,6 +2066,14 @@ HGraphRaBitQSearcher::Route(const GraphInterfacePtr& route_graph,
             }
             case 4: {
                 AffineScorer<4> scorer(traversal_query, no_runtime_override);
+                if (traversal_query.supplement_bits == 4 and fused_graph->HasExternalSupplement()) {
+                    return route_direct_fused<true>(route_graph,
+                                                    fused_graph,
+                                                    entry_point,
+                                                    allocator_,
+                                                    neighbors_mutex_,
+                                                    scorer);
+                }
                 return route_direct_fused(
                     route_graph, fused_graph, entry_point, allocator_, neighbors_mutex_, scorer);
             }
@@ -1649,6 +2207,19 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     const float runtime_error_rate =
         ctx == nullptr ? std::numeric_limits<float>::quiet_NaN() : ctx->rabitq_error_rate;
     if (has_direct_traversal_query) {
+        Vector<float> projected(allocator);
+        if (graph->PcaDim() != 0) {
+            // PCA is FP32-only and SetNodeCodes projects original vectors. Match that input
+            // space even when the scorer transforms its own copy of the query.
+            const auto* original = static_cast<const float*>(query);
+            for (uint64_t i = 0; i < traversal_query.dim; ++i) {
+                if (not std::isfinite(original[i])) {
+                    return nullptr;
+                }
+            }
+            projected.resize(graph->PcaDim());
+            graph->Project(original, projected.data());
+        }
         const auto run_direct_search = [&](const auto& scorer) {
             const bool external = graph->HasExternalSupplement();
             RaBitQCandidateVector external_candidates(allocator);
@@ -1660,7 +2231,8 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                 external ? &external_candidates : lower_bound_candidates,
                 allocator,
                 neighbors_mutex,
-                scorer);
+                scorer,
+                projected.empty() ? nullptr : projected.data());
             if (search_finalized != nullptr) {
                 *search_finalized = graph->HasExternalSupplement() or not deferred_rerank or
                                     lower_bound_candidates != nullptr;
@@ -1668,7 +2240,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
             if (external) {
                 QueryContext default_ctx;
                 return FlattenReorder(flatten, allocator, graph)
-                    .ReorderFused(nullptr,
+                    .ReorderFused(result,
                                   query,
                                   static_cast<int64_t>(rerank_topk),
                                   ctx != nullptr ? *ctx : default_ctx,
@@ -1910,6 +2482,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     }();
     const auto prefetch_codes_l1 = [&graph](InnerIdType id) { graph->PrefetchFusedFilter(id); };
     const auto prefetch_graph_l2 = [&graph](InnerIdType id) { graph->PrefetchNodeHeader(id); };
+    Vector<InnerIdType> csr_neighbors(allocator);
 
     while (candidate_set.HasNext() or filter.HasDeferred()) {
         const bool recovering = filtered and not candidate_set.HasNext();
@@ -1944,7 +2517,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
             return candidate_set.Pop();
         }();
         MaybeSharedLock node_lock(neighbors_mutex, current_id);
-        const auto node = graph->GetNodeView(current_id);
+        const auto node = graph->GetNodeView(current_id, &csr_neighbors);
         const auto neighbor_count = recovering ? 1U : node.neighbor_count;
         CHECK_ARGUMENT(neighbor_count <= graph->MaximumDegree(),
                        "corrupt fused graph neighbor count");

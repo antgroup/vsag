@@ -197,8 +197,6 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
             inner_json[HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY].SetJson(value);
         } else if (key == HGRAPH_RABITQ_FUSED_DATACELL) {
             inner_json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetJson(value);
-        } else if (key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY) {
-            inner_json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetJson(value);
         } else if (key == USE_ATTRIBUTE_FILTER) {
             inner_json[USE_ATTRIBUTE_FILTER_KEY].SetJson(value);
         } else if (key == HGRAPH_BASE_QUANTIZATION_TYPE) {
@@ -352,7 +350,13 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
             inner_json[PARAMETER_USE_CONJUGATE_GRAPH].SetJson(value);
         } else if (key == HGRAPH_LABEL_REMAP_TYPE) {
             inner_json[LABEL_REMAP_TYPE_KEY].SetJson(value);
-        } else if (key == HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY || key == "merge_strategy" ||
+        } else if (key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY ||
+                   key == HGRAPH_RABITQ_FUSED_GRAPH_STORAGE_KEY ||
+                   key == HGRAPH_RABITQ_FUSED_GRAPH_REORDER_KEY ||
+                   key == HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY ||
+                   key == HGRAPH_RABITQ_FUSED_PCA_TYPE_KEY ||
+                   key == HGRAPH_RABITQ_FUSED_PCA_DIM_KEY ||
+                   key == HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY || key == "merge_strategy" ||
                    key == "fgim_refinement_iterations" || key == HGRAPH_ADAPTIVE_PRUNING ||
                    key == "adaptive_pruning_adjust_step" ||
                    key == "adaptive_pruning_apply_to_reverse" ||
@@ -400,6 +404,20 @@ HGraph::CheckAndMappingExternalParam(const JsonType& external_param,
     auto hgraph_parameter = std::make_shared<HGraphParameter>();
     hgraph_parameter->data_type = common_param.data_type_;
     hgraph_parameter->FromJson(inner_json);
+    const auto pca_dim = hgraph_parameter->rabitq_fused_pca_dim;
+    if (hgraph_parameter->UsesFusedPca()) {
+        CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                       "fused PCA requires L2");
+        const bool valid_dim =
+            common_param.dim_ > 1 and pca_dim < static_cast<uint64_t>(common_param.dim_);
+        CHECK_ARGUMENT(valid_dim, "rabitq_fused_pca_dim must be smaller than dim");
+        // Split storage normalizes reorder_source to base. Reject conflicting user input.
+        if (external_param.Contains(HGRAPH_REORDER_SOURCE)) {
+            const auto& source = external_param[HGRAPH_REORDER_SOURCE];
+            CHECK_ARGUMENT(source.IsString() and source.GetString() == HGRAPH_REORDER_SOURCE_BASE,
+                           "fused PCA requires reorder_source=base");
+        }
+    }
     if (hgraph_parameter->rabitq_fused_datacell) {
         CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
             common_param.metric_ == MetricType::METRIC_TYPE_L2SQR or

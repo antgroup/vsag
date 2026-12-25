@@ -3144,10 +3144,11 @@ int main() {
 
 | Mode | Required configuration | Storage & snapshot behavior |
 | --- | --- | --- |
-| `RemoveMode::MARK_REMOVE` (default) | None (`support_remove: true` on `hgraph` adds edge-record delete version bits at `remove_flag_bit`). | Fast label-table tombstone; skips deleted IDs during search without freeing memory. On ordinary (non-MCI) `hgraph`, tombstones stay in memory only and do **not** survive serialized snapshots. |
+| `RemoveMode::MARK_REMOVE` (default) | None (`support_remove: true` on `hgraph` adds edge-record delete version bits at `remove_flag_bit`). | Search skips marked IDs without freeing their storage. HGraph preserves these markers in snapshots with MCI or `"ginger_csr"`. |
 | `RemoveMode::FORCE_REMOVE` | `"support_force_remove": true` on `hgraph`; no flag needed on `brute_force` (without `use_attribute_filter`). | Physically removes vectors, repairs `hgraph` neighbor edges, compacts trailing slots, and persists cleanly across snapshots. Takes an exclusive write lock; batch IDs off the hot query path. |
 
-- **Snapshot caveat for `MARK_REMOVE` on `hgraph`**: Because ordinary `hgraph` stores `MARK_REMOVE` tombstones only in memory, saving and reloading an index can make tombstoned IDs searchable again (and promoted generic `lazy` HGraph rejects `Serialize` and `Clone` when marked deletions exist). Use `RemoveMode::FORCE_REMOVE` (`"support_force_remove": true`), rebuild from live rows before saving, or reapply tombstones after loading.
+- **Fused HGraph with [Ginger CSR](../quantization/rabitq_split.md#ginger-csr)** preserves marked deletions even with MCI disabled. After loading, searches still exclude the deleted ID. On a mutable index, you can reuse it by calling `Add` with a new vector. Only the new vector is eligible for results under that ID.
+- **HGraph without MCI or Ginger CSR** keeps deletion markers only in memory. Marked IDs may reappear after saving and loading. Rebuild from live rows before saving, reapply deletions after loading, or use `RemoveMode::FORCE_REMOVE` with `support_force_remove: true` where supported. Fused HGraph does not support physical removal. Promoted generic `lazy` HGraph rejects `Serialize` and `Clone` when marked deletions exist.
 - **Other index rules**: `ivf`, `pyramid`, `warp`, and `sindi` support `MARK_REMOVE` only (`ivf` rejects deleting partition medoid IDs). `lazy_hgraph` forces physical `FORCE_REMOVE` while in its flat phase so later graph promotion skips deleted slots, then delegates `mode` to `hgraph` after promotion.
 
 ### In-place vector, ID, and attribute updates
@@ -4148,7 +4149,7 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 | `build_by_base` | bool | `false` | Build the graph using base codes instead of precise codes when `use_reorder: true`. |
 | `ignore_reorder` | bool | `false` | Keep precise codes stored on disk or RAM, but skip reading them during search. |
 | `store_raw_vector` | bool | `false` | Retain raw unquantized input vectors alongside quantized storage. |
-| `train_sample_count` | int | `65536` | Maximum vectors sampled for quantizer training (`>= 512` when set explicitly). |
+| `train_sample_count` | int | `65536` | Maximum vectors sampled for quantizer training (`>= 512` when set explicitly). Ginger PCA trains on the entire HGraph training input. |
 | `base_io_type`, `precise_io_type`, `graph_io_type`, `raw_vector_io_type` | string | `"block_memory_io"` | Storage backend per component: `block_memory_io`, `memory_io`, `buffer_io`, `async_io`, `uring_io`, or `mmap_io` (`precise_io_type` also accepts `user_defined_io`). |
 | `base_file_path`, `precise_file_path`, `graph_file_path`, `raw_vector_file_path` | string | `"./default_file_path"` | Backing file path when the matching `*_io_type` uses disk storage; see [Disk-Backed Search](../scenarios/disk_search.md). |
 | `base_direct_read`, `precise_direct_read` | bool | `false` | Open `uring_io` backing files with direct I/O instead of the OS page cache. |
@@ -4169,7 +4170,7 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 | `rabitq_bits_per_dim_base` | int | `1` | RaBitQ base bits per dimension (`[1, 8]`), or filter bits `x` in [RaBitQ x+y Split](../quantization/rabitq_split.md). |
 | `rabitq_bits_per_dim_precise` | int | unset | Supplement bits `y` for RaBitQ `x+y` split (`x + y <= 8`; requires `use_reorder: true` and `precise_quantization_type: "rabitq"`). |
 | `rabitq_bits_per_dim_query` | int | `32` | RaBitQ query bits per dimension (`4` or `32`; split storage requires `32`). |
-| `rabitq_pca_dim` | int | `0` | RaBitQ PCA dimension (`0` disables PCA; unsupported with fused RaBitQ). |
+| `rabitq_pca_dim` | int | `0` | PCA dimension for RaBitQ encoding. Keep this at `0` for fused layouts, including those with PCA navigation. |
 | `rabitq_use_fht` | bool | `false` | Apply Fast Hadamard Transform rotation inside RaBitQ. |
 | `rabitq_error_rate` | float | `1.9` | Positive lower-bound error multiplier stored in RaBitQ codes; overridable per query. |
 | `saq_avg_bits` | float | `4.0` | Average bits per dimension for `saq`, in `[1.0, 8.0]`. |
@@ -4183,7 +4184,7 @@ For `fast_encode_rabitq`, `fast_encode_rabitq_rounds`, and `rabitq_fused_*`, see
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `use_attribute_filter` | bool | `false` | Build attribute inverted lists for structured filter pushdown; see [Filtering and Hybrid Search](../advanced/filtered_search.md). |
-| `support_remove` | bool | `false` | Enable per-node version bits in graph edge records for delete tracking (does not persist `MARK_REMOVE` tombstones across snapshots). |
+| `support_remove` | bool | `false` | Enable per-node version bits in graph edge records for delete tracking. Snapshot persistence of marked deletions depends on the graph layout. |
 | `remove_flag_bit` | uint32 | `8` | Bit offset of the delete marker inside graph records; keep unchanged when reloading snapshots. |
 | `support_force_remove` | bool | `false` | Enable `RemoveMode::FORCE_REMOVE` physical deletion and graph repair. |
 | `support_duplicate` | bool | `false` | Group identical or near-duplicate vectors under one graph node while preserving distinct IDs. |
@@ -4209,7 +4210,7 @@ Pass search options in a JSON string under `"hgraph"`. An optional root-level `"
 | `enable_reorder` | bool | `true` | Rescore coarse candidates using precise codes when built with `use_reorder: true`. |
 | `factor` | float | `0.0` | Reorder pool cap multiplier; when `> 1.0`, caps reranked candidates at `floor(topk * factor)`. |
 | `hops_limit` | uint32 | unlimited | Maximum graph expansion hops; ignored unless set strictly greater than `ef_search`. |
-| `early_stop` | object | unset | Distance-ratio early stop config: `{"type": "distance", "alpha": <float>}`. |
+| `early_stop` | object / `false` | on for eligible fused TQ4 only | Set `{"type":"distance","alpha":1.19}` to configure distance stopping or `false` to disable it. |
 | `use_extra_info_filter` | bool | `false` | Evaluate query filter predicates against stored `extra_info` bytes rather than IDs. |
 | `skip_ratio` | float | `0.2` | Fraction of invalid-candidate filter checks skipped during filtered traversal (`[0.0, 1.0]`). |
 | `skip_strategy` | string | `"deterministic_accumulative"` | Filter-skip scheduling mode: `"deterministic_accumulative"` or `"random"`. |
@@ -4232,9 +4233,22 @@ When `ef_search` is sized for hard queries, easy queries waste hops after findin
 {"hgraph": {"ef_search": 400, "early_stop": {"type": "distance", "alpha": 1.15}}}
 ```
 
-- Omit `alpha` to use the conservative `k`-based default (`1.85` at `k = 1`, `1.5` at `k = 10`, `1.15` for `k >= 100`, log-linear in between), or calibrate a smaller `alpha >= 1.0` on held-out queries for higher QPS.
-- Supported for `l2` and `cosine` `KnnSearch` (including filters and `use_reorder`). Rejected on `ip`, `RangeSearch`, iterators, search sessions, custom distance callbacks, and fused RaBitQ.
+- For an explicit `early_stop` object, omit `alpha` to use the conservative `k`-based default (`1.85` at `k = 1`, `1.5` at `k = 10`, `1.15` for `k >= 100`, log-linear in between), or calibrate a smaller `alpha >= 1.0` on held-out queries for higher QPS.
+- Supported for `l2` and `cosine` `KnnSearch` (including filters and `use_reorder`). Rejected on `ip`, `RangeSearch`, iterators, search sessions and custom distance callbacks. Fused RaBitQ has additional requirements below.
 - Automatically skipped when `ef_search <= 1.25 * k` or when MCI / brute-force routing handles the query. Queries that run the rule report `early_stop_count` in search statistics.
+
+#### TQ4 navigation with fused RaBitQ
+
+Adaptive early stopping is enabled by default for unfiltered L2 KNN on immutable Ginger PCA indexes with compressed CSR, external 4+4 and `support_duplicate: false`. Call `SetImmutable()` first. Omit distance thresholds, reasoning targets and `d2_rerank`. Both locked and `search_no_lock: true` queries are eligible. Other queries retain their existing defaults.
+
+```json
+{"hgraph":{"ef_search":174}}
+```
+
+- Omit `early_stop`. The first request for each `(k, ef_search)` samples up to 256 nodes across the index and converts rotated TQ4 codes to query codes. Each probe excludes its source from routing and bottom traversal. Calibration uses only the graph and navigation codes and takes the median of valid peak distance ratios adjusted for quantization error. The last 16 inserted configurations are cached in memory per index. Warm up common configurations after loading to avoid first-query calibration costs. Thresholds are never serialized.
+- The bottom graph compares approximate squared L2 distances from the query to candidates. It requires at least 12 expansions, a full queue, the current best `k` nodes expanded and a positive k-th distance unchanged for `ceil(sqrt(k × ef_search))` steps. Stop when the nearest unexpanded distance exceeds the calibrated ratio times the k-th distance and the gap exceeds the largest one-step distance drop in the current and previous blocks. Full 4+4 reranking follows.
+- The fixed k-based rule applies for fewer than 512 nodes, widths over 1024 or at least the node count, timed or hop-limited searches and insufficient valid samples. Widths at most `1.25 × k` skip early stopping. Set `"early_stop":{"type":"distance"}` to use the fixed rule with its optional `alpha` override. Set `"early_stop":false` to disable stopping.
+- Stopping can affect recall. Validate `ef_search` on held-out queries and adjust the width for your application.
 
 ### Brute-force fallback under highly selective filters (`brute_force_threshold`)
 
@@ -4260,7 +4274,7 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 - **Degree and build-beam bounds**: `max_degree` must lie in `[4, max(dim, 128)]`, and `ef_construction` must lie in `[max_degree, max(1000, 100 * max_degree)]`.
 - **Duplicate IDs are skipped, not overwritten**: `Build` and `Add` ignore any ID already in the index (or repeated in the same call) and return it in the failed-IDs list. Use `UpdateVector` or `Remove` then `Add` to replace a vector.
 - **Freeze read-only indexes with `SetImmutable()`**: calling `SetImmutable()` permanently disables mutations (`Add`, `Remove`, `Update*`, `Tune`) and drops per-node search locks; it is required before using `search_no_lock: true` with `external_supplement`.
-- **Marked deletions do not survive snapshots**: in ordinary (non-MCI) HGraph, `Remove(..., RemoveMode::MARK_REMOVE)` keeps deletion markers in memory only, even with `support_remove: true`, so saving and reloading can make marked IDs searchable again (and promoted generic `lazy` HGraph rejects `Serialize` and `Clone` with `UNSUPPORTED_INDEX_OPERATION` when marked deletions exist). Rebuild from live rows before saving, reapply deletions after loading, or use `RemoveMode::FORCE_REMOVE` (`support_force_remove: true`).
+- **Check deletion persistence before saving.** HGraph with [Ginger CSR](../quantization/rabitq_split.md#ginger-csr) preserves `RemoveMode::MARK_REMOVE` across snapshots. After loading a mutable index, you can reuse a deleted external ID with `Add`. Without MCI or Ginger CSR, HGraph keeps deletion markers only in memory, even with `support_remove: true`. Marked IDs may reappear after loading. Rebuild from live rows before saving, reapply deletions after loading, or use `RemoveMode::FORCE_REMOVE` where supported. A promoted generic `lazy` HGraph with marked deletions rejects `Serialize` and `Clone` with `UNSUPPORTED_INDEX_OPERATION`.
 - **`SerializeStreaming` / `Index::Load` exclusions**: streaming serialization is unsupported when `use_mci: true` or `pipnn_incremental_add: true`; use `Serialize` / `Deserialize` (or `save` / `load` in `pyvsag`).
 - **Distinct disk paths**: disk IO backends default to `"./default_file_path"`; always set unique `*_file_path` paths per index and component to avoid overwriting files.
 
@@ -6442,7 +6456,7 @@ See `examples/cpp/323_index_hgraph_rabitq_split.cpp` for a complete runnable dem
 | `rabitq_bits_per_dim_query` | int | `32` | Query quantization width; split storage requires `32`. |
 | `rabitq_error_rate` | float | `1.9` | Positive default multiplier on the `x`-bit lower-bound error term. |
 | `rabitq_use_fht` | bool | `false` | Use Fast Hadamard rotation (`O(dim log dim)`) instead of a dense orthogonal matrix. |
-| `rabitq_pca_dim` | int | `0` | Optional PCA reduction dimension (`0` disables PCA; unsupported with Tier 3 `rabitq_fused_datacell`). |
+| `rabitq_pca_dim` | int | `0` | PCA dimension for RaBitQ encoding. Keep this at `0` for fused layouts, including those with PCA navigation. |
 | `fast_encode_rabitq` | bool | `true` | Accelerate multi-bit build encoding via CAQ rounds and scalar SIMD graph construction. |
 | `fast_encode_rabitq_rounds` | int | `6` | CAQ coordinate-adjustment rounds in `[1, 32]` when `fast_encode_rabitq` is `true`. |
 | `base_io_type` | string | `"block_memory_io"` | IO backend for the `x`-bit filter store (and `y`-bit supplement when `base_supplement_io_type` is unset). |
@@ -6853,7 +6867,7 @@ Dense indexes ([HGraph](../indexes/hgraph.md), [IVF](../indexes/ivf.md), [LazyHG
 | `use_reorder` | bool | `false` | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `sindi_v2`, `sindi` | Maintain a higher-precision store to rescore top coarse candidates. |
 | `precise_quantization_type` | string | `"fp32"` | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid` | Rerank codec when `use_reorder: true` (`"fp32"`, `"fp16"`, `"bf16"`, or `"rabitq"` for `x+y` split). |
 | `store_raw_vector` | bool | `false` | `hgraph`, `pyramid`, `brute_force` | Retain unquantized raw vectors (or cosine norms on BruteForce) for `GetRawVectorByIds`. |
-| `train_sample_count` | int | `65536` | `hgraph`, `ivf` | Vectors sampled for quantizer and centroid training (`>= 512` when set explicitly). |
+| `train_sample_count` | int | `65536` | `hgraph`, `ivf` | Vectors sampled for quantizer and centroid training (`>= 512` when set explicitly). [Ginger PCA](../quantization/rabitq_split.md#pca-navigation) uses the entire HGraph training input. |
 | `use_attribute_filter` | bool | `false` | `hgraph`, `ivf`, `brute_force` | Build attribute inverted lists for structured predicates; see [Filtering and Hybrid Search](../advanced/filtered_search.md). |
 
 ### Quantizer tuning keys
