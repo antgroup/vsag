@@ -321,10 +321,11 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
             if (not rethrow_first) {
                 stop_flag.store(true, std::memory_order_release);
             }
+            const bool aborting = stop_flag.load(std::memory_order_acquire);
             const uint64_t submitted = worker_futures.size();
             for (uint64_t i = 0; i < submitted; ++i) {
                 while (not exited_flags[i].load(std::memory_order_acquire) and
-                       not worker_queues[i].Push({nullptr, nullptr, nullptr, 0})) {
+                       not worker_queues[i].Push({nullptr, nullptr, nullptr, 0}) and not aborting) {
                     if (worker_futures[i].valid() and
                         worker_futures[i].wait_for(std::chrono::seconds(0)) ==
                             std::future_status::ready) {
@@ -458,10 +459,14 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
             // At most one task is enqueued per helper per hop, and the barrier below either
             // observes its completion (emptying queues[i]) or aborts on worker_failed before
             // the next hop can enqueue another item.
-            queues[i].Push({line_dists.data() + offset,
-                            lower_bounds,
-                            to_be_visited_id.data() + offset,
-                            assigned});
+            if (not queues[i].Push({line_dists.data() + offset,
+                                    lower_bounds,
+                                    to_be_visited_id.data() + offset,
+                                    assigned})) {
+                stop_workers.store(true, std::memory_order_release);
+                worker_drain_guard.Drain(true);
+                throw std::runtime_error("ParallelSearcher task queue overflow");
+            }
             offset += assigned;
         }
 
