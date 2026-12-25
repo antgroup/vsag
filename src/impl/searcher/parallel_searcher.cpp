@@ -455,18 +455,13 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
             }
             auto* lower_bounds =
                 collect_rabitq_lower_bound ? lower_bound_dists.data() + offset : nullptr;
-            while (not queues[i].Push({line_dists.data() + offset,
-                                       lower_bounds,
-                                       to_be_visited_id.data() + offset,
-                                       assigned})) {
-                if (worker_exited[i].load(std::memory_order_acquire) or
-                    worker_failed.load(std::memory_order_acquire)) {
-                    stop_workers.store(true, std::memory_order_release);
-                    worker_drain_guard.Drain(true);
-                    throw std::runtime_error("ParallelSearcher helper exited unexpectedly");
-                }
-                CpuRelax();
-            }
+            // At most one task is enqueued per helper per hop, and the barrier below either
+            // observes its completion (emptying queues[i]) or aborts on worker_failed before
+            // the next hop can enqueue another item.
+            queues[i].Push({line_dists.data() + offset,
+                            lower_bounds,
+                            to_be_visited_id.data() + offset,
+                            assigned});
             offset += assigned;
         }
 
