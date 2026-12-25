@@ -88,6 +88,18 @@ def _sanitize_string(value, replacements):
     return value
 
 
+def _decode_json_container(value):
+    """Return the object or array encoded in ``value``, or ``None`` if it is not one."""
+    stripped = value.strip()
+    if not stripped or stripped[0] not in "{[":
+        return None
+    try:
+        decoded = json.loads(stripped)
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, (dict, list)) else None
+
+
 def _sanitize(value, replacements, key=None):
     if isinstance(value, dict):
         result = {}
@@ -99,6 +111,13 @@ def _sanitize(value, replacements, key=None):
     if isinstance(value, tuple):
         return [_sanitize(item, replacements, key) for item in value]
     if isinstance(value, str):
+        decoded = _decode_json_container(value)
+        if decoded is not None:
+            # Serialized parameters (build_params, inner_params) can hold file paths under
+            # keys such as file_path; sanitize the decoded object, not just the string.
+            return json.dumps(
+                _sanitize(decoded, replacements), separators=(",", ":"), ensure_ascii=False
+            )
         text = _sanitize_string(value, replacements)
         if key is not None and "path" in str(key).lower():
             return _basename(text)

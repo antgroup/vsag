@@ -591,6 +591,21 @@ def test_build_messages_does_not_mutate_a_mapping_report():
     assert "context_truncated" not in report
 
 
+def test_build_messages_sanitizes_paths_in_serialized_parameters():
+    build_params = json.dumps(
+        {"index_param": {"base_codes": {"io_params": {"file_path": "/secret/store/codes.bin"}}}}
+    )
+    report = {
+        "lang": "en",
+        "index": {"build_params": build_params, "inner_params": "[{\"file_path\": \"/secret/x\"}]"},
+    }
+    messages = context_module.build_messages(report)
+    user = messages[1]["content"]
+    assert "/secret" not in user
+    assert "codes.bin" in user
+    assert report["index"]["build_params"] == build_params
+
+
 def test_build_messages_zh_instruction():
     report = _report(lang="zh")
     messages = context_module.build_messages(report)
