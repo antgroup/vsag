@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <utility>
 
 #include "impl/logger/logger.h"
@@ -72,6 +74,7 @@ struct WaitingProducerGuard {
 
 struct DefaultThreadPool::WorkerHandle {
     std::thread thread;
+    std::shared_ptr<WorkerHandle> next_deferred;
     std::atomic<bool> deferred_to_reaper{false};
     bool nested_slack_used{false};
     bool retired{false};
@@ -154,60 +157,57 @@ public:
     operator=(DeferredWorkerReaper&&) = delete;
 
     void
+    FailNextStartForTesting() noexcept {
+        fail_next_reaper_start_.store(true, std::memory_order_release);
+    }
+
+    void
     Enqueue(std::shared_ptr<WorkerHandle>& worker) noexcept {
-        std::vector<std::shared_ptr<WorkerHandle>> single;
-        std::vector<std::shared_ptr<WorkerHandle>> empty;
         if (!worker || !worker->thread.joinable()) {
             worker.reset();
             return;
         }
+        std::thread previous_reaper;
+        bool need_spawn_after_join = false;
+        bool started = true;
+        std::string error_message;
         try {
-            single.push_back(std::move(worker));
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                append_one_locked(worker);
+                prepare_reaper_start_locked(
+                    previous_reaper, need_spawn_after_join, started, &error_message);
+            }
+            finish_reaper_start_noexcept(
+                previous_reaper, need_spawn_after_join, started, error_message);
+        } catch (const std::exception& e) {
+            recover_unappended_failure_noexcept(&worker, nullptr, nullptr, e.what());
         } catch (...) {
-            detach_raw_thread_noexcept(worker->thread);
-            worker->deferred_to_reaper.store(false, std::memory_order_release);
-            worker.reset();
-            return;
+            recover_unappended_failure_noexcept(&worker, nullptr, nullptr, "unknown exception");
         }
-        EnqueueBatch(single, empty);
     }
 
     void
     EnqueueBatch(std::vector<std::shared_ptr<WorkerHandle>>& first,
                  std::vector<std::shared_ptr<WorkerHandle>>& second) noexcept {
-        bool start_reaper = false;
+        std::thread previous_reaper;
+        bool need_spawn_after_join = false;
+        bool started = true;
+        std::string error_message;
         try {
-            std::thread previous_reaper;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                const std::uint64_t incoming = first.size() + second.size();
-                if (incoming > 0) {
-                    pending_.reserve(pending_.size() + incoming);
-                }
                 append_batch_locked(first);
                 append_batch_locked(second);
-                if (incoming > 0) {
-                    idle_cv_.notify_all();
-                }
-                if (!pending_.empty() && !reaper_running_) {
-                    reaper_running_ = true;
-                    start_reaper = true;
-                    if (reaper_thread_.joinable()) {
-                        previous_reaper = std::move(reaper_thread_);
-                    }
-                }
+                prepare_reaper_start_locked(
+                    previous_reaper, need_spawn_after_join, started, &error_message);
             }
-            if (previous_reaper.joinable()) {
-                join_raw_thread_noexcept(previous_reaper, "deferred reaper");
-            }
-            if (start_reaper) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                reaper_thread_ = std::thread([this]() { this->reap_loop(); });
-            }
+            finish_reaper_start_noexcept(
+                previous_reaper, need_spawn_after_join, started, error_message);
         } catch (const std::exception& e) {
-            recover_enqueue_failure(first, second, start_reaper, e.what());
+            recover_unappended_failure_noexcept(nullptr, &first, &second, e.what());
         } catch (...) {
-            recover_enqueue_failure(first, second, start_reaper, "unknown exception");
+            recover_unappended_failure_noexcept(nullptr, &first, &second, "unknown exception");
         }
     }
 
@@ -225,16 +225,33 @@ public:
                 if (reaper_thread_.get_id() == self_id) {
                     return;
                 }
-                idle_cv_.wait(lock, [this]() {
+                for (;;) {
                     if (current_worker_ != nullptr &&
                         current_worker_->deferred_to_reaper.load(std::memory_order_acquire)) {
-                        return true;
+                        (void)try_start_reaper_locked(nullptr);
+                        return;
                     }
-                    return !reaper_running_ && pending_.empty();
-                });
-                if (current_worker_ != nullptr &&
-                    current_worker_->deferred_to_reaper.load(std::memory_order_acquire)) {
-                    return;
+                    if (!reaper_thread_active_ && pending_head_ != nullptr) {
+                        auto head = take_all_pending_locked();
+                        ++active_drainers_;
+                        lock.unlock();
+                        drain_list_noexcept(head);
+                        lock.lock();
+                        --active_drainers_;
+                        idle_cv_.notify_all();
+                        continue;
+                    }
+                    if (pending_head_ == nullptr && active_drainers_ == 0) {
+                        break;
+                    }
+                    idle_cv_.wait(lock, [this]() {
+                        if (current_worker_ != nullptr &&
+                            current_worker_->deferred_to_reaper.load(std::memory_order_acquire)) {
+                            return true;
+                        }
+                        return (!reaper_thread_active_ && pending_head_ != nullptr) ||
+                               (pending_head_ == nullptr && active_drainers_ == 0);
+                    });
                 }
                 if (reaper_thread_.joinable()) {
                     finished_reaper = std::move(reaper_thread_);
@@ -255,31 +272,158 @@ private:
     }
 
     void
-    append_batch_locked(std::vector<std::shared_ptr<WorkerHandle>>& workers) {
+    append_one_locked(std::shared_ptr<WorkerHandle>& worker) noexcept {
+        if (!worker || !worker->thread.joinable()) {
+            worker.reset();
+            return;
+        }
+        worker->next_deferred.reset();
+        worker->deferred_to_reaper.store(true, std::memory_order_release);
+        if (!pending_head_) {
+            pending_head_ = std::move(worker);
+            pending_tail_ = pending_head_.get();
+        } else {
+            pending_tail_->next_deferred = std::move(worker);
+            pending_tail_ = pending_tail_->next_deferred.get();
+        }
+    }
+
+    void
+    append_batch_locked(std::vector<std::shared_ptr<WorkerHandle>>& workers) noexcept {
         for (auto& worker : workers) {
-            if (worker && worker->thread.joinable()) {
-                worker->deferred_to_reaper.store(true, std::memory_order_release);
-                pending_.push_back(std::move(worker));
-            } else {
-                worker.reset();
-            }
+            append_one_locked(worker);
         }
         workers.clear();
+    }
+
+    std::shared_ptr<WorkerHandle>
+    take_all_pending_locked() noexcept {
+        pending_tail_ = nullptr;
+        return std::move(pending_head_);
+    }
+
+    bool
+    try_start_reaper_locked(std::string* error_out) noexcept {
+        if (reaper_thread_active_ || !pending_head_ || reaper_thread_.joinable()) {
+            return true;
+        }
+        reaper_thread_active_ = true;
+        ++active_drainers_;
+        try {
+            if (fail_next_reaper_start_.exchange(false, std::memory_order_acq_rel)) {
+                throw std::system_error(
+                    std::make_error_code(std::errc::resource_unavailable_try_again),
+                    "injected deferred reaper thread creation failure");
+            }
+            reaper_thread_ = std::thread([this]() { this->reap_loop(); });
+            return true;
+        } catch (const std::exception& e) {
+            reaper_thread_active_ = false;
+            --active_drainers_;
+            idle_cv_.notify_all();
+            if (error_out != nullptr) {
+                try {
+                    *error_out = e.what();
+                } catch (...) {  // NOLINT(bugprone-empty-catch)
+                }
+            }
+            return false;
+        } catch (...) {
+            reaper_thread_active_ = false;
+            --active_drainers_;
+            idle_cv_.notify_all();
+            return false;
+        }
+    }
+
+    void
+    prepare_reaper_start_locked(std::thread& previous_reaper,
+                                bool& need_spawn_after_join,
+                                bool& started,
+                                std::string* error_out) noexcept {
+        if (!pending_head_) {
+            return;
+        }
+        idle_cv_.notify_all();
+        if (reaper_thread_active_) {
+            return;
+        }
+        if (reaper_thread_.joinable()) {
+            reaper_thread_active_ = true;
+            ++active_drainers_;
+            previous_reaper = std::move(reaper_thread_);
+            need_spawn_after_join = true;
+            return;
+        }
+        started = try_start_reaper_locked(error_out);
+    }
+
+    void
+    finish_reaper_start_noexcept(std::thread& previous_reaper,
+                                 bool need_spawn_after_join,
+                                 bool started,
+                                 std::string& error_message) noexcept {
+        if (previous_reaper.joinable()) {
+            join_raw_thread_noexcept(previous_reaper, "deferred reaper");
+        }
+        if (need_spawn_after_join) {
+            try {
+                std::lock_guard<std::mutex> lock(mutex_);
+                reaper_thread_active_ = false;
+                --active_drainers_;
+                if (pending_head_) {
+                    started = try_start_reaper_locked(&error_message);
+                } else {
+                    idle_cv_.notify_all();
+                }
+            } catch (const std::exception& e) {
+                started = false;
+                try {
+                    error_message = e.what();
+                } catch (...) {  // NOLINT(bugprone-empty-catch)
+                }
+            } catch (...) {
+                started = false;
+            }
+        }
+        if (!started) {
+            try {
+                logger::error(
+                    "DefaultThreadPool failed to start deferred worker reaper thread ({}); "
+                    "preserving deferred workers for FlushDeferredWorkerJoins",
+                    error_message.empty() ? "unknown exception" : error_message.c_str());
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
+        }
+    }
+
+    static void
+    drain_list_noexcept(std::shared_ptr<WorkerHandle>& head) noexcept {
+        while (head) {
+            std::shared_ptr<WorkerHandle> next = std::move(head->next_deferred);
+            join_worker_direct_noexcept(head);
+            head->deferred_to_reaper.store(false, std::memory_order_release);
+            head.reset();
+            head = std::move(next);
+        }
+    }
+
+    static void
+    detach_one_noexcept(std::shared_ptr<WorkerHandle>& item) noexcept {
+        if (!item) {
+            return;
+        }
+        if (item->thread.joinable()) {
+            detach_raw_thread_noexcept(item->thread);
+        }
+        item->deferred_to_reaper.store(false, std::memory_order_release);
+        item.reset();
     }
 
     static void
     detach_batch_noexcept(std::vector<std::shared_ptr<WorkerHandle>>& workers) noexcept {
         for (auto& item : workers) {
-            if (item) {
-                if (item->thread.joinable()) {
-                    // Each running worker holds its own shared_ptr<WorkerHandle>, so detaching
-                    // under resource exhaustion keeps WorkerHandle valid through worker_loop
-                    // exit without risking self-join or cross-worker future deadlock.
-                    detach_raw_thread_noexcept(item->thread);
-                }
-                item->deferred_to_reaper.store(false, std::memory_order_release);
-                item.reset();
-            }
+            detach_one_noexcept(item);
         }
         workers.clear();
     }
@@ -287,58 +431,52 @@ private:
     void
     reap_loop() noexcept {
         for (;;) {
-            std::vector<std::shared_ptr<WorkerHandle>> batch;
+            std::shared_ptr<WorkerHandle> head;
             try {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (pending_.empty()) {
-                    reaper_running_ = false;
+                if (!pending_head_) {
+                    reaper_thread_active_ = false;
+                    --active_drainers_;
                     idle_cv_.notify_all();
                     return;
                 }
-                batch.swap(pending_);
+                head = take_all_pending_locked();
             } catch (...) {
                 return;
             }
-            for (auto& handle : batch) {
-                join_worker_direct_noexcept(handle);
-                if (handle) {
-                    handle->deferred_to_reaper.store(false, std::memory_order_release);
-                }
-                handle.reset();
-            }
+            drain_list_noexcept(head);
         }
     }
 
-    void
-    recover_enqueue_failure(std::vector<std::shared_ptr<WorkerHandle>>& first,
-                            std::vector<std::shared_ptr<WorkerHandle>>& second,
-                            bool started_owner,
-                            const char* reason) noexcept {
+    static void
+    recover_unappended_failure_noexcept(std::shared_ptr<WorkerHandle>* single,
+                                        std::vector<std::shared_ptr<WorkerHandle>>* first,
+                                        std::vector<std::shared_ptr<WorkerHandle>>* second,
+                                        const char* reason) noexcept {
         try {
-            logger::error("DefaultThreadPool failed to schedule deferred worker join: {}", reason);
+            logger::error("DefaultThreadPool failed to lock deferred worker reaper mutex: {}",
+                          reason);
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
-        detach_batch_noexcept(first);
-        detach_batch_noexcept(second);
-        if (!started_owner) {
-            return;
+        if (single != nullptr) {
+            detach_one_noexcept(*single);
         }
-        std::vector<std::shared_ptr<WorkerHandle>> orphaned;
-        try {
-            std::lock_guard<std::mutex> lock(mutex_);
-            orphaned.swap(pending_);
-            reaper_running_ = false;
-        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        if (first != nullptr) {
+            detach_batch_noexcept(*first);
         }
-        idle_cv_.notify_all();
-        detach_batch_noexcept(orphaned);
+        if (second != nullptr) {
+            detach_batch_noexcept(*second);
+        }
     }
 
     std::mutex mutex_;
     std::condition_variable idle_cv_;
-    std::vector<std::shared_ptr<WorkerHandle>> pending_;
+    std::shared_ptr<WorkerHandle> pending_head_;
+    WorkerHandle* pending_tail_{nullptr};
     std::thread reaper_thread_;
-    bool reaper_running_{false};
+    std::uint64_t active_drainers_{0};
+    std::atomic<bool> fail_next_reaper_start_{false};
+    bool reaper_thread_active_{false};
 };
 
 DefaultThreadPool::DefaultThreadPool(std::uint64_t threads)
@@ -365,6 +503,11 @@ DefaultThreadPool::~DefaultThreadPool() {
 void
 DefaultThreadPool::FlushDeferredWorkerJoins() noexcept {
     DeferredWorkerReaper::Instance().Flush();
+}
+
+void
+DefaultThreadPool::FailNextReaperThreadStartForTesting() noexcept {
+    DeferredWorkerReaper::Instance().FailNextStartForTesting();
 }
 
 void

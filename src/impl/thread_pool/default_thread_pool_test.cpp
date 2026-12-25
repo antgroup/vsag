@@ -388,6 +388,71 @@ TEST_CASE("DefaultThreadPool Worker Releasing Last Shared Owner Avoids Self-And-
         REQUIRE(trailing_ran.load(std::memory_order_acquire));
         REQUIRE(tls_exited.load(std::memory_order_acquire) == 1);
     }
+
+    SECTION("FlushDeferredWorkerJoins joins preserved handles when reaper thread cannot start") {
+        // Ensure a clean starting reaper state, then test reaper startup failure both from an idle
+        // unspawned state and after a prior reaper thread finished without being joined yet.
+        DefaultThreadPool::FlushDeferredWorkerJoins();
+
+        auto run_failed_reaper_case = []() {
+            std::atomic<uint64_t> tls_exited{0};
+            std::atomic<bool> trailing_ran{false};
+            auto pool = std::make_shared<DefaultThreadPool>(1);
+
+            std::promise<void> started;
+            std::promise<void> allow_reset;
+            auto reset_gate = allow_reset.get_future();
+            auto owner_future = pool->Enqueue([pool, &tls_exited, &started, &reset_gate]() mutable {
+                arm_thread_exit_probe(tls_exited);
+                started.set_value();
+                reset_gate.wait();
+                pool.reset();
+            });
+            started.get_future().wait();
+
+            auto trailing_future = pool->Enqueue([&trailing_ran]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                trailing_ran.store(true, std::memory_order_release);
+            });
+            DefaultThreadPool::FailNextReaperThreadStartForTesting();
+            pool.reset();
+            allow_reset.set_value();
+
+            owner_future.get();
+            // Do not wait on trailing_future directly: FlushDeferredWorkerJoins() itself must
+            // drain preserved worker handles until queued tasks and TLS destructors finish.
+            DefaultThreadPool::FlushDeferredWorkerJoins();
+            REQUIRE(trailing_ran.load(std::memory_order_acquire));
+            REQUIRE(tls_exited.load(std::memory_order_acquire) == 1);
+            trailing_future.get();
+        };
+
+        run_failed_reaper_case();
+
+        // Now trigger one normal worker-side destruction without flushing so reaper_thread_ stays
+        // joinable, then inject a startup failure on the next worker-side destruction.
+        std::atomic<uint64_t> warmup_exited{0};
+        {
+            auto warmup_pool = std::make_shared<DefaultThreadPool>(1);
+            std::promise<void> warmup_started;
+            std::promise<void> warmup_release;
+            auto gate = warmup_release.get_future();
+            auto fut = warmup_pool->Enqueue(
+                [warmup_pool, &warmup_exited, &warmup_started, &gate]() mutable {
+                    arm_thread_exit_probe(warmup_exited);
+                    warmup_started.set_value();
+                    gate.wait();
+                    warmup_pool.reset();
+                });
+            warmup_started.get_future().wait();
+            warmup_pool.reset();
+            warmup_release.set_value();
+            fut.get();
+        }
+
+        run_failed_reaper_case();
+        REQUIRE(warmup_exited.load(std::memory_order_acquire) == 1);
+    }
 }
 
 namespace {

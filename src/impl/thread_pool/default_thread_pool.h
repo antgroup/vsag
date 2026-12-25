@@ -73,6 +73,12 @@ public:
     static void
     FlushDeferredWorkerJoins() noexcept;
 
+    // Test hook: forces the next on-demand deferred reaper thread creation to fail so tests can
+    // deterministically verify that deferred worker handles remain preserved and joined by
+    // FlushDeferredWorkerJoins().
+    static void
+    FailNextReaperThreadStartForTesting() noexcept;
+
 private:
     struct WorkerHandle;
     struct SharedState;
