@@ -21,6 +21,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <tuple>
 
@@ -202,7 +203,7 @@ public:
     }
 
     void
-    Deserialize(StreamReader& reader);
+    Deserialize(StreamReader& reader, std::optional<uint64_t> logical_count = std::nullopt);
 
     void
     Resize(uint64_t new_size) {

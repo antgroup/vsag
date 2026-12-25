@@ -18,6 +18,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <shared_mutex>
 #include <string>
@@ -373,7 +374,8 @@ private:
                         const LoadParameters* load_parameters = nullptr);
 
     void
-    deserialize_label_info_streaming(StreamReader& reader) const;
+    deserialize_label_info_streaming(StreamReader& reader,
+                                     std::optional<uint64_t> logical_count) const;
 
     class AddImpl;
     class StorageState;
@@ -398,7 +400,7 @@ private:
 
     /// Read label (external id) mappings from stream.
     void
-    deserialize_label_info(StreamReader& reader) const;
+    deserialize_label_info(StreamReader& reader, std::optional<uint64_t> logical_count) const;
 
     /// Legacy serialize for version [0.12.*, 0.14.*].
     void

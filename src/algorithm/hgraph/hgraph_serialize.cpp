@@ -41,6 +41,15 @@ namespace {
 constexpr uint64_t K_MCI_FORMAT_VERSION = 2;
 constexpr const char* K_HAS_DELETED_IDS = "has_deleted_ids";
 
+// Legacy snapshots may omit the logical count. Zero is a valid count for an empty graph.
+std::optional<uint64_t>
+serialized_label_count(const JsonType& basic_info) {
+    if (basic_info.Contains("total_count")) {
+        return basic_info["total_count"].GetUint64();
+    }
+    return std::nullopt;
+}
+
 // Non-MCI graphs have no clique bitmap. Persist an optional, sorted vector after
 // the last component in the footer format or inside the streaming label block.
 Vector<InnerIdType>
@@ -387,9 +396,9 @@ HGraph::serialize_label_info(StreamWriter& writer) const {
 }
 
 void
-HGraph::deserialize_label_info(StreamReader& reader) const {
+HGraph::deserialize_label_info(StreamReader& reader, std::optional<uint64_t> logical_count) const {
     if (this->support_duplicate_) {
-        this->label_table_->Deserialize(reader);
+        this->label_table_->Deserialize(reader, logical_count);
     } else {
         StreamReader::ReadVector(reader, this->label_table_->label_table_);
         uint64_t size;
@@ -663,9 +672,10 @@ HGraph::serialize_streaming_body(StreamWriter& writer) const {
 }
 
 void
-HGraph::deserialize_label_info_streaming(StreamReader& reader) const {
+HGraph::deserialize_label_info_streaming(StreamReader& reader,
+                                         std::optional<uint64_t> logical_count) const {
     if (this->support_duplicate_) {
-        this->label_table_->Deserialize(reader);
+        this->label_table_->Deserialize(reader, logical_count);
     } else {
         StreamReader::ReadVector(reader, this->label_table_->label_table_);
         uint64_t size;
@@ -723,11 +733,8 @@ HGraph::read_streaming_body(StreamReader& reader,
                             const LoadParameters* load_parameters) {
     auto basic_info = metadata->Get(BASIC_INFO);
     auto has_serialized_index_param = basic_info.Contains(INDEX_PARAM);
-    auto has_serialized_total_count = basic_info.Contains("total_count");
-    uint64_t serialized_total_count = 0;
-    if (has_serialized_total_count) {
-        serialized_total_count = basic_info["total_count"].GetUint64();
-    }
+    const auto label_count = serialized_label_count(basic_info);
+    const auto serialized_total_count = label_count.value_or(0);
     this->deserialize_basic_info(basic_info);
     if (this->mci_parameters_.enabled) {
         throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
@@ -737,7 +744,7 @@ HGraph::read_streaming_body(StreamReader& reader,
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             "HGraph deduplicate_storage requires serialized index parameter");
     }
-    if (not has_serialized_total_count && this->storage_state_->deduplicate_storage_) {
+    if (not label_count && this->storage_state_->deduplicate_storage_) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             "HGraph deduplicate_storage requires serialized total_count");
     }
@@ -784,14 +791,12 @@ HGraph::read_streaming_body(StreamReader& reader,
         switch (static_cast<StreamSerializationTag>(block_header.tag)) {
             case StreamSerializationTag::LABEL_TABLE:
                 ReadSeekableBlockPayload(
-                    block_reader,
-                    block_header,
-                    [this, serialized_total_count](StreamReader& block) {
-                        this->deserialize_label_info_streaming(block);
+                    block_reader, block_header, [this, label_count](StreamReader& block) {
+                        this->deserialize_label_info_streaming(block, label_count);
                         if (block.GetCursor() < block.Length()) {
                             this->delete_count_.store(restore_deleted_ids(block,
                                                                           block.Length(),
-                                                                          serialized_total_count,
+                                                                          label_count.value_or(0),
                                                                           *this->label_table_,
                                                                           this->allocator_));
                         }
@@ -981,7 +986,8 @@ HGraph::read_streaming_body(StreamReader& reader,
     if (not this->storage_state_->deduplicate_storage_) {
         this->total_count_ = this->basic_flatten_codes_->TotalCount();
     }
-    if (this->delete_count_.load() != 0 and this->total_count_.load() != serialized_total_count) {
+    if ((this->delete_count_.load() != 0 or (support_duplicate_ and label_count)) and
+        this->total_count_.load() != serialized_total_count) {
         throw VsagException(ErrorType::INVALID_BINARY, "inconsistent HGraph logical count");
     }
     if (this->raw_vector_ != nullptr) {
@@ -1045,17 +1051,14 @@ HGraph::Deserialize(StreamReader& reader) {
         // metadata should NOT be nullptr if footer is not nullptr
         auto basic_info = metadata->Get(BASIC_INFO);
         auto has_serialized_index_param = basic_info.Contains(INDEX_PARAM);
-        auto has_serialized_total_count = basic_info.Contains("total_count");
-        uint64_t serialized_total_count = 0;
-        if (has_serialized_total_count) {
-            serialized_total_count = basic_info["total_count"].GetUint64();
-        }
+        const auto label_count = serialized_label_count(basic_info);
+        const auto serialized_total_count = label_count.value_or(0);
         this->deserialize_basic_info(basic_info);
         if (not has_serialized_index_param && this->storage_state_->deduplicate_storage_) {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
                                 "HGraph deduplicate_storage requires serialized index parameter");
         }
-        if (not has_serialized_total_count && this->storage_state_->deduplicate_storage_) {
+        if (not label_count && this->storage_state_->deduplicate_storage_) {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
                                 "HGraph deduplicate_storage requires serialized total_count");
         }
@@ -1067,7 +1070,7 @@ HGraph::Deserialize(StreamReader& reader) {
         this->label_table_->is_legacy_duplicate_format_ = (dup_version == 0);
         // basic_info was already parsed above for logical storage counts.
 
-        this->deserialize_label_info(buffer_reader);
+        this->deserialize_label_info(buffer_reader, label_count);
         if (this->storage_state_->deduplicate_storage_) {
             this->storage_state_->code_slot_map_->Deserialize(buffer_reader);
             auto logical_count = this->storage_state_->code_slot_map_->PublishedLogicalCount();
@@ -1127,14 +1130,16 @@ HGraph::Deserialize(StreamReader& reader) {
         if (create_new_raw_vector_) {
             this->raw_vector_->Deserialize(buffer_reader);
         }
+        const bool has_deleted_ids =
+            basic_info.Contains(K_HAS_DELETED_IDS) and basic_info[K_HAS_DELETED_IDS].GetBool();
+        if ((has_deleted_ids or (support_duplicate_ and label_count)) and
+            this->total_count_.load() != serialized_total_count) {
+            throw VsagException(ErrorType::INVALID_BINARY, "inconsistent HGraph logical count");
+        }
         if (this->mci_parameters_.enabled) {
             this->deserialize_mci_cliques(buffer_reader, basic_info);
             this->restore_mci_label_state(basic_info);
-        } else if (basic_info.Contains(K_HAS_DELETED_IDS) and
-                   basic_info[K_HAS_DELETED_IDS].GetBool()) {
-            if (this->total_count_.load() != serialized_total_count) {
-                throw VsagException(ErrorType::INVALID_BINARY, "inconsistent HGraph logical count");
-            }
+        } else if (has_deleted_ids) {
             this->delete_count_.store(restore_deleted_ids(buffer_reader,
                                                           reader.Length() - footer->Length(),
                                                           serialized_total_count,

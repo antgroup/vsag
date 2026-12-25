@@ -990,6 +990,84 @@ TEST_CASE("HGraph deduplicate_storage deserialize keeps map extensible",
     RequireRangeContains(restored, added_duplicate_query, {40, 50}, 2);
 }
 
+TEST_CASE("HGraph BinarySet detects a deletion between sizing and writing",
+          "[ut][hgraph][serialize][remove]") {
+    class MutatingHGraph : public vsag::HGraph {
+    public:
+        using vsag::HGraph::HGraph;
+
+        uint64_t
+        CalSerializeSize() const override {
+            const auto size = HGraph::CalSerializeSize();
+            after_sizing();
+            return size;
+        }
+
+        std::function<void()> after_sizing;
+    };
+
+    BlockSizeLimitGuard default_block_size(512 * 1024);
+    auto params = MakeFp32HGraphJson(false);
+    params["use_mci"].SetBool(false);
+    const auto common = MakeCommonParam(2);
+    auto inner = std::make_shared<MutatingHGraph>(
+        vsag::HGraph::CheckAndMappingExternalParam(params, common), common);
+    vsag::IndexImpl<vsag::HGraph> index(inner, common);
+    std::vector<float> vectors{0, 0, 1, 0, 2, 0};
+    std::vector<int64_t> ids{0, 1, 2};
+    REQUIRE(index.Build(MakeFloatDataset(vectors, ids, 2, ids.size())).has_value());
+    const bool already_marked = GENERATE(false, true);
+    CAPTURE(already_marked);
+    if (already_marked) {
+        REQUIRE(index.Remove({1}).value() == 1);
+    }
+    uint32_t removed = 0;
+    inner->after_sizing = [&] { removed = index.Remove({0}).value(); };
+    auto result = index.Serialize();
+    REQUIRE(removed == 1);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().type == vsag::ErrorType::WRONG_STATUS);
+    inner->after_sizing = [] {};
+    REQUIRE(index.Serialize().has_value());
+}
+
+TEST_CASE("HGraph duplicate snapshots exclude spare label slots",
+          "[ut][hgraph][serialize][remove][duplicate]") {
+    BlockSizeLimitGuard default_block_size(512 * 1024);
+    const bool streaming = GENERATE(false, true);
+    const bool marked = GENERATE(false, true);
+    CAPTURE(streaming, marked);
+    auto params = MakeFp32HGraphJson(false);
+    params["use_mci"].SetBool(false);
+    auto common = MakeCommonParam(2);
+    auto index = MakeHGraphIndex(params, common);
+    std::vector<float> vectors{0, 0, 1, 0, 2, 0};
+    std::vector<int64_t> ids{0, 1, 2};
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, 2, ids.size())).has_value());
+    if (marked) {
+        REQUIRE(index->Remove({0}).value() == 1);
+    }
+    auto restored = MakeHGraphIndex(params, common);
+    if (streaming) {
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        REQUIRE(restored->DeserializeStreaming(stream).has_value());
+    } else {
+        auto binary = index->Serialize();
+        REQUIRE(binary.has_value());
+        REQUIRE(restored->Deserialize(binary.value()).has_value());
+    }
+    REQUIRE(restored->CheckIdExist(0) != marked);
+    REQUIRE(restored->Remove({0}).value() == (marked ? 0 : 1));
+    REQUIRE(restored->GetNumberRemoved() == 1);
+    auto binary = restored->Serialize();
+    REQUIRE(binary.has_value());
+    auto reloaded = MakeHGraphIndex(params, common);
+    REQUIRE(reloaded->Deserialize(binary.value()).has_value());
+    REQUIRE_FALSE(reloaded->CheckIdExist(0));
+    REQUIRE(reloaded->CheckIdExist(1));
+}
+
 TEST_CASE("HGraph preserves marked deletions without MCI", "[ut][hgraph][serialize][remove]") {
     BlockSizeLimitGuard default_block_size(512 * 1024);
     constexpr int64_t dim = 4;
