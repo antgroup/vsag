@@ -641,12 +641,14 @@ BruteForce::search_with_request(const SearchRequest& request,
 
     std::atomic<uint32_t> dist_cmp{0};
 
-    auto parallel_count = brute_force_params.parallel_search_thread_count;
+    auto* reasoning = reasoning_ctx ? reasoning_ctx.get() : nullptr;
+    const bool run_inline = (this->thread_pool_ == nullptr ||
+                             this->thread_pool_->IsCurrentThread() || reasoning != nullptr);
+    auto parallel_count = run_inline ? int64_t{1} : brute_force_params.parallel_search_thread_count;
     std::vector<DistHeapPtr> heaps(parallel_count);
     for (auto& cur_heap : heaps) {
         cur_heap = DistanceHeap::MakeInstanceBySize<true, true>(this->allocator_, heap_size);
     }
-    auto* reasoning = reasoning_ctx ? reasoning_ctx.get() : nullptr;
 
     auto search_func = [&](InnerIdType start, InnerIdType end, const DistHeapPtr& cur_heap) {
         uint32_t dist_cmp_local = 0;
@@ -738,23 +740,32 @@ BruteForce::search_with_request(const SearchRequest& request,
     // reasoning is enabled so that RecordVisit / RecordFilterReject calls are
     // serialized.  Reasoning is a diagnostic tool and does not need maximum
     // throughput.
-    if (parallel_count == 1 || this->thread_pool_ == nullptr || reasoning != nullptr) {
+    if (parallel_count == 1 || this->thread_pool_ == nullptr ||
+        this->thread_pool_->IsCurrentThread() || reasoning != nullptr) {
         search_func(0, count, heaps[0]);
         heap = heaps[0];
     } else {
         std::vector<std::future<void>> futures;
+        futures.reserve(parallel_count);
         auto chunk_size = (count + parallel_count - 1) / parallel_count;
-        for (auto i = 0; i < parallel_count; ++i) {
-            auto start = i * chunk_size;
-            auto end = std::min(start + chunk_size, count);
-            if (start >= end) {
+        std::exception_ptr first_error = nullptr;
+        try {
+            for (auto i = 0; i < parallel_count; ++i) {
+                auto start = i * chunk_size;
+                auto end = std::min(start + chunk_size, count);
+                if (start >= end) {
+                    continue;
+                }
+                auto future = this->thread_pool_->GeneralEnqueue(search_func, start, end, heaps[i]);
+                futures.emplace_back(std::move(future));
+            }
+        } catch (...) {
+            first_error = std::current_exception();
+        }
+        for (auto& future : futures) {
+            if (not future.valid()) {
                 continue;
             }
-            auto future = this->thread_pool_->GeneralEnqueue(search_func, start, end, heaps[i]);
-            futures.emplace_back(std::move(future));
-        }
-        std::exception_ptr first_error = nullptr;
-        for (auto& future : futures) {
             try {
                 future.get();
             } catch (...) {

@@ -1570,13 +1570,27 @@ SIMQ::coarse_search(const float* query_tokens,
             return a.first > b.first;
         });
     };
-    if (this->thread_pool_ && query_token_count > 1) {
+    if (this->thread_pool_ && not this->thread_pool_->IsCurrentThread() && query_token_count > 1) {
         std::vector<std::future<void>> futures;
         futures.reserve(query_token_count);
-        for (uint32_t ti = 0; ti < query_token_count; ++ti) {
-            futures.push_back(this->thread_pool_->GeneralEnqueue([&, ti]() { route(ti); }));
+        std::exception_ptr submit_error;
+        try {
+            for (uint32_t ti = 0; ti < query_token_count; ++ti) {
+                futures.push_back(this->thread_pool_->GeneralEnqueue([&, ti]() { route(ti); }));
+            }
+        } catch (...) {
+            submit_error = std::current_exception();
         }
-        wait_all_futures(futures);
+        try {
+            wait_all_futures(futures);
+        } catch (...) {
+            if (submit_error == nullptr) {
+                submit_error = std::current_exception();
+            }
+        }
+        if (submit_error != nullptr) {
+            std::rethrow_exception(submit_error);
+        }
     } else {
         for (uint32_t ti = 0; ti < query_token_count; ++ti) {
             route(ti);

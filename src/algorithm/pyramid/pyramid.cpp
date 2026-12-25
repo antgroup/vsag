@@ -4242,7 +4242,8 @@ Pyramid::search_hierarchy(const Hierarchy& h,
     for (auto& result : search_result_lists) {
         result = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
     }
-    if (thread_pool_ != nullptr && search_param.parallel_search_thread_count > 1) {
+    if (thread_pool_ != nullptr && not thread_pool_->IsCurrentThread() &&
+        search_param.parallel_search_thread_count > 1) {
         const auto worker_count =
             std::min<uint64_t>(search_param.parallel_search_thread_count, search_nodes.size());
         std::atomic<uint64_t> next_node{0};

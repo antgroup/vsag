@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <exception>
 #include <future>
 #include <limits>
 #include <optional>
@@ -240,7 +241,10 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
     candidate_set->Push(traversal_priority(dist), ep);
     vl->Set(ep);
 
-    auto num_threads = inner_search_param.parallel_search_thread_count - 1;
+    const uint64_t num_threads =
+        (this->pool == nullptr or this->pool->IsCurrentThread())
+            ? uint64_t{0}
+            : static_cast<uint64_t>(inner_search_param.parallel_search_thread_count - 1);
 
     using SearchTask = std::tuple<float*, float*, InnerIdType*, uint64_t>;
     std::vector<SPSCQueue<SearchTask, 1024>> queues(num_threads);
@@ -272,6 +276,53 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
 
     std::vector<std::future<void>> futures;
     futures.reserve(num_threads);
+    struct WorkerDrainGuard {
+        std::vector<SPSCQueue<SearchTask, 1024>>& worker_queues;
+        std::vector<std::future<void>>& worker_futures;
+
+        WorkerDrainGuard(std::vector<SPSCQueue<SearchTask, 1024>>& qs,
+                         std::vector<std::future<void>>& fs) noexcept
+            : worker_queues(qs), worker_futures(fs) {
+        }
+        WorkerDrainGuard(const WorkerDrainGuard&) = delete;
+        WorkerDrainGuard&
+        operator=(const WorkerDrainGuard&) = delete;
+
+        void
+        Drain(bool rethrow_first) {
+            const uint64_t submitted = worker_futures.size();
+            for (uint64_t i = 0; i < submitted; ++i) {
+                while (not worker_queues[i].Push({nullptr, nullptr, nullptr, 0})) {
+                    CpuRelax();
+                }
+            }
+            std::exception_ptr first_error;
+            for (auto& future : worker_futures) {
+                if (not future.valid()) {
+                    continue;
+                }
+                try {
+                    future.get();
+                } catch (...) {
+                    if (first_error == nullptr) {
+                        first_error = std::current_exception();
+                    }
+                }
+            }
+            worker_futures.clear();
+            if (rethrow_first and first_error != nullptr) {
+                std::rethrow_exception(first_error);
+            }
+        }
+
+        ~WorkerDrainGuard() noexcept {
+            try {
+                Drain(false);
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
+        }
+    } worker_drain_guard(queues, futures);
+
     for (uint64_t i = 0; i < num_threads; i++) {
         futures.emplace_back(pool->GeneralEnqueue(task, i));
     }
@@ -495,12 +546,7 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
         }
     }
 
-    for (uint64_t i = 0; i < num_threads; i++) {
-        queues[i].Push({nullptr, nullptr, nullptr, 0});
-    }
-    for (auto& future : futures) {
-        future.get();
-    }
+    worker_drain_guard.Drain(true);
 
     if (ctx != nullptr and ctx->stats != nullptr) {
         ctx->stats->dist_cmp.fetch_add(dist_cmp, std::memory_order_relaxed);

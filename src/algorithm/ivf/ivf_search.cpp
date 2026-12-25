@@ -58,6 +58,56 @@ static constexpr BucketIdType INVALID_BUCKET_ID = static_cast<BucketIdType>(-1);
 namespace {
 using ProfileClock = std::chrono::steady_clock;
 
+template <typename FutureContainer>
+void
+drain_submitted_futures(FutureContainer& futures, std::exception_ptr error) {
+    for (auto& future : futures) {
+        if (not future.valid()) {
+            continue;
+        }
+        try {
+            future.get();
+        } catch (...) {
+            if (error == nullptr) {
+                error = std::current_exception();
+            }
+        }
+    }
+    if (error != nullptr) {
+        std::rethrow_exception(error);
+    }
+}
+
+struct BatchAllocationGuard {
+    Allocator* alloc{nullptr};
+    int64_t* ids{nullptr};
+    float* distances{nullptr};
+
+    BatchAllocationGuard(Allocator* allocator, int64_t* id_buf, float* dist_buf) noexcept
+        : alloc(allocator), ids(id_buf), distances(dist_buf) {
+    }
+    BatchAllocationGuard(const BatchAllocationGuard&) = delete;
+    BatchAllocationGuard&
+    operator=(const BatchAllocationGuard&) = delete;
+
+    void
+    Release() noexcept {
+        ids = nullptr;
+        distances = nullptr;
+    }
+
+    ~BatchAllocationGuard() noexcept {
+        if (alloc != nullptr) {
+            if (ids != nullptr) {
+                alloc->Deallocate(ids);
+            }
+            if (distances != nullptr) {
+                alloc->Deallocate(distances);
+            }
+        }
+    }
+};
+
 // A null destination performs no clock reads, including in the destructor.
 class ProfileTimer {
 public:
@@ -377,7 +427,7 @@ IVF::search(const DatasetPtr& query,
 
     auto bucket_count = candidate_buckets.size();
     auto search_thread_count = param.parallel_search_thread_count;
-    if (this->thread_pool_ == nullptr) {
+    if (this->thread_pool_ == nullptr or this->thread_pool_->IsCurrentThread()) {
         search_thread_count = 1;
     }
     std::vector<DistHeapPtr> heaps(search_thread_count);
@@ -422,19 +472,16 @@ IVF::search(const DatasetPtr& query,
     };
     std::vector<std::future<void>> futures;
     if (this->thread_pool_ != nullptr and search_thread_count > 1) {
-        for (int64_t thread_id = 0; thread_id < search_thread_count; ++thread_id) {
-            auto future = this->thread_pool_->GeneralEnqueue(search_func, thread_id);
-            futures.emplace_back(std::move(future));
+        futures.reserve(search_thread_count);
+        std::exception_ptr submit_error;
+        try {
+            for (int64_t thread_id = 0; thread_id < search_thread_count; ++thread_id) {
+                futures.emplace_back(this->thread_pool_->GeneralEnqueue(search_func, thread_id));
+            }
+        } catch (...) {
+            submit_error = std::current_exception();
         }
-    } else {
-        search_func(0);
-        search_result = heaps[0];
-    }
-
-    if (this->thread_pool_ != nullptr and search_thread_count > 1) {
-        for (auto& future : futures) {
-            future.get();
-        }
+        drain_submitted_futures(futures, submit_error);
         if (collect_candidate_filter_inner_products) {
             search_result =
                 DistanceHeap::MakeInstanceBySizeWithAuxiliary<true, true>(this->allocator_, topk);
@@ -465,6 +512,9 @@ IVF::search(const DatasetPtr& query,
                 }
             }
         }
+    } else {
+        search_func(0);
+        search_result = heaps[0];
     }
 
     // Deduplicate ids when buckets_per_data_ > 1
@@ -585,7 +635,9 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
     const uint64_t batch_capacity = std::min<uint64_t>(
         request.distance_batch_size_, std::max<uint64_t>(1, this->GetNumElements()));
     const auto search_thread_count =
-        this->thread_pool_ == nullptr ? 1 : param.parallel_search_thread_count;
+        (this->thread_pool_ == nullptr or this->thread_pool_->IsCurrentThread())
+            ? int64_t{1}
+            : param.parallel_search_thread_count;
     std::vector<DistHeapPtr> heaps(search_thread_count);
     std::atomic<uint64_t> cur_bucket_num{0};
     if (profile != nullptr) {
@@ -925,7 +977,9 @@ IVF::search_with_request(const SearchRequest& request,
         const auto total_slots = num_queries * request.topk_;
         auto* alloc = select_query_allocator(ctx.alloc, this->allocator_);
         auto* ids = static_cast<int64_t*>(alloc->Allocate(sizeof(int64_t) * total_slots));
+        BatchAllocationGuard buffer_guard(alloc, ids, nullptr);
         auto* distances = static_cast<float*>(alloc->Allocate(sizeof(float) * total_slots));
+        buffer_guard.distances = distances;
         std::fill_n(ids, total_slots, -1);
         std::fill_n(distances, total_slots, std::numeric_limits<float>::infinity());
 
@@ -1015,15 +1069,20 @@ IVF::search_with_request(const SearchRequest& request,
             }
         };
 
-        if (this->thread_pool_ != nullptr and param.parallel_search_thread_count > 1) {
+        if (this->thread_pool_ != nullptr and not this->thread_pool_->IsCurrentThread() and
+            param.parallel_search_thread_count > 1) {
             std::vector<std::future<void>> futures;
-            for (int64_t query_idx = 0; query_idx < num_queries; ++query_idx) {
-                auto future = this->thread_pool_->GeneralEnqueue(search_func, query_idx);
-                futures.emplace_back(std::move(future));
+            futures.reserve(num_queries);
+            std::exception_ptr submit_error;
+            try {
+                for (int64_t query_idx = 0; query_idx < num_queries; ++query_idx) {
+                    futures.emplace_back(
+                        this->thread_pool_->GeneralEnqueue(search_func, query_idx));
+                }
+            } catch (...) {
+                submit_error = std::current_exception();
             }
-            for (auto& future : futures) {
-                future.get();
-            }
+            drain_submitted_futures(futures, submit_error);
         } else {
             for (int64_t query_idx = 0; query_idx < num_queries; ++query_idx) {
                 search_func(query_idx);
@@ -1035,6 +1094,7 @@ IVF::search_with_request(const SearchRequest& request,
                           ->Ids(ids)
                           ->Distances(distances)
                           ->Owner(true, alloc);
+        buffer_guard.Release();
         return result;
     }
 

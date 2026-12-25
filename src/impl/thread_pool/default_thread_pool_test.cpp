@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "unittest.h"
+#include "vsag/vsag.h"
 using namespace vsag;
 
 namespace {
@@ -386,5 +387,197 @@ TEST_CASE("DefaultThreadPool Worker Releasing Last Shared Owner Avoids Self-And-
         DefaultThreadPool::FlushDeferredWorkerJoins();
         REQUIRE(trailing_ran.load(std::memory_order_acquire));
         REQUIRE(tls_exited.load(std::memory_order_acquire) == 1);
+    }
+}
+
+namespace {
+class RejectNthEnqueuePool final : public ThreadPool {
+public:
+    explicit RejectNthEnqueuePool(std::shared_ptr<ThreadPool> inner) : inner_(std::move(inner)) {
+    }
+
+    std::future<void>
+    Enqueue(std::function<void()> task) override {
+        const uint64_t limit = reject_on_submission.load(std::memory_order_acquire);
+        if (limit > 0 && submissions.fetch_add(1, std::memory_order_acq_rel) + 1 == limit) {
+            throw std::runtime_error("injected helper submission failure");
+        }
+        return inner_->Enqueue(std::move(task));
+    }
+
+    void
+    WaitUntilEmpty() override {
+        inner_->WaitUntilEmpty();
+    }
+
+    void
+    SetQueueSizeLimit(uint64_t limit) override {
+        inner_->SetQueueSizeLimit(limit);
+    }
+
+    void
+    SetPoolSize(uint64_t limit) override {
+        inner_->SetPoolSize(limit);
+    }
+
+    void
+    ArmRejectOn(uint64_t ordinal) {
+        submissions.store(0, std::memory_order_release);
+        reject_on_submission.store(ordinal, std::memory_order_release);
+    }
+
+    void
+    Disarm() {
+        reject_on_submission.store(0, std::memory_order_release);
+    }
+
+    std::atomic<uint64_t> submissions{0};
+    std::atomic<uint64_t> reject_on_submission{0};
+
+private:
+    std::shared_ptr<ThreadPool> inner_;
+};
+}  // namespace
+
+TEST_CASE("Same-pool parallel searches run inline and partial submission failures drain helpers",
+          "[ut][DefaultThreadPool]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t num_vectors = 32;
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>(i * dim + d) * 0.1F;
+        }
+    }
+    auto make_base = [&]() {
+        auto ds = Dataset::Make();
+        ds->NumElements(num_vectors)
+            ->Dim(dim)
+            ->Ids(ids.data())
+            ->Float32Vectors(vectors.data())
+            ->Owner(false);
+        return ds;
+    };
+    auto make_queries = [&](int64_t rows) {
+        auto q = Dataset::Make();
+        q->NumElements(rows)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+        return q;
+    };
+
+    const char* ivf_build_params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 4,
+        "index_param": {
+            "buckets_count": 4,
+            "base_quantization_type": "fp32",
+            "ivf_train_type": "random"
+        }
+    })";
+    const char* bf_build_params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 4,
+        "index_param": {
+            "base_quantization_type": "fp32"
+        }
+    })";
+    const char* hgraph_build_params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 4,
+        "index_param": {
+            "base_quantization_type": "fp32",
+            "max_degree": 8,
+            "ef_construction": 32
+        }
+    })";
+
+    SECTION("One-worker Engine pool with queue limit 1 runs same-pool parallel searches inline") {
+        auto pool_res = Engine::CreateThreadPool(1);
+        REQUIRE(pool_res.has_value());
+        auto pool = pool_res.value();
+        pool->SetQueueSizeLimit(1);
+
+        Resource resource(Engine::CreateDefaultAllocator(), pool);
+        Engine engine(&resource);
+
+        auto ivf = engine.CreateIndex("ivf", ivf_build_params);
+        auto bf = engine.CreateIndex("brute_force", bf_build_params);
+        auto hgraph = engine.CreateIndex("hgraph", hgraph_build_params);
+        REQUIRE(ivf.has_value());
+        REQUIRE(bf.has_value());
+        REQUIRE(hgraph.has_value());
+        REQUIRE(ivf.value()->Build(make_base()).has_value());
+        REQUIRE(bf.value()->Build(make_base()).has_value());
+        REQUIRE(hgraph.value()->Build(make_base()).has_value());
+
+        auto fut = pool->Enqueue([&]() {
+            auto ivf_batch = ivf.value()->KnnSearch(
+                make_queries(3), 2, R"({"ivf":{"scan_buckets_count":4,"parallelism":2}})");
+            REQUIRE(ivf_batch.has_value());
+            REQUIRE(ivf_batch.value()->GetNumElements() == 3);
+
+            auto ivf_single = ivf.value()->KnnSearch(
+                make_queries(1), 2, R"({"ivf":{"scan_buckets_count":4,"parallelism":2}})");
+            REQUIRE(ivf_single.has_value());
+
+            auto bf_res =
+                bf.value()->KnnSearch(make_queries(1), 2, R"({"brute_force":{"parallelism":2}})");
+            REQUIRE(bf_res.has_value());
+
+            auto hg_res = hgraph.value()->KnnSearch(
+                make_queries(1), 2, R"({"hgraph":{"ef_search":16,"parallelism":3}})");
+            REQUIRE(hg_res.has_value());
+        });
+        REQUIRE(fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        fut.get();
+    }
+
+    SECTION("Partial helper submission failures drain accepted workers before unwinding") {
+        auto inner_res = Engine::CreateThreadPool(4);
+        REQUIRE(inner_res.has_value());
+        auto rejecting_pool = std::make_shared<RejectNthEnqueuePool>(inner_res.value());
+
+        Resource resource(Engine::CreateDefaultAllocator(), rejecting_pool);
+        Engine engine(&resource);
+
+        auto ivf = engine.CreateIndex("ivf", ivf_build_params);
+        auto bf = engine.CreateIndex("brute_force", bf_build_params);
+        auto hgraph = engine.CreateIndex("hgraph", hgraph_build_params);
+        REQUIRE(ivf.has_value());
+        REQUIRE(bf.has_value());
+        REQUIRE(hgraph.has_value());
+        REQUIRE(ivf.value()->Build(make_base()).has_value());
+        REQUIRE(bf.value()->Build(make_base()).has_value());
+        REQUIRE(hgraph.value()->Build(make_base()).has_value());
+
+        rejecting_pool->ArmRejectOn(2);
+        auto ivf_batch_fail = ivf.value()->KnnSearch(
+            make_queries(3), 2, R"({"ivf":{"scan_buckets_count":4,"parallelism":2}})");
+        REQUIRE_FALSE(ivf_batch_fail.has_value());
+
+        rejecting_pool->ArmRejectOn(2);
+        auto ivf_single_fail = ivf.value()->KnnSearch(
+            make_queries(1), 2, R"({"ivf":{"scan_buckets_count":4,"parallelism":3}})");
+        REQUIRE_FALSE(ivf_single_fail.has_value());
+
+        rejecting_pool->ArmRejectOn(2);
+        auto bf_fail =
+            bf.value()->KnnSearch(make_queries(1), 2, R"({"brute_force":{"parallelism":3}})");
+        REQUIRE_FALSE(bf_fail.has_value());
+
+        rejecting_pool->ArmRejectOn(2);
+        auto hg_fail = hgraph.value()->KnnSearch(
+            make_queries(1), 2, R"({"hgraph":{"ef_search":16,"parallelism":3}})");
+        REQUIRE_FALSE(hg_fail.has_value());
+
+        rejecting_pool->Disarm();
+        REQUIRE(ivf.value()
+                    ->KnnSearch(
+                        make_queries(3), 2, R"({"ivf":{"scan_buckets_count":4,"parallelism":2}})")
+                    .has_value());
     }
 }
