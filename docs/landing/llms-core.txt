@@ -5328,17 +5328,19 @@ Source: https://vsag.io/docs/en/indexes/brute_force.md | [Tier 2 - Specialized] 
 
 # BruteForce
 
-BruteForce is VSAG's exact flat index for dense single-vector similarity search. It evaluates queries exhaustively against every live vector without graph or bucket routing, serving as the 100%-recall ground-truth baseline and a zero-tuning option for small collections.
+BruteForce is VSAG's exact flat index for dense and sparse single-vector similarity search. It evaluates queries exhaustively against every live vector without graph or bucket routing, serving as the 100%-recall ground-truth baseline and a zero-tuning option for small collections.
 
 | Capability | Value |
 | --- | --- |
 | Factory name | `"brute_force"` |
 | Tier / Status | Tier 2 — Specialized |
-| Supported `dtype` | `float32`, `float16`, `bfloat16` |
+| Supported `dtype` | `float32`, `float16`, `bfloat16`, `sparse` |
 | Supported `metric_type` | `l2`, `ip`, `cosine` |
 | Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq` |
 | Operations | `Build`, `Train`, `Add`, `Remove` (`MARK_REMOVE` and `FORCE_REMOVE`), `UpdateVector`, `UpdateAttribute`, `UpdateExtraInfo`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone` |
 | Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (`pyvsag` `save` / `load`) |
+
+For `dtype: "sparse"`, set `metric_type: "ip"` and pass FP32 weights through `Dataset::SparseVectors`. The index stores the original term/value pairs and reports `1 - inner_product`. Set `dim` to the maximum nonzero count per vector. Use a sparse dataset for single-ID and batch distance queries. Sparse indexes support mark removal only and do not support vector updates or dense vector export. Sparse BruteForce accepts only `memory_io` and `block_memory_io` for `base_io_type` so that clones and loaded indexes have independent storage.
 
 ## When to choose
 
@@ -7905,7 +7907,7 @@ Each dataset carries one vector representation matching the index's `dtype` and 
 | `Float32Vectors(const float*)` | `GetFloat32Vectors()` | `float` | `dtype: "float32"` (dense row-major `NumElements * Dim`) |
 | `Float16Vectors(const uint16_t*)` | `GetFloat16Vectors()` | `uint16_t` | `dtype: "float16"` or `"bfloat16"` (raw 16-bit bit patterns) |
 | `Int8Vectors(const int8_t*)` | `GetInt8Vectors()` | `int8_t` | `dtype: "int8"` (dense row-major `NumElements * Dim`) |
-| `SparseVectors(const SparseVector*)` | `GetSparseVectors()` | [`SparseVector`](#sparsevector) | `dtype: "sparse"` (`sindi_v2`, legacy `sindi`) |
+| `SparseVectors(const SparseVector*)` | `GetSparseVectors()` | [`SparseVector`](#sparsevector) | `dtype: "sparse"` (`brute_force`, `sindi_v2`, legacy `sindi`) |
 
 ### Multi-vector payloads
 

@@ -287,8 +287,10 @@ SparseVectorDataCell<QuantTmpl, IOTmpl>::Serialize(StreamWriter& writer) {
         const uint8_t value_type = static_cast<uint8_t>(typed_quantizer().GetValueType());
         StreamWriter::WriteObj(writer, value_type);
     }
-    StreamWriter::WriteObj(writer, layout_.GetNextOffset());
-    layout_.Payload().Serialize(writer);
+    // Resize reserves space for future rows. Only the committed prefix contains records.
+    const auto committed = layout_.GetNextOffset();
+    StreamWriter::WriteObj(writer, committed);
+    layout_.Payload().SerializePrefix(writer, committed);
     layout_.Locations().Serialize(writer);
     this->quantizer_->Serialize(writer);
 }
@@ -334,10 +336,10 @@ SparseVectorDataCell<QuantTmpl, IOTmpl>::InsertVector(const void* vector, InnerI
     quantizer_->EncodeOne((const float*)vector, codes.data());
     {
         std::lock_guard lock(mutex_);
+        layout_.Write(idx, codes.data(), code_size);
+        max_code_size_ = std::max(max_code_size_, code_size);
         total_count_.store(std::max(total_count_.load(std::memory_order_relaxed), idx + 1),
                            std::memory_order_release);
-        max_code_size_ = std::max(max_code_size_, code_size);
-        layout_.Write(idx, codes.data(), code_size);
     }
 }
 
