@@ -331,7 +331,7 @@ query_pointers, query_indices, query_values = term_weights_to_csr(
 
 | 参数 | 位置 | 含义 |
 | --- | --- | --- |
-| `dim` | 顶层 | 对 `dtype: "sparse"` 是可选参数，SINDI 不会强制执行；它既不限制单个向量的非零项数量，也不限制 term ID 大小，可以省略。 |
+| `dim` | 顶层 | 对 `dtype: "sparse"` 是可选参数，SINDI 不会强制执行；它既不限制单个向量的非零项数量，也不限制 term ID 大小，可以省略。但省略并非无副作用：索引会采用内部默认值 4096（`MAX_DIM_SPARSE`），该值会写入序列化元信息，并由 `pyvsag.analyze.inspect_file` 报告。 |
 | `term_id_limit` | `index_param` 内 | 词表上界，必须不小于 `max_term_id + 1`（且不超过 50,000,000）。 |
 
 ```python

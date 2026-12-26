@@ -9417,7 +9417,7 @@ Two parameters are easy to confuse:
 
 | Parameter | Where | Meaning |
 | --- | --- | --- |
-| `dim` | top level | Optional for `dtype: "sparse"` and not enforced by SINDI; it neither caps the number of non-zero terms per vector nor bounds term IDs, so it can be omitted. |
+| `dim` | top level | Optional for `dtype: "sparse"` and not enforced by SINDI: it neither caps the number of non-zero terms per vector nor bounds term IDs, so it can be omitted. Omitting it is not a no-op, though — the index adopts an internal `dim` of 4096 (`MAX_DIM_SPARSE`), which is stored in the serialized metadata and reported back by `pyvsag.analyze.inspect_file`. |
 | `term_id_limit` | `index_param` | Vocabulary bound; must be at least `max_term_id + 1` (and at most 50,000,000). |
 
 ```python

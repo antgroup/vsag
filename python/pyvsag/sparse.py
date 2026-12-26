@@ -263,6 +263,9 @@ def _read_str_attr(h5obj, name: str) -> Optional[str]:
 #: Sparse term IDs must fit the ``uint32`` arrays the pyvsag bindings expect.
 _MAX_TERM_ID = (1 << 32) - 1
 
+#: Weights are emitted as ``float32``; anything larger would overflow to inf.
+_MAX_WEIGHT_F32 = float(np.finfo(np.float32).max)
+
 _UNKNOWN_TERM_POLICIES = ("error", "ignore")
 
 
@@ -295,14 +298,22 @@ def _check_weight(weight: Any, position: int, term: str) -> float:
             f"documents[{position}][{term!r}] must be a real number, "
             f"got {type(weight).__name__}"
         )
-    value = float(weight)
+    try:
+        value = float(weight)
+    except OverflowError as exc:
+        # A huge Python int (e.g. 10**400) cannot even become a float; report
+        # it through the documented ValueError contract, not OverflowError.
+        raise ValueError(
+            f"documents[{position}][{term!r}]={weight!r} is outside the "
+            "float32 range and would overflow to inf"
+        ) from exc
     if not math.isfinite(value):
         raise ValueError(
             f"documents[{position}][{term!r}] must be finite, got {value!r}"
         )
     # Weights are emitted as float32; reject values that would overflow to
     # inf in that cast instead of silently producing a non-finite weight.
-    if abs(value) > float(np.finfo(np.float32).max):
+    if abs(value) > _MAX_WEIGHT_F32:
         raise ValueError(
             f"documents[{position}][{term!r}]={value!r} is outside the "
             "float32 range and would overflow to inf"

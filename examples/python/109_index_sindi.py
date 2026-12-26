@@ -51,7 +51,8 @@ assert list(indices) == [2, 3, 0, 1, 0, 3]
 assert np.allclose(values, [0.8, 1.0, 1.2, 0.6, 0.9, 0.7])
 
 # For sparse input ``dim`` is optional and is not enforced by SINDI (it does
-# not cap the number of non-zero terms per vector), so it is omitted here.
+# not cap the number of non-zero terms per vector), so it is omitted here;
+# the index then keeps an internal sparse dimension of 4096 in its metadata.
 # ``term_id_limit`` is the vocabulary bound that matters and must be at least
 # max_term_id + 1. IDs are dense here, so the vocabulary size is enough.
 term_id_limit = len(vocabulary)

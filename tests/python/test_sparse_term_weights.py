@@ -157,7 +157,7 @@ def test_rejects_non_finite_weight(bad):
         term_weights_to_csr([{"vector": bad}], {"vector": 0})
 
 
-@pytest.mark.parametrize("bad", [1e39, -1e39])
+@pytest.mark.parametrize("bad", [1e39, -1e39, 10**400, -(10**400)])
 def test_rejects_weight_outside_float32_range(bad):
     # Finite in float64 but would overflow to inf when emitted as float32.
     with pytest.raises(ValueError, match="float32"):
