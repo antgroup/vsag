@@ -164,10 +164,14 @@ LazyHGraph::create_graph() const {
 
 std::vector<int64_t>
 LazyHGraph::Build(const DatasetPtr& data) {
+    const auto count = data->GetNumElements();
+    if (count == 0) {
+        return {};
+    }
     std::unique_lock lock(this->phase_mutex_);
     CHECK_ARGUMENT(ActiveIndex()->GetNumElements() == 0, "index is not empty");
     // Keep the old marks if Build throws. Per-row failures still commit the accepted rows.
-    if (static_cast<uint64_t>(data->GetNumElements()) < transition_threshold_) {
+    if (static_cast<uint64_t>(count) < transition_threshold_) {
         if (flat_index_ != nullptr) {
             return flat_index_->Build(data);
         }

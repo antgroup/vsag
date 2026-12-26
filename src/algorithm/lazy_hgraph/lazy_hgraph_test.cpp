@@ -556,7 +556,8 @@ TEST_CASE("LazyHGraph preserves marked deletions in graph phase", "[ut][lazy_hgr
     auto index = make_index();
     std::vector<float> vectors;
     std::vector<int64_t> ids;
-    REQUIRE(index->Build(MakeDataset(8, 1000, vectors, ids)).empty());
+    auto data = MakeDataset(8, 1000, vectors, ids);
+    REQUIRE(index->Build(data).empty());
     REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
     const bool mark_all = GENERATE(false, true);
     const auto removed = mark_all ? ids : std::vector<int64_t>{1000};
@@ -564,6 +565,12 @@ TEST_CASE("LazyHGraph preserves marked deletions in graph phase", "[ut][lazy_hgr
     auto binary = static_cast<vsag::InnerIndexInterface*>(index.get())->Serialize();
     auto restored = make_index();
     static_cast<vsag::InnerIndexInterface*>(restored.get())->Deserialize(binary);
+    // A zero-row view can still have valid ID and vector buffers.
+    for (const auto& empty : {data->NumElements(0), vsag::Dataset::Make()->NumElements(0)}) {
+        REQUIRE(restored->Build(empty).empty());
+        REQUIRE(restored->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
+        REQUIRE(restored->GetNumberRemoved() == removed.size());
+    }
     if (mark_all) {
         REQUIRE(restored->GetNumElements() == 0);
         REQUIRE(restored->GetNumberRemoved() == 8);
