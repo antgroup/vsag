@@ -528,7 +528,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
             const auto* extra_info = extra_infos + i * extra_info_size_;
             this->extra_infos_->InsertExtraInfo(extra_info, inner_id);
         }
-        if (use_pipnn and attr_sets != nullptr and this->use_attribute_filter_) {
+        if (attr_sets != nullptr and this->use_attribute_filter_) {
             this->attr_filter_index_->Insert(attr_sets[i], inner_id);
         }
         if (use_pipnn) {

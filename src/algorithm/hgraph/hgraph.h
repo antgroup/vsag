@@ -18,6 +18,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <shared_mutex>
 #include <string>
@@ -112,6 +113,10 @@ public:
     uint64_t
     EstimateMemory(uint64_t num_elements) const override;
 
+    /// Whether every active storage component is memory-backed.
+    [[nodiscard]] bool
+    InMemory() const;
+
     void
     GetAttributeSetByInnerId(InnerIdType inner_id, AttributeSet* attr) const override;
 
@@ -202,6 +207,9 @@ public:
 
     void
     Serialize(StreamWriter& writer) const override;
+
+    void
+    SerializeStreaming(std::ostream& out_stream) const override;
 
     /// Set the number of threads used during Build().
     void
@@ -354,10 +362,10 @@ public:
 
 private:
     MetadataPtr
-    collect_streaming_header() const override;
+    make_streaming_header(bool has_deleted_ids) const;
 
     void
-    serialize_streaming_body(StreamWriter& writer) const override;
+    write_streaming_body(StreamWriter& writer, const Vector<InnerIdType>& deleted_ids) const;
 
     void
     deserialize_streaming_body(StreamReader& reader, const MetadataPtr& metadata) override;
@@ -373,7 +381,8 @@ private:
                         const LoadParameters* load_parameters = nullptr);
 
     void
-    deserialize_label_info_streaming(StreamReader& reader) const;
+    deserialize_label_info_streaming(StreamReader& reader,
+                                     std::optional<uint64_t> logical_count) const;
 
     class AddImpl;
     class StorageState;
@@ -398,7 +407,7 @@ private:
 
     /// Read label (external id) mappings from stream.
     void
-    deserialize_label_info(StreamReader& reader) const;
+    deserialize_label_info(StreamReader& reader, std::optional<uint64_t> logical_count) const;
 
     /// Legacy serialize for version [0.12.*, 0.14.*].
     void
@@ -439,7 +448,7 @@ private:
     template <InnerSearchMode mode = InnerSearchMode::KNN_SEARCH>
     DistHeapPtr
     brute_force_search(const void* query,
-                       const FilterPtr& filter,
+                       const InnerSearchParam& search_param,
                        int64_t topk,
                        float radius,
                        QueryContext* ctx) const;
@@ -635,7 +644,7 @@ private:
     };
 
     [[nodiscard]] MCIHybridSearchResult
-    try_mci_search(const SearchRequest& request,
+    try_mci_search(const FilterPtr& user_filter,
                    const HGraphSearchParameters& params,
                    const FilterPtr& inner_filter,
                    const void* query,
@@ -657,7 +666,7 @@ private:
      * same count that the companion availability check uses.
      */
     [[nodiscard]] Vector<InnerIdType>
-    collect_hybrid_seeds(const SearchRequest& request,
+    collect_hybrid_seeds(const FilterPtr& user_filter,
                          const FilterPtr& inner_filter,
                          const HGraphSearchParameters& params,
                          uint64_t total_count,

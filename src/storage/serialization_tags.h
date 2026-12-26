@@ -39,6 +39,7 @@ enum class StreamSerializationTag : uint32_t {
     SINDI_TERM_ID_MAPPER = 13,
     PYRAMID_HIERARCHIES = 14,
     CODE_SLOT_MAP = 15,
+    HGRAPH_DELETED_IDS = 16,
 };
 
 inline const char*
@@ -76,6 +77,8 @@ StreamSerializationTagName(uint32_t tag) {
             return "pyramid_hierarchies";
         case StreamSerializationTag::CODE_SLOT_MAP:
             return "code_slot_map";
+        case StreamSerializationTag::HGRAPH_DELETED_IDS:
+            return "hgraph_deleted_ids";
     }
     return "unknown";
 }
@@ -97,6 +100,7 @@ StreamSerializationTagCritical(uint32_t tag) {
         case StreamSerializationTag::SINDI_TERM_ID_MAPPER:
         case StreamSerializationTag::PYRAMID_HIERARCHIES:
         case StreamSerializationTag::CODE_SLOT_MAP:
+        case StreamSerializationTag::HGRAPH_DELETED_IDS:
             return true;
         case StreamSerializationTag::ATTRIBUTE_FILTER:
         case StreamSerializationTag::EXTRA_INFO:
@@ -127,6 +131,7 @@ StreamSerializationBlockCurrentVersion(uint32_t tag) {
         case StreamSerializationTag::SINDI_TERM_ID_MAPPER:
         case StreamSerializationTag::PYRAMID_HIERARCHIES:
         case StreamSerializationTag::CODE_SLOT_MAP:
+        case StreamSerializationTag::HGRAPH_DELETED_IDS:
             return kStreamSerializationBlockVersionV1;
     }
     return kStreamSerializationBlockVersionV1;

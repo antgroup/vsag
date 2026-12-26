@@ -673,6 +673,9 @@ public:
 
     void
     ShrinkToFit(InnerIdType capacity) override {
+        std::unique_lock lock(this->mutex_);
+        // Force removal has committed even if either storage fails to shrink.
+        this->total_count_ = std::min(this->total_count_, capacity);
         this->x_bit_cell_->Shrink(capacity);
         this->supplement_cell_->Shrink(capacity);
         this->max_capacity_ = capacity;

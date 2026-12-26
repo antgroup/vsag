@@ -75,8 +75,17 @@ LazyHGraph 只支持顶层 `dtype: "float32"`。flat 阶段固定使用 FP32 Bru
 
 ## 生命周期说明
 
-- `Build` 会根据输入规模选择初始阶段：小于 `transition_threshold` 保持 flat；
-  大于等于阈值则直接构建 HGraph。
+- 仅当索引中没有有效向量时才能调用 `Build`。输入数量小于 `transition_threshold` 时
+  构建 flat 索引，达到或超过阈值时直接构建 HGraph。
+- 即使所有向量都已删除，恢复 graph 阶段的快照时也会保留软删除标记。向 `Build`
+  传入空数据集时，索引保持不变。
+- 用新数据重建时，请检查 `Build` 的返回值。如果调用出错（`!result.has_value()`），
+  原图保留软删除标记。如果返回的是插入失败的 ID 列表，即使列表非空，成功插入的行
+  也会替换原图，`GetNumberRemoved()` 归零。只有新数据中成功插入的 ID 才会重新生效。
+- 当前图使用 `mmap_io` 等磁盘存储时，重新打开同一路径可能截断原图文件。因此，
+  LazyHGraph 会拒绝在原索引上用达到或超过阈值的数据调用 `Build`，也会拒绝通过
+  `Deserialize` 加载另一个图快照。需要换图时，请创建新索引并使用独立的文件路径。
+  清空原图后，仍可用少于阈值的数据重建为 flat 索引。
 - `Add` 可能触发从 flat 到 graph 的单向转换。
 - flat 阶段的 `Remove` 始终执行物理删除，即使调用方传入 `RemoveMode::MARK_REMOVE`，
   这样后续图转换不会携带 tombstone。
