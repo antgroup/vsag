@@ -197,11 +197,12 @@ TEST_CASE("Agent rejects an invalid row before committing any batch prefix", "[a
     REQUIRE_THROWS_AS(agent.Add({1}), std::invalid_argument);
     REQUIRE_THROWS_AS(agent.SearchVector({1, 0}, 0), std::invalid_argument);
     REQUIRE(agent.List().size() == 2);
-    const auto numeric =
+    const std::string numeric =
         R"({"id":"18446744073709551617","max":18446744073709551615,"value":1e+30})";
     agent.Add({1, 0}, "numeric", "text", numeric);
     REQUIRE(agent.Compact());
-    REQUIRE(PersonAgent(store).Get("numeric")->metadata == numeric);
+    const auto saved = PersonAgent(store).Get("numeric");
+    REQUIRE((saved && saved->metadata == numeric));
 }
 
 TEST_CASE("Agent accepts only a full batch at the requested offset after timeout", "[agent]") {

@@ -204,7 +204,8 @@ append_confirmed(AgentStore& store,
         } catch (const AgentInvalidOffset&) {
             tail.reset();
         }
-        if (tail && tail->compare(0, payload.size(), payload) == 0) {
+        if (tail && tail->size() >= payload.size() &&
+            std::equal(payload.begin(), payload.end(), tail->begin())) {
             return;
         }
         if (manifest && tail && tail->size() >= POINTER_SIZE) {
@@ -428,7 +429,9 @@ Journal::replay() {
     uint64_t cursor = 0;
     if (position_ == 0 && key_ != first_) {
         const auto header = segment_header(digest);
-        require(data->compare(0, header.size(), header) == 0, "Invalid segment header");
+        require(data->size() >= header.size() &&
+                    std::equal(header.begin(), header.end(), data->begin()),
+                "Invalid segment header");
         cursor = position_ = header.size();
     }
     while (cursor < data->size()) {

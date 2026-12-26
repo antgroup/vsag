@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -60,7 +61,8 @@ read_and_extend(vsag::PersonAgent& agent) {
 int
 main(int argc, char** argv) {
     try {
-        if (argc != 3 || std::string(argv[1]).find("http://127.0.0.1:") != 0) {
+        constexpr char loopback[] = "http://127.0.0.1:";
+        if (argc != 3 || std::strncmp(argv[1], loopback, sizeof(loopback) - 1) != 0) {
             throw std::invalid_argument("Run through tests/agent/interop.py");
         }
         const vsag::OSSConfig config{"test-bucket", "cn-hangzhou", "interop", argv[1]};
