@@ -2,7 +2,7 @@
 tier: 2
 category: guide
 status: specialized
-languages: python
+languages: cpp, python
 -->
 
 # Personal Agent Memory on OSS
@@ -97,6 +97,37 @@ curl -fsS http://127.0.0.1:8000/memories/batch \
 - Omitting `ids` generates an ID per row. Omitted text and metadata columns or individual `None` entries (`null` in JSON) reset those fields to null and `{}` respectively. Use stable IDs for retries. Identical records require no new append. Changed records replace the previous value for that ID.
 - The agent refreshes OSS state once per batch and writes all changes in one position-checked journal append. It confirms the full payload before reporting success and scheduling background indexing. After a lost acknowledgement, it checks the complete batch at the original offset. If the outcome remains uncertain, check the IDs before retrying. Rotation, snapshots and index uploads require additional requests.
 - Allow enough memory to encode a batch and keep it within the OSS single-append limit. For larger imports, submit smaller batches. Each call commits independently.
+
+## Native C++ API
+
+Install the development files for libcurl 7.55+ and OpenSSL. Enable the optional `ENABLE_PERSON_AGENT` build from the VSAG source directory. The native client connects directly to OSS and runs without Python or a local HTTP service.
+
+```bash
+cmake -S . -B build-agent -DENABLE_PERSON_AGENT=ON -DENABLE_EXAMPLES=ON
+cmake --build build-agent --target 409_person_agent --parallel 4
+```
+
+Set the OSS credentials described above. Run `build-agent/examples/cpp/409_person_agent my-private-bucket cn-hangzhou my-prefix` to write two records, reopen the collection and perform a filtered search. After installing this build, downstream CMake projects can use `find_package(vsag CONFIG REQUIRED)` and `target_link_libraries(my_app PRIVATE vsag::agent)`.
+
+```cpp
+#include <vsag/person_agent.h>
+
+int main() {
+    vsag::OSSConfig oss{"my-private-bucket", "cn-hangzhou", "vsag-person-agent", {}};
+    vsag::PersonAgent agent(oss);
+    auto rows = agent.AddBatch({{1.0F, 0.0F}, {0.0F, 1.0F}},
+                               {"tea", "rice"},
+                               {"绿茶", "米饭"},
+                               {R"({"kind":"drink"})", R"({"kind":"food"})"});
+    auto hits = agent.SearchVector({1.0F, 0.0F}, 1, R"({"kind":"drink"})");
+    return hits.empty() || hits.front().memory.id != rows.front().id;
+}
+```
+
+- Use `Add(vector, id, text, metadata)` for a single vector. Both `AddBatch` and `Add(vectors, ids, texts, metadatas)` accept a matrix. Pass metadata as JSON object strings. Empty columns omit that field for all rows. Align supplied columns by row and retry with the same IDs and content. Store integers outside the signed or unsigned 64-bit range as strings to preserve precision across languages.
+- Pass `vsag::PersonAgentOptions` as the second constructor argument to configure `user_id`, `agent_id`, `model` and the three rotation settings below. To use `Remember` and `Search`, assign a callback taking `const std::string&` and returning `std::vector<float>` to `options.embed`. Avoid reentering the same instance from the callback.
+- Use `Get`, `List` and `Delete` for lookup, pagination and deletion. `Compact()` forces a checkpoint. `WaitForBackground()` waits for maintenance and reports failures. The destructor drains pending tasks. A successful write is already durable. After an exception check the IDs before retrying.
+- Python and C++ share the journal and data snapshot formats. Match the bucket, prefix, user, agent, model and dimensions. Switching runtimes may rebuild the disposable native index cache.
 
 ## Python embedding callback
 

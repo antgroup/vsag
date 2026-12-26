@@ -2,7 +2,7 @@
 tier: 2
 category: guide
 status: specialized
-languages: python
+languages: cpp, python
 -->
 
 # 用 OSS 持久化个人 Agent 记忆
@@ -97,6 +97,37 @@ curl -fsS http://127.0.0.1:8000/memories/batch \
 - 省略 `ids` 会逐行生成 ID。省略 `texts`、`metadatas` 或在列中使用 `None`（JSON 中为 `null`），相应记录的原文和元数据分别重置为空值和 `{}`。需要重试时请使用固定 ID。相同 ID 和内容再次提交不会重复追加，已存在且内容变化的记录会被覆盖。
 - 每批只同步一次 OSS 状态，把所有变化行合在一次校验位置的日志追加中。只有确认全部字节写入后才返回成功并安排后台索引任务。回执丢失时会回读原位置核对完整批次。若仍无法确认，请按 ID 检查再重试。分段、快照和索引上传会产生额外请求。
 - 每批必须能在内存中完成编码，并符合 OSS 单次追加限制。大批量导入可分多次调用，每次调用独立提交。
+
+## 使用原生 C++
+
+从 VSAG 源码目录启用 `ENABLE_PERSON_AGENT`，安装 libcurl 7.55+ 和 OpenSSL 的开发文件。该选项默认关闭。原生程序直接访问 OSS，运行时无需 Python 或本地 HTTP 服务。
+
+```bash
+cmake -S . -B build-agent -DENABLE_PERSON_AGENT=ON -DENABLE_EXAMPLES=ON
+cmake --build build-agent --target 409_person_agent --parallel 4
+```
+
+按上文配置 OSS 凭证。可运行 `build-agent/examples/cpp/409_person_agent my-private-bucket cn-hangzhou my-prefix`，示例写入两条记录，重新打开集合并按元数据过滤检索。安装带此选项的 VSAG 后，在下游项目用 `find_package(vsag CONFIG REQUIRED)` 和 `target_link_libraries(my_app PRIVATE vsag::agent)` 链接。
+
+```cpp
+#include <vsag/person_agent.h>
+
+int main() {
+    vsag::OSSConfig oss{"my-private-bucket", "cn-hangzhou", "vsag-person-agent", {}};
+    vsag::PersonAgent agent(oss);
+    auto rows = agent.AddBatch({{1.0F, 0.0F}, {0.0F, 1.0F}},
+                               {"tea", "rice"},
+                               {"绿茶", "米饭"},
+                               {R"({"kind":"drink"})", R"({"kind":"food"})"});
+    auto hits = agent.SearchVector({1.0F, 0.0F}, 1, R"({"kind":"drink"})");
+    return hits.empty() || hits.front().memory.id != rows.front().id;
+}
+```
+
+- `Add(vector, id, text, metadata)` 接收单条向量。批量可用 `AddBatch` 或 `Add(vectors, ids, texts, metadatas)`。元数据列使用 JSON 对象字符串。空列表示整列省略。传入的列需逐行对齐，重试时保持相同 ID 和内容。超出 64 位有符号或无符号整数范围的值请存为字符串，避免跨语言精度损失。
+- 通过 `vsag::PersonAgentOptions options` 配置 `user_id`、`agent_id`、`model` 和下文的三个分段参数，作为第二个参数传给构造函数。设置 `options.embed` 为接收 `const std::string&`、返回 `std::vector<float>` 的回调后，即可使用 `Remember` 和 `Search`。回调不要重入同一实例。
+- `Get`、`List`、`Delete` 分别用于读取、分页和删除。`Compact()` 主动生成快照，`WaitForBackground()` 等待后台任务并报告错误。析构时会等待任务完成。写入返回成功时，恢复数据已经持久化，无需调用以上方法。发生异常后，先按 ID 核对实际结果再重试。
+- C++ 和 Python 使用相同的日志和数据快照格式。跨语言访问时保持存储桶、前缀、用户、Agent、模型和维度一致。原生索引是可重建的缓存，切换运行时后可能需要重建。
 
 ## 接入 Python 嵌入函数
 

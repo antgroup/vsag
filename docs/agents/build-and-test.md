@@ -35,6 +35,19 @@ running `tests/python`. See the [pyvsag guide](../docs/en/src/guide/pyvsag.md).
 For OSS agent changes, install the built wheel with the `[agent]` extra to exercise the
 SDK and HTTP tests. Run `python -m pytest tests/python/test_agent_*.py`. No cloud credentials are needed.
 
+To validate the optional native agent, install the libcurl and OpenSSL development files.
+Use a Python environment with the built `pyvsag[agent]` wheel for the loopback tests.
+The interoperability test exits the C++ writer without flushing, then alternates
+Python and C++ checkpoints and verifies recovery in both directions.
+
+```bash
+cmake -S . -B build-agent -DENABLE_TESTS=ON -DENABLE_PERSON_AGENT=ON
+cmake --build build-agent --parallel 4 --target person_agent_tests oss_store_test agent_interop
+build-agent/tests/person_agent_tests
+python tests/agent/oss_stub.py build-agent/tests/oss_store_test
+python tests/agent/interop.py build-agent/tests/agent_interop
+```
+
 `make test-module MODULE=<name>` is the local acceleration path for one unit-test subsystem. The maintained module names are `gpu`, `simd`, `common`, `algorithm`, `factory`, `attr`, `datacell`, `layout`, `quantization`, `storage`, `io`, `utils`, and `impl`. It accepts the same `CASE` and `SHARD` runtime arguments as `make test`; use the aggregate `make test` path before submitting changes.
 
 ## Development environment

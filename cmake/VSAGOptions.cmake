@@ -32,6 +32,7 @@ option (ENABLE_EXAMPLES "Whether compile examples" OFF)
 option (ENABLE_TESTS "Whether compile vsag tests" OFF)
 option (ENABLE_PYBINDS "Whether compile Python bindings" OFF)
 option (ENABLE_NODE_BINDS "Whether compile Node.js bindings" OFF)
+option (ENABLE_PERSON_AGENT "Build the optional C++ OSS personal memory library" OFF)
 option (ENABLE_CUDA "Whether to build the optional CUDA backend (requires an NVIDIA toolkit)" OFF)
 # SASS for each entry, PTX only for the newest so a later device can JIT from it.
 set (VSAG_CUDA_ARCHITECTURES "75-real;80-real;86-real;89-real;90" CACHE STRING

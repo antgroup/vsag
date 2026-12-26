@@ -1,0 +1,423 @@
+// Copyright 2026 the vsag project
+// SPDX-License-Identifier: Apache-2.0
+
+#include <curl/curl.h>
+#include <openssl/hmac.h>
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cstdlib>
+#include <ctime>
+#include <limits>
+#include <map>
+#include <regex>
+#include <string_view>
+
+#include "encoding.h"
+#include "vsag/person_agent.h"
+
+namespace vsag {
+namespace {
+
+std::string
+credential(const char* name, bool required = true) {
+    const auto* value = std::getenv(name);
+    std::string result = value == nullptr ? "" : value;
+    if ((required && result.empty()) || result.find_first_of("\r\n") != std::string::npos) {
+        throw std::invalid_argument(std::string("Invalid or missing ") + name);
+    }
+    return result;
+}
+
+void
+check_path(std::string_view path) {
+    for (;;) {
+        const auto end = path.find('/');
+        const auto part = path.substr(0, end);
+        const auto first = part.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos || part.find('\\') != std::string_view::npos) {
+            throw std::invalid_argument("Invalid OSS path");
+        }
+        const auto trimmed = part.substr(first, part.find_last_not_of(" \t\r\n") - first + 1);
+        if (trimmed == "." || trimmed == "..") {
+            throw std::invalid_argument("Invalid OSS path");
+        }
+        if (end == std::string_view::npos) {
+            return;
+        }
+        path.remove_prefix(end + 1);
+    }
+}
+
+// OSS V4 signs the bucket-qualified URI, even for virtual-hosted requests.
+std::string
+encode_path(std::string_view path) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    std::string result;
+    for (unsigned char c : path) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '/' || c == '_' || c == '-' || c == '.' || c == '~') {
+            result.push_back(static_cast<char>(c));
+        } else {
+            result.push_back('%');
+            result.push_back(digits[c >> 4]);
+            result.push_back(digits[c & 15]);
+        }
+    }
+    return result;
+}
+
+std::string
+hmac_sha256(const std::string& key, const std::string& input) {
+    std::string bytes(32, '\0');
+    if (HMAC(EVP_sha256(),
+             key.data(),
+             static_cast<int>(key.size()),
+             reinterpret_cast<const unsigned char*>(input.data()),
+             input.size(),
+             reinterpret_cast<unsigned char*>(bytes.data()),
+             nullptr) == nullptr) {
+        throw std::runtime_error("OSS signing failed");
+    }
+    return bytes;
+}
+
+// OSS V4 requires UNSIGNED-PAYLOAD. Sign Content-MD5 so the service checks the bytes.
+std::string
+content_md5(const std::string& body) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    unsigned char encoded[4 * EVP_MAX_MD_SIZE + 1];
+    if (EVP_Digest(body.data(), body.size(), digest, &length, EVP_md5(), nullptr) != 1 ||
+        EVP_EncodeBlock(encoded, digest, static_cast<int>(length)) != 24) {
+        throw std::runtime_error("OSS upload checksum failed");
+    }
+    return {reinterpret_cast<const char*>(encoded), 24};
+}
+
+using Headers = std::map<std::string, std::string>;
+
+void
+sign(Headers& headers, const std::string& region, std::string canonical) {
+    const auto now = std::time(nullptr);
+    std::tm utc{};
+    char timestamp[17];
+    if (gmtime_r(&now, &utc) == nullptr ||
+        std::strftime(timestamp, sizeof(timestamp), "%Y%m%dT%H%M%SZ", &utc) == 0) {
+        throw std::runtime_error("OSS timestamp failed");
+    }
+    const std::string day(timestamp, 8);
+    const std::string scope = day + "/" + region + "/oss/aliyun_v4_request";
+    headers["x-oss-content-sha256"] = "UNSIGNED-PAYLOAD";
+    headers["x-oss-date"] = timestamp;
+    const auto token = credential("OSS_SESSION_TOKEN", false);
+    if (!token.empty()) {
+        headers["x-oss-security-token"] = token;
+    }
+    for (const auto& [name, value] : headers) {
+        canonical.append(name).append(":").append(value).append("\n");
+    }
+    canonical += "\n\nUNSIGNED-PAYLOAD";
+    const auto message = std::string("OSS4-HMAC-SHA256\n") + timestamp + "\n" + scope + "\n" +
+                         agent::Hex(agent::Sha256(canonical));
+    auto key = hmac_sha256("aliyun_v4" + credential("OSS_ACCESS_KEY_SECRET"), day);
+    key = hmac_sha256(key, region);
+    key = hmac_sha256(key, "oss");
+    key = hmac_sha256(key, "aliyun_v4_request");
+    headers["Authorization"] = "OSS4-HMAC-SHA256 Credential=" + credential("OSS_ACCESS_KEY_ID") +
+                               "/" + scope + ",Signature=" + agent::Hex(hmac_sha256(key, message));
+}
+
+uint64_t
+number(std::string_view value) {
+    uint64_t result = 0;
+    const auto* start = value.data();
+    const auto* end = start + value.size();
+    const auto parsed = std::from_chars(start, end, result);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+        throw std::runtime_error("Invalid OSS response header");
+    }
+    return result;
+}
+
+struct Response {
+    long status{0};
+    curl_off_t length{-1};
+    std::string body;
+    std::string range;
+    std::string next;
+
+    [[nodiscard]] bool
+    Missing() const {
+        return status == 404 && body.find("<Code>NoSuchKey</Code>") != std::string::npos;
+    }
+
+    void
+    Require(long expected) const {
+        if (status != expected) {
+            throw std::runtime_error("Unexpected OSS HTTP status " + std::to_string(status));
+        }
+    }
+};
+
+size_t
+receive_body(char* data, size_t size, size_t count, void* target) noexcept {
+    try {
+        static_cast<Response*>(target)->body.append(data, size * count);
+        return size * count;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t
+receive_header(char* data, size_t size, size_t count, void* target) noexcept {
+    try {
+        auto& response = *static_cast<Response*>(target);
+        std::string_view line(data, size * count);
+        const auto colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            std::string name(line.substr(0, colon));
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (name == "content-range" || name == "x-oss-next-append-position") {
+                auto& value = name == "content-range" ? response.range : response.next;
+                const auto start = line.find_first_not_of(" \t\r\n", colon + 1);
+                if (!value.empty() || start == std::string_view::npos) {
+                    return 0;
+                }
+                value = line.substr(start, line.find_last_not_of(" \t\r\n") - start + 1);
+            }
+        }
+        return size * count;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void
+check_curl(CURLcode result) {
+    if (result != CURLE_OK) {
+        throw std::runtime_error(std::string("OSS request failed: ") + curl_easy_strerror(result));
+    }
+}
+
+Response
+send(const std::string& url,
+     const std::string& method,
+     const Headers& headers,
+     const std::string* body,
+     bool loopback) {
+    // Reuse connections on each thread without sharing a curl handle with the worker.
+    thread_local std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(),
+                                                                            curl_easy_cleanup);
+    CURL* client = handle.get();
+    if (client == nullptr) {
+        throw std::runtime_error("OSS HTTP initialization failed");
+    }
+    curl_easy_reset(client);
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> list(nullptr, curl_slist_free_all);
+    for (const auto& [name, value] : headers) {
+        std::string line = name;
+        line.append(": ").append(value);
+        auto* next = curl_slist_append(list.get(), line.c_str());
+        if (next == nullptr) {
+            throw std::bad_alloc();
+        }
+        if (!list) {
+            list.reset(next);
+        }
+    }
+    Response response;
+    check_curl(curl_easy_setopt(client, CURLOPT_URL, url.c_str()));
+    check_curl(curl_easy_setopt(client, CURLOPT_CUSTOMREQUEST, method.c_str()));
+    check_curl(curl_easy_setopt(client, CURLOPT_HTTPHEADER, list.get()));
+    check_curl(curl_easy_setopt(client, CURLOPT_NOSIGNAL, 1L));
+    check_curl(curl_easy_setopt(client, CURLOPT_CONNECTTIMEOUT, 10L));
+    check_curl(curl_easy_setopt(client, CURLOPT_TIMEOUT, 120L));
+    check_curl(curl_easy_setopt(client, CURLOPT_WRITEFUNCTION, receive_body));
+    check_curl(curl_easy_setopt(client, CURLOPT_WRITEDATA, &response));
+    check_curl(curl_easy_setopt(client, CURLOPT_HEADERFUNCTION, receive_header));
+    check_curl(curl_easy_setopt(client, CURLOPT_HEADERDATA, &response));
+    if (loopback) {
+        check_curl(curl_easy_setopt(client, CURLOPT_PROXY, ""));
+    }
+    if (method == "HEAD") {
+        check_curl(curl_easy_setopt(client, CURLOPT_NOBODY, 1L));
+    } else if (body != nullptr) {
+        check_curl(curl_easy_setopt(
+            client, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body->size())));
+        check_curl(curl_easy_setopt(client, CURLOPT_POSTFIELDS, body->data()));
+    }
+    check_curl(curl_easy_perform(client));
+    check_curl(curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &response.status));
+    check_curl(curl_easy_getinfo(client, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &response.length));
+    return response;
+}
+
+class OSSStore final : public AgentStore {
+public:
+    explicit OSSStore(const OSSConfig& config) : bucket_(config.bucket), region_(config.region) {
+        if (!std::regex_match(bucket_, std::regex("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")) ||
+            !std::regex_match(region_, std::regex("[a-z0-9-]{1,63}"))) {
+            throw std::invalid_argument("Invalid OSS bucket or region");
+        }
+        const auto prefix = config.prefix.substr(0, config.prefix.find_last_not_of('/') + 1);
+        check_path(prefix);
+        prefix_ = "/" + encode_path(prefix) + "/";
+        const auto endpoint =
+            config.endpoint.empty() ? "oss-" + region_ + ".aliyuncs.com" : config.endpoint;
+        std::smatch parts;
+        if (endpoint.size() > 270 ||
+            !std::regex_match(
+                endpoint, parts, std::regex(R"((https?://)?([A-Za-z0-9.-]+)(:[0-9]{1,5})?/?)"))) {
+            throw std::invalid_argument("Invalid OSS endpoint");
+        }
+        loopback_ = parts[2] == "127.0.0.1" || parts[2] == "localhost";
+        const bool http = parts[1] == "http://";
+        if (http && !loopback_) {
+            throw std::invalid_argument("OSS requires HTTPS outside loopback");
+        }
+        if (loopback_) {
+            base_ = std::string(http ? "http://" : "https://") + "127.0.0.1" + parts[3].str() +
+                    "/" + bucket_;
+        } else {
+            base_ = "https://" + bucket_ + "." + parts[2].str() + parts[3].str();
+        }
+        credential("OSS_ACCESS_KEY_ID");
+        credential("OSS_ACCESS_KEY_SECRET");
+        static const auto status = curl_global_init(CURL_GLOBAL_DEFAULT);
+        check_curl(status);
+    }
+
+    std::optional<uint64_t>
+    Size(const std::string& key) override {
+        const auto response = request("HEAD", key);
+        if (response.status == 404) {
+            // HEAD omits the OSS error code. Distinguish NoSuchKey from NoSuchBucket.
+            const auto data = Get(key, 0);
+            if (!data) {
+                return std::nullopt;
+            }
+            return data->size();
+        }
+        response.Require(200);
+        if (response.length < 0) {
+            throw std::runtime_error("Missing OSS object size");
+        }
+        return static_cast<uint64_t>(response.length);
+    }
+
+    std::optional<std::string>
+    Get(const std::string& key, uint64_t offset) override {
+        auto response = request(
+            "GET", key, {}, nullptr, offset != 0 ? "bytes=" + std::to_string(offset) + "-" : "");
+        if (response.Missing()) {
+            return std::nullopt;
+        }
+        if (offset != 0 && response.status == 416) {
+            throw AgentInvalidOffset("OSS offset is no longer readable");
+        }
+        if (offset != 0) {
+            verify_range(response, offset, 0);
+        } else {
+            response.Require(200);
+        }
+        return std::move(response.body);
+    }
+
+    std::optional<std::pair<std::string, uint64_t>>
+    Tail(const std::string& key, uint64_t length) override {
+        if (length == 0) {
+            throw std::invalid_argument("OSS suffix length must be positive");
+        }
+        auto response = request("GET", key, {}, nullptr, "bytes=-" + std::to_string(length));
+        if (response.Missing()) {
+            return std::nullopt;
+        }
+        const auto total = verify_range(response, 0, length);
+        return std::make_pair(std::move(response.body), total);
+    }
+
+    void
+    Append(const std::string& key, uint64_t position, const std::string& data) override {
+        if (data.size() > std::numeric_limits<uint64_t>::max() - position) {
+            throw std::invalid_argument("OSS append would overflow position");
+        }
+        const auto response =
+            request("POST", key, "append&position=" + std::to_string(position), &data);
+        response.Require(200);
+        if (number(response.next) != position + data.size()) {
+            throw std::runtime_error("Incorrect OSS append position");
+        }
+    }
+
+    void
+    Put(const std::string& key, const std::string& data) override {
+        request("PUT", key, {}, &data).Require(200);
+    }
+
+    void
+    Delete(const std::string& key) override {
+        const auto response = request("DELETE", key);
+        if (!response.Missing()) {
+            response.Require(204);
+        }
+    }
+
+private:
+    static uint64_t
+    verify_range(const Response& response, uint64_t offset, uint64_t suffix) {
+        response.Require(206);
+        const auto total =
+            number(std::string_view(response.range).substr(response.range.find('/') + 1));
+        const auto start = suffix != 0 && suffix <= total ? total - suffix : offset;
+        if (total < suffix || start >= total || response.body.size() != total - start ||
+            response.range != "bytes " + std::to_string(start) + "-" + std::to_string(total - 1) +
+                                  "/" + std::to_string(total)) {
+            throw std::runtime_error("Invalid OSS content range");
+        }
+        return total;
+    }
+
+    Response
+    request(const std::string& method,
+            const std::string& key,
+            const std::string& query = {},
+            const std::string* body = nullptr,
+            const std::string& range = {}) const {
+        check_path(key);
+        const auto path = prefix_ + encode_path(key);
+        Headers headers;
+        if (body != nullptr) {
+            headers["content-type"] = "application/octet-stream";
+            headers["content-md5"] = content_md5(*body);
+        }
+        if (!range.empty()) {
+            headers["x-oss-range-behavior"] = "standard";
+        }
+        sign(headers, region_, method + "\n/" + bucket_ + path + "\n" + query + "\n");
+        if (!range.empty()) {
+            headers["Range"] = range;
+        }
+        return send(
+            base_ + path + (query.empty() ? "" : "?" + query), method, headers, body, loopback_);
+    }
+
+    std::string bucket_;
+    std::string region_;
+    std::string prefix_;
+    std::string base_;
+    bool loopback_;
+};
+
+}  // namespace
+
+std::shared_ptr<AgentStore>
+CreateOSSStore(const OSSConfig& config) {
+    return std::make_shared<OSSStore>(config);
+}
+
+}  // namespace vsag

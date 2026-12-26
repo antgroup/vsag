@@ -41,6 +41,13 @@ install (TARGETS vsag
 install (TARGETS vsag_static
          ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 
+if (TARGET vsag_agent)
+    install (TARGETS vsag_agent
+             EXPORT vsagTargets
+             LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+             RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif ()
+
 install (EXPORT vsagTargets
          FILE vsagTargets.cmake
          NAMESPACE vsag::
