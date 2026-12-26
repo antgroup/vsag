@@ -65,6 +65,7 @@
   - [资源管理](api/resource.md)
   - [辅助类型](api/types.md)
 - [Python（pyvsag）](guide/pyvsag.md)
+  - [LangChain 集成](guide/langchain.md)
 - [C API](guide/c_api.md)
 - [Node.js / TypeScript（vsag）](api/typescript.md)
 - [VSAG Lite（实验性）](development/lite_first.md)

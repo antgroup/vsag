@@ -51,6 +51,26 @@ runs:
       env:
         TEST_MODE: ${{ inputs.mode }}
       run: python3 scripts/testing/daily_measure.py --name pytest --owner bindings-examples-compatibility -- python3 scripts/ci/python_ci.py test --mode "$TEST_MODE"
+    - name: Run LangChain adapter tests
+      if: ${{ inputs.arch == 'x86_64' && inputs.mode == 'ordinary' }}
+      shell: bash
+      env:
+        SOURCE_SHA: ${{ inputs.source-sha || github.sha }}
+        WHEEL_ARCH: ${{ inputs.arch }}
+        NUMPY_REQUIREMENT: ${{ inputs.numpy-version }}
+      run: |
+        set -euo pipefail
+        py_ver=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+        if [ "$py_ver" != "3.12" ] || [[ "$NUMPY_REQUIREMENT" != 2.* ]]; then
+          echo "Skipping LangChain compatibility matrix on Python $py_ver / NumPy $NUMPY_REQUIREMENT"
+          exit 0
+        fi
+        wheel=$(python3 scripts/ci/python_ci.py verify --source "$SOURCE_SHA" --arch "$WHEEL_ARCH")
+        python3 -m pip install "${wheel}[langchain]" "numpy==$NUMPY_REQUIREMENT" "langchain-tests==1.1.9"
+        python3 -m pip check
+        python3 -m pytest tests/python/test_langchain_vector_store.py tests/python/test_langchain_integration.py -v --tb=short
+        python3 -m pip install "langchain-core>=0.3.77,<0.4" "numpy==$NUMPY_REQUIREMENT"
+        python3 -m pytest tests/python/test_langchain_vector_store.py -v --tb=short
     - uses: actions/upload-artifact@v6
       if: always()
       with:
