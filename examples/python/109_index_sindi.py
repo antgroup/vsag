@@ -12,140 +12,123 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
-import numpy as np
+"""Build and query a SINDI index from readable ``{term: weight}`` documents.
+
+Term weights are written with string keys, converted to the CSR arrays pyvsag
+needs by the helpers in ``pyvsag.sparse``, and searched with the same
+vocabulary so query and document term IDs stay aligned.
+"""
+
 import json
-import sys
+import os
+import tempfile
+
+import numpy as np
+
 import pyvsag
+from pyvsag.sparse import build_term_vocabulary, term_weights_to_csr
 
+# Documents as Mapping[str, float]: readable terms instead of preassigned IDs.
+DOCUMENTS = [
+    {"vector": 1.0, "search": 0.8},
+    {"database": 1.2, "index": 0.6},
+    {"vector": 0.7, "database": 0.9},
+]
+DOC_IDS = np.array([1001, 1002, 1003], dtype=np.int64)
 
-def cal_recall(index, index_pointers, indices, values, ids, k, search_params):
-    correct = 0
-    res_ids, res_dists = index.knn_search(
-        index_pointers, indices, values, k, search_params
+# Reuse this vocabulary for queries so both sides share the same term IDs.
+vocabulary = build_term_vocabulary(DOCUMENTS)
+index_pointers, indices, values = term_weights_to_csr(DOCUMENTS, vocabulary)
+
+# Vocabulary is assigned in lexicographic order: database=0, index=1,
+# search=2, vector=3.
+assert vocabulary == {"database": 0, "index": 1, "search": 2, "vector": 3}
+
+# CSR sanity check: row i covers indices[index_pointers[i]:index_pointers[i + 1]],
+# and terms inside a row are emitted in ascending term-ID order.
+assert index_pointers.tolist() == [0, 2, 4, 6]
+assert list(indices) == [2, 3, 0, 1, 0, 3]
+assert np.allclose(values, [0.8, 1.0, 1.2, 0.6, 0.9, 0.7])
+
+# For sparse input ``dim`` is optional and is not enforced by SINDI (it does
+# not cap the number of non-zero terms per vector), so it is omitted here;
+# the index then keeps an internal sparse dimension of 4096 in its metadata.
+# ``term_id_limit`` is the vocabulary bound that matters and must be at least
+# max_term_id + 1. IDs are dense here, so the vocabulary size is enough.
+term_id_limit = len(vocabulary)
+
+index_params = json.dumps(
+    {
+        "dtype": "sparse",
+        "metric_type": "ip",
+        "index_param": {
+            "term_id_limit": term_id_limit,
+            "window_size": 50000,
+            "use_reorder": True,
+            "rerank_type": "fp32",
+        },
+    }
+)
+
+index = pyvsag.Index("sindi", index_params)
+index.build(
+    index_pointers=index_pointers,
+    indices=indices,
+    values=values,
+    ids=DOC_IDS,
+)
+
+# Query in the same readable form; only {"vector": 1.0, "database": 0.5} is
+# passed, and the closest document is expected to be DOC_IDS[2]:
+#   1001 {vector, search}   -> 1.0 * 1.0            = 1.00
+#   1002 {database, index}  -> 1.2 * 0.5            = 0.60
+#   1003 {vector, database} -> 0.7 * 1.0 + 0.9 * 0.5 = 1.15
+QUERY = {"vector": 1.0, "database": 0.5}
+query_pointers, query_indices, query_values = term_weights_to_csr(
+    [QUERY], vocabulary
+)
+
+search_params = json.dumps({"sindi": {"query_prune_ratio": 0, "n_candidate": 3}})
+hit_ids, hit_dists = index.knn_search(
+    index_pointers=query_pointers,
+    indices=query_indices,
+    values=query_values,
+    k=1,
+    parameters=search_params,
+)
+
+top_id = int(hit_ids[0][0])
+top_distance = float(hit_dists[0][0])
+print(f"top-1 document: {top_id}, distance: {top_distance:.4f}")
+assert top_id == int(DOC_IDS[2]), f"expected {int(DOC_IDS[2])}, got {top_id}"
+# SINDI reports ``distance = 1 - inner_product``.
+assert abs(top_distance - (1.0 - 1.15)) < 1e-5
+
+# Optionally persist the vocabulary next to the serialized index; it is not
+# stored inside the index, and queries need the identical mapping.
+with tempfile.TemporaryDirectory() as directory:
+    index_path = os.path.join(directory, "sindi.index")
+    vocabulary_path = os.path.join(directory, "sindi.vocabulary.json")
+
+    index.save(index_path)
+    with open(vocabulary_path, "w", encoding="utf-8") as handle:
+        json.dump(vocabulary, handle, ensure_ascii=False, indent=2)
+
+    reloaded = pyvsag.Index("sindi", index_params)
+    reloaded.load(index_path)
+    with open(vocabulary_path, encoding="utf-8") as handle:
+        reloaded_vocabulary = {str(k): int(v) for k, v in json.load(handle).items()}
+
+    assert reloaded_vocabulary == vocabulary
+    pointers, idx, vals = term_weights_to_csr([QUERY], reloaded_vocabulary)
+    ids_again, _ = reloaded.knn_search(
+        index_pointers=pointers,
+        indices=idx,
+        values=vals,
+        k=1,
+        parameters=search_params,
     )
-    for i in range(len(ids)):
-        if ids[i] == res_ids[i][0]:
-            correct += 1
+    assert int(ids_again[0][0]) == top_id
+    print("reloaded index returns the same top-1 document")
 
-    return correct / len(ids)
-
-
-def convert_to_csr(vectors_with_metadata):
-    """
-    Convert a list of metadata-augmented sparse vectors to CSR format.
-
-    Args:
-        vectors_with_metadata (list of dict): Each item has:
-            {
-                "id": int,              # Business-level vector ID (e.g., item/user ID)
-                "features": dict        # Sparse features: {feature_dim_index: value}
-            }
-
-    Returns:
-        tuple:
-            - index_pointers (np.ndarray, uint32): CSR index_pointers array, shape (batch_size + 1,)
-            - indices (np.ndarray, uint32): Feature column indices, shape (nnz,)
-            - values (np.ndarray, float32): Non-zero values, shape (nnz,)
-            - ids (np.ndarray, int64): Original IDs for result mapping, shape (batch_size,)
-    """
-    index_pointers = [0]
-    indices = []
-    values = []
-    ids = []
-
-    for item in vectors_with_metadata:
-        vid = item["id"]
-        features = item["features"]
-
-        ids.append(vid)
-
-        sorted_features = sorted(features.items())
-
-        for feat_idx, feat_val in sorted_features:
-            indices.append(int(feat_idx))
-            values.append(float(feat_val))
-
-        index_pointers.append(len(indices))
-
-    return (
-        np.array(index_pointers, dtype=np.uint32),
-        np.array(indices, dtype=np.uint32),
-        np.array(values, dtype=np.float32),
-        np.array(ids, dtype=np.int64),
-    )
-
-
-def sindi_test():
-    # Sparse vectors in DICT format.
-    vectors_in_dict = [
-        {"id": 1001, "features": {0: 1.0, 3: 2.0}},
-        {"id": 1002, "features": {1: 1.5, 2: 1.0, 4: 3.0}},
-        {"id": 1003, "features": {0: 0.8, 1: 0.9, 2: 1.1}},
-    ]
-
-    index_pointers, indices, values, ids = convert_to_csr(vectors_in_dict)
-
-    # Sparse vectors in CSR (Compressed Sparse Row) format.
-    # This format is used to represent multiple sparse vectors efficiently.
-
-    # index_pointers: array of start/end positions in `indices` and `values` for each vector.
-    #   Shape: (batch_size + 1,)
-    #   Example: [0, 2, 5, 8] means:
-    #       Vector 0: uses values[0:2]   -> 2 non-zero elements
-    #       Vector 1: uses values[2:5]   -> 3 non-zero elements
-    #       Vector 2: uses values[5:8]   -> 3 non-zero elements
-    assert list(index_pointers) == [0, 2, 5, 8]
-
-    # indices: column indices (feature dimensions) of non-zero values.
-    #   These are the "internal feature IDs" (e.g., vocabulary indices).
-    #   Must be uint32 to match C++ interface requirements.
-    assert list(indices) == [0, 3, 1, 2, 4, 0, 1, 2]
-
-    # values: actual floating-point values of non-zero elements.
-    #   Corresponds to TF-IDF weights, counts, or other sparse features.
-    assert np.allclose(values, [1.0, 2.0, 1.5, 1.0, 3.0, 0.8, 0.9, 1.1])
-
-    # ids: user-defined identifiers (labels) for each vector.
-    #   Not used in computation; only for tracking results (e.g., mapping ANN results back to business entities).
-    #   Example: item IDs, user IDs, document IDs.
-    assert list(ids) == [1001, 1002, 1003]
-
-    # build index
-    index_params = json.dumps(
-        {
-            "dtype": "sparse",
-            "dim": 128,
-            "metric_type": "ip",
-            "index_param": {
-                "doc_prune_ratio": 0.0,
-                "window_size": 50000,
-                "use_reorder": True,
-                "rerank_type": "fp32",
-            },
-        }
-    )
-    index = pyvsag.Index("sindi", index_params)
-
-    index.build(index_pointers=index_pointers, indices=indices, values=values, ids=ids)
-
-    search_params = json.dumps({"sindi": {"query_prune_ratio": 0, "n_candidate": 3}})
-
-    # cal recall
-    print(
-        "[build] sindi recall:",
-        cal_recall(index, index_pointers, indices, values, ids, 1, search_params),
-    )
-    filename = "./python_example_sindi.index"
-    index.save(filename)
-
-    # deserialize and cal recall
-    index = pyvsag.Index("sindi", index_params)
-    index.load(filename)
-    print(
-        "[deserialize] sindi recall:",
-        cal_recall(index, index_pointers, indices, values, ids, 1, search_params),
-    )
-
-
-if __name__ == "__main__":
-    sindi_test()
+print("SINDI term-weight example finished successfully")
