@@ -26,6 +26,9 @@ class Allocator;
 // metric (`labels[i] = argmin_c ||queries[i] - centroids[c]||^2`) and returns
 // the mean of the selected minimal squared distances.
 //
+// Optional centroid_bias adds a constant to each centroid's squared distance
+// for both label selection and the returned mean.
+//
 // The batched GEMM formulation relies on the identity
 //     ||q - c||^2 = ||q||^2 + ||c||^2 - 2 <c, q>
 // and first tries the AMX BF16 GEMM fast path when the runtime CPU supports it
@@ -43,6 +46,7 @@ NearestCentroidAssign(const float* centroids,
                       uint64_t dim,
                       const SafeThreadPoolPtr& thread_pool,
                       Allocator* allocator,
-                      int32_t* labels);
+                      int32_t* labels,
+                      const float* centroid_bias = nullptr);
 
 }  // namespace vsag

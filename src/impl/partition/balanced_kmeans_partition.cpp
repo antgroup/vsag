@@ -20,18 +20,18 @@
 #include <limits>
 #include <numeric>
 #include <random>
-#include <utility>
 
+#include "balanced_e_means.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/cluster/kmeans_cluster.h"
 #include "simd/fp32_simd.h"
+#include "simd/normalize.h"
 #include "utils/float_utils.h"
 #include "vsag/utils.h"
 #include "vsag_exception.h"
 
 namespace vsag {
 namespace balanced_kmeans {
-namespace {
 
 struct BucketMove {
     uint32_t row;
@@ -40,47 +40,19 @@ struct BucketMove {
 };
 
 void
-add_migration_pairs(Vector<BucketPair>& pairs,
-                    const float* row,
-                    const float* centroids,
-                    uint64_t dim,
-                    uint64_t k,
-                    int32_t source,
-                    int32_t target) {
-    pairs.emplace_back(std::minmax(source, target));
-    // Swapping the moved row with a member of a third bucket can turn a direct
-    // source -> target move into source -> intermediate -> target.
-    int32_t intermediate = -1;
-    float best = std::numeric_limits<float>::max();
-    for (int32_t bucket = 0; bucket < static_cast<int32_t>(k); ++bucket) {
-        if (bucket == source || bucket == target) {
-            continue;
-        }
-        const float distance = FP32ComputeL2Sqr(row, centroids + bucket * dim, dim);
-        if (distance < best) {
-            intermediate = bucket;
-            best = distance;
-        }
-    }
-    if (intermediate >= 0) {
-        pairs.emplace_back(std::minmax(intermediate, target));
-    }
-}
-
-}  // namespace
-
-Vector<BucketPair>
-rebalance(const float* data,
-          uint64_t dim,
+rebalance(const TrainingRows& rows,
           const float* centroids,
           uint64_t k,
           Allocator* allocator,
-          Vector<int32_t>& labels) {
-    const uint64_t count = labels.size();
-    const uint64_t base_quota = count / k;
-    const uint64_t extra = count % k;
-    const auto quota = [&](uint64_t bucket) { return base_quota + (bucket < extra); };
-
+          Vector<int32_t>& labels,
+          MetricType metric) {
+    const uint64_t dim = rows.Dim();
+    const uint64_t count = rows.Count();
+    if (k == 0 || k > INT32_MAX || count > INT32_MAX || labels.size() != count ||
+        centroids == nullptr || allocator == nullptr) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid balanced assignment");
+    }
+    auto quota = [=](uint64_t bucket) { return count / k + (bucket < count % k); };
     Vector<uint64_t> sizes(k, 0, allocator);
     for (const int32_t label : labels) {
         if (label < 0 || static_cast<uint64_t>(label) >= k) {
@@ -95,26 +67,33 @@ rebalance(const float* data,
             available.push_back(static_cast<int32_t>(bucket));
         }
     }
-    Vector<BucketPair> pairs(allocator);
     if (available.empty()) {
-        return pairs;
+        return;
     }
 
+    Vector<float> row(dim, allocator);
     const auto cheapest_move = [&](uint32_t row_id) {
-        const float* row = data + row_id * dim;
+        rows.Read(row_id, row.data());
+        if (metric == MetricType::METRIC_TYPE_COSINE) {
+            Normalize(row.data(), row.data(), dim);
+        }
+        auto cost_of = [&](int32_t label) {
+            const float* center = centroids + label * dim;
+            return metric == MetricType::METRIC_TYPE_L2SQR
+                       ? FP32ComputeL2Sqr(row.data(), center, dim)
+                       : 1.0F - FP32ComputeIP(row.data(), center, dim);
+        };
         int32_t nearest = available.front();
-        float distance =
-            FP32ComputeL2Sqr(row, centroids + static_cast<uint64_t>(nearest) * dim, dim);
+        float distance = cost_of(nearest);
         for (uint64_t i = 1; i < available.size(); ++i) {
             const int32_t bucket = available[i];
-            const float next =
-                FP32ComputeL2Sqr(row, centroids + static_cast<uint64_t>(bucket) * dim, dim);
+            const float next = cost_of(bucket);
             if (next < distance) {
                 nearest = bucket;
                 distance = next;
             }
         }
-        const float cost = distance - FP32ComputeL2Sqr(row, centroids + labels[row_id] * dim, dim);
+        const float cost = distance - cost_of(labels[row_id]);
         if (not IsFiniteFloatBits(cost)) {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
                                 "balanced KMeans requires finite centroid distance differences");
@@ -149,203 +128,50 @@ rebalance(const float* data,
             std::push_heap(moves.begin(), moves.end(), more_expensive);
             continue;
         }
-        add_migration_pairs(pairs, data + move.row * dim, centroids, dim, k, source, target);
         labels[move.row] = target;
         --sizes[source];
         if (++sizes[target] == quota(target)) {
             std::erase(available, target);
         }
     }
-    std::sort(pairs.begin(), pairs.end());
-    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
-    return pairs;
 }
-
-namespace {
-
-struct Bucket {
-    Bucket(uint64_t dim, Allocator* allocator) : rows(allocator), centroid(dim, allocator) {
-    }
-
-    Vector<uint32_t> rows;
-    Vector<float> centroid;
-    double sse{0};
-};
-
-// Keep the mean in double precision for the SSE comparison, using FP32 for SIMD scoring.
-void
-recompute_centroid(const float* data, Bucket& bucket, Vector<double>& mean) {
-    const uint64_t dim = mean.size();
-    std::fill(mean.begin(), mean.end(), 0.0);
-    for (const auto row : bucket.rows) {
-        const float* point = data + row * dim;
-        for (uint64_t j = 0; j < dim; ++j) {
-            mean[j] += point[j];
-        }
-    }
-    for (uint64_t j = 0; j < dim; ++j) {
-        mean[j] /= static_cast<double>(bucket.rows.size());
-        bucket.centroid[j] = static_cast<float>(mean[j]);
-    }
-    bucket.sse = 0;
-    for (const auto row : bucket.rows) {
-        const float* point = data + row * dim;
-        for (uint64_t j = 0; j < dim; ++j) {
-            const double delta = point[j] - mean[j];
-            bucket.sse += delta * delta;
-        }
-    }
-}
-
-Vector<BucketPair>
-build_candidate_pairs(const Vector<Bucket>& buckets,
-                      const Vector<BucketPair>& migration_pairs,
-                      Allocator* allocator) {
-    constexpr uint64_t neighbor_count = 8;
-    const auto k = static_cast<int32_t>(buckets.size());
-    const uint64_t dim = buckets.front().centroid.size();
-    Vector<BucketPair> pairs(migration_pairs, allocator);
-    Vector<std::pair<float, int32_t>> distances(allocator);
-    for (int32_t a = 0; a < k; ++a) {
-        distances.clear();
-        for (int32_t b = 0; b < k; ++b) {
-            if (a != b) {
-                const float distance =
-                    FP32ComputeL2Sqr(buckets[a].centroid.data(), buckets[b].centroid.data(), dim);
-                distances.emplace_back(distance, b);
-            }
-        }
-        if (distances.size() > neighbor_count) {
-            std::nth_element(
-                distances.begin(), distances.begin() + neighbor_count, distances.end());
-            distances.resize(neighbor_count);
-        }
-        for (const auto& neighbor : distances) {
-            pairs.emplace_back(std::minmax(a, neighbor.second));
-        }
-    }
-    std::sort(pairs.begin(), pairs.end());
-    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
-    return pairs;
-}
-
-// Reuse candidate storage across all pairs. The current buckets stay intact until
-// the proposed split has been evaluated against its own means.
-class PairRefiner {
-public:
-    PairRefiner(const float* data, uint64_t dim, Allocator* allocator)
-        : data_(data),
-          mean_(dim, allocator),
-          scores_(allocator),
-          left_(dim, allocator),
-          right_(dim, allocator) {
-    }
-
-    void
-    Recompute(Bucket& bucket) {
-        recompute_centroid(data_, bucket, mean_);
-    }
-
-    bool
-    Refine(Bucket& a, Bucket& b) {
-        scores_.clear();
-        const uint64_t dim = mean_.size();
-        for (const auto* bucket : {&a, &b}) {
-            for (const auto row : bucket->rows) {
-                const float* point = data_ + row * dim;
-                const float score = FP32ComputeL2Sqr(point, a.centroid.data(), dim) -
-                                    FP32ComputeL2Sqr(point, b.centroid.data(), dim);
-                scores_.emplace_back(score, row);
-            }
-        }
-        // The lowest |a| distance differences minimize the fixed-centroid pair cost.
-        const auto middle = scores_.begin() + static_cast<std::ptrdiff_t>(a.rows.size());
-        if (*std::max_element(scores_.begin(), middle) <=
-            *std::min_element(middle, scores_.end())) {
-            return false;
-        }
-        std::nth_element(scores_.begin(), middle, scores_.end());
-        left_.rows.clear();
-        right_.rows.clear();
-        for (auto it = scores_.begin(); it != scores_.end(); ++it) {
-            (it < middle ? left_ : right_).rows.push_back(it->second);
-        }
-        Recompute(left_);
-        Recompute(right_);
-        if (left_.sse + right_.sse >= a.sse + b.sse) {
-            return false;
-        }
-        std::swap(a, left_);
-        std::swap(b, right_);
-        return true;
-    }
-
-private:
-    const float* data_;
-    Vector<double> mean_;
-    Vector<std::pair<float, uint32_t>> scores_;
-    Bucket left_;
-    Bucket right_;
-};
-
-}  // namespace
-
-void
-refine_partition(const float* data,
-                 uint64_t dim,
-                 uint64_t k,
-                 Allocator* allocator,
-                 const Vector<BucketPair>& migration_pairs,
-                 Vector<int32_t>& labels,
-                 uint64_t max_rounds) {
-    Vector<Bucket> buckets(allocator);
-    buckets.reserve(k);
-    for (uint64_t i = 0; i < k; ++i) {
-        buckets.emplace_back(dim, allocator);
-    }
-    for (uint32_t row = 0; row < labels.size(); ++row) {
-        buckets[labels[row]].rows.push_back(row);
-    }
-    PairRefiner refiner(data, dim, allocator);
-    double sse = 0;
-    for (auto& bucket : buckets) {
-        refiner.Recompute(bucket);
-        sse += bucket.sse;
-    }
-    for (uint64_t round = 0; round < max_rounds && sse > 0; ++round) {
-        const auto pairs = build_candidate_pairs(buckets, migration_pairs, allocator);
-        bool changed = false;
-        for (const auto& [a, b] : pairs) {
-            changed |= refiner.Refine(buckets[a], buckets[b]);
-        }
-        const double previous = sse;
-        sse = 0;
-        for (const auto& bucket : buckets) {
-            sse += bucket.sse;
-        }
-        if (not changed || previous - sse < 1e-5 * previous) {
-            break;
-        }
-    }
-    for (uint64_t i = 0; i < k; ++i) {
-        for (const auto row : buckets[i].rows) {
-            labels[row] = static_cast<int32_t>(i);
-        }
-    }
-}
-
-}  // namespace balanced_kmeans
 
 Vector<int32_t>
-balanced_kmeans_partition(const float* data,
-                          uint64_t count,
-                          uint64_t dim,
-                          uint64_t k,
-                          uint64_t seed,
-                          Allocator* allocator) {
-    if (data == nullptr || allocator == nullptr) {
+train_lloyd(const TrainingRows& rows,
+            int32_t iterations,
+            uint32_t k,
+            uint64_t seed,
+            Allocator* allocator,
+            float* centroids) {
+    KMeansCluster model(rows.Dim(), allocator);
+    std::mt19937_64 rng(seed);
+    // Merge partial sums as workers finish. Retaining one k-by-d buffer
+    // for every block of 1,024 rows would grow with the dataset.
+    auto labels = model.Run(k,
+                            rows,
+                            iterations,
+                            nullptr,
+                            false,
+                            1e-6F,
+                            KMeansInitMethod::KMEANS_PLUS_PLUS,
+                            static_cast<uint32_t>(rng()),
+                            /*deterministic_reduction=*/false);
+    std::copy_n(model.k_centroids_, static_cast<uint64_t>(k) * rows.Dim(), centroids);
+    return labels;
+}
+
+Result
+train(const TrainingRows& rows,
+      uint64_t k,
+      uint64_t seed,
+      Allocator* allocator,
+      int32_t epochs,
+      int32_t iterations) {
+    const uint64_t count = rows.Count();
+    const uint64_t dim = rows.Dim();
+    if (allocator == nullptr || epochs <= 0 || iterations <= 0) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
-                            "balanced KMeans requires data and an allocator");
+                            "balanced KMeans requires an allocator and positive iterations");
     }
     if (k == 0 || k > count) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
@@ -368,39 +194,66 @@ balanced_kmeans_partition(const float* data,
     // Centroids are means of the input rows. Bound their norms along with the
     // input norms to leave room for squared distances in FP32 during training.
     constexpr float max_norm_squared = std::numeric_limits<float>::max() / 8.0F;
+    Vector<float> scratch(dim, allocator);
     for (uint64_t i = 0; i < count; ++i) {
-        const float* row = data + i * dim;
+        rows.Read(i, scratch.data());
+        const float* row = scratch.data();
         const float norm_squared = FP32ComputeIP(row, row, dim);
         if (not IsFiniteFloatBits(norm_squared) || norm_squared > max_norm_squared) {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
                                 "balanced KMeans requires finite rows within the FP32 L2 range");
         }
     }
-
-    if (k == 1) {
-        return {count, 0, allocator};
-    }
+    Result result{Vector<int32_t>(count, 0, allocator), Vector<float>(k * dim, 0.0F, allocator)};
+    auto& [labels, centroids] = result;
     if (k == count) {
-        Vector<int32_t> labels(count, allocator);
-        std::iota(labels.begin(), labels.end(), int32_t{0});
-        return labels;
+        std::iota(labels.begin(), labels.end(), 0);
+        rows.ReadRows(0, count, centroids.data());
+        return result;
     }
-    std::mt19937_64 rng(seed);
-    KMeansCluster kmeans(static_cast<int32_t>(dim), allocator);
-    auto labels = kmeans.Run(static_cast<uint32_t>(k),
-                             data,
-                             count,
-                             /*iter=*/25,
-                             /*err=*/nullptr,
-                             /*use_mse_for_convergence=*/false,
-                             /*threshold=*/1e-6F,
-                             KMeansInitMethod::KMEANS_PLUS_PLUS,
-                             static_cast<uint32_t>(rng()),
-                             /*deterministic_reduction=*/true);
-    const auto pairs =
-        balanced_kmeans::rebalance(data, dim, kmeans.k_centroids_, k, allocator, labels);
-    balanced_kmeans::refine_partition(data, dim, k, allocator, pairs, labels);
-    return labels;
+    if (k > 1) {
+        // Match the existing KMeans HGraph crossover.
+        if (k < 10000) {
+            labels = train_e_means(rows, epochs, k, seed, allocator, centroids.data());
+        } else {
+            labels = train_lloyd(rows, iterations, k, seed, allocator, centroids.data());
+        }
+        rebalance(rows, centroids.data(), k, allocator, labels);
+    }
+    // Recompute the means after moves, including the single-cluster case.
+    std::fill(centroids.begin(), centroids.end(), 0.0F);
+    for (uint64_t i = 0; i < count; ++i) {
+        rows.Read(i, scratch.data());
+        auto* center = centroids.data() + labels[i] * dim;
+        for (uint64_t j = 0; j < dim; ++j) {
+            center[j] += scratch[j];
+        }
+    }
+    for (uint64_t c = 0; c < k; ++c) {
+        const uint64_t quota = count / k + static_cast<uint64_t>(c < count % k);
+        const auto size = static_cast<float>(quota);
+        for (uint64_t j = 0; j < dim; ++j) {
+            centroids[c * dim + j] /= size;
+        }
+    }
+    return result;
+}
+}  // namespace balanced_kmeans
+
+Vector<int32_t>
+balanced_kmeans_partition(const float* data,
+                          uint64_t count,
+                          uint64_t dim,
+                          uint64_t k,
+                          uint64_t seed,
+                          Allocator* allocator) {
+    if (dim > INT32_MAX) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid balanced KMeans dimension");
+    }
+    const uint64_t stride = dim * sizeof(float);
+    TrainingRows rows(
+        data, count, static_cast<int32_t>(dim), DataTypes::DATA_TYPE_FLOAT, stride, count * stride);
+    return balanced_kmeans::train(rows, k, seed, allocator).labels;
 }
 
 tl::expected<std::vector<std::vector<int64_t>>, Error>
@@ -422,6 +275,9 @@ balanced_kmeans_partition(uint64_t d,
         auto allocator = SafeAllocator::FactoryDefaultAllocator();
         const auto labels = balanced_kmeans_partition(x, n, d, k, params.seed, allocator.get());
         std::vector<std::vector<int64_t>> buckets(k);
+        for (uint64_t j = 0; j < k; ++j) {
+            buckets[j].reserve(n / k + static_cast<uint64_t>(j < n % k));
+        }
         for (uint64_t row = 0; row < n; ++row) {
             buckets[static_cast<uint64_t>(labels[row])].push_back(static_cast<int64_t>(row));
         }

@@ -14,5 +14,5 @@
 # limitations under the License.
 
 
-add_library (partition OBJECT rpt_partition.cpp rpt_partition.h balanced_kmeans_partition.cpp)
+add_library (partition OBJECT rpt_partition.cpp rpt_partition.h balanced_kmeans_partition.cpp balanced_e_means.cpp)
 target_link_libraries (partition PRIVATE coverage_config vsag_src_common)

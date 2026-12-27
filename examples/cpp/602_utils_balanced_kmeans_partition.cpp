@@ -25,7 +25,8 @@ main() try {
 
     constexpr uint64_t dim = 2;
     constexpr uint64_t count = 7;
-    const std::array<float, count * dim> vectors = {
+    constexpr uint64_t value_count = count * dim;
+    const std::array<float, value_count> vectors = {
         0.0F, 0.0F, 10.0F, 0.0F, 1.0F, 0.0F, 20.0F, 1.0F, 2.0F, 0.0F, 11.0F, 1.0F, 21.0F, 0.0F};
 
     vsag::BalancedKMeansPartitionParams params;

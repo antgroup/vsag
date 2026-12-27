@@ -216,17 +216,17 @@ once, and each bucket holds `floor(n / K)` or `ceil(n / K)` rows.
 The function trains all K centroids together using squared L2 distance. It moves rows
 from overfilled buckets in order of increasing cost, measured as the change in squared
 distance to the assigned centroid. When a destination fills up, affected candidates
-are reprioritized using the nearest remaining bucket with spare capacity.
+are reprioritized using the nearest remaining bucket with spare capacity. The function
+returns the partitions as soon as all buckets reach their quotas.
 
-After filling the quotas, the function recomputes the centroids and runs up to five
-rounds of pairwise refinement. It considers nearby buckets and pairs suggested by
-earlier moves. A full bucket can receive rows by exchanging them with another bucket.
-Each accepted exchange preserves both sizes, updates both centroids and reduces the
-sum of squared distances to the bucket means. The procedure is a local optimization.
+For `1 < K < n` and `K < 10000`, training makes three mini-batch E-Means passes over
+all rows. The seed controls initialization and shuffling. After the first pass, a
+capacity penalty increases the assignment cost of centroids whose estimated share
+exceeds their quota and decreases it for underfilled ones. The penalty also applies
+to the final assignment. Quota repair uses the original squared L2 distances.
 
-Training uses VSAG's K-Means implementation with the supplied initialization seed. The CPU
-trainer compares every centroid for `K < 10000` and uses HGraph for approximate nearest-centroid
-assignment for `K >= 10000`.
+For `10000 <= K < n`, Lloyd training uses HGraph for approximate nearest-centroid
+assignment on CPU. Training runs for 25 iterations.
 
 With a positive dimension and bucket limit, `n == 0` returns an empty list and `x` may be null.
 Zero dimension, zero bucket limit, a null pointer for nonempty input, and unsupported sizes

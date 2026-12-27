@@ -44,7 +44,8 @@ NearestCentroidAssign(const float* centroids,
                       uint64_t dim,
                       const SafeThreadPoolPtr& thread_pool,
                       Allocator* allocator,
-                      int32_t* labels) {
+                      int32_t* labels,
+                      const float* centroid_bias) {
     double error = 0.0;
     std::mutex error_mutex;
     if (centroids == nullptr || queries == nullptr || labels == nullptr || allocator == nullptr ||
@@ -85,6 +86,11 @@ NearestCentroidAssign(const float* centroids,
         }
     }
     wait_futures_and_clear();
+    if (centroid_bias != nullptr) {
+        for (uint64_t j = 0; j < centroid_count; ++j) {
+            y_sqr[j] += centroid_bias[j];
+        }
+    }
 
     for (uint64_t i = 0; i < query_count; i += QUERY_BS) {
         auto end = std::min(i + QUERY_BS, query_count);

@@ -191,7 +191,7 @@ struct BalancedKMeansPartitionParams {
     /// Maximum number of vectors in a bucket. Must be positive.
     uint64_t bucket_size{1000};
 
-    /// Seed for centroid initialization.
+    /// Seed for centroid initialization and E-Means batch shuffling.
     uint64_t seed{0};
 };
 
@@ -199,9 +199,9 @@ struct BalancedKMeansPartitionParams {
  * @brief Partitions dense FP32 vectors into near-uniform buckets.
  *
  * For `n > 0`, computes `K = ceil(n / params.bucket_size)` and returns K nonempty buckets.
- * It trains K centroids with squared L2 distance, fills quotas in order of current
- * migration cost, then refines pairs of buckets to reduce within-bucket squared
- * error while preserving their sizes. Each input row occurs exactly once, and
+ * For 1 < K < n, training uses three passes of capacity-biased E-Means below
+ * 10,000 buckets and Lloyd otherwise. Quota repair moves rows in order of squared L2
+ * migration cost until all quotas are met. Each input row occurs exactly once, and
  * each bucket contains either `floor(n / K)` or `ceil(n / K)` rows. When
  * `1 < K < n`, the maximum centroid offset `K * d - 1` must fit in an `int32_t`.
  *

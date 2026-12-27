@@ -15,34 +15,47 @@
 #pragma once
 
 #include <cstdint>
-#include <utility>
 
 #include "container_types.h"
+#include "metric_type.h"
+#include "utils/training_rows.h"
 
 namespace vsag {
 
 namespace balanced_kmeans {
 
-using BucketPair = std::pair<int32_t, int32_t>;
+struct Result {
+    Vector<int32_t> labels;
+    Vector<float> centroids;
+};
 
-// Fill exact quotas and return additional bucket pairs suggested by the moves.
-Vector<BucketPair>
-rebalance(const float* data,
-          uint64_t dim,
+// Labels use exact quotas. Centroids are the means of the final groups.
+Result
+train(const TrainingRows& rows,
+      uint64_t k,
+      uint64_t seed,
+      Allocator* allocator,
+      int32_t epochs = 3,
+      int32_t iterations = 25);
+
+// Lloyd training for 10,000 or more clusters, where KMeansCluster finds centroids
+// through HGraph. Writes k * dim centroids and returns labels before quota repair.
+Vector<int32_t>
+train_lloyd(const TrainingRows& rows,
+            int32_t iterations,
+            uint32_t k,
+            uint64_t seed,
+            Allocator* allocator,
+            float* centroids);
+
+// Move excess rows to buckets with spare capacity until all quotas are met.
+void
+rebalance(const TrainingRows& rows,
           const float* centroids,
           uint64_t k,
           Allocator* allocator,
-          Vector<int32_t>& labels);
-
-// Refine an already balanced assignment, preserving each bucket's size.
-void
-refine_partition(const float* data,
-                 uint64_t dim,
-                 uint64_t k,
-                 Allocator* allocator,
-                 const Vector<BucketPair>& migration_pairs,
-                 Vector<int32_t>& labels,
-                 uint64_t max_rounds = 5);
+          Vector<int32_t>& labels,
+          MetricType metric = MetricType::METRIC_TYPE_L2SQR);
 
 }  // namespace balanced_kmeans
 
