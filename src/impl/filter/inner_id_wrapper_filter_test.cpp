@@ -121,3 +121,60 @@ TEST_CASE("InnerIdWrapperFilter forwards a bitmap only for identity labels",
         REQUIRE(size == 0);
     }
 }
+
+TEST_CASE("InnerIdWrapperFilter bounds a bitmap before a label is appended",
+          "[ut][InnerIdWrapperFilter]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    LabelTable labels(allocator.get());
+    for (InnerIdType id = 0; id < 8; ++id) {
+        labels.Insert(id, id);
+    }
+    class AppendingBitmapFilter final : public BitmapWhitelistFilter {
+    public:
+        explicit AppendingBitmapFilter(LabelTable& labels)
+            : BitmapWhitelistFilter(1024), labels_(labels) {
+        }
+        const uint8_t*
+        GetValidBitmap(uint64_t* size) const override {
+            // Deterministic interleaving: append after the wrapper checks identity.
+            labels_.Insert(8, 1000000);
+            return BitmapWhitelistFilter::GetValidBitmap(size);
+        }
+
+    private:
+        LabelTable& labels_;
+    };
+    auto filter = std::make_shared<AppendingBitmapFilter>(labels);
+    InnerIdWrapperFilter wrapped(filter, labels);
+    uint64_t size = 0;
+    const auto* bitmap = wrapped.GetValidBitmap(&size);
+    REQUIRE(bitmap != nullptr);
+    REQUIRE(size == 8);
+    CHECK(bitmap[8] == 1);
+    CHECK_FALSE(wrapped.CheckValid(8));
+    CHECK(wrapped.GetValidBitmap(&size) == nullptr);
+    CHECK(size == 0);
+}
+
+TEST_CASE("InnerIdWrapperFilter observes relabels from a running predicate",
+          "[ut][InnerIdWrapperFilter]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    LabelTable labels(allocator.get());
+    labels.Insert(0, 0);
+    labels.Insert(1, 1);
+    REQUIRE(labels.IsIdentityMapping());
+
+    std::vector<int64_t> visited;
+    auto filter = std::make_shared<WhiteListFilter>([&](int64_t id) {
+        visited.push_back(id);
+        if (id == 0) {
+            labels.UpdateLabel(1, 42);
+        }
+        return id == 42;
+    });
+    InnerIdWrapperFilter wrapper(filter, labels);
+    REQUIRE_FALSE(wrapper.CheckValid(0));
+    REQUIRE(wrapper.CheckValid(1));
+    REQUIRE(visited == std::vector<int64_t>{0, 42});
+    REQUIRE_FALSE(labels.IsIdentityMapping());
+}

@@ -21,6 +21,7 @@ set (FACTORY_SRC
         index_registry.cpp
         resource.cpp
         search_resource.cpp
+        stored_param_index_creator.cpp
         resource_owner_wrapper.h
 )
 

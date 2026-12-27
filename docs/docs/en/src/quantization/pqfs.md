@@ -1,40 +1,34 @@
-# PQ FastScan
+<!-- vsag-doc
+tier: 2
+category: quantizer
+status: specialized
+languages: cpp, python
+-->
 
-`pqfs` is a SIMD-accelerated variant of [Product Quantization](pq.md) that
-fixes `pq_bits = 4` and uses a memory layout designed for the AVX-2 /
-AVX-512 "FastScan" lookup-table kernel. At the cost of being 4-bit only,
-it delivers significantly higher distance-computation throughput.
+# PQ FastScan (`pqfs`)
 
-![PQ FastScan: 16-vector 4-bit interleaved block and SIMD LUT lookup](../figures/quantization/pqfs-block.svg)
+PQ FastScan (`"pqfs"`) is a 4-bit SIMD-accelerated variant of [Product Quantization](pq.md) that fixes each subspace codebook to `16` centroids and evaluates quantized byte lookup tables with register-resident shuffle kernels. It is a Tier 2 specialized quantizer targeting high batch-scan throughput and compact coarse codes paired with precise reranking.
 
-> Implementation: `src/quantization/product_quantization/pq_fastscan_quantizer.cpp`,
-> parameter file `pq_fastscan_quantizer_parameter.cpp`.
+| Capability | Value |
+| --- | --- |
+| `base_quantization_type` | `"pqfs"` (or terminal stage in `"tq"` `tq_chain`) |
+| Tier / Status | Tier 2 — Specialized |
+| Bits per dim | `4 * base_pq_dim / dim` (`(base_pq_dim + 1) / 2` bytes per vector + `16 * dim * 4`-byte shared codebook) |
+| Needs training | Yes (per-subspace 16-centroid k-means on up to `65536` sampled vectors) |
+| Supported `dtype` | `float32`, `float16`, `bfloat16` |
+| Supported metrics | `l2`, `ip`, `cosine` |
+| Supported indexes | [IVF](../indexes/ivf.md) (`Build` only), [HGraph](../indexes/hgraph.md), [LazyHGraph](../indexes/lazy_hgraph.md), [Pyramid](../indexes/pyramid.md), [BruteForce](../indexes/brute_force.md) |
+| Recommended reorder pairing | `use_reorder: true` with `precise_quantization_type: "fp16"` or `"fp32"` |
 
-## When to use it
+## When to choose
 
-- The platform has AVX-2 (and ideally AVX-512); the FastScan kernel is
-  the main reason to choose `pqfs` over `pq`.
-- Search throughput, not just memory, matters.
-- 4-bit subspace codebooks (16 centroids per subvector) are sufficient
-  for your recall target — typically yes when combined with reorder.
+- **Choose `"pqfs"`** on [IVF](../indexes/ivf.md) static builds when bucket scan throughput is CPU-bound: IVF packs 32 vectors per block and scans 4-bit codes with SIMD shuffle instructions (`AVX-512`, `AVX2`, `ARM SVE` / `NEON`).
+- **Choose `"pqfs"`** on graph or flat indexes when you want half the code footprint and `16x` smaller codebooks compared with 8-bit [`"pq"`](pq.md) at the same `base_pq_dim` (or twice as many subspaces at the same byte budget), backed by `fp16` / `fp32` reorder.
+- **Choose [`"pq"`](pq.md) or Tier 1 [RaBitQ](rabitq.md)** instead when you need incremental `Add` after `Build` on IVF, `int8` input vectors on HGraph, or higher pre-reorder accuracy without reranking.
 
-If your platform does not advertise the required SIMD width, fall back to
-plain [`pq`](pq.md).
+## Canonical JSON
 
-## Memory cost (codes only)
-
-`ceil(pq_dim / 2) = (pq_dim + 1) / 2` bytes per vector — both even and odd
-`pq_dim` are supported (`src/quantization/product_quantization/pq_fastscan_quantizer.cpp:41`).
-Codebooks: `pq_dim × 16 × subspace_dim × 4` bytes — significantly smaller
-than 8-bit `pq` because the codebook has only 16 centroids per subspace.
-
-## Parameters
-
-| Key | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `pq_dim` | int | `1` | Number of subvectors. Must divide `dim`. `pq_bits` is **fixed to 4** internally and not configurable (`pq_fastscan_quantizer_parameter.cpp:28-33`). |
-
-Exposed on HGraph as `base_pq_dim` (`src/algorithm/hgraph.cpp:465-472`).
+On [IVF](../indexes/ivf.md), pair `"pqfs"` base buckets with residual encoding and `fp16` reranking:
 
 ```json
 {
@@ -42,40 +36,42 @@ Exposed on HGraph as `base_pq_dim` (`src/algorithm/hgraph.cpp:465-472`).
     "metric_type": "l2",
     "dim": 128,
     "index_param": {
+        "buckets_count": 256,
         "base_quantization_type": "pqfs",
-        "base_pq_dim": 32,
-        "max_degree": 32,
-        "ef_construction": 300,
+        "base_pq_dim": 64,
+        "use_residual": true,
         "use_reorder": true,
         "precise_quantization_type": "fp16"
     }
 }
 ```
 
-## Training
+On [HGraph](../indexes/hgraph.md), set the same `"base_quantization_type": "pqfs"` and `"base_pq_dim"` keys alongside graph construction parameters (`max_degree`, `ef_construction`, and `use_reorder: true`).
 
-`NEED_TRAIN` is set. Trains 16-centroid codebooks per subspace; cheaper
-than the 256-centroid training in `pq`.
+## Parameters
 
-## Metric compatibility
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `base_pq_dim` | `int` | `1` | Number of equal-width 4-bit subspaces (`2` subspaces per byte). Must divide `dim` evenly; multiples of `32` align best with SIMD kernels. |
 
-`l2`, `ip`, `cosine` — same coverage as `pq`. The LUT layout is metric-
-specific but transparently handled by the quantizer.
+Subspace bit width is fixed to `4` bits (`16` centroids per subspace) and cannot be changed. Both even and odd `base_pq_dim` divisors of `dim` are accepted (`(base_pq_dim + 1) / 2` bytes per vector).
 
-## Tips
+## How it works
 
-- `pq_dim` should be a multiple of the SIMD-batch width the kernel
-  expects (the implementation uses 32 internally on AVX-512). When in
-  doubt, choose `pq_dim ∈ {32, 64, 96, 128}`.
-- The benefit over `pq` is **throughput at the same recall**, not memory
-  (4-bit codes are inherently smaller, but `pq` with `pq_bits = 4` would
-  match).
-- For maximum recall recovery, pair with `use_reorder: true` and an
-  `fp16` or `fp32` precise store.
+![PQ FastScan: 16-vector 4-bit interleaved block and SIMD LUT lookup](../figures/quantization/pqfs-block.svg)
+
+Training splits `dim` into `base_pq_dim` slices and runs 16-centroid k-means per slice on up to `65536` vectors (normalizing first for `cosine`), finishing faster and storing a `16x` smaller codebook than 8-bit `pq`. For each query, VSAG computes the `16` partial distances per subspace and linearly quantizes the lookup table into `uint8` entries with floating-point scale and offset terms so tables fit inside SIMD registers. On [IVF](../indexes/ivf.md), bucket storage transposes and packs 4-bit nibbles across 32-vector blocks so a single SIMD shuffle pass accumulates 32 candidate distances simultaneously; flatten-backed indexes ([HGraph](../indexes/hgraph.md), [Pyramid](../indexes/pyramid.md), [BruteForce](../indexes/brute_force.md)) store two 4-bit subspaces per byte in row layout. Because 16 centroids per slice + 8-bit LUT quantization are coarse approximations, production deployments pair `pqfs` with `use_reorder: true` to rescore top candidates accurately.
+
+## Constraints and pitfalls
+
+- **Set `base_pq_dim` explicitly**: Leaving the default `base_pq_dim: 1` compresses each vector into a single 4-bit nibble (`16` global values). Because each subspace uses only 4 bits, choose `dim / 2` or `dim / 4` (preferring multiples of `32` such as `32`, `64`, or `128`) and ensure `dim % base_pq_dim == 0`.
+- **IVF restrictions**: On [IVF](../indexes/ivf.md), `"pqfs"` is supported only as `base_quantization_type` for batch `Build`; calling `Add` on a `pqfs` IVF index is unsupported, and setting `precise_quantization_type: "pqfs"` is rejected with `INVALID_ARGUMENT`.
+- **Always pair with reorder for high recall**: Without `use_reorder: true`, 4-bit subspace quantization caps achievable recall noticeably earlier than `sq8`, `rabitq`, or `saq`.
 
 ## Related pages
 
-- [Product Quantization (PQ)](pq.md)
-- [HGraph index](../indexes/hgraph.md)
-- [Transform Quantizer](../advanced/quantization_transform.md)
-- [Quantization overview](./)
+- [Product Quantization (`pq`)](pq.md)
+- [Transform Quantizer (`tq`)](quantization_transform.md)
+- [IVF](../indexes/ivf.md)
+- [HGraph](../indexes/hgraph.md)
+- [Quantization Overview](./)

@@ -31,11 +31,17 @@ struct RaBitQSplitConfig {
     int64_t filter_bits{0};
     int64_t supplement_bits{0};
 
+    bool
+    operator==(const RaBitQSplitConfig&) const = default;
+
     int64_t
     TotalBits() const {
         return filter_bits + supplement_bits;
     }
 };
+
+RaBitQSplitConfig
+ParseRaBitQSplitBits(const JsonType& json);
 
 RaBitQSplitConfig
 ParseRaBitQSplitConfig(const JsonType& external_json);

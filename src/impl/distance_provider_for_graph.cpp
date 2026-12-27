@@ -120,6 +120,7 @@ BucketDistanceProvider::BucketDistanceProvider(std::shared_ptr<BucketInterface> 
                                                BucketIdType buckets_per_data)
     : BucketDistanceProvider(
           std::move(bucket), bucket_id, std::move(computer), {}, inner_ids, buckets_per_data) {
+    query_bias_ = bucket_->PrepareQueryBias(computer_, bucket_id_);
 }
 
 float
@@ -127,7 +128,7 @@ BucketDistanceProvider::QueryDistance(InnerIdType id, QueryContext* ctx) const {
     if (not IsValid(id)) {
         return std::numeric_limits<float>::infinity();
     }
-    const auto distance = bucket_->QueryOneById(computer_, bucket_id_, id);
+    const auto distance = bucket_->QueryOneWithBias(computer_, bucket_id_, id, query_bias_);
     if (ctx != nullptr and ctx->stats != nullptr) {
         ctx->stats->AddDistance(ctx->distance_phase, bucket_->backend_);
     }
@@ -145,7 +146,7 @@ BucketDistanceProvider::BatchQueryDistance(float* distances,
             distances[i] = std::numeric_limits<float>::infinity();
             continue;
         }
-        distances[i] = bucket_->QueryOneById(computer_, bucket_id_, ids[i]);
+        distances[i] = bucket_->QueryOneWithBias(computer_, bucket_id_, ids[i], query_bias_);
         ++evaluated;
     }
     if (ctx != nullptr and ctx->stats != nullptr) {

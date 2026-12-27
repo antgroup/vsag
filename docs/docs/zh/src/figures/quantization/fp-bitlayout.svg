@@ -9,6 +9,7 @@
     .lbl-muted { fill: #6e6a66; }
     .lbl-light { fill: #ffffff; }
   </style>
+  <rect width="720" height="300" rx="8" fill="#ffffff"/>
 
   <text class="lbl" x="20" y="24">IEEE 754 / bf16 位宽布局</text>
 

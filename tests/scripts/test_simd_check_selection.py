@@ -231,10 +231,49 @@ class GitIntegration(unittest.TestCase):
         (self.root / self.path).rename(self.root / 'unrelated.yml')
         self.assertEqual(self.run_policy()['simd'], 'true')
 
+    def test_stale_event_base_with_upstream_workflow_edit_skips_action_revision_only(self):
+        stale_base = self.base
+        upstream = WORKFLOW.replace('COMPILE_JOBS=4', 'COMPILE_JOBS=8')
+        self.write(self.path, upstream)
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'upstream workflow tweak')
+        updated_main = self.git('rev-parse', 'HEAD').decode().strip()
+
+        self.git('checkout', '-qb', 'pr', updated_main)
+        self.write(self.path, upstream.replace('@v4', '@v5'))
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'bump action only')
+        head = self.git('rev-parse', 'HEAD').decode().strip()
+
+        self.git('checkout', '--detach', updated_main)
+        self.git('merge', '--no-ff', '-qm', 'Merge PR into main', head)
+
+        event = {'action': 'synchronize', 'pull_request': {
+            'base': {'ref': 'main', 'sha': stale_base}, 'head': {'sha': head}}}
+        event_file = self.root / 'event.json'
+        event_file.write_text(json.dumps(event))
+        output = self.root / 'outputs'
+        result = subprocess.run(
+            [os.sys.executable, str(ROOT / 'scripts/ci/checks_policy.py')],
+            cwd=self.root, capture_output=True, text=True,
+            env={**os.environ, 'GITHUB_EVENT_NAME': 'pull_request',
+                 'GITHUB_EVENT_PATH': str(event_file), 'GITHUB_OUTPUT': str(output)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.assertEqual(outputs['simd'], 'false')
+
     def test_unreadable_blob_keeps_selection(self):
         event = {'action': 'synchronize', 'pull_request': {
             'base': {'sha': self.base}, 'head': {'sha': self.base}}}
-        with patch.object(policy, 'git', side_effect=[self.base.encode(), subprocess.CalledProcessError(128, 'git')]):
+
+        def fake_git(*args):
+            if args and args[0] == 'show':
+                raise subprocess.CalledProcessError(128, 'git')
+            if args and args[0] == 'merge-base' and '--is-ancestor' not in args:
+                return self.base.encode()
+            return b''
+
+        with patch.object(policy, 'git', side_effect=fake_git):
             self.assertEqual(policy.action_revision_paths('pull_request', event, [self.path]), set())
 
 

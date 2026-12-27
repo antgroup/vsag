@@ -1,5 +1,10 @@
 name: tsan-build-and-test-test-tsan
 description: Shared test_tsan execution; callers own runners and dependencies.
+inputs:
+  log-file:
+    description: Optional path to tee Catch2 console output for count reporting.
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -14,12 +19,18 @@ runs:
     - name: Run TSAN tests
       env:
         OPENBLAS_NUM_THREADS: "1"
-      shell: sh
+        TSAN_LOG_FILE: ${{ inputs.log-file }}
+      shell: bash
       run: |
+        set -o pipefail
         echo race:libomp.so > omp.supp
         echo race:libomp.so.5 >> omp.supp
         echo race:fmt::v10::detail::format_decimal >> omp.supp
         echo "race:libmkl_intel_thread.so.2" >> omp.supp
         export TSAN_OPTIONS=suppressions=omp.supp
         chmod +x ./build/tests/functests
-        ./build/tests/functests "[concurrent]~[daily]"
+        if [ -n "$TSAN_LOG_FILE" ]; then
+          ./build/tests/functests "[concurrent]~[daily]" 2>&1 | tee "$TSAN_LOG_FILE"
+        else
+          ./build/tests/functests "[concurrent]~[daily]"
+        fi

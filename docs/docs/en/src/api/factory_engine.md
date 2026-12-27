@@ -1,33 +1,41 @@
+<!-- vsag-doc
+tier: 1
+category: api
+status: recommended
+languages: cpp
+-->
+
 # Factory & Engine
 
-Every VSAG workflow begins by obtaining an `Index`. There are two entry points:
+Every C++ workflow obtains an `Index` instance through one of two entry points:
 
-- [`Factory`](#factory) — the simplest way to create an index or a file reader. It uses a default
-  (or caller-supplied) allocator and manages resources internally.
-- [`Engine`](#engine) — an explicit owner of shared resources (allocator + thread pool). Use it
-  when you want several indexes to share one memory allocator / thread pool, or when you need
-  deterministic control over resource lifetime.
+- [`Factory`](#factory) — stateless static helpers for creating an index, local-file or callback readers, and user-defined IO adapters with a default or caller-supplied allocator.
+- [`Engine`](#engine) — explicit resource coordinator that binds a [`Resource`](resource.md#resource) (or [`SearchResource`](resource.md#searchresource)) so multiple indexes share one allocator and thread-pool configuration.
 
-This page also documents the process-level [initialization helpers](#library-initialization).
+This page also covers the process-level [initialization helpers](#library-initialization).
 
 ## Library initialization
 
 ```cpp
+#include <string>
 #include <vsag/vsag.h>
 
-vsag::init();                       // call once, before any other API
-std::string ver = vsag::version();  // e.g. the git-derived build string
+void
+init_vsag() {
+    vsag::init();                       // call once before other VSAG APIs
+    std::string ver = vsag::version();  // git-derived build string
+    (void)ver;
+}
 ```
 
 | Function | Signature | Notes |
-|----------|-----------|-------|
-| `vsag::init` | `bool init()` | One-time process initialization. Returns `true`. |
-| `vsag::version` | `std::string version()` | Build version derived from the git revision. |
+| --- | --- | --- |
+| `vsag::init` | `bool init()` | Performs one-time process initialization and returns `true`. |
+| `vsag::version` | `std::string version()` | Returns the build version string derived from the git revision. |
 
 ## Factory
 
-Declared in `vsag/factory.h`. `Factory` is a stateless utility class with only static methods; it
-cannot be instantiated.
+Declared in `include/vsag/factory.h`. `Factory` exposes static factory functions only and cannot be instantiated.
 
 ### `CreateIndex`
 
@@ -36,32 +44,48 @@ static tl::expected<std::shared_ptr<Index>, Error>
 CreateIndex(const std::string& name,
             const std::string& parameters,
             Allocator* allocator = nullptr);
+
+static tl::expected<std::shared_ptr<Index>, Error>
+CreateIndex(const std::string& name,
+            const std::string& parameters,
+            const UserDefinedIOSet& user_defined_ios,
+            Allocator* allocator = nullptr);
 ```
 
-Creates an index of the given type.
+Creates an index configured by `name` and JSON `parameters`.
 
 | Parameter | Description |
-|-----------|-------------|
-| `name` | Index type name, e.g. `"hgraph"`, `"ivf"`, `"brute_force"`, `"sindi"`, `"pyramid"`. Removed names such as `"hnsw"`, `"fresh_hnsw"`, and `"diskann"` return `UNSUPPORTED_INDEX`. |
-| `parameters` | A JSON string describing the index configuration (dtype, dim, metric, index-specific keys). See [Index Parameters](../resources/index_parameters.md). |
-| `allocator` | Optional custom [`Allocator`](resource.md#allocator). When `nullptr`, VSAG uses a built-in default allocator. The caller must keep the allocator alive for the whole lifetime of the returned index. |
+| --- | --- |
+| `name` | Factory name such as `"hgraph"`, `"ivf"`, `"sindi_v2"`, `"simq"`, `"lazy_hgraph"`, `"pyramid"`, `"brute_force"`, `"warp"`, or legacy `"sindi"`. |
+| `parameters` | JSON configuration string specifying `dtype`, `metric_type`, `dim`, and `index_param`. See [Indexes](../indexes/) and [Index Parameters](../resources/index_parameters.md). |
+| `user_defined_ios` | Optional [`UserDefinedIOSet`](serialization.md#userdefinedioset) binding named external `Reader` + `Writer` pairs for `"user_defined_io"` storage. |
+| `allocator` | Optional [`Allocator`](resource.md#allocator). Pass `nullptr` for the built-in allocator; external allocators must outlive the returned index. |
 
-Returns a `std::shared_ptr<Index>` on success, or an `Error` (typically `UNSUPPORTED_INDEX` for an
-unknown `name`, or `INVALID_ARGUMENT` for malformed `parameters`).
+- Retired factory names (`"hnsw"`, `"fresh_hnsw"`, `"diskann"`) return `ErrorType::UNSUPPORTED_INDEX`; malformed JSON parameters return `ErrorType::INVALID_ARGUMENT`.
 
 ```cpp
-auto index = vsag::Factory::CreateIndex("hgraph", R"(
-{
-    "dtype": "float32",
-    "metric_type": "l2",
-    "dim": 128,
-    "index_param": { "base_quantization_type": "sq8" }
-})");
-if (not index.has_value()) {
-    std::cerr << index.error().message << std::endl;
-    return;
+#include <iostream>
+#include <memory>
+#include <vsag/vsag.h>
+
+std::shared_ptr<vsag::Index>
+make_hgraph() {
+    auto index = vsag::Factory::CreateIndex("hgraph", R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 128,
+        "index_param": {
+            "base_quantization_type": "sq8",
+            "precise_quantization_type": "fp32",
+            "use_reorder": true
+        }
+    })");
+    if (not index.has_value()) {
+        std::cerr << index.error().message << '\n';
+        return nullptr;
+    }
+    return index.value();
 }
-std::shared_ptr<vsag::Index> hgraph = index.value();
 ```
 
 ### `CreateLocalFileReader`
@@ -71,57 +95,93 @@ static std::shared_ptr<Reader>
 CreateLocalFileReader(const std::string& filename, int64_t base_offset, int64_t size);
 ```
 
-Creates a [`Reader`](serialization.md#reader) that reads a window of a local file starting at
-`base_offset` for `size` bytes. This is most often used to build a [`ReaderSet`](serialization.md#readerset)
-for streaming deserialization of on-disk indexes. Unlike the methods above, it returns a plain
-`std::shared_ptr` (there is no fallible `Error` channel).
+Creates a [`Reader`](serialization.md#reader) over a byte window `[base_offset, base_offset + size)` of a local file. Callers use it to populate a [`ReaderSet`](serialization.md#readerset) or [`LoadParameters`](serialization.md#loadparameters) for on-demand disk reads without loading the entire file into memory.
+
+### `CreateReadFuncReader` and `CreateUserDefinedIO`
+
+Declared in `include/vsag/factory.h` alongside three callback type aliases:
+
+```cpp
+using ReadFunc = std::function<void(uint64_t, uint64_t, void*)>;
+using WriteFunc = std::function<void(uint64_t, uint64_t, const void*)>;
+using ResizeFunc = std::function<void(uint64_t)>;
+
+static std::shared_ptr<Reader>
+CreateReadFuncReader(ReadFunc read_func, uint64_t size);
+
+static std::shared_ptr<Reader>
+CreateReadFuncReader(ReadFunc read_func, uint64_t base_offset, uint64_t size);
+
+static UserDefinedIOPair
+CreateUserDefinedIO(ReadFunc read_func,
+                    WriteFunc write_func,
+                    ResizeFunc resize_func,
+                    uint64_t initial_size);
+```
+
+| Helper | Return type | Purpose |
+| --- | --- | --- |
+| `CreateReadFuncReader(read_func, size)` | `std::shared_ptr<Reader>` | Wraps a synchronous `(offset, len, dest)` callback as a `Reader` of `size` bytes. |
+| `CreateReadFuncReader(read_func, base_offset, size)` | `std::shared_ptr<Reader>` | Adds `base_offset` to every read offset before invoking `read_func`. |
+| `CreateUserDefinedIO(read_func, write_func, resize_func, initial_size)` | [`UserDefinedIOPair`](serialization.md#userdefinedioset) | Creates a paired `Reader` and `Writer` sharing one synchronized storage adapter. |
+
+- `CreateUserDefinedIO` invokes `read_func`, `write_func`, and `resize_func` under an internal mutex; those callbacks must not re-enter the returned `Reader` or `Writer` (including `Reader::Size()`) and must throw on storage failure.
+- Register the returned pair in a [`UserDefinedIOSet`](serialization.md#userdefinedioset) and pass it to `CreateIndex`. See [User-defined IO and custom Reader](../tuning/runtime_integration.md#user-defined-io) and `examples/cpp/200_user_defined_io.cpp`.
 
 ## Engine
 
-Declared in `vsag/engine.h`. An `Engine` binds a [`Resource`](resource.md#resource) (allocator +
-thread pool) and lets you create indexes that share it. The engine never takes ownership of a
-`Resource*` passed to it; you control its lifetime.
+Declared in `include/vsag/engine.h`. `Engine` binds a caller-managed [`Resource`](resource.md#resource) (or [`SearchResource`](resource.md#searchresource)) so all indexes created through the engine share the same allocator, thread pool, and optional query execution context. `Engine` borrows the `Resource*` pointer and never deletes it; keep the `Resource` object alive while the `Engine` is in use.
 
 ```cpp
-vsag::Resource resource(vsag::Engine::CreateDefaultAllocator().get(), nullptr);
-vsag::Engine engine(&resource);
+#include <vsag/vsag.h>
 
-auto index = engine.CreateIndex("hgraph", params);
-// ... use index ...
+void
+engine_example(const char* params) {
+    auto allocator = vsag::Engine::CreateDefaultAllocator();
+    auto pool = vsag::Engine::CreateThreadPool(4).value();
+    vsag::Resource resource(allocator, pool);
+    vsag::Engine engine(&resource);
 
-engine.Shutdown();   // release engine-held state; warns on dangling references
+    auto index = engine.CreateIndex("hgraph", params);
+    (void)index;
+
+    engine.Shutdown();  // release engine references; warns if external handles outlive shutdown
+}
 ```
 
 ### Constructor & lifecycle
 
 | Member | Signature | Description |
-|--------|-----------|-------------|
-| Constructor | `explicit Engine(Resource* resource)` | Binds an externally-owned `Resource`. The `Resource` is **not** managed by the engine. |
-| `Shutdown` | `void Shutdown()` | Gracefully tears down engine-held state. Warns if external references to engine resources still exist, guarding against dangling references. |
+| --- | --- | --- |
+| Constructor | `explicit Engine(Resource* resource)` | Binds an externally owned `Resource` (or `nullptr` to allocate a default internal resource). |
+| `Shutdown` | `void Shutdown()` | Releases engine-held resource references and logs a warning if external references remain active. |
 
 ### `CreateIndex`
 
 ```cpp
 [[nodiscard]] tl::expected<std::shared_ptr<Index>, Error>
 CreateIndex(const std::string& name, const std::string& parameters);
+
+[[nodiscard]] tl::expected<std::shared_ptr<Index>, Error>
+CreateIndex(const std::string& name,
+            const std::string& parameters,
+            const UserDefinedIOSet& user_defined_ios);
 ```
 
-Same semantics as [`Factory::CreateIndex`](#createindex), except the index is created against the
-engine's shared `Resource` (allocator and thread pool) instead of a per-call allocator.
+Matches [`Factory::CreateIndex`](#createindex), except the created index binds the engine's shared `Resource` (allocator, thread pool, and optional `SearchResource` query pools) instead of a standalone allocator pointer.
 
 ### Static resource helpers
 
 | Member | Signature | Description |
-|--------|-----------|-------------|
-| `CreateDefaultAllocator` | `static std::shared_ptr<Allocator> CreateDefaultAllocator()` | Creates VSAG's built-in allocator. Returns an empty pointer on failure — check for null. |
-| `CreateThreadPool` | `static tl::expected<std::shared_ptr<ThreadPool>, Error> CreateThreadPool(uint32_t num_threads)` | Creates a thread pool with `num_threads` workers. Returns an `Error` for an invalid count. |
+| --- | --- | --- |
+| `CreateDefaultAllocator` | `static std::shared_ptr<Allocator> CreateDefaultAllocator()` | Creates VSAG's default allocator; returns an empty `std::shared_ptr` on failure, so check for null. |
+| `CreateThreadPool` | `static tl::expected<std::shared_ptr<ThreadPool>, Error> CreateThreadPool(uint32_t num_threads)` | Creates a worker pool with `num_threads` threads, or returns `Error` when `num_threads` is invalid. |
 
-See [Resource Management](resource.md) for how `Resource`, `Allocator`, and `ThreadPool` fit
-together, and `examples/cpp/201_custom_allocator.cpp` / `203_custom_thread_pool.cpp` for runnable
-samples.
+See [Resource Management](resource.md) for `Resource`, `SearchResource`, `Allocator`, and `ThreadPool` details, plus runnable samples in `examples/cpp/201_custom_allocator.cpp` and `examples/cpp/203_custom_thread_pool.cpp`.
 
 ## See also
 
-- [Index](index_class.md) — what you can do with the index once it is created.
-- [Resource Management](resource.md) — allocator, thread pool, and `Resource` details.
-- [Index Parameters](../resources/index_parameters.md) — the JSON schema accepted by `CreateIndex`.
+- [Index](index_class.md) — lifecycle, search, persistence, and diagnostic methods on `vsag::Index`.
+- [Resource Management](resource.md) — `Allocator`, `ThreadPool`, `Resource`, and `SearchResource`.
+- [Serialization Types](serialization.md) — `Reader`, `ReaderSet`, `Writer`, and `UserDefinedIOSet`.
+- [Index Parameters](../resources/index_parameters.md) — JSON configuration keys accepted by `CreateIndex`.

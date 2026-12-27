@@ -15,8 +15,13 @@
 
 #pragma once
 
+#include <optional>
+
 #include "algorithm/hgraph/hgraph.h"
+#include "analyze_io.h"
+#include "analyze_options.h"
 #include "analyzer.h"
+#include "vsag/filter.h"
 
 namespace vsag {
 
@@ -42,6 +47,12 @@ public:
 
     JsonType
     AnalyzeIndexBySearch(const vsag::SearchRequest& request) override;
+
+    /// Attributes, per analyzed query, why each reference neighbor was not returned. Reuses the
+    /// search-reasoning traces recorded by the ordinary search (expected_labels_); returns the
+    /// `missed_recall` object documented in the analysis contract.
+    JsonType
+    AnalyzeMissedRecall(const vsag::SearchRequest& request);
 
     Vector<int64_t>
     GetComponentCount();
@@ -76,10 +87,12 @@ public:
     float
     GetQueryQuantizationInversionRatio(const std::string& search_param);
 
-    float
+    /// Returns std::nullopt when no sampled query has a usable reference row.
+    std::optional<float>
     GetQueryAvgDistance();
 
-    float
+    /// Returns std::nullopt when no sampled query has a usable reference row.
+    std::optional<float>
     GetQuerySearchRecall(const std::string& search_param);
 
     float
@@ -94,8 +107,18 @@ public:
     GetStats() override;
 
 private:
+    /// Reference rows dropped while importing a supplied ground truth, for one query row.
+    struct SuppliedGroundtruthExclusions {
+        uint64_t removed{0};
+        uint64_t filtered_out{0};
+    };
+
     DatasetPtr
     make_query_dataset(const float* native_query) const;
+
+    /// Loads the datasets requested through the `analyze` params; throws on unreadable input.
+    void
+    load_analyze_inputs();
 
     void
     calculate_base_groundtruth();
@@ -103,11 +126,28 @@ private:
     void
     calculate_query_groundtruth();
 
+    /// Converts the supplied ground truth file into the internal per-query heaps.
+    void
+    import_supplied_groundtruth();
+
     void
     calculate_base_search_result(const std::string& search_param);
 
     void
     calculate_query_search_result(const std::string& search_param);
+
+    /// Copies one sample row (native dtype stored in float-sized scratch) into float32.
+    void
+    sample_to_float(const float* native_sample, float* out) const;
+
+    /// Exact distance between a query and a base vector under the index metric. For cosine both
+    /// vectors must already be normalized.
+    float
+    exact_distance(const float* query, const float* base) const;
+
+    /// Persists the auto-computed query ground truth, if one was computed and requested.
+    void
+    save_query_groundtruth();
 
     FlattenInterfacePtr
     select_precise_codes() const;
@@ -122,20 +162,24 @@ private:
     calculate_groundtruth(const Vector<float>& sample_datas,
                           const Vector<InnerIdType>& sample_ids,
                           UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth,
-                          uint32_t sample_siz);
+                          uint32_t sample_size,
+                          const FilterPtr& filter,
+                          const DatasetPtr& exact_base);
 
     float
     calculate_search_result(const Vector<float>& sample_datas,
                             const Vector<InnerIdType>& sample_ids,
                             UnorderedMap<InnerIdType, Vector<LabelType>>& search_result,
                             const std::string& search_param,
-                            uint32_t sample_size);
+                            uint32_t sample_size,
+                            const FilterPtr& filter);
 
-    static float
+    /// Averages the distances of every reference row; std::nullopt when all rows are empty.
+    static std::optional<float>
     get_avg_distance(const Vector<InnerIdType>& sample_ids,
                      const UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth) {
         float dist_sum = 0.0F;
-        uint32_t dist_count = 0;
+        uint64_t dist_count = 0;
         for (const auto& id : sample_ids) {
             const auto& result = ground_truth.at(id);
             const auto* data = result->GetData();
@@ -144,14 +188,30 @@ private:
                 dist_count++;
             }
         }
+        if (dist_count == 0) {
+            return std::nullopt;
+        }
         return dist_sum / static_cast<float>(dist_count);
     }
 
-    float
+    /// Averages the recall of every row that has a non-empty reference; std::nullopt when no row
+    /// has one (for example when a filter rejects every reference neighbor).
+    std::optional<float>
     get_search_recall(uint32_t sample_size,
                       const Vector<InnerIdType>& sample_ids,
                       const UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth,
                       const UnorderedMap<InnerIdType, Vector<LabelType>>& search_result);
+
+    /// Labels and reference distances of the neighbors of one query row that can still be
+    /// returned: present in the index and accepted by the request filter, ordered nearest-first.
+    std::vector<std::pair<LabelType, float>>
+    collect_reference_labels(InnerIdType sample_id) const;
+
+    /// Distances of `labels` under the search codes (`precise` false) or the exact codes.
+    std::vector<float>
+    distances_by_label(const DatasetPtr& query,
+                       const std::vector<LabelType>& labels,
+                       bool precise) const;
 
 private:
     const HGraph* hgraph_;
@@ -173,6 +233,18 @@ private:
 
     uint32_t topk_{100};
     std::string search_params_;
+
+    /// Analyze inputs of the current query analysis.
+    AnalyzeOptions analyze_options_;
+    DatasetPtr supplied_base_{nullptr};
+    DatasetPtr supplied_groundtruth_{nullptr};
+    FilterPtr filter_{nullptr};
+    /// Inner-id filter the search builds from `filter_`: it also rejects deleted vectors.
+    FilterPtr reference_filter_{nullptr};
+    /// Reference rows dropped while importing a supplied ground truth, indexed by query row.
+    std::vector<SuppliedGroundtruthExclusions> groundtruth_exclusions_;
+    /// How the recall reference was obtained: analysis_reference::kExact / kApproximate / kNone.
+    std::string reference_{analysis_reference::kNone};
 };
 
 }  // namespace vsag

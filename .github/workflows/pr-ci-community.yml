@@ -18,16 +18,31 @@ on:
       team-linux:
         type: boolean
         default: false
+      approval-enforced:
+        type: boolean
+        default: false
+      admitted-head-sha:
+        type: string
+        default: ''
 
 permissions:
   contents: read
   pull-requests: read
+
+env:
+  CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   changes:
     if: inputs.core
     name: Detect Changes
     runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
     outputs:
       cpp: ${{ steps.changes.outputs.cpp }}
       cmake: ${{ steps.changes.outputs.cmake }}
@@ -35,6 +50,204 @@ jobs:
       python: ${{ steps.changes.outputs.python }}
       wheel: ${{ steps.changes.outputs.wheel }}
     steps:
+      - name: Recheck live approval before hosted builds
+        if: inputs.approval-enforced
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          ADMITTED_HEAD_SHA: ${{ inputs.admitted-head-sha }}
+        with:
+          script: |
+            const SHA_RE = /^[a-f0-9]{40}$/;
+            const LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
+            const DECIMAL_RE = /^[1-9][0-9]{0,19}$/;
+            const ACTIONS_APP_ID = 15368;
+            const OVERRIDE_CMD_RE = /^\/ci[ \t]+emergency-run[ \t]+([0-9a-f]{40})[ \t]+([^\r\n]+)$/;
+            // BEGIN APPROVAL POLICY VALIDATOR
+            const validateApprovalPolicy = (raw) => {
+              const policy = JSON.parse(raw);
+              if (!policy || Array.isArray(policy) || typeof policy !== 'object') {
+                throw new Error('approval policy must be a JSON object');
+              }
+              const keys = Object.keys(policy).sort().join(',');
+              if (keys !== 'enabled,pilot_prs,required_reviewers') {
+                throw new Error('approval policy schema mismatch');
+              }
+              if (typeof policy.enabled !== 'boolean') {
+                throw new Error('approval policy enabled must be a boolean');
+              }
+              if (policy.pilot_prs !== null) {
+                if (!Array.isArray(policy.pilot_prs) || policy.pilot_prs.length > 1000 ||
+                    !policy.pilot_prs.every(n => Number.isSafeInteger(n) && n > 0)) {
+                  throw new Error('approval policy pilot_prs must be null or positive PR numbers');
+                }
+              }
+              if (!Array.isArray(policy.required_reviewers) ||
+                  policy.required_reviewers.length < 1 || policy.required_reviewers.length > 20) {
+                throw new Error('approval policy required_reviewers must be a non-empty array');
+              }
+              const seenIds = new Set();
+              const seenLogins = new Set();
+              for (const reviewer of policy.required_reviewers) {
+                if (!reviewer || Array.isArray(reviewer) || typeof reviewer !== 'object' ||
+                    Object.keys(reviewer).sort().join(',') !== 'id,login' ||
+                    !Number.isSafeInteger(reviewer.id) || reviewer.id <= 0 ||
+                    typeof reviewer.login !== 'string' || !LOGIN_RE.test(reviewer.login)) {
+                  throw new Error('invalid required_reviewers entry');
+                }
+                const lower = reviewer.login.toLowerCase();
+                if (seenIds.has(reviewer.id) || seenLogins.has(lower)) {
+                  throw new Error('duplicate required_reviewers entry');
+                }
+                seenIds.add(reviewer.id);
+                seenLogins.add(lower);
+              }
+              return policy;
+            };
+            // END APPROVAL POLICY VALIDATOR
+            const frozenHeadSha = process.env.ADMITTED_HEAD_SHA || '';
+            const prNumber = context.payload.pull_request?.number;
+            const repositoryId = context.payload.repository?.id;
+            if (context.repo.owner !== 'antgroup' || context.repo.repo !== 'vsag' ||
+                !Number.isSafeInteger(prNumber) || prNumber < 1 ||
+                !Number.isSafeInteger(repositoryId) || repositoryId < 1 ||
+                !SHA_RE.test(frozenHeadSha)) {
+              core.setFailed('Invalid Community CI live approval recheck context.');
+              return;
+            }
+            const {data: pr} = await github.rest.pulls.get({
+              owner: 'antgroup', repo: 'vsag', pull_number: prNumber,
+            });
+            if (pr.state !== 'open' || pr.draft ||
+                pr.base?.repo?.full_name !== 'antgroup/vsag' ||
+                pr.base?.ref !== 'main' || pr.head?.sha !== frozenHeadSha) {
+              core.setFailed(`Community CI aborted: PR #${prNumber} state or head SHA changed before builds started.`);
+              return;
+            }
+            const {data: main} = await github.rest.repos.getCommit({
+              owner: 'antgroup', repo: 'vsag', ref: 'main',
+            });
+            const {data: policyFile} = await github.rest.repos.getContent({
+              owner: 'antgroup', repo: 'vsag', path: '.github/ci-approval.json', ref: main.sha,
+            });
+            if (policyFile.type !== 'file' || policyFile.encoding !== 'base64' ||
+                !Number.isSafeInteger(policyFile.size) || policyFile.size < 0 || policyFile.size > 16384) {
+              throw new Error('invalid approval policy file in Community CI');
+            }
+            const policy = validateApprovalPolicy(Buffer.from(policyFile.content, 'base64').toString('utf8'));
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner: 'antgroup', repo: 'vsag', pull_number: prNumber, per_page: 100,
+            });
+            let latestBlockingMs = 0;
+            const dismissedReviewIds = new Set();
+            const headDismissedIds = new Set();
+            const missing = [];
+            for (const reviewer of policy.required_reviewers) {
+              const relevant = (reviews || []).filter(r =>
+                r?.user?.id === reviewer.id &&
+                ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(String(r.state || '').toUpperCase())
+              );
+              relevant.sort((a, b) => {
+                const ta = Date.parse(a.submitted_at || '') || 0;
+                const tb = Date.parse(b.submitted_at || '') || 0;
+                if (ta !== tb) return ta - tb;
+                return (Number(a.id) || 0) - (Number(b.id) || 0);
+              });
+              for (const r of relevant) {
+                const st = String(r.state || '').toUpperCase();
+                if (st === 'CHANGES_REQUESTED') {
+                  const ts = Date.parse(r.submitted_at || '');
+                  if (Number.isFinite(ts) && ts > latestBlockingMs) latestBlockingMs = ts;
+                } else if (st === 'DISMISSED') {
+                  const revId = Number(r.id);
+                  if (Number.isSafeInteger(revId) && revId > 0) {
+                    dismissedReviewIds.add(revId);
+                    if (r.commit_id === frozenHeadSha) headDismissedIds.add(revId);
+                  }
+                }
+              }
+              const latest = relevant[relevant.length - 1];
+              if (!latest || String(latest.state || '').toUpperCase() !== 'APPROVED' || latest.commit_id !== frozenHeadSha) {
+                missing.push(`@${reviewer.login}`);
+              }
+            }
+            if (missing.length === 0) return;
+
+            const overrideChecks = await github.paginate(github.rest.checks.listForRef, {
+              owner: 'antgroup', repo: 'vsag', ref: frozenHeadSha,
+              check_name: 'PR CI Emergency Override', app_id: ACTIONS_APP_ID, filter: 'all', per_page: 100,
+            });
+            const prefix = `override/pr/${repositoryId}/${prNumber}/${frozenHeadSha}/`;
+            const candidates = (overrideChecks || [])
+              .filter(c =>
+                c?.name === 'PR CI Emergency Override' && c?.app?.id === ACTIONS_APP_ID &&
+                c?.head_sha === frozenHeadSha && c?.status === 'completed' &&
+                c?.conclusion === 'neutral' && typeof c?.external_id === 'string' &&
+                c.external_id.startsWith(prefix) && typeof c?.output?.text === 'string' &&
+                c.output.text.length <= 4096
+              )
+              .sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+            let latestRevocationMs = latestBlockingMs;
+            if (candidates.length > 0 && dismissedReviewIds.size > 0) {
+              const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                owner: 'antgroup', repo: 'vsag', issue_number: prNumber, per_page: 100,
+              });
+              const matchedDismissedIds = new Set();
+              for (const ev of timeline || []) {
+                if (ev?.event !== 'review_dismissed') continue;
+                const revId = Number(ev?.dismissed_review?.review_id);
+                if (!dismissedReviewIds.has(revId)) continue;
+                const ts = Date.parse(ev.created_at || '');
+                if (!Number.isFinite(ts)) throw new Error('dismissed review timeline event timestamp unavailable');
+                matchedDismissedIds.add(revId);
+                if (ts > latestRevocationMs) latestRevocationMs = ts;
+              }
+              for (const headDismissedId of headDismissedIds) {
+                if (!matchedDismissedIds.has(headDismissedId)) {
+                  throw new Error('dismissed review timestamp unavailable in PR timeline');
+                }
+              }
+            }
+            for (const c of candidates) {
+              let payload;
+              try { payload = JSON.parse(c.output.text); } catch { continue; }
+              const grantedMs = Date.parse(payload?.grantedAt || '');
+              if (!payload || payload.schemaVersion !== 1 ||
+                  payload.repository !== 'antgroup/vsag' ||
+                  payload.repositoryId !== String(repositoryId) ||
+                  payload.pullRequest !== String(prNumber) ||
+                  payload.headSha !== frozenHeadSha ||
+                  !DECIMAL_RE.test(String(payload.commentId)) ||
+                  !DECIMAL_RE.test(String(payload.workflowRunId)) ||
+                  c.external_id !== `${prefix}${payload.commentId}` ||
+                  !Number.isFinite(grantedMs) ||
+                  (latestRevocationMs > 0 && latestRevocationMs >= grantedMs)) {
+                continue;
+              }
+              const {data: run} = await github.rest.actions.getWorkflowRun({
+                owner: 'antgroup', repo: 'vsag', run_id: Number(payload.workflowRunId),
+              });
+              if (run?.event !== 'issue_comment' || run?.head_branch !== 'main' ||
+                  run?.head_repository?.full_name !== 'antgroup/vsag' ||
+                  run?.path !== '.github/workflows/pr-ci-emergency.yml' ||
+                  run?.status !== 'completed' || run?.conclusion !== 'success' ||
+                  (run?.run_attempt !== undefined && run.run_attempt !== 1) ||
+                  run?.actor?.login?.toLowerCase() !== String(payload.actor || '').toLowerCase()) {
+                continue;
+              }
+              const {data: comment} = await github.rest.issues.getComment({
+                owner: 'antgroup', repo: 'vsag', comment_id: Number(payload.commentId),
+              });
+              const cmdMatch = (typeof comment?.body === 'string' ? comment.body.trim() : '').match(OVERRIDE_CMD_RE);
+              if (cmdMatch && cmdMatch[1] === frozenHeadSha &&
+                  cmdMatch[2].trim() === String(payload.reason || '').trim() &&
+                  (typeof comment?.created_at !== 'string' || comment.created_at === payload.grantedAt) &&
+                  typeof comment?.issue_url === 'string' &&
+                  comment.issue_url.endsWith(`/repos/antgroup/vsag/issues/${prNumber}`) &&
+                  comment?.user?.login?.toLowerCase() === String(payload.actor || '').toLowerCase()) {
+                return;
+              }
+            }
+            core.setFailed(`Community CI aborted before hosted builds: required bot approval no longer holds for ${frozenHeadSha} (missing: ${missing.join(', ')}).`);
       - uses: actions/checkout@v5
       - uses: dorny/paths-filter@v4
         id: changes
@@ -63,7 +276,7 @@ jobs:
               - '.github/codecov.yml'
               - '.github/actions/coverage-*/**'
               - '.github/workflows/main-ci.yml'
-              - '.github/workflows/daily_test.yml'
+              - '.github/workflows/nightly-ci.yml'
               - '.github/workflows/pr-ci.yml'
               - '.github/workflows/pr-ci-community.yml'
               - '.github/workflows/pr-ci-team.yml'
@@ -100,7 +313,7 @@ jobs:
               - '.github/workflows/pr-ci.yml'
               - '.github/workflows/pr-ci-community.yml'
               - '.github/workflows/main-ci.yml'
-              - '.github/workflows/daily_test.yml'
+              - '.github/workflows/nightly-ci.yml'
               - '.github/workflows/pyvsag-testpypi.yml'
             # Main PR wheel inputs; python/cmake above retain formatting and legacy scope.
             # Ordinary installed tests need a fresh, same-SHA artifact (no published fallback).
@@ -143,7 +356,7 @@ jobs:
     needs: changes
     # Team checks run the same full-repository formatter for cpp changes.
     # Python-only changes still need Community formatting.
-    if: (needs.changes.outputs.cpp == 'true' || needs.changes.outputs.python == 'true') && !(github.event_name == 'pull_request' && github.base_ref == 'main' && inputs.team-linux && needs.changes.outputs.cpp == 'true')
+    if: (needs.changes.outputs.cpp == 'true' || needs.changes.outputs.python == 'true') && !((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && inputs.team-linux && needs.changes.outputs.cpp == 'true')
     runs-on: ubuntu-24.04
     # Docker Hub alternative: vsaglib/vsag:ci-main-base
     container: ghcr.io/antgroup/vsag:ci-main-base
@@ -165,13 +378,59 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Test coverage configuration
+        id: coverage-config-tests
+        shell: bash
         run: |
-          python3 -m unittest tests/scripts/coverage_diagnostics_test.py
-          python3 -m unittest tests/scripts/simd_coverage_test.py
+          set -o pipefail
+          ut_dir="$RUNNER_TEMP/community-coverage-config-ut"
+          rm -rf "$ut_dir" && mkdir -p "$ut_dir"
+          ut_idx=0
+          run_ut() {
+            ut_idx=$((ut_idx + 1))
+            local log
+            log="$ut_dir/$(printf '%03d' "$ut_idx").log"
+            set +e
+            "$@" 2>"$log"
+            local rc=$?
+            set -e
+            cat "$log" >&2
+            printf '__VSAG_UNITTEST_EXIT__=%d\n' "$rc" >> "$log"
+            return "$rc"
+          }
+          run_ut python3 -m unittest tests/scripts/coverage_diagnostics_test.py
+          run_ut python3 -m unittest tests/scripts/simd_coverage_test.py
           bash -n scripts/coverage/run_simd_coverage.sh
           bash -n scripts/coverage/collect_cpp_coverage.sh
           bash -n scripts/coverage/check_cov.sh
           bash -n scripts/testing/test_parallel_bg.sh
+      - name: Record coverage configuration test counts
+        if: always()
+        shell: bash
+        env:
+          STEP_OUTCOME: ${{ steps.coverage-config-tests.outcome }}
+        run: |
+          status="passed"
+          if [ "$STEP_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-coverage-config \
+            --job "Community / Coverage Configuration" \
+            --route community \
+            --status "$status" \
+            --unittest-dir "$RUNNER_TEMP/community-coverage-config-ut" \
+            --expected-unittest-runs 2 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-coverage-config.json"
+      - name: Upload coverage configuration test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-coverage-config-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-coverage-config.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   build-asan-x86:
     name: ASan Build X86
@@ -196,16 +455,62 @@ jobs:
         run: |
           python3 scripts/linters/prepare_lint_base.py
       - name: Test CI helper scripts
+        id: helper-scripts
+        shell: bash
         run: |
-          python3 -m unittest discover -s scripts/linters -p 'test_*.py'
-          python3 -m unittest tests/scripts/configure_git_safe_directory_test.py
-          python3 -m unittest tests/scripts/test_build_benchmark_workflow.py
-          python3 -m unittest tests/scripts/test_collect_build_metrics.py
-          python3 -m unittest tests/scripts/test_dependency_workflows.py
-          python3 -m unittest tests/scripts/test_asan_artifact_workflow.py
-          python3 -m unittest tests/scripts/test_toolchain_compatibility.py
-          python3 -m unittest tests/scripts/test_python_license.py
-          python3 -m unittest tests/scripts/test_local_build_wheel.py tests/scripts/test_macos_wheel_audit.py tests/scripts/test_macos_openmp.py
+          set -o pipefail
+          ut_dir="$RUNNER_TEMP/community-build-helpers-ut"
+          rm -rf "$ut_dir" && mkdir -p "$ut_dir"
+          ut_idx=0
+          run_ut() {
+            ut_idx=$((ut_idx + 1))
+            local log
+            log="$ut_dir/$(printf '%03d' "$ut_idx").log"
+            set +e
+            "$@" 2>"$log"
+            local rc=$?
+            set -e
+            cat "$log" >&2
+            printf '__VSAG_UNITTEST_EXIT__=%d\n' "$rc" >> "$log"
+            return "$rc"
+          }
+          run_ut python3 -m unittest discover -s scripts/linters -p 'test_*.py'
+          run_ut python3 -m unittest tests/scripts/configure_git_safe_directory_test.py
+          run_ut python3 -m unittest tests/scripts/test_build_benchmark_workflow.py
+          run_ut python3 -m unittest tests/scripts/test_collect_build_metrics.py
+          run_ut python3 -m unittest tests/scripts/test_dependency_workflows.py
+          run_ut python3 -m unittest tests/scripts/test_asan_artifact_workflow.py
+          run_ut python3 -m unittest tests/scripts/test_toolchain_compatibility.py
+          run_ut python3 -m unittest tests/scripts/test_python_license.py
+          run_ut python3 -m unittest tests/scripts/test_local_build_wheel.py tests/scripts/test_macos_wheel_audit.py tests/scripts/test_macos_openmp.py
+      - name: Record CI helper test counts
+        if: always()
+        shell: bash
+        env:
+          STEP_OUTCOME: ${{ steps.helper-scripts.outcome }}
+        run: |
+          status="passed"
+          if [ "$STEP_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-build-helpers \
+            --job "Community / ASan Build X86" \
+            --route community \
+            --status "$status" \
+            --unittest-dir "$RUNNER_TEMP/community-build-helpers-ut" \
+            --expected-unittest-runs 9 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-build-helpers.json"
+      - name: Upload CI helper test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-build-helpers-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-build-helpers.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - name: Prepare Host
         run: |
           sudo env VSAG_INSTALL_INTEL_MKL=OFF bash ./scripts/deps/install_deps_ubuntu.sh
@@ -226,7 +531,7 @@ jobs:
           restore-keys: |
             external-${{ runner.os }}-${{ runner.arch }}-
       - name: Make Asan
-        # The source-build OpenBLAS path remains covered by daily_test.yml.
+        # The source-build OpenBLAS path remains covered by nightly-ci.yml.
         run: |
           export CMAKE_GENERATOR="Ninja"
           export CMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -294,7 +599,7 @@ jobs:
   build-asan-macos-arm64:
     name: ASan Build macOS arm64
     needs: [changes, format]
-    if: needs.changes.outputs.cpp == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
+    if: needs.changes.outputs.cpp == 'true' && !((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main')
     runs-on: macos-15
     steps:
       - name: Free Disk Space
@@ -319,7 +624,7 @@ jobs:
     needs: [changes, format]
     # Team-routed cpp changes intentionally skip the Community format job, so a skipped format
     # result must not skip the wheel build; failed or cancelled prerequisites still do.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.format.result == 'success' || needs.format.result == 'skipped') && ((github.event_name == 'pull_request' && github.base_ref == 'main' && needs.changes.outputs.wheel == 'true') || ((github.event_name != 'pull_request' || github.base_ref != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.format.result == 'success' || needs.format.result == 'skipped') && (((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && needs.changes.outputs.wheel == 'true') || (((github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || (github.base_ref || github.event.pull_request.base.ref) != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
     runs-on: ubuntu-24.04
     steps:
       - name: Free Disk Space
@@ -352,18 +657,24 @@ jobs:
           name: build-x86-${{ github.run_id }}
           path: ./build
       - name: Run Unittests
+        id: run-unittests
+        shell: bash
         run: |
+          set -o pipefail
           export LD_LIBRARY_PATH="$PWD/build/src:$PWD/build/tools/autotune"
           echo leak:libomp.so > omp.supp
           echo leak:libgomp.so >> omp.supp
           export LSAN_OPTIONS=suppressions=omp.supp
           chmod +x ./build/tests/unittests ./build/tools/eval/eval_dataset_test \
             ./build/tools/autotune/autotune_test
-          ./scripts/testing/test_parallel_by_name.sh unittests
-          ./build/tools/eval/eval_dataset_test -d yes
-          ./build/tools/autotune/autotune_test -d yes
+          ./scripts/testing/test_parallel_by_name.sh unittests '~[daily]~[nightly_matrix]'
+          ./build/tools/eval/eval_dataset_test -d yes 2>&1 | tee ./log/eval_dataset_test.log
+          ./build/tools/autotune/autotune_test -d yes 2>&1 | tee ./log/autotune_test.log
       - name: Test evaluation query preparation
+        id: query-split-tests
+        shell: bash
         run: |
+          set -o pipefail
           python3 -m venv "$RUNNER_TEMP/query-split-tests"
           "$RUNNER_TEMP/query-split-tests/bin/pip" install --disable-pip-version-check numpy h5py
           chmod +x ./build/tools/eval/eval_performance
@@ -371,7 +682,46 @@ jobs:
           export LSAN_OPTIONS="suppressions=$PWD/omp.supp"
           export OPENBLAS_NUM_THREADS=1
           VSAG_EVAL_BINARY="$PWD/build/tools/eval/eval_performance" \
-            "$RUNNER_TEMP/query-split-tests/bin/python" -m unittest tests/scripts/test_prepare_query_split.py -v
+            "$RUNNER_TEMP/query-split-tests/bin/python" -m unittest tests/scripts/test_prepare_query_split.py -v \
+            2>&1 | tee "$RUNNER_TEMP/query-split-ut.log"
+      - name: Record X86 unittest counts
+        if: always()
+        shell: bash
+        env:
+          UT_OUTCOME: ${{ steps.run-unittests.outcome }}
+          QS_OUTCOME: ${{ steps.query-split-tests.outcome }}
+        run: |
+          status="passed"
+          if [ "$UT_OUTCOME" != success ] || [ "$QS_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-unittests \
+            --job "Community / Test X86 Unittests" \
+            --route community \
+            --status "$status" \
+            --catch2-abort-log "./log/[hgraph].log" \
+            --catch2-abort-log "./log/[ivf].log" \
+            --catch2-abort-log "./log/[bruteforce].log" \
+            --catch2-abort-log "./log/[pyramid].log" \
+            --catch2-abort-log "./log/other.log" \
+            --expected-catch2-abort-runs 5 \
+            --catch2-log "./log/eval_dataset_test.log" \
+            --catch2-log "./log/autotune_test.log" \
+            --expected-catch2-runs 2 \
+            --unittest-log "$RUNNER_TEMP/query-split-ut.log" \
+            --expected-unittest-runs 1 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-unittests.json"
+      - name: Upload X86 unittest counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-unittests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-unittests.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - name: Upload Log
         uses: actions/upload-artifact@v6
         with:
@@ -405,14 +755,51 @@ jobs:
           name: build-x86-${{ github.run_id }}
           path: ./build
       - name: Run Functests
+        id: run-functests
+        shell: bash
         run: |
+          set -o pipefail
           echo leak:libomp.so > omp.supp
           echo leak:libgomp.so >> omp.supp
           export LSAN_OPTIONS=suppressions=omp.supp
           chmod +x ./build/tests/functests
-          ./scripts/testing/test_parallel_by_name.sh functests
+          ./scripts/testing/test_parallel_by_name.sh functests '~[daily]~[nightly_matrix]'
           chmod +x ./build/tests/eval_monitor_test
-          ./build/tests/eval_monitor_test -d yes
+          ./build/tests/eval_monitor_test -d yes 2>&1 | tee ./log/eval_monitor_test.log
+      - name: Record X86 funtest counts
+        if: always()
+        shell: bash
+        env:
+          FT_OUTCOME: ${{ steps.run-functests.outcome }}
+        run: |
+          status="passed"
+          if [ "$FT_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-functests \
+            --job "Community / Test X86 Functests" \
+            --route community \
+            --status "$status" \
+            --catch2-abort-log "./log/[hgraph].log" \
+            --catch2-abort-log "./log/[ivf].log" \
+            --catch2-abort-log "./log/[bruteforce].log" \
+            --catch2-abort-log "./log/[pyramid].log" \
+            --catch2-abort-log "./log/other.log" \
+            --expected-catch2-abort-runs 5 \
+            --catch2-log "./log/eval_monitor_test.log" \
+            --expected-catch2-runs 1 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-functests.json"
+      - name: Upload X86 funtest counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-functests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-functests.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - name: Upload Log
         uses: actions/upload-artifact@v6
         with:
@@ -447,15 +834,70 @@ jobs:
         shell: bash
         run: |
           export LD_LIBRARY_PATH="$PWD/build/src:$PWD/build/tools/autotune"
-          cd ./build/examples/cpp
-          for example in ./*; do
+          passed=0
+          failed=0
+          total=0
+          failed_case=""
+          examples=()
+          for example in ./build/examples/cpp/*; do
             filename=$(basename "$example")
             if [[ $filename =~ ^[0-9]{3} ]]; then
-              chmod +x $example
-              echo "Run $example"
-              $example
+              examples+=("$example")
             fi
           done
+          total=${#examples[@]}
+          rc=0
+          for example in "${examples[@]}"; do
+            chmod +x "$example"
+            echo "Run $example"
+            if "$example"; then
+              ((passed += 1))
+            else
+              ((failed += 1))
+              failed_case=$(basename "$example")
+              rc=1
+              break
+            fi
+          done
+          if [ "$total" -gt 0 ] && [ $((passed + failed)) -eq "$total" ]; then
+            avail=true
+            note=""
+          else
+            avail=false
+            note="Stopped early on example failure or no examples discovered."
+          fi
+          status="passed"
+          if [ "$rc" -ne 0 ]; then status="failed"; fi
+          args=(
+            write-suite
+            --head-sha "$CI_HEAD_SHA"
+            --run-id "$GITHUB_RUN_ID"
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+            --suite community-examples
+            --job "Community / Test Example X86"
+            --route community
+            --status "$status"
+            --available "$avail"
+            --note "$note"
+            --output "$RUNNER_TEMP/pr-ci-counts-community-examples.json"
+          )
+          if [ "$avail" = true ]; then
+            args+=(--passed "$passed" --skipped 0 --failed "$failed" --total "$total")
+          fi
+          if [ -n "$failed_case" ]; then
+            args+=(--failed-case "$failed_case")
+          fi
+          python3 scripts/ci/pr_test_counts.py "${args[@]}"
+          exit "$rc"
+      - name: Upload example test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-examples-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-examples.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   compatibility:
     name: Check Compatibility
@@ -507,7 +949,23 @@ jobs:
       - name: Fix Permissions
         run: chmod +x ./build/tools/check_compatibility/check_compatibility
       - name: Run Check Compatibility
-        run: BUILD_DIR=./build bash ./scripts/check_compatibility.sh
+        run: |
+          BUILD_DIR=./build \
+            VSAG_COMPAT_COUNTS_JSON="$RUNNER_TEMP/pr-ci-counts-community-compatibility.json" \
+            VSAG_CI_HEAD_SHA="$CI_HEAD_SHA" \
+            VSAG_COMPAT_SUITE=community-compatibility \
+            VSAG_COMPAT_JOB="Community / Check Compatibility" \
+            VSAG_COMPAT_ROUTE=community \
+            bash ./scripts/check_compatibility.sh
+      - name: Upload compatibility test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-compatibility-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-compatibility.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   # One py3-none wheel has to work on every supported CPython and on both numpy majors. Main PRs
   # run one primary environment; version branches and manual runs keep the full matrix.
@@ -516,11 +974,11 @@ jobs:
     needs: [changes, build-python-x86]
     # An explicit status function replaces the implicit success() check, which would otherwise
     # skip this job when the intentionally skipped Community format job is an ancestor.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.build-python-x86.result == 'success' && ((github.event_name == 'pull_request' && github.base_ref == 'main' && needs.changes.outputs.wheel == 'true') || ((github.event_name != 'pull_request' || github.base_ref != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.build-python-x86.result == 'success' && (((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && needs.changes.outputs.wheel == 'true') || (((github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || (github.base_ref || github.event.pull_request.base.ref) != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'main' && '{"include":[{"python":"3.12","numpy":"2.*"}]}' || '{"include":[{"python":"3.10","numpy":"1.26.*"},{"python":"3.11","numpy":"2.*"},{"python":"3.12","numpy":"2.*","openmp":true},{"python":"3.13","numpy":"2.*"},{"python":"3.14","numpy":"2.*"}]}') }}
+      matrix: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && '{"include":[{"python":"3.12","numpy":"2.*"}]}' || '{"include":[{"python":"3.10","numpy":"1.26.*"},{"python":"3.11","numpy":"2.*"},{"python":"3.12","numpy":"2.*","openmp":true},{"python":"3.13","numpy":"2.*"},{"python":"3.14","numpy":"2.*"}]}') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -546,6 +1004,42 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
           overwrite: true
+      - name: Record Python test counts
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+          IS_OPENMP: ${{ matrix.openmp && 'true' || 'false' }}
+          PY_VER: ${{ matrix.python }}
+          NP_VER: ${{ matrix.numpy }}
+        run: |
+          status="passed"
+          if [ "$JOB_STATUS" != success ]; then status="failed"; fi
+          args=(
+            from-python-json
+            --head-sha "$CI_HEAD_SHA"
+            --run-id "$GITHUB_RUN_ID"
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+            --expected-source-sha "$GITHUB_SHA"
+            --suite "community-python-py${PY_VER}"
+            --job "Community / Test Python X86 (py${PY_VER}, numpy ${NP_VER})"
+            --status "$status"
+            --json python-test-report/results.json
+            --output "$RUNNER_TEMP/pr-ci-counts-community-python.json"
+          )
+          if [ "$IS_OPENMP" = true ]; then
+            args+=(--json python-ordinary-report/results.json)
+          fi
+          python3 scripts/ci/pr_test_counts.py "${args[@]}"
+      - name: Upload Python test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-python-py${{ matrix.python }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-python.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   validate:
     if: inputs.run-docs
@@ -570,7 +1064,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Test merge-base selection
-        run: python3 tests/scripts/pr_simd_merge_base_test.py
+        id: merge-base-test
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tests/scripts/pr_simd_merge_base_test.py 2>&1 | tee "$RUNNER_TEMP/simd-merge-base-ut.log"
       - uses: ./.github/actions/prepare-fetchcontent
         with:
           include-tests: 'true'
@@ -587,6 +1085,7 @@ jobs:
           tar -xzf /tmp/lcov.tar.gz --strip-components=1 -C /tmp/lcov
           make -C /tmp/lcov SHELL=/bin/bash install
       - name: Compare base and merge candidate
+        id: simd-compare
         env:
           HEAD_SHA: ${{ github.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -610,6 +1109,37 @@ jobs:
           else
             echo 'SIMD coverage unavailable: build, test, or collection did not finish. No passing result is claimed.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record SIMD coverage test counts
+        if: always()
+        shell: bash
+        env:
+          MB_OUTCOME: ${{ steps.merge-base-test.outcome }}
+          CMP_OUTCOME: ${{ steps.simd-compare.outcome }}
+        run: |
+          status="passed"
+          if [ "$MB_OUTCOME" != success ] || [ "$CMP_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-simd \
+            --job "Community / SIMD Coverage" \
+            --route community \
+            --status "$status" \
+            --unittest-log "$RUNNER_TEMP/simd-merge-base-ut.log" \
+            --expected-unittest-runs 1 \
+            --catch2-log simd-coverage/head.log \
+            --expected-catch2-runs 1 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-simd.json"
+      - name: Upload SIMD coverage test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-simd-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-simd.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -645,7 +1175,7 @@ jobs:
     env:
       CORE: ${{ inputs.core }}
       CHANGES_RESULT: ${{ needs.changes.result }}
-      RUN_PYTHON: ${{ ((github.event_name == 'pull_request' && github.base_ref == 'main' && needs.changes.outputs.wheel == 'true') || ((github.event_name != 'pull_request' || github.base_ref != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
+      RUN_PYTHON: ${{ (((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && needs.changes.outputs.wheel == 'true') || (((github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || (github.base_ref || github.event.pull_request.base.ref) != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
       BUILD_RESULT: ${{ needs.build-python-x86.result }}
       TEST_RESULT: ${{ needs.test-python-x86.result }}
     steps:
@@ -692,6 +1222,123 @@ jobs:
           check_result Docs "$RUN_DOCS" "$DOCS_RESULT"
           check_result SIMD "$RUN_SIMD" "$SIMD_RESULT"
           check_result Lite "$RUN_LITE" "$LITE_RESULT"
+
+  counts-manifest:
+    name: Community Counts Manifest
+    needs: [changes, format, coverage-config, build-asan-x86, test-asan-x86-unittests, test-asan-x86-functests, test-example-x86, compatibility, build-python-x86, test-python-x86, validate, simd-coverage, build-test-install, version-tsan-changes, version-tsan-build-tsan, version-tsan-test-tsan]
+    if: always()
+    runs-on: ubuntu-24.04
+    env:
+      CORE: ${{ inputs.core }}
+      TEAM_LINUX: ${{ inputs.team-linux }}
+      RUN_DOCS: ${{ inputs.run-docs }}
+      RUN_SIMD: ${{ inputs.run-simd }}
+      RUN_LITE: ${{ inputs.run-lite }}
+      CPP_CHANGED: ${{ needs.changes.outputs.cpp }}
+      COV_CHANGED: ${{ needs.changes.outputs.coverage }}
+      PYTHON_MAIN: ${{ ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main') }}
+      RUN_PYTHON: ${{ (((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && needs.changes.outputs.wheel == 'true') || (((github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || (github.base_ref || github.event.pull_request.base.ref) != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
+      RES_CHANGES: ${{ needs.changes.result }}
+      RES_FORMAT: ${{ needs.format.result }}
+      RES_COV: ${{ needs.coverage-config.result }}
+      RES_BUILD: ${{ needs.build-asan-x86.result }}
+      RES_UT: ${{ needs.test-asan-x86-unittests.result }}
+      RES_FT: ${{ needs.test-asan-x86-functests.result }}
+      RES_EX: ${{ needs.test-example-x86.result }}
+      RES_COMPAT: ${{ needs.compatibility.result }}
+      RES_PY_BUILD: ${{ needs.build-python-x86.result }}
+      RES_PY_TEST: ${{ needs.test-python-x86.result }}
+      RES_DOCS: ${{ needs.validate.result }}
+      RES_SIMD: ${{ needs.simd-coverage.result }}
+      RES_LITE: ${{ needs.build-test-install.result }}
+      RES_TSAN_CHANGES: ${{ needs.version-tsan-changes.result }}
+      TSAN_NON_MD: ${{ needs.version-tsan-changes.outputs.non_markdown }}
+      RES_TSAN_BUILD: ${{ needs.version-tsan-build-tsan.result }}
+      RES_TSAN: ${{ needs.version-tsan-test-tsan.result }}
+    steps:
+      - name: Record Community counts manifest
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          core = os.environ.get('CORE') == 'true'
+          team_linux = os.environ.get('TEAM_LINUX') == 'true'
+          cpp = os.environ.get('CPP_CHANGED') == 'true'
+          cov = os.environ.get('COV_CHANGED') == 'true'
+          run_python = core and os.environ.get('RUN_PYTHON') == 'true'
+          python_main = os.environ.get('PYTHON_MAIN') == 'true'
+          run_simd = os.environ.get('RUN_SIMD') == 'true'
+          run_lite = os.environ.get('RUN_LITE') == 'true'
+          expected = []
+          if core and cov:
+              expected.append('community-coverage-config')
+          if core and (not team_linux) and cpp:
+              expected.extend([
+                  'community-build-helpers',
+                  'community-unittests',
+                  'community-functests',
+                  'community-examples',
+                  'community-compatibility',
+              ])
+          if run_python:
+              py_versions = ('3.12',) if python_main else ('3.10', '3.11', '3.12', '3.13', '3.14')
+              for ver in py_versions:
+                  expected.append(f'community-python-py{ver}')
+          if run_simd:
+              expected.append('community-simd')
+          if run_lite:
+              for mode in ('default-off', 'rabitq-on', 'sanitizer', 'coverage'):
+                  expected.append(f'community-lite-{mode}')
+          if (
+              (os.environ.get('RES_TSAN_CHANGES') == 'success' and os.environ.get('TSAN_NON_MD') == 'true')
+              or os.environ.get('RES_TSAN') in ('success', 'failure', 'cancelled')
+              or os.environ.get('RES_TSAN_BUILD') in ('failure', 'cancelled')
+          ):
+              expected.append('community-version-tsan')
+          failed_jobs = []
+          for label, key in (
+              ('Community / Detect Changes', 'RES_CHANGES'),
+              ('Community / Format Check', 'RES_FORMAT'),
+              ('Community / Coverage Configuration', 'RES_COV'),
+              ('Community / ASan Build X86', 'RES_BUILD'),
+              ('Community / Test X86 Unittests', 'RES_UT'),
+              ('Community / Test X86 Functests', 'RES_FT'),
+              ('Community / Test Example X86', 'RES_EX'),
+              ('Community / Check Compatibility', 'RES_COMPAT'),
+              ('Community / Python Build X86', 'RES_PY_BUILD'),
+              ('Community / Test Python X86', 'RES_PY_TEST'),
+              ('Community / Docs', 'RES_DOCS'),
+              ('Community / SIMD Coverage', 'RES_SIMD'),
+              ('Community / Lite', 'RES_LITE'),
+              ('Community / Detect TSAN Changes', 'RES_TSAN_CHANGES'),
+              ('Community / Build with TSAN', 'RES_TSAN_BUILD'),
+              ('Community / Run TSAN Tests', 'RES_TSAN'),
+          ):
+              if os.environ.get(key) in ('failure', 'cancelled'):
+                  failed_jobs.append(label)
+          payload = {
+              'schema_version': 1,
+              'kind': 'manifest',
+              'head_sha': os.environ['CI_HEAD_SHA'],
+              'run_id': os.environ['GITHUB_RUN_ID'],
+              'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+              'scope': 'community',
+              'manifest_complete': ((not core) or (os.environ.get('RES_CHANGES') == 'success'))
+              and os.environ.get('RES_TSAN_CHANGES') not in ('failure', 'cancelled'),
+              'expected_suites': expected,
+              'failed_jobs': failed_jobs,
+          }
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'pr-ci-counts-manifest-community.json'
+          out.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+          PY
+      - name: Upload Community counts manifest
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-manifest-community-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-manifest-community.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
   version-tsan-changes:
     name: Detect Changes
     runs-on: ubuntu-latest
@@ -766,3 +1413,33 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/tsan-build-and-test-test-tsan
         id: execute
+        with:
+          log-file: ${{ runner.temp }}/community-version-tsan.log
+      - name: Record version TSAN test counts
+        if: always()
+        shell: bash
+        env:
+          TSAN_OUTCOME: ${{ steps.execute.outcome }}
+        run: |
+          status="passed"
+          if [ "$TSAN_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-version-tsan \
+            --job "Community / Run TSAN Tests" \
+            --route community \
+            --status "$status" \
+            --catch2-log "$RUNNER_TEMP/community-version-tsan.log" \
+            --expected-catch2-runs 1 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-version-tsan.json"
+      - name: Upload version TSAN test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-version-tsan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-version-tsan.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true

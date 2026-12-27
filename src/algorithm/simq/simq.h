@@ -108,6 +108,9 @@ public:
     [[nodiscard]] std::string
     GetStats() const override;
 
+    AnalyzerBasePtr
+    CreateAnalyzer(const AnalyzerParam& param) const override;
+
     void
     SetImmutable() override;
     void
@@ -150,13 +153,18 @@ private:
                   uint32_t query_token_count,
                   int64_t coarse_k,
                   uint64_t* coarse_dist_cmp = nullptr,
-                  uint64_t* coarse_probe_count = nullptr) const;
+                  uint64_t* coarse_probe_count = nullptr,
+                  bool adaptive = false) const;
 
     void
     serialize_rep_hgraph(StreamWriter& writer) const;
 
     void
     deserialize_rep_hgraph(StreamReader& reader);
+
+    // Requires global_mutex_ exclusively; also used during deserialization.
+    void
+    set_immutable_locked(bool restored_compact_stats = false);
 
     void
     flush_pending_splits();
@@ -198,6 +206,10 @@ private:
 
     // Per-cluster token count for O(1) split threshold check during Add
     Vector<uint64_t> cluster_token_counts_;
+
+    // Preserve public statistics after discarding build-only cluster counts.
+    uint64_t immutable_empty_cluster_count_{0};
+    uint64_t immutable_assigned_token_count_{0};
 
     // Clusters that exceeded max_cluster_size_ but haven't been split yet.
     // Accumulated during Add() and processed in batch by flush_pending_splits().

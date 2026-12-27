@@ -1,192 +1,151 @@
+<!-- vsag-doc
+tier: 2
+category: index
+status: specialized
+languages: cpp, python
+-->
+
 # BruteForce
 
-![BruteForce：向量存放在扁平数组中；查询会与每个存储向量逐一比对，可通过 parallelism 把扫描切到多个线程，最小的距离保留在 top-k 堆中](../figures/indexes/brute_force-overview.svg)
+BruteForce 是 VSAG 面向稠密单向量检索的精确扁平索引。查询时它不经过任何图路由或分桶裁剪，直接对所有存活向量执行全量距离计算，常用于生成 100% 召回的评测真值（Ground Truth）或承载免调参的小规模集合。
 
-BruteForce 是 VSAG 提供的**精确扁平索引**。查询时直接对语料中的每条向量计算距离并返回真实的
-top-k —— 没有图遍历、没有倒排表、不做近似。它的主要用途是为 HGraph、IVF 等近似索引提供
-**ground truth 基准**，也适合用于小规模语料或对召回率有严格要求的生产场景。
+| 能力项 | 取值 |
+| --- | --- |
+| 工厂名称 | `"brute_force"` |
+| 层级 / 状态 | Tier 2 — 专用索引 |
+| 支持的 `dtype` | `float32`、`float16`、`bfloat16` |
+| 支持的 `metric_type` | `l2`、`ip`、`cosine` |
+| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq` |
+| 支持的操作 | `Build`、`Train`、`Add`、`Remove`（`MARK_REMOVE` 与 `FORCE_REMOVE`）、`UpdateVector`、`UpdateAttribute`、`UpdateExtraInfo`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`Clone` |
+| 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`（`pyvsag` 中为 `save` / `load`） |
 
-- 源码：`src/algorithm/bruteforce/bruteforce.{h,cpp}`
-- 示例：[`examples/cpp/105_index_brute_force.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/105_index_brute_force.cpp)
+## 适用场景与选型边界
 
-## 工作原理
+- **优先选择 BruteForce**：计算近似索引评测所需的精确召回真值（如[性能评估工具](../tuning/autotune_and_eval.md#性能评估工具)）、服务数万条以内且要求零构图与零调参开销的小表，或在排除图路由干扰的前提下单独对比不同量化器的精度损失。
+- **改选 [LazyHGraph](lazy_hgraph.md)**：集合起步很小、初期希望精确平扫，但后续数据增长越过阈值后需要自动晋升为 [HGraph](hgraph.md)。
+- **改选 [HGraph](hgraph.md) 或 [IVF](ivf.md)**：中大规模稠密向量集合，全量线性扫描的单次延迟已无法满足线上要求。
+- **改选 [WARP](warp.md)**：每篇文档由一组多向量 token 表示，且需要基于精确 MaxSim 打分检索。
 
-1. **Build。** 向量按照 `base_quantization_type`（默认 `fp32`，即原始精度）编码后保存到一个
-   扁平数据单元中。对于不压缩的量化器，不需要训练；当使用 PQ/SQ_uniform 等需要训练的量化器
-   时，`Build` 会先跑一遍训练。
-2. **Add。** 新向量直接追加到扁平存储中，没有再平衡或重建成本。
-3. **Search。** 针对每条查询，按照配置的 `metric_type`（`l2`、`ip` 或 `cosine`）逐条计算
-   距离，再用 top-k 小顶堆得到最近邻 id。距离计算使用 SIMD 内核，并支持**单查询内并行**：
-   通过 `parallelism` 搜索参数可以把同一条查询的扫描拆分到多个线程上（实现见
-   `BruteForce::SearchWithRequest`，`src/algorithm/bruteforce/bruteforce.cpp`）。
+## 快速示例
 
-由于索引保留了每一条向量（除非选择了有损量化器），当 `base_quantization_type = fp32` 时
-结果是**完全精确的**，因此 `eval_performance` 工具默认用 BruteForce 作为生成 ground truth 的
-参考索引。
+若需在输入精度下执行精确检索，构建时只需提供顶层 `dtype`、`metric_type` 与 `dim`，检索时传入空 JSON 对象 `"{}"` 即可。
 
-## 快速开始
+### C++
 
 ```cpp
 #include <vsag/vsag.h>
 
-std::string params = R"({
-    "dtype": "float32",
-    "metric_type": "l2",
-    "dim": 128
-})";
-auto index = vsag::Factory::CreateIndex("brute_force", params).value();
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
-// 构建。
-auto base = vsag::Dataset::Make();
-base->NumElements(n)->Dim(128)->Ids(ids)->Float32Vectors(data)->Owner(false);
-index->Build(base);
-
-// 搜索 —— 没有索引特有的旋钮，传空 JSON 即可（也可以设置 `parallelism`）。
-auto query = vsag::Dataset::Make();
-query->NumElements(1)->Dim(128)->Float32Vectors(q)->Owner(false);
-auto result = index->KnnSearch(query, /*topk=*/10, "{}").value();
-```
-
-完整可运行示例见
-[`examples/cpp/105_index_brute_force.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/105_index_brute_force.cpp)。
-
-## 支持的输入数据类型
-
-当前公开的 `Build`、`Add`、`KnnSearch`、`RangeSearch` 与 `UpdateVector` 路径仅接受 FP32 向量。运行时通过 `Dataset::Float32Vectors` 传入向量；创建索引时 `dtype` 应设为 `"float32"`，不支持 `dtype: "int8"`。
-
-`base_quantization_type` 描述的是索引内部编码和存储，而非输入类型。选择内部 `fp16`、`bf16` 等量化器不会使 API 接受 FP16/BF16 输入。
-
-## 构建参数
-
-最简配置只需要三个顶层字段（`dtype`、`metric_type`、`dim`）。大多数场景下不需要
-`index_param`，这也是
-[示例 105](https://github.com/antgroup/vsag/blob/main/examples/cpp/105_index_brute_force.cpp)
-所采用的形式。进阶用法可通过 `index_param` 启用量化或存储相关的开关：
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `base_quantization_type` | string | `"fp32"` | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`pq`、`pqfs`、`rabitq` —— 各量化器细节见[量化章节](../quantization/) |
-| `base_io_type` | string | `"block_memory_io"` | 编码向量的存储后端，支持 `block_memory_io`、`memory_io`、`mmap_io`、`buffer_io`、`async_io`、`uring_io`、`reader_io`。 |
-| `base_file_path` | string | `"./default_file_path"` | IO 类型为磁盘后端（`mmap_io`、`buffer_io`、`async_io`、`uring_io`）时的文件路径。 |
-| `base_pq_dim` | int | `1` | Product Quantizer 子空间维度。仅在 `base_quantization_type` 为 `pq` 或 `pqfs` 时有效。必须整除 `dim`。 |
-| `precise_quantization_type` | string | `"fp32"` | 精排向量的量化类型。始终会解析（默认 `fp32`）；`use_residual` 仅切换内部的 `use_reorder` 标志。 |
-| `precise_io_type` | string | `"block_memory_io"` | 精排编码的存储后端。始终会解析；`use_residual` 仅切换 `use_reorder`。 |
-| `precise_file_path` | string | `"./default_file_path"` | 精排 IO 为磁盘后端时的文件路径。 |
-| `store_raw_vector` | bool | `false` | 为 `true` 时对 `fp32` 和 `int8` 的 base/precise quantizer 设置 `hold_molds`（其他量化类型忽略此标志）。FP32 cosine 场景下可启用 `GetRawVectorByIds`。**不会**创建独立的原始向量存储。 |
-| `thread_count` | int | `1` | 构建时的内部线程池大小。 |
-| `use_attribute_filter` | bool | `false` | 启用属性过滤（参见 [属性过滤](../advanced/attribute_filter.md)） |
-| `use_residual` | bool | `false` | 启用精确编码构建（内部映射为 `use_reorder`）。注意：BruteForce 的线性扫描**不执行**重排序步骤，precise codes 在搜索时无实际效果。 |
-| `resize_increase_count_bit` | int | `10` | 扩容批次 slot 数的 `log2`，取值范围为 `1` 到 `31`。`1` 表示每次按 2 个 slot 对齐，`10` 表示按 1024 个 slot 对齐。较小取值减少预分配，但可能增加重分配次数。 |
-
-
-下面是一个使用 `sq8` 量化以节省内存、同时保持线性扫描语义的示例：
-
-```json
-{
-    "dtype": "float32",
-    "metric_type": "ip",
-    "dim": 128,
-    "index_param": {
-        "base_quantization_type": "sq8"
+int main() {
+    constexpr int64_t dim = 128;
+    constexpr int64_t num_vectors = 1000;
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim, 0.1F);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
     }
+
+    const std::string build_params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 128
+    })";
+    auto index_res = vsag::Factory::CreateIndex("brute_force", build_params);
+    if (!index_res.has_value()) {
+        std::cerr << index_res.error().message << "\n";
+        return 1;
+    }
+    auto index = index_res.value();
+
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)->Dim(dim)->Ids(ids.data())
+        ->Float32Vectors(vectors.data())->Owner(false);
+    if (auto res = index->Build(base); !res.has_value()) {
+        std::cerr << res.error().message << "\n";
+        return 1;
+    }
+
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    auto result = index->KnnSearch(query, /*topk=*/10, R"({"parallelism": 4})").value();
+    std::cout << "top-1 id=" << result->GetIds()[0]
+              << " dist=" << result->GetDistances()[0] << "\n";
+    return 0;
 }
 ```
 
-当 `base_quantization_type` 选择了需要训练的量化器（`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、
-`pq`、`pqfs`、`rabitq`）时，`Build` 会先用传入的数据集训练量化器，此时召回率不再保证
-100%。只有 `fp32`、`fp16`、`bf16` 不需要训练，能保持精确距离（仅受浮点数值精度影响）。
+### Python（`pyvsag`）
+
+```python
+import json
+import numpy as np
+import pyvsag
+
+dim = 128
+num_elements = 1000
+rng = np.random.default_rng(42)
+vectors = rng.random((num_elements, dim), dtype=np.float32)
+ids = np.arange(num_elements, dtype=np.int64)
+
+index = pyvsag.Index(
+    "brute_force",
+    json.dumps({"dtype": "float32", "metric_type": "l2", "dim": dim}),
+)
+index.build(vectors=vectors, ids=ids, num_elements=num_elements, dim=dim)
+
+hit_ids, hit_dists = index.knn_search(vector=vectors[0], k=10, parameters="{}")
+print(hit_ids, hit_dists)
+```
+
+### 可运行示例
+
+- C++ 与 Python 基础精确检索：`examples/cpp/105_index_brute_force.cpp` 与 `examples/python/105_index_brute_force.py`。
+- 单文件流式持久化与 `Index::Load`：`examples/cpp/403_persistent_streaming_load.cpp`。
+
+## 构建参数
+
+`index_param` 为可选项；省略时默认采用内存 `fp32` 扁平存储。公共字段（`dtype`、`metric_type`、`dim` 及可选的 `extra_info_size`）位于顶层（不支持 `dtype: "int8"`）。使用 `dtype: "float16"` 或 `"bfloat16"` 时，C++ 通过 `Dataset::Float16Vectors` 传入按位打包的 `uint16_t` 缓冲区（`pyvsag` 传入 `numpy.float16` 或保存原始位模式的 `numpy.uint16` 数组）。
+
+| 参数 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `base_quantization_type` | string | `"fp32"` | 扫描存储量化器（`fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`）；详见[量化章节](../quantization/)。 |
+| `base_io_type` | string | `"block_memory_io"` | 向量存储 IO 后端：`block_memory_io`、`memory_io`、`mmap_io`、`buffer_io`、`async_io`、`uring_io` 或 `reader_io`。 |
+| `base_file_path` | string | `"./default_file_path"` | `base_io_type` 使用磁盘后端时的落盘路径。 |
+| `base_pq_dim` | int | `1` | `pq` 或 `pqfs` 的子空间数量；必须整除 `dim`。 |
+| `store_raw_vector` | bool | `false` | 在 `fp32` 编码中保留向量模长，使 `cosine` 索引支持 `GetRawVectorByIds`（不额外分配独立原始向量表）。 |
+| `thread_count` | int | `1` | 未通过 `Resource` 挂载外部线程池时，构建阶段创建的内部工作线程数。 |
+| `use_attribute_filter` | bool | `false` | 构建属性倒排表以支持属性表达式过滤；详见[过滤与混合搜索](../advanced/filtered_search.md)。 |
+| `resize_increase_count_bit` | int | `10` | 槽位扩容步长的 `log2` 值（范围 `[1, 31]`；`10` 表示每次按 1024 个槽位扩容）。 |
+| `use_residual` | bool | `false` | 历史兼容开关，启用 `precise` 编码分配；BruteForce 线性扫描不会执行检索期精排。 |
+| `precise_quantization_type` | string | `"fp32"` | 历史精排存储量化类型兼容键；BruteForce 检索不使用。 |
+| `precise_io_type` | string | `"block_memory_io"` | 历史精排存储 IO 后端兼容键；BruteForce 检索不使用。 |
+| `precise_file_path` | string | `"./default_file_path"` | 历史精排存储文件路径兼容键；BruteForce 检索不使用。 |
 
 ## 搜索参数
 
-BruteForce 没有任何索引特有的搜索旋钮（不存在 `ef`、`nprobe` 之类的参数）。
-`IndexSearchParameter` 字段中仅 `parallelism` 和 `use_extra_info_filter` 会被
-线性扫描消费；根级 `threshold` 键也会被消费（独立读取）。其余字段会被静默接受：
+检索选项可直接放在 JSON 根层（例如 `{"parallelism": 8}`），也可嵌套在 `"brute_force"` 或 `"hgraph"` 子对象内；使用默认行为时传 `"{}"` 即可。按距离半径检索的用法见[范围搜索](../scenarios/query_modes.md#范围搜索)。
 
 | 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `parallelism` | int | `1` | 把单条查询的线性扫描拆分到索引内部线程池中的若干线程上。该参数同时作用于 `KnnSearch` 和 `RangeSearch`。该值越大，大语料下的单查询延迟越低，代价是占用更多 CPU 核。`<= 0` 的取值会被钳制到 `1`。 |
-| `use_extra_info_filter` | bool | `false` | 在扫描过程中应用基于 extra-info 的谓词（参见 [Extra Info](../advanced/extra_info.md)）。 |
-| `threshold` | float | —（不传） | 根级参数，不在任何子对象内。KNN 查询仅返回距离 ≤ `threshold` 的结果。 |
-| `enable_reorder` | bool | `true` | 被解析但**不被消费** — BruteForce 始终直接扫描 base codes。 |
-| `factor` | float | `0` | 被解析但**不被消费** — 线性扫描检查所有编码。 |
-| `timeout_ms` | int | 不限制 | 被解析但**不被消费** — 线性扫描无法在中途中断。 |
+| --- | --- | --- | --- |
+| `parallelism` | int | `1` | 单次查询内部的并行扫描线程数（`<= 0` 钳制为 `1`；需挂载 `Engine` 线程池 `Resource` 或设置 `thread_count > 1`）。 |
+| `use_extra_info_filter` | bool | `false` | 基于绑定的 `extra_info` 字节载荷执行过滤判定（需顶层设置 `extra_info_size`）；详见 [Extra Info](../advanced/extra_info.md)。 |
+| `threshold` | float | 未设置 | 根级 `KnnSearch` 距离上限；距离超过该阈值的结果会被剔除。 |
+| `enable_reorder`, `factor`, `timeout_ms` | bool / float / int | `true` / `0.0` / 不限 | 共享检索解析器保留的兼容字段；全量线性扫描不会消费它们。 |
 
-```cpp
-// 默认单线程扫描。
-auto r1 = index->KnnSearch(query, topk, "{}").value();
+## 工作原理
 
-// 用 8 个线程并行扫描同一条查询。
-auto r2 = index->KnnSearch(query, topk, R"({"parallelism": 8})").value();
+![BruteForce overview](../figures/indexes/brute_force-overview.svg)
 
-// RangeSearch 使用同一个 parallelism 参数。
-auto r3 = index->RangeSearch(query, radius, R"({"parallelism": 8})").value();
-```
+BruteForce 将所有向量按 `base_quantization_type` 编码后顺序存放在单一扁平数组中。非训练型编码（`fp32`、`fp16`、`bf16`）无需训练即可直接对空索引调用 `Add`；训练型量化器则在首次 `Build` 或 `Train` 时完成码本校准。检索时，SIMD 距离算子逐一扫描通过 ID、extra-info 或属性过滤的存活向量，并通过大小固定的堆维护最近邻（或按半径筛选 `RangeSearch` 结果）。当 `parallelism > 1` 且索引持有线程池时，单条查询的扫描区间会被切分到多个工作线程并行计算，最后归并各线程的局部堆，在所选编码精度下返回精确结果。
 
-范围查询语义参见 [范围搜索](../advanced/range_search.md)。
+## 约束与常见问题
 
-## 删除向量
-
-BruteForce 同时支持 `RemoveMode::MARK_REMOVE` 与 `RemoveMode::FORCE_REMOVE`；两种模式都不需要
-配置 HGraph 专用的 `support_force_remove`。
-
-启用 `use_attribute_filter: true` 时，BruteForce 不支持任一种删除模式；如需删除属性过滤数据，请重建索引。
-
-- `MARK_REMOVE` 是默认模式。它只写入墓碑标记，后续搜索会过滤该 id，但向量存储仍保持已分配状态。
-  `GetNumElements()` 不计已标记的 id，`GetNumberRemoved()` 返回其数量。
-- `FORCE_REMOVE` 会物理删除请求的每条向量。必要时它用最后一个内部槽位覆盖被删除槽位，并保留被移动
-  向量的外部 id。成功的物理删除不会新增墓碑；之前已标记删除的数量仍由 `GetNumberRemoved()` 反映。
-
-```cpp
-index->Remove(std::vector<int64_t>{id1, id2}, vsag::RemoveMode::MARK_REMOVE);
-index->Remove(std::vector<int64_t>{id3, id4}, vsag::RemoveMode::FORCE_REMOVE);
-```
-
-物理删除是同步操作，开销高于标记删除。它会获取索引的全局独占锁，因此会等待进行中的搜索，并在
-槽位交换与删除完成前阻止新的搜索。应尽可能批量传入 id，避免在延迟敏感路径上执行物理删除。
-
-BruteForce 默认使用 `block_memory_io` 存储向量。每个成功的物理删除批次之后，逻辑大小会收缩到
-存活条目数，并释放末尾完整的内存块；最后一个未填满的块会保留。可选额外信息存储也遵循相同的块粒度
-回收行为。为避免反复复制整张标签表，标签表会在存活条目数不超过当前容量一半时回收其底层分配。
-之后 `GetMemoryUsage()` 会反映紧凑后的索引。它衡量的是索引分配量，不保证进程分配器会立即把内存归还
-操作系统，也不保证 RSS 立即下降。
-
-## 索引能力
-
-BruteForce 声明的能力标志如下（参见 `BruteForce::InitFeatures`，
-`src/algorithm/bruteforce/bruteforce.cpp`）：
-
-| 能力                                | 说明 |
-|-------------------------------------|------|
-| `SUPPORT_BUILD` / `SUPPORT_ADD_AFTER_BUILD` / `SUPPORT_ADD_CONCURRENT` | 支持一次构建、增量追加，以及并发插入。 |
-| `SUPPORT_ADD_FROM_EMPTY` | 仅在非训练型量化器（`fp32`、`fp16`、`bf16`）下可用。 |
-| `SUPPORT_KNN_SEARCH` / `SUPPORT_KNN_SEARCH_WITH_ID_FILTER` / `SUPPORT_SEARCH_CONCURRENT` | 标准 top-k 查询、id 列表过滤，以及并发搜索。 |
-| `SUPPORT_RANGE_SEARCH` / `SUPPORT_RANGE_SEARCH_WITH_ID_FILTER` | 仅在非训练型量化器（`fp32`、`fp16`、`bf16`）下可用。 |
-| `SUPPORT_DELETE_BY_ID` / `SUPPORT_DELETE_CONCURRENT` | 支持按 id 删除。查询和删除操作会同步；`FORCE_REMOVE` 会获取独占锁。 |
-| `SUPPORT_CAL_DISTANCE_BY_ID` | 与已存储向量计算距离（仅非训练型量化器）。 |
-| `SUPPORT_UPDATE_VECTOR_CONCURRENT` | 支持 `UpdateVector`：以维度相同的 FP32 向量替换已有向量。BruteForce 没有图连通性检查，因此 `force_update` 不改变更新行为。 |
-| `SUPPORT_GET_RAW_VECTOR_BY_IDS` | 仅当 `base_quantization_type = fp32`，且度量不是 `cosine` 或底层量化器持有向量范数（`hold_molds`）时才声明。量化的 BruteForce 索引**不会**声明该能力。 |
-| `SUPPORT_CHECK_ID_EXIST` / `SUPPORT_CLONE` / `SUPPORT_ESTIMATE_MEMORY` / `SUPPORT_GET_MEMORY_USAGE` | 标准的内省与生命周期接口。 |
-| `SUPPORT_SERIALIZE_BINARY_SET` / `SUPPORT_SERIALIZE_FILE` / `SUPPORT_SERIALIZE_WRITE_FUNC` | 完整的保存能力。 |
-| `SUPPORT_DESERIALIZE_BINARY_SET` / `SUPPORT_DESERIALIZE_FILE` / `SUPPORT_DESERIALIZE_READER_SET` | 完整的加载能力。（没有对应的 `DESERIALIZE_WRITE_FUNC`，读路径使用 `READER_SET` 形式。） |
-| `NEED_TRAIN` | 当 `base_quantization_type` 是 `sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`pq`、`pqfs`、`rabitq` 之一时声明。 |
-
-BruteForce **不支持** 的能力包括：`SUPPORT_UPDATE_ID_CONCURRENT`、`SUPPORT_EXPORT_MODEL`。
-
-## 适用场景
-
-- **召回基准。** 为近似索引计算 ground truth（`eval_performance` 工具就是这么做的）。
-- **小规模语料。** 几百到几十万条向量，全量扫描成本可接受，且无需做参数调优。
-- **强召回需求。** 完全不能容忍近似误差的业务。
-- **小规模量化实验。** 在同一条线性扫描流水线上对比不同 `base_quantization_type` 的效果，
-  排除图结构 / 倒排表带来的干扰。
-
-如果数据规模更大，请优先选择 [HGraph](hgraph.md)（延迟敏感、高召回）或
-[IVF](ivf.md)（吞吐量优先、内存友好）。
-
-## 参考
-
-- [创建索引](../guide/create_index.md)
-- [k-近邻搜索](../guide/knn_search.md)
-- [范围搜索](../advanced/range_search.md)
-- [属性过滤（混合搜索）](../advanced/attribute_filter.md)
-- [性能评估工具](../resources/eval.md)
+- **训练型量化器对能力与精确性的影响**：选用需训练的量化器（`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`）会引入量化误差、置位 `NEED_TRAIN`（未训练前无法直接对空索引 `Add`），并关闭 `RangeSearch` 与 `CalcDistanceById`；仅 `fp32`、`fp16` 与 `bf16` 同时保留这三项能力。
+- **双删除模式与属性过滤互斥**：BruteForce 无需额外构建开关即可同时支持 `RemoveMode::MARK_REMOVE`（默认墓碑标记）与 `RemoveMode::FORCE_REMOVE`（加独占锁将末尾槽位交换至被删位置，并释放 `block_memory_io` 尾部完整内存块）。但开启 `use_attribute_filter: true` 后所有删除模式均不可用，需通过重建清理已删数据。
+- **`GetRawVectorByIds` 前置条件**：仅当 `base_quantization_type` 为 `"fp32"`，且 `metric_type` 不是 `"cosine"`（或创建时显式开启了 `store_raw_vector: true`）时可用。
+- **半精度按 ID 算距离**：在 `float16` 与 `bfloat16` 索引上调用 `CalcDistanceById` 与 `CalcDistancesById` 时，必须使用传入对应 16 位缓冲区的 `DatasetPtr` 重载，不支持 `const float*` 重载。
+- **不支持的生命周期操作**：BruteForce 不支持 `UpdateId`、`ExportModel`、`Merge` 与 `Tune`。

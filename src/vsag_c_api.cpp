@@ -24,22 +24,31 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <future>
 #include <istream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "analyzer/index_inspector.h"
+#include "utils/ivf_routing_parameters.h"
+#include "utils/search_threshold.h"
 #include "vsag_c_api_internal.h"
+#include "vsag_exception.h"
 
 using namespace vsag::c_api;
 
@@ -59,6 +68,10 @@ struct vsag_engine_options {
 
 struct vsag_engine {
     std::shared_ptr<void> state;  // EngineState
+};
+
+struct VsagIdList {
+    std::vector<int64_t> ids;
 };
 
 struct vsag_search_result {
@@ -435,17 +448,226 @@ private:
     uint64_t position_{0};
 };
 
+// True only for a real IVF index. Index::GetIndexType() is not pure: implementations that do
+// not override it throw, so a plain call would turn unrelated backends into hard failures.
+bool
+is_ivf_index(const vsag::Index* index) noexcept {
+    if (index == nullptr) {
+        return false;
+    }
+    try {
+        return index->GetIndexType() == vsag::IndexType::IVF;
+    } catch (...) {
+        return false;
+    }
+}
+
+// IVF bucket routing returns scan_buckets_count bucket IDs instead of k neighbors, so the
+// result-size bound has to come from the parameters. Only IVF honours those keys; applying them
+// to another backend would reject a legitimate result because an unrelated key happened to be
+// present in the parameter string.
+int64_t
+routing_maximum(const std::string& parameters) {
+    return vsag::IvfRoutingMaximum(parameters);
+}
+
+vsag_error_t*
+validate_search_result(const vsag::DatasetPtr& data,
+                       int64_t maximum_count,
+                       const std::string& parameters = "",
+                       bool ivf_routing = false) {
+    if (data == nullptr) {
+        return make_error(VSAG_INTERNAL_ERROR, "core returned a NULL search result");
+    }
+    const auto count = data->GetDim();
+    int64_t effective_maximum = maximum_count;
+    if (ivf_routing) {
+        const auto route_maximum = routing_maximum(parameters);
+        if (route_maximum >= 0) {
+            effective_maximum = route_maximum;
+        }
+    }
+    if (count < 0 or count > effective_maximum or
+        static_cast<uint64_t>(count) >
+            static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) / sizeof(int64_t)) {
+        return make_error(VSAG_INTERNAL_ERROR, "core returned invalid search result size");
+    }
+    if (count != 0 and (data->GetIds() == nullptr or data->GetDistances() == nullptr)) {
+        return make_error(VSAG_INTERNAL_ERROR, "core returned NULL search result buffers");
+    }
+    return nullptr;
+}
+
 vsag_error_t*
 make_result(const tl::expected<vsag::DatasetPtr, vsag::Error>& searched,
-            vsag_search_result_t** out_result) {
+            vsag_search_result_t** out_result,
+            int64_t maximum_count,
+            const std::string& parameters = "",
+            bool ivf_routing = false) {
     if (not searched.has_value()) {
         return make_error(searched.error());
+    }
+    if (auto* error =
+            validate_search_result(searched.value(), maximum_count, parameters, ivf_routing)) {
+        return error;
     }
     auto result = std::make_unique<vsag_search_result>();
     result->dataset = searched.value();
     result->count = result->dataset->GetDim();
     *out_result = result.release();
     return nullptr;
+}
+
+// Validate the search threshold the way IndexImpl::KnnSearch does before its empty-index early
+// return. A locally synthesized empty result must not accept parameters that a populated index
+// rejects; otherwise whether bad parameters raise would depend on how many vectors are stored.
+vsag_error_t*
+validate_threshold(const std::string& parameters) {
+    try {
+        vsag::ParseSearchThreshold(parameters);
+    } catch (const vsag::VsagException& e) {
+        return make_error(e.error_);
+    } catch (const std::exception& e) {
+        return make_error(VSAG_INVALID_ARGUMENT, e.what());
+    }
+    return nullptr;
+}
+
+// An empty result built at the ABI layer instead of dispatching to the backend. Used where the
+// backend's own empty-index early return is not reachable but the answer is still empty.
+vsag_error_t*
+make_empty_result(vsag_search_result_t** out_result) {
+    auto empty = std::make_unique<vsag_search_result>();
+    empty->dataset = vsag::Dataset::Make()->Owner(false)->NumElements(0)->Dim(0);
+    empty->count = 0;
+    *out_result = empty.release();
+    return nullptr;
+}
+
+// Strings returned through the C ABI are released by the caller with vsag_string_destroy(), so
+// they must come from malloc and never from a C++ allocator.
+char*
+copy_string(const std::string& value) {
+    auto* copy = static_cast<char*>(std::malloc(value.size() + 1));
+    if (copy == nullptr) {
+        throw std::bad_alloc();
+    }
+    std::memcpy(copy, value.data(), value.size());
+    copy[value.size()] = '\0';
+    return copy;
+}
+
+struct FeatureNameEntry {
+    const char* name;
+    vsag::IndexFeature feature;
+};
+
+// The names vsag_index_check_feature() accepts: the C++ enumerator without its SUPPORT_ prefix,
+// lowercased. The entries follow the enumerator order and the assertion below proves that every
+// vsag::IndexFeature value is reachable from the C API.
+constexpr FeatureNameEntry FEATURE_NAMES[] = {
+    {"need_train", vsag::IndexFeature::NEED_TRAIN},
+
+    {"build", vsag::IndexFeature::SUPPORT_BUILD},
+    {"add_after_build", vsag::IndexFeature::SUPPORT_ADD_AFTER_BUILD},
+    {"add_from_empty", vsag::IndexFeature::SUPPORT_ADD_FROM_EMPTY},
+    {"knn_search", vsag::IndexFeature::SUPPORT_KNN_SEARCH},
+    {"knn_search_with_id_filter", vsag::IndexFeature::SUPPORT_KNN_SEARCH_WITH_ID_FILTER},
+    {"range_search", vsag::IndexFeature::SUPPORT_RANGE_SEARCH},
+    {"range_search_with_id_filter", vsag::IndexFeature::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER},
+    {"knn_iterator_filter_search", vsag::IndexFeature::SUPPORT_KNN_ITERATOR_FILTER_SEARCH},
+    {"delete_by_id", vsag::IndexFeature::SUPPORT_DELETE_BY_ID},
+    {"batch_search", vsag::IndexFeature::SUPPORT_BATCH_SEARCH},
+    {"metric_type_l2", vsag::IndexFeature::SUPPORT_METRIC_TYPE_L2},
+    {"metric_type_inner_product", vsag::IndexFeature::SUPPORT_METRIC_TYPE_INNER_PRODUCT},
+    {"metric_type_cosine", vsag::IndexFeature::SUPPORT_METRIC_TYPE_COSINE},
+    {"serialize_file", vsag::IndexFeature::SUPPORT_SERIALIZE_FILE},
+    {"serialize_binary_set", vsag::IndexFeature::SUPPORT_SERIALIZE_BINARY_SET},
+    {"serialize_write_func", vsag::IndexFeature::SUPPORT_SERIALIZE_WRITE_FUNC},
+    {"deserialize_file", vsag::IndexFeature::SUPPORT_DESERIALIZE_FILE},
+    {"deserialize_binary_set", vsag::IndexFeature::SUPPORT_DESERIALIZE_BINARY_SET},
+    {"deserialize_reader_set", vsag::IndexFeature::SUPPORT_DESERIALIZE_READER_SET},
+    {"reset", vsag::IndexFeature::SUPPORT_RESET},
+    {"feedback", vsag::IndexFeature::SUPPORT_FEEDBACK},
+    {"cal_distance_by_id", vsag::IndexFeature::SUPPORT_CAL_DISTANCE_BY_ID},
+
+    {"train_with_multi_thread", vsag::IndexFeature::SUPPORT_TRAIN_WITH_MULTI_THREAD},
+    {"build_with_multi_thread", vsag::IndexFeature::SUPPORT_BUILD_WITH_MULTI_THREAD},
+    {"batch_add_with_multi_thread", vsag::IndexFeature::SUPPORT_BATCH_ADD_WITH_MULTI_THREAD},
+    {"search_one_with_multi_thread", vsag::IndexFeature::SUPPORT_SEARCH_ONE_WITH_MULTI_THREAD},
+    {"batch_search_with_multi_thread", vsag::IndexFeature::SUPPORT_BATCH_SEARCH_WITH_MULTI_THREAD},
+
+    {"add_concurrent", vsag::IndexFeature::SUPPORT_ADD_CONCURRENT},
+    {"update_id_concurrent", vsag::IndexFeature::SUPPORT_UPDATE_ID_CONCURRENT},
+    {"update_vector_concurrent", vsag::IndexFeature::SUPPORT_UPDATE_VECTOR_CONCURRENT},
+    {"update_extra_info_concurrent", vsag::IndexFeature::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT},
+    {"search_concurrent", vsag::IndexFeature::SUPPORT_SEARCH_CONCURRENT},
+    {"delete_concurrent", vsag::IndexFeature::SUPPORT_DELETE_CONCURRENT},
+    {"add_search_concurrent", vsag::IndexFeature::SUPPORT_ADD_SEARCH_CONCURRENT},
+    {"add_delete_concurrent", vsag::IndexFeature::SUPPORT_ADD_DELETE_CONCURRENT},
+    {"search_delete_concurrent", vsag::IndexFeature::SUPPORT_SEARCH_DELETE_CONCURRENT},
+    {"add_search_delete_concurrent", vsag::IndexFeature::SUPPORT_ADD_SEARCH_DELETE_CONCURRENT},
+
+    {"estimate_memory", vsag::IndexFeature::SUPPORT_ESTIMATE_MEMORY},
+    {"get_memory_usage", vsag::IndexFeature::SUPPORT_GET_MEMORY_USAGE},
+
+    {"check_id_exist", vsag::IndexFeature::SUPPORT_CHECK_ID_EXIST},
+
+    {"merge_index", vsag::IndexFeature::SUPPORT_MERGE_INDEX},
+
+    {"get_extra_info_by_id", vsag::IndexFeature::SUPPORT_GET_EXTRA_INFO_BY_ID},
+
+    {"get_raw_vector_by_ids", vsag::IndexFeature::SUPPORT_GET_RAW_VECTOR_BY_IDS},
+    {"get_data_by_ids", vsag::IndexFeature::SUPPORT_GET_DATA_BY_IDS},
+
+    {"export_ids", vsag::IndexFeature::SUPPORT_EXPORT_IDS},
+
+    {"knn_search_with_ex_filter", vsag::IndexFeature::SUPPORT_KNN_SEARCH_WITH_EX_FILTER},
+
+    {"clone", vsag::IndexFeature::SUPPORT_CLONE},
+
+    {"export_model", vsag::IndexFeature::SUPPORT_EXPORT_MODEL},
+
+    {"tune", vsag::IndexFeature::SUPPORT_TUNE},
+
+    {"batch_calc_distance_by_id", vsag::IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID},
+
+    {"continue_search_session", vsag::IndexFeature::SUPPORT_CONTINUE_SEARCH_SESSION},
+    {"get_stats", vsag::IndexFeature::SUPPORT_GET_STATS},
+    {"analyze_index_by_search", vsag::IndexFeature::SUPPORT_ANALYZE_INDEX_BY_SEARCH},
+};
+
+static_assert(sizeof(FEATURE_NAMES) / sizeof(FEATURE_NAMES[0]) ==
+                  static_cast<uint64_t>(vsag::IndexFeature::INDEX_FEATURE_COUNT) - 1,
+              "every vsag::IndexFeature value needs a name in the C API feature table");
+
+const FeatureNameEntry*
+find_feature(const char* name) {
+    for (const auto& entry : FEATURE_NAMES) {
+        if (std::strcmp(entry.name, name) == 0) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+// The analysis entry points of vsag::Index report failures as exceptions instead of error values.
+// A VsagException carries the real error type, including UNSUPPORTED_INDEX_OPERATION raised by the
+// feature gate of IndexImpl; every other exception is an internal failure.
+template <typename Fn>
+tl::expected<std::string, vsag_error_t*>
+call_analysis(Fn&& fn) noexcept {
+    try {
+        return fn();
+    } catch (const vsag::VsagException& e) {
+        return tl::unexpected(make_error(e.error_));
+    } catch (const std::bad_alloc&) {
+        return tl::unexpected(out_of_memory_error());
+    } catch (const std::exception& e) {
+        return tl::unexpected(make_error(VSAG_INTERNAL_ERROR, e.what()));
+    } catch (...) {
+        return tl::unexpected(make_error(VSAG_UNKNOWN_ERROR, "unknown error"));
+    }
 }
 
 }  // namespace
@@ -472,6 +694,11 @@ vsag_error_destroy(vsag_error_t* error) {
     if (error != out_of_memory_error()) {
         delete error;
     }
+}
+
+void
+vsag_string_destroy(char* str) {
+    std::free(str);
 }
 
 vsag_error_t*
@@ -788,8 +1015,59 @@ vsag_error_t*
 vsag_index_build(vsag_index_t* index, const vsag_dataset_t* base) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view = make_view(base, false);
+        auto view = make_view(base, false, false, true);
         return to_error(index->index->Build(view.dataset));
+    });
+}
+
+uint64_t
+vsag_id_list_count(const vsag_id_list_t* ids) {
+    return ids == nullptr ? 0 : ids->ids.size();
+}
+
+const int64_t*
+vsag_id_list_data(const vsag_id_list_t* ids) {
+    return ids == nullptr or ids->ids.empty() ? nullptr : ids->ids.data();
+}
+
+void
+vsag_id_list_destroy(vsag_id_list_t* ids) {
+    delete ids;
+}
+
+vsag_error_t*
+vsag_index_build_with_failed_ids(vsag_index_t* index,
+                                 const vsag_dataset_t* base,
+                                 vsag_id_list_t** out_failed_ids) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_failed_ids != nullptr, "out_failed_ids is NULL");
+        *out_failed_ids = nullptr;
+        VSAG_REQUIRE(index != nullptr, "index is NULL");
+        auto view = make_view(base, false, false, true);
+        auto result = index->index->Build(view.dataset);
+        if (not result.has_value()) {
+            return make_error(result.error());
+        }
+        *out_failed_ids = new VsagIdList{std::move(result.value())};
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_index_add_with_failed_ids(vsag_index_t* index,
+                               const vsag_dataset_t* base,
+                               vsag_id_list_t** out_failed_ids) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_failed_ids != nullptr, "out_failed_ids is NULL");
+        *out_failed_ids = nullptr;
+        VSAG_REQUIRE(index != nullptr, "index is NULL");
+        auto view = make_view(base, false, false, true);
+        auto result = index->index->Add(view.dataset);
+        if (not result.has_value()) {
+            return make_error(result.error());
+        }
+        *out_failed_ids = new VsagIdList{std::move(result.value())};
+        return nullptr;
     });
 }
 
@@ -806,7 +1084,7 @@ vsag_error_t*
 vsag_index_add(vsag_index_t* index, const vsag_dataset_t* base, uint64_t* out_failed_count) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view = make_view(base, false);
+        auto view = make_view(base, false, false, true);
         auto added = index->index->Add(view.dataset);
         if (not added.has_value()) {
             return make_error(added.error());
@@ -889,13 +1167,62 @@ vsag_index_knn_search(const vsag_index_t* index,
         *out_result = nullptr;
         VSAG_REQUIRE(index != nullptr, "index is NULL");
         VSAG_REQUIRE(parameters != nullptr, "parameters is NULL");
-        VSAG_REQUIRE(k > 0, "knn_search requires k >= 1");
-        auto view = make_view(query, true);
+        // The query pointer itself is checked before any other argument, matching the
+        // range_search ordering: a NULL query must never be reported as a bad k or limit.
+        VSAG_REQUIRE(query != nullptr, "query is NULL");
+        // Sparse backends scale k internally, so a negative value would overflow before the
+        // result size is clamped. Reject it here for every caller of the C ABI, not just Python.
+        VSAG_REQUIRE(k >= 0, "k must not be negative");
+        const bool index_is_empty = index->index->GetNumElements() == 0;
+        // Zero k is only meaningful on an empty index, where the native layer returns an empty
+        // result before touching backend state. A populated SINDI index would instead build an
+        // empty result heap and pop from it.
+        VSAG_REQUIRE(k > 0 or index_is_empty, "k must be positive for a non-empty index");
+        // ShouldSkipEmptyCheck may bypass the native empty-index early return for certain
+        // parameters even on an empty index. The view then carries dim==0 into make_search_computer,
+        // causing an out-of-bounds read in FP32Quantizer::ProcessQueryImpl.  Short-circuit the
+        // zero-dim guard at the ABI layer so it never depends on the native empty-index check.
+        //
+        // Sparse queries always report dim==0 (the field is meaningless for sparse datasets),
+        // so only reject dim==0 for dense-type queries (where at least one dense-vector pointer
+        // is non-null, marking the dataset as dense).
+        const bool is_dense_query =
+            (query->float32_vectors != nullptr or query->float16_vectors != nullptr or
+             query->int8_vectors != nullptr);
+        const bool query_dim_is_zero = (query->dim == 0);
+        if (is_dense_query) {
+            VSAG_REQUIRE(not query_dim_is_zero or index_is_empty,
+                         "knn_search dim must be positive for a non-empty index");
+        }
+        if (is_dense_query and query_dim_is_zero and index_is_empty) {
+            if (auto* error = validate_threshold(parameters)) {
+                return error;
+            }
+            return make_empty_result(out_result);
+        }
+        const std::string search_parameters(parameters);
+        // Zero k is only meaningful on an empty index, where the answer is empty by definition.
+        // Returning it here keeps the call off the backend: the emptiness observed above is not
+        // synchronized with a concurrent Add, so a backend that became populated in between would
+        // otherwise build an empty result heap and pop from it.
+        if (k == 0) {
+            if (auto* error = validate_threshold(search_parameters)) {
+                return error;
+            }
+            return make_empty_result(out_result);
+        }
+        const bool ivf_routing =
+            is_ivf_index(index->index.get()) and routing_maximum(search_parameters) >= 0;
+        auto view = make_view(query, true, index_is_empty);
         const auto& searched =
             filter == nullptr
-                ? index->index->KnnSearch(view.dataset, k, parameters)
-                : index->index->KnnSearch(view.dataset, k, parameters, filter->filter);
-        return make_result(searched, out_result);
+                ? index->index->KnnSearch(view.dataset, k, search_parameters)
+                : index->index->KnnSearch(view.dataset, k, search_parameters, filter->filter);
+        return make_result(searched,
+                           out_result,
+                           std::numeric_limits<int64_t>::max(),
+                           search_parameters,
+                           ivf_routing);
     });
 }
 
@@ -913,12 +1240,30 @@ vsag_index_range_search(const vsag_index_t* index,
         VSAG_REQUIRE(index != nullptr, "index is NULL");
         VSAG_REQUIRE(parameters != nullptr, "parameters is NULL");
         VSAG_REQUIRE(limit == -1 or limit > 0, "range_search limit must be -1 or positive");
-        auto view = make_view(query, true);
+        VSAG_REQUIRE(query != nullptr, "query is NULL");
+        const bool index_is_empty = index->index->GetNumElements() == 0;
+        // Sparse queries always report dim==0 (the field is meaningless for sparse datasets),
+        // so only reject dim==0 for dense-type queries.
+        const bool is_dense_query =
+            (query->float32_vectors != nullptr or query->float16_vectors != nullptr or
+             query->int8_vectors != nullptr);
+        const bool query_dim_is_zero = (query->dim == 0);
+        if (is_dense_query) {
+            VSAG_REQUIRE(not query_dim_is_zero or index_is_empty,
+                         "range_search dim must be positive for a non-empty index");
+        }
+        if (is_dense_query and query_dim_is_zero and index_is_empty) {
+            if (auto* error = validate_threshold(parameters)) {
+                return error;
+            }
+            return make_empty_result(out_result);
+        }
+        auto view = make_view(query, true, index_is_empty);
         const auto& searched =
             filter == nullptr ? index->index->RangeSearch(view.dataset, radius, parameters, limit)
                               : index->index->RangeSearch(
                                     view.dataset, radius, parameters, filter->filter, limit);
-        return make_result(searched, out_result);
+        return make_result(searched, out_result, std::numeric_limits<int64_t>::max());
     });
 }
 
@@ -939,7 +1284,22 @@ vsag_index_knn_search_float32(const vsag_index_t* index,
         VSAG_REQUIRE(out_ids != nullptr and out_distances != nullptr, "output buffer is NULL");
         VSAG_REQUIRE(k > 0, "knn_search requires k >= 1");
         VSAG_REQUIRE(dim > 0, "dim must be positive");
+        VSAG_REQUIRE(dim <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+                     "dim exceeds int64 range");
+        VSAG_REQUIRE(
+            num_queries <= static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) / dim /
+                               sizeof(float),
+            "query buffer size overflows");
+        VSAG_REQUIRE(
+            num_queries <= static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+                               static_cast<uint64_t>(k) / sizeof(int64_t),
+            "result buffer size overflows");
         const std::string search_parameters(parameters);
+        // Resolve the result bound once per batch. Only IVF bucket routing can return
+        // more than k entries; the caller still provides exactly k slots per row.
+        const auto bucket_limit =
+            is_ivf_index(index->index.get()) ? routing_maximum(search_parameters) : -1;
+        const auto maximum_count = bucket_limit >= 0 ? bucket_limit : k;
         for (uint64_t i = 0; i < num_queries; ++i) {
             auto query = vsag::Dataset::Make();
             query->Owner(false)
@@ -953,11 +1313,21 @@ vsag_index_knn_search_float32(const vsag_index_t* index,
             if (not searched.has_value()) {
                 return make_error(searched.error());
             }
-            const auto count = std::min<int64_t>(searched.value()->GetDim(), k);
-            std::memcpy(out_ids + i * k, searched.value()->GetIds(), count * sizeof(int64_t));
-            std::memcpy(
-                out_distances + i * k, searched.value()->GetDistances(), count * sizeof(float));
+            if (auto* error = validate_search_result(searched.value(), maximum_count)) {
+                return error;
+            }
+            const auto count = searched.value()->GetDim();
+            if (count != 0) {
+                auto copy_n = std::min(count, k);
+                std::memcpy(out_ids + i * k, searched.value()->GetIds(), copy_n * sizeof(int64_t));
+                std::memcpy(out_distances + i * k,
+                            searched.value()->GetDistances(),
+                            copy_n * sizeof(float));
+            }
             if (out_counts != nullptr) {
+                // IVF routing counts buckets, not k: report the native count (bounded by
+                // scan_buckets_count) so the caller can size a re-query; the copy above already
+                // delivered the first k of them.
                 out_counts[i] = count;
             }
         }
@@ -1047,10 +1417,25 @@ vsag_index_serialize_file(const vsag_index_t* index, const char* file_path) {
         VSAG_REQUIRE(file_path != nullptr, "file_path is NULL");
         std::ofstream file(file_path, std::ios::binary);
         if (not file.is_open()) {
-            return make_error(VSAG_INTERNAL_ERROR,
-                              std::string("failed to open file for writing: ") + file_path);
+            return make_error(
+                VSAG_INTERNAL_ERROR,
+                std::string(VSAG_FILE_IO_PREFIX "failed to open file for writing: ") + file_path);
         }
-        return to_error(index->index->Serialize(file));
+        auto serialized = index->index->Serialize(file);
+        if (not serialized.has_value()) {
+            return make_error(serialized.error());
+        }
+        file.flush();
+        if (not file.good()) {
+            return make_error(VSAG_INTERNAL_ERROR,
+                              VSAG_FILE_IO_PREFIX "failed to flush serialized file");
+        }
+        file.close();
+        if (file.fail()) {
+            return make_error(VSAG_INTERNAL_ERROR,
+                              VSAG_FILE_IO_PREFIX "failed to close serialized file");
+        }
+        return nullptr;
     });
 }
 
@@ -1061,10 +1446,24 @@ vsag_index_deserialize_file(vsag_index_t* index, const char* file_path) {
         VSAG_REQUIRE(file_path != nullptr, "file_path is NULL");
         std::ifstream file(file_path, std::ios::binary);
         if (not file.is_open()) {
-            return make_error(VSAG_MISSING_FILE,
-                              std::string("failed to open file for reading: ") + file_path);
+            return make_error(
+                VSAG_MISSING_FILE,
+                std::string(VSAG_FILE_IO_PREFIX "failed to open file for reading: ") + file_path);
         }
-        return to_error(index->index->Deserialize(file));
+        auto deserialized = index->index->Deserialize(file);
+        if (not deserialized.has_value()) {
+            return make_error(deserialized.error());
+        }
+        if (file.bad() or file.fail()) {
+            return make_error(VSAG_READ_ERROR,
+                              VSAG_FILE_IO_PREFIX "failed to read serialized file");
+        }
+        file.close();
+        if (file.fail()) {
+            return make_error(VSAG_READ_ERROR,
+                              VSAG_FILE_IO_PREFIX "failed to close serialized file");
+        }
+        return nullptr;
     });
 }
 
@@ -1146,6 +1545,125 @@ vsag_index_get_min_max_id(const vsag_index_t* index, int64_t* out_min_id, int64_
         }
         *out_min_id = range.value().first;
         *out_max_id = range.value().second;
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_index_get_stats(const vsag_index_t* index, char** out_json) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_json != nullptr, "out_json is NULL");
+        *out_json = nullptr;
+        VSAG_REQUIRE(index != nullptr, "index is NULL");
+        auto stats = call_analysis([&]() { return index->index->GetStats(); });
+        if (not stats.has_value()) {
+            return stats.error();
+        }
+        *out_json = copy_string(stats.value());
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_index_analyze_by_search(vsag_index_t* index,
+                             const vsag_dataset_t* query,
+                             int64_t k,
+                             const char* parameters,
+                             const vsag_filter_t* filter,
+                             char** out_json) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_json != nullptr, "out_json is NULL");
+        *out_json = nullptr;
+        VSAG_REQUIRE(index != nullptr, "index is NULL");
+        VSAG_REQUIRE(parameters != nullptr, "parameters is NULL");
+        VSAG_REQUIRE(query != nullptr, "query is NULL");
+        VSAG_REQUIRE(k > 0, "analyze_by_search requires k >= 1");
+        // The analyzers keep k as a 32-bit count, so a wider value would silently wrap.
+        VSAG_REQUIRE(k <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+                     "analyze_by_search requires k <= 4294967295");
+        if (filter != nullptr) {
+            // The analyzers search and compute ground truth without a filter, so a filtered
+            // request would report unfiltered results as if they were filtered.
+            return make_error(vsag::Error(vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                                          "analyze_by_search does not support filters yet; "
+                                          "pass a NULL filter"));
+        }
+        auto view = make_view(query, false);
+        vsag::SearchRequest request;
+        request.query_ = view.dataset;
+        request.mode_ = vsag::SearchMode::KNN_SEARCH;
+        request.topk_ = k;
+        request.params_str_ = parameters;
+        auto analysis =
+            call_analysis([&]() { return index->index->AnalyzeIndexBySearch(request); });
+        if (not analysis.has_value()) {
+            return analysis.error();
+        }
+        *out_json = copy_string(analysis.value());
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_index_check_feature(const vsag_index_t* index,
+                         const char* feature_name,
+                         int32_t* out_supported) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_supported != nullptr, "out_supported is NULL");
+        *out_supported = 0;
+        VSAG_REQUIRE(index != nullptr, "index is NULL");
+        VSAG_REQUIRE(feature_name != nullptr, "feature_name is NULL");
+        const auto* entry = find_feature(feature_name);
+        if (entry == nullptr) {
+            return invalid_argument(std::string("unknown feature name: ") + feature_name);
+        }
+        *out_supported = index->index->CheckFeature(entry->feature) ? 1 : 0;
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_inspect_index_file(const char* file_path, char** out_json) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_json != nullptr, "out_json is NULL");
+        *out_json = nullptr;
+        VSAG_REQUIRE(file_path != nullptr, "file_path is NULL");
+        auto inspected = vsag::IndexInspector::InspectFile(file_path);
+        if (not inspected.has_value()) {
+            return make_error(inspected.error());
+        }
+        *out_json = copy_string(inspected.value().ToJson());
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_index_load_file(const char* file_path, const char* build_parameter, vsag_index_t** out_index) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_index != nullptr, "out_index is NULL");
+        *out_index = nullptr;
+        VSAG_REQUIRE(file_path != nullptr, "file_path is NULL");
+        const std::string override_parameter =
+            build_parameter == nullptr ? std::string() : std::string(build_parameter);
+        auto inspected = vsag::IndexInspector::InspectFile(file_path, override_parameter);
+        if (inspected.has_value()) {
+            std::string index_name = inspected.value().index_name;
+            std::transform(
+                index_name.begin(), index_name.end(), index_name.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+            if (index_name != vsag::INDEX_HGRAPH) {
+                return make_error(vsag::Error(vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                                              "only hgraph index files can be loaded; " +
+                                                  std::string(file_path) + " is a " + index_name +
+                                                  " index"));
+            }
+        }
+        auto loaded = vsag::IndexInspector::LoadFile(file_path, override_parameter);
+        if (not loaded.has_value()) {
+            return make_error(loaded.error());
+        }
+        *out_index = new vsag_index{loaded.value()};
         return nullptr;
     });
 }

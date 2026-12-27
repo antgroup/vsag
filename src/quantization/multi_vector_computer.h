@@ -61,6 +61,9 @@ public:
     void
     SetQuery(const float* query_tokens, uint32_t query_token_count);
 
+    void
+    SetFloat16Query(const uint16_t* query_tokens, uint32_t query_token_count);
+
     /**
      * @brief Compute MaxSim(query, doc).
      *
@@ -89,6 +92,9 @@ public:
     }
 
 private:
+    void
+    resize_query(uint32_t token_count);
+
     uint32_t dim_{0};
     MetricType metric_{MetricType::METRIC_TYPE_L2SQR};
     Allocator* const allocator_{nullptr};

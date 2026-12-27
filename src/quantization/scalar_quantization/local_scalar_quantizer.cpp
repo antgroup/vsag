@@ -16,7 +16,6 @@
 #include "local_scalar_quantizer.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 
 #include "simd/kernels/local_sq_compute.h"
@@ -95,9 +94,11 @@ LocalScalarQuantizer<bit>::EncodeOneImpl(const float* data, uint8_t* codes) cons
     memset(codes + 2 * sizeof(float), 0, this->code_size_ - 2 * sizeof(float));
     for (uint64_t i = 0; i < this->dim_; ++i) {
         const double scaled = step == 0.0F ? 0.0 : (static_cast<double>(data[i]) - minimum) / step;
-        codes[2 * sizeof(float) + i * bit / 8] |=
-            static_cast<uint8_t>(std::clamp(std::round(scaled), 0.0, double((1U << bit) - 1)))
-            << (i * bit % 8);
+        const double clamped = std::clamp(scaled, 0.0, double((1U << bit) - 1));
+        const auto lower = static_cast<unsigned int>(clamped);
+        // Adding 0.5 to the double immediately below 0.5 would round the sum to 1.
+        const auto code = lower + static_cast<unsigned int>(clamped - lower >= 0.5);
+        codes[2 * sizeof(float) + i * bit / 8] |= code << (i * bit % 8);
     }
     return true;
 }

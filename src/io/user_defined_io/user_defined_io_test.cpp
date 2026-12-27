@@ -457,3 +457,181 @@ TEST_CASE("UserDefinedIO rejects missing pairs", "[ut][UserDefinedIO]") {
     common.user_defined_ios_ = std::make_shared<vsag::UserDefinedIOSet>();
     REQUIRE_THROWS(vsag::UserDefinedIO(param, common));
 }
+
+namespace {
+
+class FailingAllocator : public vsag::Allocator {
+public:
+    std::string
+    Name() override {
+        return "FailingAllocator";
+    }
+
+    void*
+    Allocate(uint64_t size) override {
+        if (fail_next) {
+            fail_next = false;
+            return nullptr;
+        }
+        return std::malloc(size);
+    }
+
+    void
+    Deallocate(void* data) override {
+        std::free(data);
+    }
+
+    void*
+    Reallocate(void* data, uint64_t size) override {
+        return std::realloc(data, size);
+    }
+
+    bool fail_next{false};
+};
+
+class ThrowingPrefetchStore : public vsag::Reader, public vsag::ReaderPrefetcher {
+public:
+    void
+    Read(uint64_t /*offset*/, uint64_t /*len*/, void* /*dest*/) override {
+        throw std::runtime_error("read error");
+    }
+
+    void
+    AsyncRead(uint64_t /*offset*/,
+              uint64_t /*len*/,
+              void* /*dest*/,
+              vsag::CallBack callback) override {
+        callback(vsag::IOErrorCode::IO_ERROR, "error");
+    }
+
+    [[nodiscard]] uint64_t
+    Size() const override {
+        return 32;
+    }
+
+    void
+    Prefetch(uint64_t /*offset*/, uint64_t /*len*/) override {
+        throw std::runtime_error("prefetch failed");
+    }
+};
+
+}  // namespace
+
+TEST_CASE("UserDefinedBackend uninitialized, invalid init, and edge cases", "[ut][UserDefinedIO]") {
+    FailingAllocator allocator;
+    vsag::UserDefinedBackend backend(&allocator);
+
+    REQUIRE(vsag::UserDefinedBackend::InitialLogicalSize() == 0);
+    REQUIRE(vsag::UserDefinedBackend::MemoryUsage(1024) == 0);
+    REQUIRE(vsag::UserDefinedBackend::Data() == nullptr);
+    REQUIRE(backend.AllocatorPtr() == &allocator);
+
+    // BindSerializedRange always throws UNSUPPORTED_INDEX_OPERATION.
+    REQUIRE_THROWS_AS(vsag::UserDefinedBackend::BindSerializedRange(0, 16), vsag::VsagException);
+
+    // Uninitialized calls throw INTERNAL_ERROR.
+    uint8_t byte = 0;
+    const vsag::ReadRequest req{&byte, 0, 1};
+    const uint64_t size = 1;
+    const uint64_t offset = 0;
+    bool need_release = false;
+    REQUIRE_THROWS_AS(backend.ReadAt(0, 1, &byte), vsag::VsagException);
+    REQUIRE_THROWS_AS(backend.ReadMany(&req, 1), vsag::VsagException);
+    REQUIRE_THROWS_AS(backend.ReadManyContiguous(&byte, &size, &offset, 1), vsag::VsagException);
+    REQUIRE_THROWS_AS(backend.SubmitReads(&req, 1), vsag::VsagException);
+    REQUIRE_THROWS_AS(backend.Acquire(0, 1), vsag::VsagException);
+    REQUIRE_THROWS_AS(backend.LegacyRead(0, 1, need_release), vsag::VsagException);
+    REQUIRE_THROWS_AS(backend.WriteAt(0, &byte, 1), vsag::VsagException);
+    REQUIRE_THROWS_AS(backend.ResizePhysical(4), vsag::VsagException);
+    REQUIRE_THROWS_AS(backend.ShrinkPhysical(2), vsag::VsagException);
+    REQUIRE_THROWS_AS(backend.Prefetch(0, 1), vsag::VsagException);
+
+    // Invalid Initialize arguments.
+    REQUIRE_THROWS_AS(backend.Initialize(nullptr, false, 0, 0), vsag::VsagException);
+    auto empty_param = std::make_shared<vsag::UserDefinedIOParameter>();
+    REQUIRE_THROWS_AS(backend.Initialize(empty_param, false, 0, 0), vsag::VsagException);
+
+    auto store = std::make_shared<ByteStore>();
+    auto storage = make_storage(store);
+    auto half_param = std::make_shared<vsag::UserDefinedIOParameter>();
+    half_param = half_param->WithStorage(vsag::UserDefinedIOPair{storage.reader, nullptr});
+    REQUIRE_THROWS_AS(backend.Initialize(half_param, false, 0, 0), vsag::VsagException);
+
+    // Valid Initialize.
+    const std::vector<uint8_t> payload{10, 20, 30, 40};
+    storage.writer->Write(0, payload.size(), payload.data());
+    auto valid_param = std::make_shared<vsag::UserDefinedIOParameter>();
+    valid_param = valid_param->WithStorage(storage);
+    REQUIRE(backend.Initialize(valid_param, false, 0, 0) == payload.size());
+
+    // ReadAt null destination rejected.
+    REQUIRE_FALSE(backend.ReadAt(0, 1, nullptr));
+
+    // ReadMany edge arguments.
+    REQUIRE(backend.ReadMany(nullptr, 0));
+    REQUIRE_FALSE(backend.ReadMany(nullptr, 1));
+    const std::vector<vsag::ReadRequest> bad_reqs{{nullptr, 0, 1}};
+    REQUIRE_FALSE(backend.ReadMany(bad_reqs.data(), bad_reqs.size()));
+    std::vector<uint8_t> out(2, 0);
+    const std::vector<vsag::ReadRequest> mixed_reqs{
+        {nullptr, 0, 0}, {out.data(), 1, 1}, {out.data() + 1, 3, 1}};
+    REQUIRE(backend.ReadMany(mixed_reqs.data(), mixed_reqs.size()));
+    REQUIRE(out[0] == 20);
+    REQUIRE(out[1] == 40);
+
+    // ReadManyContiguous edge arguments.
+    REQUIRE(backend.ReadManyContiguous(nullptr, nullptr, nullptr, 0));
+    REQUIRE_FALSE(backend.ReadManyContiguous(&byte, nullptr, &offset, 1));
+    REQUIRE_FALSE(backend.ReadManyContiguous(&byte, &size, nullptr, 1));
+    REQUIRE_FALSE(backend.ReadManyContiguous(nullptr, &size, &offset, 1));
+    const uint64_t mixed_sizes[2] = {0, 1};
+    const uint64_t mixed_offsets[2] = {0, 2};
+    REQUIRE_FALSE(backend.ReadManyContiguous(nullptr, mixed_sizes, mixed_offsets, 2));
+
+    // Acquire / LegacyRead / Release edge cases.
+    REQUIRE_FALSE(backend.Acquire(0, 0));
+    auto lease = backend.Acquire(1, 2);
+    REQUIRE(lease);
+    REQUIRE(lease.Size() == 2);
+    REQUIRE(lease.Data()[0] == 20);
+    REQUIRE(lease.Data()[1] == 30);
+
+    need_release = true;
+    REQUIRE(backend.LegacyRead(0, 0, need_release) == nullptr);
+    REQUIRE_FALSE(need_release);
+
+    const uint8_t* legacy = backend.LegacyRead(0, 4, need_release);
+    REQUIRE(legacy != nullptr);
+    REQUIRE(need_release);
+    REQUIRE(std::memcmp(legacy, payload.data(), payload.size()) == 0);
+    backend.Release(legacy);
+
+    // Allocation failure throws NO_ENOUGH_MEMORY.
+    allocator.fail_next = true;
+    REQUIRE_THROWS_AS(backend.Acquire(0, 4), vsag::VsagException);
+    allocator.fail_next = true;
+    REQUIRE_THROWS_AS(backend.LegacyRead(0, 4, need_release), vsag::VsagException);
+
+    // ShrinkPhysical no-op when size >= Size(), shrinks when size < Size().
+    const auto resizes_before = store->resizes;
+    backend.ShrinkPhysical(payload.size());
+    backend.ShrinkPhysical(payload.size() + 10);
+    REQUIRE(store->resizes == resizes_before);
+    backend.ShrinkPhysical(2);
+    REQUIRE(store->resizes == resizes_before + 1);
+    REQUIRE(store->bytes.size() == 2);
+
+    // Prefetch when reader does not implement ReaderPrefetcher is a no-op.
+    REQUIRE_NOTHROW(backend.Prefetch(0, 2));
+
+    // Prefetch exceptions are suppressed; Acquire/LegacyRead propagate ReadAt throw safely.
+    auto throw_reader = std::make_shared<ThrowingPrefetchStore>();
+    auto noop_writer = std::make_shared<NoopWriter>();
+    auto throw_param = std::make_shared<vsag::UserDefinedIOParameter>();
+    throw_param = throw_param->WithStorage(vsag::UserDefinedIOPair{throw_reader, noop_writer});
+    vsag::UserDefinedBackend throw_backend(&allocator);
+    REQUIRE(throw_backend.Initialize(throw_param, false, 0, 0) == 32);
+    REQUIRE_NOTHROW(throw_backend.Prefetch(0, 8));
+    REQUIRE_THROWS_AS(throw_backend.Acquire(0, 4), std::runtime_error);
+    REQUIRE_THROWS_AS(throw_backend.LegacyRead(0, 4, need_release), std::runtime_error);
+}

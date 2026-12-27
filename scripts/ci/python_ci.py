@@ -91,6 +91,7 @@ def run_tests(mode, output):
         command += (['test_openmp_coexistence.py'] if mode == 'openmp' else
                     ['.', '--ignore=test_openmp_coexistence.py'])
         code = subprocess.run(command, cwd=ROOT / 'tests/python').returncode
+        report['pytest_exit_code'] = code
         report.update(junit_counts(xml, mode))
         if code == 0 and report['failed'] == 0 and report['passed'] > 0:
             report['status'] = 'passed'

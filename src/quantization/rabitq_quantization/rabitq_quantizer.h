@@ -25,6 +25,7 @@
 #include "index_common_param.h"
 #include "inner_string_params.h"
 #include "quantization/quantizer.h"
+#include "rabitq_build_row.h"
 #include "rabitq_quantizer_parameter.h"
 
 namespace vsag {
@@ -43,6 +44,19 @@ enum class RaBitQFusedIPPrecision : uint8_t {
     INVALID = 0,
     EXACT = 1,
     APPROXIMATE = 2,
+};
+
+// Owned by one encoding task. The rotated vector and per-dimension values are
+// also the inputs to the fused affine metadata for the same row.
+struct RaBitQEncodeWorkspace {
+    explicit RaBitQEncodeWorkspace(Allocator* allocator)
+        : pca(allocator), rotated(allocator), normalized(allocator), quantized(allocator) {
+    }
+
+    Vector<float> pca;
+    Vector<float> rotated;
+    Vector<float> normalized;
+    Vector<uint8_t> quantized;
 };
 
 /** Implement of RaBitQ Quantization, Integrate MRQ (Minimized Residual Quantization) and Extend-RaBitQ
@@ -116,6 +130,16 @@ public:
         return pca_dim_ != original_dim_;
     }
 
+    // Finish direct FP32 training from an exactly ordered, unnormalized centroid sum.
+    bool
+    CanTrainFromCentroidSum() const {
+        return not this->is_trained_ and not UsesPcaForTraining() and
+               rom_->IsTrainingDataIndependent();
+    }
+
+    bool
+    TrainFromCentroidSum(const float* sum, uint64_t count);
+
     // Internal typed-input training. PCA retains the original dense conversion fallback.
     bool
     TrainHalf(const void* data, uint64_t count, DataTypes data_type);
@@ -186,6 +210,17 @@ public:
                                  float query_raw_norm,
                                  norm_type mrq_norm_sqr,
                                  Computer<RaBitQuantizer>& computer) const;
+    // Native split IP fallback when the raw vector scales make L2 subtraction ill-conditioned.
+    bool
+    NeedsStableSplitIP(float query_raw_norm, const uint8_t* filter) const;
+
+    bool
+    ComputeStableSplitIP(const float* transformed_query,
+                         float query_raw_norm,
+                         const uint8_t* filter,
+                         const uint8_t* supplement,
+                         float* distance) const;
+
     // =============================================================================
     //  HNSW Four-Bit Search — prepare query planes and compute distances
     //  (compatibility path for HNSW-style fused codes)
@@ -241,6 +276,28 @@ public:
     EncodeFusedAffineMetadata(const float* data,
                               uint8_t* one_bit_code,
                               uint8_t* supplement_code) const;
+
+    bool
+    EncodeFusedBuildRow(const float* data,
+                        uint8_t* scalar,
+                        uint64_t& sum,
+                        RaBitQFusedBuildMeta& meta) const;
+
+    void
+    PackFusedBuildRow(const uint8_t* scalar,
+                      const RaBitQFusedBuildMeta& meta,
+                      uint8_t* filter,
+                      uint8_t* supplement) const;
+
+    bool
+    EncodeFusedAffineSplit(const float* data,
+                           uint8_t* filter,
+                           uint8_t* supplement,
+                           RaBitQEncodeWorkspace& workspace) const;
+
+    // Projection coefficients and a strict residual bound reuse unused affine metadata.
+    void
+    PrepareFusedRefinementBounds(uint8_t* one_bit_code, uint8_t* supplement_code) const;
 
     // Reconstructs the stored vector. `apply_inverse_rotation == false` stops after the
     // rotated-domain reconstruction; the result is then the inverse-rotation preimage, which
@@ -306,7 +363,8 @@ public:
                              float* distance,
                              float* lower_bound,
                              float* centered_filter_inner_product,
-                             RaBitQFusedIPPrecision* precision) const;
+                             RaBitQFusedIPPrecision* precision,
+                             bool packed_filter = false) const;
 
     bool
     ComputeFusedAffineFullWithFilterIP(const float* transformed_query,
@@ -323,7 +381,8 @@ public:
                                  float g_add,
                                  const uint8_t* one_bit_code,
                                  const uint8_t* supplement_code,
-                                 float* distance) const;
+                                 float* distance,
+                                 bool packed_filter = false) const;
     // =============================================================================
     //  Quantizer Framework — CRTP Impl hooks for the generic pipeline
     // =============================================================================
@@ -357,6 +416,10 @@ public:
 
     void
     SerializeImpl(StreamWriter& writer);
+
+    // Load only when the serialized model matches the configured dimension and code layout.
+    void
+    DeserializeChecked(StreamReader& reader);
 
     void
     DeserializeImpl(StreamReader& reader);
@@ -443,6 +506,27 @@ public:
         return SupportSplitCodeStorage() and fast_encode_rabitq_ and num_bits_per_dim_base_ > 1;
     }
 
+    RaBitQBuildRow
+    GetBuildRow(const uint8_t* record, uint64_t sum) const {
+        const auto read = [&](uint64_t offset) {
+            float value;
+            std::memcpy(&value,
+                        record + ScalarCodeMetaOffset() + (offset - CodeMetaOffset()),
+                        sizeof(value));
+            return value;
+        };
+        float raw_norm = 0;
+        if constexpr (metric != MetricType::METRIC_TYPE_L2SQR) {
+            raw_norm = read(offset_raw_norm_);
+        }
+        return {record,
+                centroid_.data(),
+                static_cast<uint32_t>(sum),
+                read(offset_norm_),
+                read(offset_norm_code_),
+                raw_norm};
+    }
+
     [[nodiscard]] uint64_t
     ScalarCodeMetaOffset() const;
 
@@ -454,6 +538,9 @@ public:
     UnpackScalarCode(const uint8_t* codes, uint8_t* scalar_code) const {
         return this->unpack_scalar_code(codes, scalar_code);
     }
+
+    uint64_t
+    UnpackSplitScalarCode(const uint8_t* filter, const uint8_t* supplement, uint8_t* scalar) const;
 
     bool
     EncodeOneToScalarCode(const float* data, uint8_t* scalar_code, uint64_t& code_sum) const;
@@ -606,7 +693,8 @@ public:
         float* dists,
         float* lower_bound,
         float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN(),
-        float* filter_inner_product = nullptr) const;
+        float* filter_inner_product = nullptr,
+        bool lane_packed = false) const;
 
     // Same coarse x-bit estimate as ComputeDistWithOneBitLowerBound(). When the
     // filter-stage inner product is exact, it is returned for direct split
@@ -621,7 +709,8 @@ public:
         float* dists,
         float* lower_bound,
         float* filter_inner_product,
-        float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN()) const;
+        float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN(),
+        bool lane_packed = false) const;
 
     // [filter-stage] Use batch kernels for L2/IP with 1-4 filter bits and split-code storage.
     // Other metrics or bit widths use four per-code calls. For L2/IP with 1-4 filter bits but
@@ -645,7 +734,8 @@ public:
         bool& computed2,
         bool& computed3,
         bool& computed4,
-        float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN()) const;
+        float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN(),
+        bool lane_packed = false) const;
     // =============================================================================
     //  Distance Computation — Split-Code Full Distance (reorder stage)
     //  Full x+y distance from split (filter + supplement) codes.
@@ -657,7 +747,8 @@ public:
     ComputeDistWithSplitCode(Computer<RaBitQuantizer>& computer,
                              const uint8_t* one_bit_code,
                              const uint8_t* supplement_code,
-                             float* dists) const;
+                             float* dists,
+                             bool lane_packed = false) const;
 
     // Computes the full x+y split distance from the raw x-bit inner product emitted by
     // ComputeDistWithOneBitLowerBound(). Only the y-bit supplement record is required.
@@ -814,13 +905,68 @@ private:
     bool
     compute_fused_exact_centered_filter_ip(const float* transformed_query,
                                            const uint8_t* one_bit_code,
-                                           float* centered_filter_inner_product) const;
+                                           float* centered_filter_inner_product,
+                                           bool packed_filter = false) const;
 
     bool
     encode_one_internal(const float* data,
                         uint8_t* codes,
                         uint8_t* scalar_code,
-                        uint64_t* code_sum) const;
+                        uint64_t* code_sum,
+                        RaBitQEncodeWorkspace& workspace) const;
+
+    // Every forward rotation of this quantizer goes through rom_->TransformBatch, whose rows
+    // depend only on their own vector. A vector therefore rotates to the same bits for its code,
+    // its fused metadata, an EncodeBatch block, or as a query or centroid.
+    void
+    rotate_one(const float* input, float* output) const;
+
+    uint8_t*
+    metadata_destination(uint8_t* codes,
+                         uint8_t* build_scalar_code,
+                         uint64_t full_code_offset) const;
+
+    // The part of encode_one_internal after the rotation: transformed_data is the rotated
+    // (PCA-reduced) input, and the outputs must already be cleared.
+    bool
+    encode_rotated(const float* data,
+                   const float* transformed_data,
+                   uint8_t* codes,
+                   uint8_t* build_scalar_code,
+                   uint64_t* code_sum,
+                   RaBitQEncodeWorkspace& workspace) const;
+
+    // Vectors rotated per TransformBatch call in EncodeBatchImpl, bounding its scratch buffer.
+    static constexpr uint64_t ENCODE_BATCH_ROTATE_ROWS = 256;
+
+    void
+    copy_split_metadata(const uint8_t* scalar_code,
+                        uint8_t* one_bit_code,
+                        uint8_t* supplement_code) const;
+
+    void
+    write_hnsw_filter_metadata(const float* transformed_data, uint8_t* one_bit_code) const;
+
+    bool
+    encode_hnsw_supplement(const float* transformed_data,
+                           uint8_t* supplement_code,
+                           uint8_t* scalar) const;
+
+    void
+    pack_hnsw_supplement(const uint8_t* ex_codes, uint8_t* supplement_code) const;
+
+    bool
+    write_fused_affine_metadata(const float* transformed_data,
+                                const uint8_t* quantized,
+                                float mrq_norm_sqr,
+                                uint8_t* one_bit_code,
+                                uint8_t* supplement_code,
+                                bool codes_packed = true) const;
+
+    uint64_t
+    unpack_scalar_planes(const std::array<const uint8_t*, 8>& planes,
+                         const uint8_t* metadata,
+                         uint8_t* scalar) const;
 
     uint64_t
     unpack_scalar_code(const uint8_t* codes, uint8_t* scalar_code) const;

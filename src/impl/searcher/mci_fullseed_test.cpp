@@ -5,7 +5,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <numeric>
-#include <ranges>
 
 #include "datacell/clique_datacell.h"
 #include "datacell/flatten_datacell.h"
@@ -120,7 +119,8 @@ TEST_CASE("MCI complete seeds share scoring and validate locked predicates once"
     }
     std::sort(truth.begin(), truth.end());
     truth.resize(10);
-    for (const auto& expected : std::views::reverse(truth)) {
+    for (uint64_t i = truth.size(); i > 0; --i) {
+        const auto& expected = truth[i - 1];
         REQUIRE(result->Top() == expected);
         result->Pop();
     }

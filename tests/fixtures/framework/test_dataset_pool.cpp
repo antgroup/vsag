@@ -4,6 +4,11 @@
 
 #include "test_dataset_pool.h"
 
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <sstream>
+
 namespace fixtures {
 TestDatasetPtr
 TestDatasetPool::GetDatasetAndCreate(uint64_t dim,
@@ -25,7 +30,6 @@ TestDatasetPool::GetDatasetAndCreate(uint64_t dim,
                        vector_type,
                        query_count);
     if (this->pool_.find(key) == this->pool_.end()) {
-        this->dim_counts_.emplace_back(dim, count);
         this->pool_[key] = TestDataset::CreateTestDataset(dim,
                                                           count,
                                                           metric_str,
@@ -50,10 +54,13 @@ TestDatasetPool::key_gen(int64_t dim,
                          int64_t id_shift,
                          const std::string& vector_type,
                          uint64_t query_count) {
-    return std::to_string(dim) + "_" + std::to_string(count) + "_" + metric_str + "_" +
-           std::to_string(with_path) + "_" + std::to_string(filter_ratio) +
-           std::to_string(extra_info_size) + "_" + std::to_string(id_shift) + "_" + vector_type +
-           "_" + std::to_string(query_count);
+    std::ostringstream key;
+    key.imbue(std::locale::classic());
+    key << dim << '_' << count << '_' << std::quoted(metric_str) << '_' << with_path << '_'
+        << std::setprecision(std::numeric_limits<float>::max_digits10) << filter_ratio << '_'
+        << extra_info_size << '_' << id_shift << '_' << std::quoted(vector_type) << '_'
+        << query_count;
+    return key.str();
 }
 
 TestDatasetPtr
@@ -67,8 +74,7 @@ TestDatasetPool::GetNanDataset(const std::string& metric_str) {
 
 TestDatasetPtr
 TestDatasetPool::GetSparseDatasetAndCreate(uint64_t count, uint64_t dim, float valid_ratio) {
-    auto key = "sparse_" + std::to_string(count) + "_" + std::to_string(dim) + "_" +
-               std::to_string(valid_ratio);
+    auto key = "sparse_" + key_gen(dim, count, "l2", false, valid_ratio, 0, 16, "sparse", 100);
     if (this->pool_.find(key) == this->pool_.end()) {
         this->pool_[key] =
             TestDataset::CreateTestDataset(dim, count, "l2", false, valid_ratio, "sparse");
@@ -95,7 +101,6 @@ TestDatasetPool::GetDuplicateDataset(uint64_t dim,
                        query_count) +
                "_duplicate";
     if (this->pool_.find(key) == this->pool_.end()) {
-        this->dim_counts_.emplace_back(dim, count);
         this->pool_[key] = TestDataset::CreateTestDataset(dim,
                                                           count,
                                                           metric_str,

@@ -8,7 +8,7 @@ body:
     attributes:
       value: |
         Thanks for suggesting a new feature. Before filing, please skim the
-        [docs](https://vsag.io/docs) and the existing issues to avoid duplicates.
+        [docs](https://vsag.io/docs/en/) and the existing issues to avoid duplicates.
 
   - type: dropdown
     id: module
@@ -88,7 +88,7 @@ body:
       label: References
       description: |
         Optional. Links to relevant code (`path:line`), docs
-        (`https://vsag.io/docs/...`), papers, or related issues/PRs.
+        (`https://vsag.io/docs/en/...`), papers, or related issues/PRs.
 
   - type: textarea
     id: additional_context

@@ -130,10 +130,11 @@ TEST_CASE("SQ8 Uniform SIMD Compute Codes Batch", "[ut][simd]") {
     // Cover dims that are AMX-friendly (multiples of 64), AVX-512-aligned
     // (multiples of 32), and odd ones to exercise the tail handling on
     // the AMX path.
-    const std::vector<int64_t> dims = {32, 48, 64, 96, 128, 192, 200, 256, 384, 512};
+    const std::vector<int64_t> dims = {
+        1, 15, 16, 17, 31, 32, 33, 48, 64, 96, 128, 192, 200, 256, 384, 512};
     // n_codes mix: smaller than the AMX 16-block, exactly one block,
     // multiple blocks plus a small remainder.
-    const std::vector<int64_t> ns = {1, 7, 15, 16, 17, 33, 100};
+    const std::vector<int64_t> ns = {1, 3, 4, 5, 7, 15, 16, 17, 32, 33, 48, 100};
     // Exercise tightly-packed (stride=dim) and strided (stride=dim+pad).
     const std::vector<int64_t> pads = {0, 8};
 
@@ -175,6 +176,81 @@ TEST_CASE("SQ8 Uniform SIMD Compute Codes Batch", "[ut][simd]") {
                 TEST_BATCH_NS(neon, SimdStatus::SupportNEON());
                 TEST_BATCH_NS(sve, SimdStatus::SupportSVE());
 #undef TEST_BATCH_NS
+            }
+        }
+    }
+}
+
+// Regression for the AMX INT8 tile kernel reachable from the batch IP
+// entry point on AVX-512 + AMX hosts.  The kernel repacks the query into a
+// scratch B tile for every 64-byte K block; when those stores are not
+// ordered before the `_tile_loadd` that consumes the buffer, each block is
+// multiplied against uninitialized bytes and the row result depends on
+// whatever the stack held.
+//
+// The shapes below are the ones that reach that kernel: `n_codes >= 48`
+// (its internal minimum batch) and `dim >= 64` (one full K block).  64 is a
+// single K block, 65 adds a one-byte AVX-512 tail and 128 uses two K
+// blocks; the batch sizes cover the 64-row step (64), the 16-row step
+// (48) and the scalar tail (100).  Byte values 0 and 255 are included so
+// that any lane masking or accumulation error shows up.
+TEST_CASE("SQ8 Uniform SIMD Compute Codes Batch AMX block shapes", "[ut][simd]") {
+    const std::vector<int64_t> dims = {64, 65, 128};
+    const std::vector<int64_t> ns = {48, 64, 100};
+    const std::vector<int64_t> pads = {0, 8};
+
+    struct Impl {
+        const char* name;
+        SQ8UniformComputeCodesIPBatchType fn;
+        bool enabled;
+    };
+    const std::vector<Impl> impls = {
+        {"dispatch", SQ8UniformComputeCodesIPBatch, true},
+        {"generic", generic::SQ8UniformComputeCodesIPBatch, true},
+        {"sse", sse::SQ8UniformComputeCodesIPBatch, SimdStatus::SupportSSE()},
+        {"avx", avx::SQ8UniformComputeCodesIPBatch, SimdStatus::SupportAVX()},
+        {"avx2", avx2::SQ8UniformComputeCodesIPBatch, SimdStatus::SupportAVX2()},
+        {"avx512", avx512::SQ8UniformComputeCodesIPBatch, SimdStatus::SupportAVX512()},
+#if defined(ENABLE_AMX)
+        {"amx", amx::SQ8UniformComputeCodesIPBatch, SimdStatus::SupportAMX()},
+#endif
+    };
+
+    auto pattern = [](uint64_t i) -> uint8_t {
+        if (i % 17 == 0) {
+            return static_cast<uint8_t>(255);
+        }
+        if (i % 13 == 0) {
+            return static_cast<uint8_t>(0);
+        }
+        return static_cast<uint8_t>((i * 37 + 11) % 256);
+    };
+
+    for (auto dim : dims) {
+        for (auto n : ns) {
+            for (auto pad : pads) {
+                const uint64_t code_stride = dim + pad;
+                std::vector<uint8_t> query(dim);
+                std::vector<uint8_t> codes(n * code_stride);
+                for (uint64_t i = 0; i < query.size(); ++i) {
+                    query[i] = pattern(i + 5);
+                }
+                for (uint64_t i = 0; i < codes.size(); ++i) {
+                    codes[i] = pattern(i);
+                }
+                std::vector<float> gt(n), got(n);
+                GenericBatch(query.data(), codes.data(), dim, n, code_stride, gt.data());
+                for (const auto& impl : impls) {
+                    if (!impl.enabled) {
+                        continue;
+                    }
+                    CAPTURE(impl.name, dim, n, pad);
+                    std::fill(got.begin(), got.end(), 0.F);
+                    impl.fn(query.data(), codes.data(), dim, n, code_stride, got.data());
+                    for (int64_t i = 0; i < n; ++i) {
+                        REQUIRE(fixtures::dist_t(gt[i]) == fixtures::dist_t(got[i]));
+                    }
+                }
             }
         }
     }

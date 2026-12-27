@@ -21,6 +21,7 @@
 #include "data_type.h"
 #include "simd/bf16_simd.h"
 #include "utils/half_input.h"
+#include "utils/training_rows.h"
 #include "utils/util_functions.h"
 #include "vsag_exception.h"
 
@@ -74,6 +75,13 @@ public:
                                                             : generic::BF16ToFloat(bits);
         }
         return scratch.data();
+    }
+
+    TrainingRows
+    AsTrainingRows() const {
+        CHECK_ARGUMENT(dim_ <= INT32_MAX, "IVF training dimension exceeds INT32_MAX");
+        return TrainingRows(
+            data_, count_, static_cast<int32_t>(dim_), type_, stride_, count_ * stride_);
     }
 
     const void*

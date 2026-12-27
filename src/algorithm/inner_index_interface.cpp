@@ -37,6 +37,7 @@
 #include "index_detail_data.h"
 #include "index_feature_list.h"
 #include "inner_string_params.h"
+#include "simd/bf16_simd.h"
 #include "storage/empty_index_binary_set.h"
 #include "storage/serialization.h"
 #include "storage/tlv_section.h"
@@ -46,6 +47,37 @@
 #include "vsag/allocator.h"
 
 namespace vsag {
+
+const float*
+InnerIndexInterface::fused_float_input(const void* data,
+                                       uint64_t count,
+                                       Vector<float>& scratch) const {
+    if (data_type_ != DataTypes::DATA_TYPE_FP16 and data_type_ != DataTypes::DATA_TYPE_BF16) {
+        return static_cast<const float*>(data);
+    }
+    const auto input_error = [this](const char* reason) {
+        const auto index = GetIndexType() == IndexType::HGRAPH ? "HGraph" : GetName();
+        return fmt::format("fused {} {}", index, reason);
+    };
+    CHECK_ARGUMENT(dim_ > 0, input_error("input dimension must be positive"));
+    if (data == nullptr and count != 0) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT,
+                            input_error("half input must not be null"));
+    }
+    const auto dim = static_cast<uint64_t>(dim_);
+    CHECK_ARGUMENT(count <= std::numeric_limits<uint64_t>::max() / dim,
+                   input_error("input element count overflows"));
+    const auto size = count * dim;
+    CHECK_ARGUMENT(size <= std::numeric_limits<size_t>::max() / sizeof(float),
+                   input_error("converted input size overflows"));
+    scratch.resize(size);
+    const auto* half = static_cast<const uint16_t*>(data);
+    for (uint64_t i = 0; i < size; ++i) {
+        scratch[i] = data_type_ == DataTypes::DATA_TYPE_FP16 ? half_input::FP16ToFloat(half[i])
+                                                             : generic::BF16ToFloat(half[i]);
+    }
+    return scratch.data();
+}
 
 namespace {
 
@@ -75,6 +107,8 @@ InnerIndexInterface::InnerIndexInterface(const InnerIndexParameterPtr& index_par
         std::make_shared<LabelTable>(allocator_, true, false, index_param->label_remap_type);
     this->index_feature_list_ = std::make_unique<IndexFeatureList>();
     this->index_feature_list_->SetFeature(SUPPORT_EXPORT_IDS);
+    // Every index is analyzable: indexes without a dedicated analyzer fall back to
+    // BasicIndexAnalyzer (counts, latency and skipped analyze file options).
     this->index_feature_list_->SetFeature(SUPPORT_GET_STATS);
     this->index_feature_list_->SetFeature(SUPPORT_ANALYZE_INDEX_BY_SEARCH);
     this->extra_info_size_ = common_param.extra_info_size_;
@@ -303,6 +337,10 @@ InnerIndexInterface::Deserialize(const ReaderSet& reader_set) {
     if (reader_set.Contains(SERIAL_META_KEY)) {
         logger::debug("parse with new version format");
         const auto& meta_reader = reader_set.Get(SERIAL_META_KEY);
+        if (!meta_reader) {
+            throw VsagException(
+                ErrorType::INVALID_BINARY, "missing or null meta_reader for ", this->GetName());
+        }
         uint64_t size = meta_reader->Size();
         Binary binary{.data = std::shared_ptr<int8_t[]>(new int8_t[size]), .size = size};
         meta_reader->Read(0, size, binary.data.get());
@@ -320,6 +358,10 @@ InnerIndexInterface::Deserialize(const ReaderSet& reader_set) {
 
     try {
         auto index_reader = reader_set.Get(this->GetName());
+        if (!index_reader) {
+            throw VsagException(
+                ErrorType::INVALID_BINARY, "missing or null index_reader for ", this->GetName());
+        }
         auto func = [&](uint64_t offset, uint64_t len, void* dest) -> void {
             index_reader->Read(offset, len, dest);
         };
@@ -372,6 +414,13 @@ InnerIndexInterface::Deserialize(std::istream& in_stream) {
     try {
         IOStreamReader reader(in_stream);
 
+        uint64_t magic = 0;
+        if (reader.Length() >= sizeof(magic)) {
+            const auto cursor = reader.GetCursor();
+            StreamReader::ReadObj(reader, magic);
+            reader.Seek(cursor);
+            CHECK_ARGUMENT(magic != 0x4C415A59494E4458ULL, "lazy envelope requires a lazy index");
+        }
         auto footer = Footer::Parse(reader);
         if (footer != nullptr) {
             auto metadata = footer->GetMetadata();
@@ -455,10 +504,9 @@ InnerIndexInterface::load_streaming_body(StreamReader& reader,
 
 uint64_t
 InnerIndexInterface::CalSerializeSize() const {
-    auto cal_size_func = [](uint64_t cursor, uint64_t size, void* buf) { return; };
-    WriteFuncStreamWriter writer(cal_size_func, 0);
+    CountingStreamWriter writer;
     this->Serialize(writer);
-    return writer.cursor_;
+    return writer.GetCursor();
 }
 
 DatasetPtr
@@ -531,10 +579,10 @@ InnerIndexInterface::CalcDistancesById(const DatasetPtr& query,
     CHECK_ARGUMENT(not distance_count_overflows,
                    "CalcDistancesById distance buffer size overflows");
     const bool is_sparse = (query->GetSparseVectors() != nullptr);
-    const bool is_float_query = query->GetFloat32Vectors() != nullptr && !is_sparse &&
-                                query->GetMultiVectors() == nullptr &&
-                                query->GetInt8Vectors() == nullptr &&
-                                query->GetFloat16Vectors() == nullptr;
+    const bool is_float_query =
+        query->GetFloat32Vectors() != nullptr && !is_sparse &&
+        query->GetMultiVectors() == nullptr && query->GetFloat16MultiVectors() == nullptr &&
+        query->GetInt8Vectors() == nullptr && query->GetFloat16Vectors() == nullptr;
     if (is_float_query) {
         CHECK_ARGUMENT(query->GetDim() == dim_, "CalcDistancesById query dimension mismatch");
     }
@@ -627,6 +675,10 @@ InnerIndexInterface::CalcDistancesById(const DatasetPtr& query,
             }
             if (query->GetMultiVectors() != nullptr) {
                 sub->MultiVectors(query->GetMultiVectors() + q)
+                    ->MultiVectorDim(query->GetMultiVectorDim());
+            }
+            if (query->GetFloat16MultiVectors() != nullptr) {
+                sub->Float16MultiVectors(query->GetFloat16MultiVectors() + q)
                     ->MultiVectorDim(query->GetMultiVectorDim());
             }
             if (query->GetPaths() != nullptr) {
@@ -794,7 +846,9 @@ InnerIndexInterface::FastCreateIndex(const std::string& index_fast_str,
                                                     use_reorder,
                                                     precise_quantization_type));
         auto param_ptr = HGraph::CheckAndMappingExternalParam(json, common_param);
-        return std::make_shared<HGraph>(param_ptr, common_param);
+        auto index = std::make_shared<HGraph>(param_ptr, common_param);
+        index->SetInternalCreate(true);
+        return index;
     }
     if (strs[0] == INDEX_BRUTE_FORCE) {
         constexpr const char* build_string_temp = R"(
@@ -804,7 +858,9 @@ InnerIndexInterface::FastCreateIndex(const std::string& index_fast_str,
         )";
         JsonType json = JsonType::Parse(fmt::format(build_string_temp, strs[1]));
         auto param_ptr = BruteForce::CheckAndMappingExternalParam(json, common_param);
-        return std::make_shared<BruteForce>(param_ptr, common_param);
+        auto index = std::make_shared<BruteForce>(param_ptr, common_param);
+        index->SetInternalCreate(true);
+        return index;
     }
     throw VsagException(ErrorType::INVALID_ARGUMENT,
                         fmt::format("not support fast string create type: {},"
@@ -964,6 +1020,41 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
         uint64_t{1}, std::min<uint64_t>(this->build_thread_count_, static_cast<uint64_t>(count))));
     const auto item_per_thread =
         count / thread_count + static_cast<int64_t>(count % thread_count != 0);
+    const bool run_parallel = (this->thread_pool_ != nullptr and
+                               not this->thread_pool_->IsCurrentThread() and thread_count > 1);
+    auto run_chunks = [&](auto&& chunk_fn) {
+        if (not run_parallel) {
+            chunk_fn(0, count);
+            return;
+        }
+        std::vector<std::future<void>> futures;
+        futures.reserve(thread_count);
+        std::exception_ptr submit_error;
+        try {
+            for (int64_t i = 0; i < thread_count; ++i) {
+                const auto begin = i * item_per_thread;
+                const auto end = std::min(begin + item_per_thread, count);
+                futures.emplace_back(this->thread_pool_->GeneralEnqueue(chunk_fn, begin, end));
+            }
+        } catch (...) {
+            submit_error = std::current_exception();
+        }
+        for (auto& future : futures) {
+            if (not future.valid()) {
+                continue;
+            }
+            try {
+                future.get();
+            } catch (...) {
+                if (submit_error == nullptr) {
+                    submit_error = std::current_exception();
+                }
+            }
+        }
+        if (submit_error != nullptr) {
+            std::rethrow_exception(submit_error);
+        }
+    };
     if ((selected_data_flag & DATA_FLAG_FLOAT32_VECTOR) != 0U) {
         auto* fp32_data = reinterpret_cast<float*>(
             this->allocator_->Allocate(count * this->dim_ * sizeof(float)));
@@ -973,20 +1064,7 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
                 this->GetFloat32VectorByInnerId(inner_ids[i], fp32_data + i * this->dim_);
             }
         };
-        if (this->thread_pool_ != nullptr and thread_count > 1) {
-            std::vector<std::future<void>> futures;
-            futures.reserve(thread_count);
-            for (int64_t i = 0; i < thread_count; ++i) {
-                const auto begin = i * item_per_thread;
-                const auto end = std::min(begin + item_per_thread, count);
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(get_vec_func, begin, end));
-            }
-            for (auto& future : futures) {
-                future.get();
-            }
-        } else {
-            get_vec_func(0, count);
-        }
+        run_chunks(get_vec_func);
     }
 
     if ((selected_data_flag & DATA_FLAG_ATTRIBUTE) != 0U) {
@@ -997,20 +1075,7 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
                 this->GetAttributeSetByInnerId(inner_ids[i], attribute_data + i);
             }
         };
-        if (this->thread_pool_ != nullptr and thread_count > 1) {
-            std::vector<std::future<void>> futures;
-            futures.reserve(thread_count);
-            for (int64_t i = 0; i < thread_count; ++i) {
-                const auto begin = i * item_per_thread;
-                const auto end = std::min(begin + item_per_thread, count);
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(get_attr_func, begin, end));
-            }
-            for (auto& future : futures) {
-                future.get();
-            }
-        } else {
-            get_attr_func(0, count);
-        }
+        run_chunks(get_attr_func);
     }
 
     if ((selected_data_flag & DATA_FLAG_EXTRA_INFO) != 0U) {
@@ -1023,21 +1088,7 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
                                                      extra_info + i * extra_info_size_);
             }
         };
-        if (this->thread_pool_ != nullptr and thread_count > 1) {
-            std::vector<std::future<void>> futures;
-            futures.reserve(thread_count);
-            for (int64_t i = 0; i < thread_count; ++i) {
-                const auto begin = i * item_per_thread;
-                const auto end = std::min(begin + item_per_thread, count);
-                futures.emplace_back(
-                    this->thread_pool_->GeneralEnqueue(get_extra_info_func, begin, end));
-            }
-            for (auto& future : futures) {
-                future.get();
-            }
-        } else {
-            get_extra_info_func(0, count);
-        }
+        run_chunks(get_extra_info_func);
     }
     if ((selected_data_flag & DATA_FLAG_ID) != 0U) {
         auto* new_ids =

@@ -15,11 +15,16 @@
 #include "rabitq_simd.h"
 
 #include <algorithm>
+#include <array>
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include <cstring>
+#include <limits>
+#include <random>
 
 #include "fp32_simd.h"
 #include "kernels/rabitq_compute.h"
+#include "simd/rabitq_lane.h"
+#include "simd/rabitq_refine_simd.h"
 #include "simd_status.h"
 #include "unittest.h"
 
@@ -86,6 +91,82 @@ using namespace vsag;
         return;                                         \
     }
 
+TEST_CASE("RaBitQ Lane packing preserves three-bit codes and centered inner products",
+          "[ut][rabitq][simd][lane]") {
+    for (uint64_t dim : {0, 1, 63, 65, 127, 129, 959}) {
+        REQUIRE_FALSE(CanUseRaBitQLane(dim));
+    }
+    std::mt19937 rng(7163);
+    std::uniform_real_distribution<float> sample(-1.0F, 1.0F);
+    for (uint64_t dim : {64, 128, 192, 256, 384, 768, 960, 1024, 1536}) {
+        CAPTURE(dim);
+        REQUIRE(CanUseRaBitQLane(dim) == SimdStatus::SupportAVX512());
+        std::vector<float> query(dim);
+        for (auto& value : query) {
+            value = sample(rng);
+        }
+        const uint64_t bytes = 3 * dim / 8;
+        std::array<std::vector<uint8_t>, 4> original, packed;
+        const uint8_t* lanes[4];
+        for (uint32_t i = 0; i < 4; ++i) {
+            original[i].resize(bytes);
+            for (auto& byte : original[i]) {
+                byte = i == 0 ? 0 : i == 1 ? 0xff : static_cast<uint8_t>(rng());
+            }
+            packed[i].resize(bytes + 2, 0x5a);
+            PackRaBitQLane(original[i].data(), packed[i].data() + 1, dim);
+            lanes[i] = packed[i].data() + 1;
+            REQUIRE(packed[i].front() == 0x5a);
+            REQUIRE(packed[i].back() == 0x5a);
+            std::vector<uint8_t> restored(bytes + 2, 0xa5);
+            UnpackRaBitQLane(lanes[i], restored.data() + 1, dim);
+            REQUIRE(restored.front() == 0xa5);
+            REQUIRE(restored.back() == 0xa5);
+            REQUIRE(std::memcmp(original[i].data(), restored.data() + 1, bytes) == 0);
+
+            // Compare both directions independently: a round trip alone can mask matching bugs.
+            auto scalar_packed = std::vector<uint8_t>(bytes + 2, 0x5a);
+            auto scalar_restored = std::vector<uint8_t>(bytes + 2, 0xa5);
+            {
+                // Catch2 runs these cases serially. Disable only the dispatch gate, and
+                // restore it before any assertions or calls to the packed IP kernels.
+                struct ScopedFallback {
+                    RaBitQLaneIPType saved = RaBitQLaneIP;
+                    ScopedFallback() {
+                        RaBitQLaneIP = nullptr;
+                    }
+                    ~ScopedFallback() {
+                        RaBitQLaneIP = saved;
+                    }
+                } fallback;
+                PackRaBitQLane(original[i].data(), scalar_packed.data() + 1, dim);
+                UnpackRaBitQLane(lanes[i], scalar_restored.data() + 1, dim);
+            }
+            REQUIRE(scalar_packed == packed[i]);
+            REQUIRE(scalar_restored == restored);
+        }
+        if (!CanUseRaBitQLane(dim)) {
+            continue;
+        }
+        float actual[4], expected[4];
+        RaBitQFloatThreeBitCenteredIPBatch4(query.data(),
+                                            original[0].data(),
+                                            original[1].data(),
+                                            original[2].data(),
+                                            original[3].data(),
+                                            dim,
+                                            expected);
+        RaBitQLaneIPBatch4(query.data(), lanes[0], lanes[1], lanes[2], lanes[3], dim, actual);
+        REQUIRE(std::memcmp(actual, expected, sizeof(actual)) == 0);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const float single = RaBitQLaneIP(query.data(), lanes[i], dim);
+            const float reference =
+                RaBitQFloatThreeBitCenteredIP(query.data(), original[i].data(), dim);
+            REQUIRE(std::memcmp(&single, &reference, sizeof(float)) == 0);
+        }
+    }
+}
+
 TEST_CASE("RaBitQ SQ4U-BQ Compute Benchmark", "[ut][simd][!benchmark]") {
     std::vector<uint8_t> codes = {0xFF,
                                   0xFF,  // [1111 1111, 1111 1111]
@@ -139,7 +220,9 @@ TEST_CASE("RaBitQ SQ4U-BQ Compute Codes", "[ut][simd]") {
             expected_base_sum += static_cast<uint32_t>(__builtin_popcount(bits[i]));
         }
         REQUIRE(static_cast<uint32_t>(packed >> 32U) == expected_base_sum);
-        REQUIRE(avx2::RaBitQSQ4UBinaryIPWithBaseSum(codes.data(), bits.data(), dim) == packed);
+        if (SimdStatus::SupportAVX2()) {
+            REQUIRE(avx2::RaBitQSQ4UBinaryIPWithBaseSum(codes.data(), bits.data(), dim) == packed);
+        }
         TEST_ACCURACY_SQ4(RaBitQSQ4UBinaryIP);
         if (dim == 0) {
             REQUIRE(result == 0);
@@ -292,6 +375,12 @@ TEST_CASE("RaBitQ scalar-code inner products", "[ut][simd]") {
                              expected_query_ip) < 1e-4F);
             REQUIRE(std::abs(RaBitQFloatSQIP(query.data(), codes1.data(), dim) -
                              expected_query_ip) < 1e-3F);
+            if (SimdStatus::SupportSSE()) {
+                REQUIRE(sse::RaBitQCodeCodeIP(codes1.data(), codes2.data(), dim) ==
+                        expected_code_ip);
+                REQUIRE(std::abs(sse::RaBitQFloatSQIP(query.data(), codes1.data(), dim) -
+                                 expected_query_ip) < 1e-3F);
+            }
             if (SimdStatus::SupportAVX2()) {
                 REQUIRE(avx2::RaBitQCodeCodeIP(codes1.data(), codes2.data(), dim) ==
                         expected_code_ip);
@@ -307,10 +396,14 @@ TEST_CASE("RaBitQ scalar-code inner products", "[ut][simd]") {
             if (SimdStatus::SupportNEON()) {
                 REQUIRE(neon::RaBitQCodeCodeIP(codes1.data(), codes2.data(), dim) ==
                         expected_code_ip);
+                REQUIRE(std::abs(neon::RaBitQFloatSQIP(query.data(), codes1.data(), dim) -
+                                 expected_query_ip) < 1e-3F);
             }
             if (SimdStatus::SupportSVE()) {
                 REQUIRE(sve::RaBitQCodeCodeIP(codes1.data(), codes2.data(), dim) ==
                         expected_code_ip);
+                REQUIRE(std::abs(sve::RaBitQFloatSQIP(query.data(), codes1.data(), dim) -
+                                 expected_query_ip) < 1e-3F);
             }
         }
     }
@@ -475,7 +568,10 @@ TEST_CASE("RaBitQ FP32-BQ Batch4 preserves legacy high-dimensional coding", "[ut
         float results[4];
         batch(query.data(), bits[0], bits[1], bits[2], bits[3], dim, inv_sqrt_d, results);
         for (uint32_t i = 0; i < 4; ++i) {
-            REQUIRE(results[i] == single(query.data(), bits[i], dim, inv_sqrt_d));
+            const float expected =
+                generic::RaBitQFloatBinaryIP(query.data(), bits[i], dim, inv_sqrt_d);
+            REQUIRE(std::abs(results[i] - expected) < 1e-6F);
+            REQUIRE(std::abs(single(query.data(), bits[i], dim, inv_sqrt_d) - expected) < 1e-6F);
             if (dim > 1000000) {
                 REQUIRE(results[i] == (i % 2 == 0 ? 1.0F + static_cast<float>(tail) : 0.0F));
             }
@@ -517,7 +613,7 @@ TEST_CASE("RaBitQ NEON single and Batch4 preserve binary tail", "[ut][simd]") {
     }
 }
 
-TEST_CASE("RaBitQ SVE Batch4 packed-bit tails and scale boundary", "[ut][simd]") {
+TEST_CASE("RaBitQ SVE single and Batch4 packed-bit tails and scale boundary", "[ut][simd]") {
     if (not SimdStatus::SupportSVE()) {
         return;
     }
@@ -538,7 +634,8 @@ TEST_CASE("RaBitQ SVE Batch4 packed-bit tails and scale boundary", "[ut][simd]")
                                   97ULL,
                                   127ULL,
                                   129ULL);
-    const float scale = GENERATE(0.0F, 0.0005F, 1e-3F, 0.25F);
+    const float scale =
+        GENERATE(0.0F, 0.0005F, 1e-3F, 0.25F, std::numeric_limits<float>::quiet_NaN());
     const uint64_t code_size = std::max<uint64_t>(1, (dim + 7) / 8);
     std::vector<float> query(dim);
     std::vector<uint8_t> codes(code_size * 4);
@@ -547,6 +644,12 @@ TEST_CASE("RaBitQ SVE Batch4 packed-bit tails and scale boundary", "[ut][simd]")
     }
     for (uint64_t i = 0; i < codes.size(); ++i) {
         codes[i] = static_cast<uint8_t>(31U * i + 17U);
+    }
+    for (uint64_t row = 0; row < 4; ++row) {
+        const auto* code = codes.data() + row * code_size;
+        const float expected = generic::RaBitQFloatBinaryIP(query.data(), code, dim, scale);
+        const float actual = sve::RaBitQFloatBinaryIP(query.data(), code, dim, scale);
+        REQUIRE(std::abs(actual - expected) < 1e-5F);
     }
     float results[4];
     sve::RaBitQFloatBinaryIPBatch4(query.data(),
@@ -628,6 +731,15 @@ TEST_CASE("RaBitQ FP32 three-bit SIMD Batch4 Compute Codes", "[ut][simd]") {
                 sse::RaBitQFloatThreeBitIPBatch4(
                     query.data(), bits1, bits2, bits3, bits4, dim, reorder_bits, result);
                 check_result(result);
+                sse::RaBitQFloatThreeBitIPBatch4ByLookup(
+                    lookup.data(), bits1, bits2, bits3, bits4, dim, reorder_bits, result);
+                check_result(result);
+                const uint8_t* rows[] = {bits1, bits2, bits3, bits4};
+                for (size_t i = 0; i < 4; ++i) {
+                    REQUIRE(std::abs(expected[i] - sse::RaBitQFloatThreeBitIPByLookup(
+                                                       lookup.data(), rows[i], dim, reorder_bits)) <
+                            1e-4F);
+                }
             }
             if (SimdStatus::SupportAVX()) {
                 avx::RaBitQFloatThreeBitIPBatch4(
@@ -678,11 +790,29 @@ TEST_CASE("RaBitQ FP32 three-bit SIMD Batch4 Compute Codes", "[ut][simd]") {
                 neon::RaBitQFloatThreeBitIPBatch4(
                     query.data(), bits1, bits2, bits3, bits4, dim, reorder_bits, result);
                 check_result(result);
+                neon::RaBitQFloatThreeBitIPBatch4ByLookup(
+                    lookup.data(), bits1, bits2, bits3, bits4, dim, reorder_bits, result);
+                check_result(result);
+                const uint8_t* rows[] = {bits1, bits2, bits3, bits4};
+                for (size_t i = 0; i < 4; ++i) {
+                    REQUIRE(std::abs(expected[i] - neon::RaBitQFloatThreeBitIPByLookup(
+                                                       lookup.data(), rows[i], dim, reorder_bits)) <
+                            1e-4F);
+                }
             }
             if (SimdStatus::SupportSVE()) {
                 sve::RaBitQFloatThreeBitIPBatch4(
                     query.data(), bits1, bits2, bits3, bits4, dim, reorder_bits, result);
                 check_result(result);
+                sve::RaBitQFloatThreeBitIPBatch4ByLookup(
+                    lookup.data(), bits1, bits2, bits3, bits4, dim, reorder_bits, result);
+                check_result(result);
+                const uint8_t* rows[] = {bits1, bits2, bits3, bits4};
+                for (size_t i = 0; i < 4; ++i) {
+                    REQUIRE(std::abs(expected[i] - sve::RaBitQFloatThreeBitIPByLookup(
+                                                       lookup.data(), rows[i], dim, reorder_bits)) <
+                            1e-4F);
+                }
             }
         }
     }
@@ -747,6 +877,33 @@ TEST_CASE("RaBitQ FP32 two-bit centered SIMD Batch4 Compute Codes", "[ut][simd]"
         check_one(RaBitQFloatTwoBitCenteredIP, bits3, expected[2]);
         check_one(RaBitQFloatTwoBitCenteredIP, bits4, expected[3]);
 
+        if (SimdStatus::SupportSSE()) {
+            sse::RaBitQFloatTwoBitCenteredIPBatch4(
+                query.data(), bits1, bits2, bits3, bits4, dim, result);
+            check_result(result);
+            check_one(sse::RaBitQFloatTwoBitCenteredIP, bits1, expected[0]);
+            check_one(sse::RaBitQFloatTwoBitCenteredIP, bits2, expected[1]);
+            check_one(sse::RaBitQFloatTwoBitCenteredIP, bits3, expected[2]);
+            check_one(sse::RaBitQFloatTwoBitCenteredIP, bits4, expected[3]);
+        }
+        if (SimdStatus::SupportNEON()) {
+            neon::RaBitQFloatTwoBitCenteredIPBatch4(
+                query.data(), bits1, bits2, bits3, bits4, dim, result);
+            check_result(result);
+            check_one(neon::RaBitQFloatTwoBitCenteredIP, bits1, expected[0]);
+            check_one(neon::RaBitQFloatTwoBitCenteredIP, bits2, expected[1]);
+            check_one(neon::RaBitQFloatTwoBitCenteredIP, bits3, expected[2]);
+            check_one(neon::RaBitQFloatTwoBitCenteredIP, bits4, expected[3]);
+        }
+        if (SimdStatus::SupportSVE()) {
+            sve::RaBitQFloatTwoBitCenteredIPBatch4(
+                query.data(), bits1, bits2, bits3, bits4, dim, result);
+            check_result(result);
+            check_one(sve::RaBitQFloatTwoBitCenteredIP, bits1, expected[0]);
+            check_one(sve::RaBitQFloatTwoBitCenteredIP, bits2, expected[1]);
+            check_one(sve::RaBitQFloatTwoBitCenteredIP, bits3, expected[2]);
+            check_one(sve::RaBitQFloatTwoBitCenteredIP, bits4, expected[3]);
+        }
         if (SimdStatus::SupportAVX2()) {
             avx2::RaBitQFloatTwoBitCenteredIPBatch4(
                 query.data(), bits1, bits2, bits3, bits4, dim, result);
@@ -823,6 +980,33 @@ TEST_CASE("RaBitQ FP32 three-bit centered SIMD Batch4 Compute Codes", "[ut][simd
         check_one(RaBitQFloatThreeBitCenteredIP, bits3, expected[2]);
         check_one(RaBitQFloatThreeBitCenteredIP, bits4, expected[3]);
 
+        if (SimdStatus::SupportSSE()) {
+            sse::RaBitQFloatThreeBitCenteredIPBatch4(
+                query.data(), bits1, bits2, bits3, bits4, dim, result);
+            check_result(result);
+            check_one(sse::RaBitQFloatThreeBitCenteredIP, bits1, expected[0]);
+            check_one(sse::RaBitQFloatThreeBitCenteredIP, bits2, expected[1]);
+            check_one(sse::RaBitQFloatThreeBitCenteredIP, bits3, expected[2]);
+            check_one(sse::RaBitQFloatThreeBitCenteredIP, bits4, expected[3]);
+        }
+        if (SimdStatus::SupportNEON()) {
+            neon::RaBitQFloatThreeBitCenteredIPBatch4(
+                query.data(), bits1, bits2, bits3, bits4, dim, result);
+            check_result(result);
+            check_one(neon::RaBitQFloatThreeBitCenteredIP, bits1, expected[0]);
+            check_one(neon::RaBitQFloatThreeBitCenteredIP, bits2, expected[1]);
+            check_one(neon::RaBitQFloatThreeBitCenteredIP, bits3, expected[2]);
+            check_one(neon::RaBitQFloatThreeBitCenteredIP, bits4, expected[3]);
+        }
+        if (SimdStatus::SupportSVE()) {
+            sve::RaBitQFloatThreeBitCenteredIPBatch4(
+                query.data(), bits1, bits2, bits3, bits4, dim, result);
+            check_result(result);
+            check_one(sve::RaBitQFloatThreeBitCenteredIP, bits1, expected[0]);
+            check_one(sve::RaBitQFloatThreeBitCenteredIP, bits2, expected[1]);
+            check_one(sve::RaBitQFloatThreeBitCenteredIP, bits3, expected[2]);
+            check_one(sve::RaBitQFloatThreeBitCenteredIP, bits4, expected[3]);
+        }
         if (SimdStatus::SupportAVX2()) {
             avx2::RaBitQFloatThreeBitCenteredIPBatch4(
                 query.data(), bits1, bits2, bits3, bits4, dim, result);
@@ -952,6 +1136,33 @@ TEST_CASE("RaBitQ FP32 four-bit centered SIMD Batch4 Compute Codes", "[ut][simd]
         check_one(RaBitQFloatFourBitCenteredIP, bits3, expected[2]);
         check_one(RaBitQFloatFourBitCenteredIP, bits4, expected[3]);
 
+        if (SimdStatus::SupportSSE()) {
+            sse::RaBitQFloatFourBitCenteredIPBatch4(
+                query.data(), bits1, bits2, bits3, bits4, dim, result);
+            check_result(result);
+            check_one(sse::RaBitQFloatFourBitCenteredIP, bits1, expected[0]);
+            check_one(sse::RaBitQFloatFourBitCenteredIP, bits2, expected[1]);
+            check_one(sse::RaBitQFloatFourBitCenteredIP, bits3, expected[2]);
+            check_one(sse::RaBitQFloatFourBitCenteredIP, bits4, expected[3]);
+        }
+        if (SimdStatus::SupportNEON()) {
+            neon::RaBitQFloatFourBitCenteredIPBatch4(
+                query.data(), bits1, bits2, bits3, bits4, dim, result);
+            check_result(result);
+            check_one(neon::RaBitQFloatFourBitCenteredIP, bits1, expected[0]);
+            check_one(neon::RaBitQFloatFourBitCenteredIP, bits2, expected[1]);
+            check_one(neon::RaBitQFloatFourBitCenteredIP, bits3, expected[2]);
+            check_one(neon::RaBitQFloatFourBitCenteredIP, bits4, expected[3]);
+        }
+        if (SimdStatus::SupportSVE()) {
+            sve::RaBitQFloatFourBitCenteredIPBatch4(
+                query.data(), bits1, bits2, bits3, bits4, dim, result);
+            check_result(result);
+            check_one(sve::RaBitQFloatFourBitCenteredIP, bits1, expected[0]);
+            check_one(sve::RaBitQFloatFourBitCenteredIP, bits2, expected[1]);
+            check_one(sve::RaBitQFloatFourBitCenteredIP, bits3, expected[2]);
+            check_one(sve::RaBitQFloatFourBitCenteredIP, bits4, expected[3]);
+        }
         if (SimdStatus::SupportAVX2()) {
             avx2::RaBitQFloatFourBitCenteredIPBatch4(
                 query.data(), bits1, bits2, bits3, bits4, dim, result);
@@ -1033,68 +1244,45 @@ TEST_CASE("RaBitQ FP32 multi-bit lookup SIMD Batch4 Compute Codes", "[ut][simd]"
                             kLookupTolerance);
                 };
 
-                float result[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-                generic::RaBitQFloatMultiBitIPBatch4ByLookup(lookup.data(),
-                                                             bits1,
-                                                             bits2,
-                                                             bits3,
-                                                             bits4,
-                                                             dim,
-                                                             reorder_bits,
-                                                             filter_bits,
-                                                             result);
-                check_result(result);
-                check_one(generic::RaBitQFloatMultiBitIPByLookup, bits1, expected[0]);
-                check_one(generic::RaBitQFloatMultiBitIPByLookup, bits2, expected[1]);
-                check_one(generic::RaBitQFloatMultiBitIPByLookup, bits3, expected[2]);
-                check_one(generic::RaBitQFloatMultiBitIPByLookup, bits4, expected[3]);
-
-                RaBitQFloatMultiBitIPBatch4ByLookup(lookup.data(),
-                                                    bits1,
-                                                    bits2,
-                                                    bits3,
-                                                    bits4,
-                                                    dim,
-                                                    reorder_bits,
-                                                    filter_bits,
-                                                    result);
-                check_result(result);
-                check_one(RaBitQFloatMultiBitIPByLookup, bits1, expected[0]);
-                check_one(RaBitQFloatMultiBitIPByLookup, bits2, expected[1]);
-                check_one(RaBitQFloatMultiBitIPByLookup, bits3, expected[2]);
-                check_one(RaBitQFloatMultiBitIPByLookup, bits4, expected[3]);
-
-                if (SimdStatus::SupportAVX2()) {
-                    avx2::RaBitQFloatMultiBitIPBatch4ByLookup(lookup.data(),
-                                                              bits1,
-                                                              bits2,
-                                                              bits3,
-                                                              bits4,
-                                                              dim,
-                                                              reorder_bits,
-                                                              filter_bits,
-                                                              result);
+                auto check_backend = [&](auto single, auto batch) {
+                    float result[4] = {1.0F, 2.0F, 3.0F, 4.0F};
+                    batch(lookup.data(),
+                          bits1,
+                          bits2,
+                          bits3,
+                          bits4,
+                          dim,
+                          reorder_bits,
+                          filter_bits,
+                          result);
                     check_result(result);
-                    check_one(avx2::RaBitQFloatMultiBitIPByLookup, bits1, expected[0]);
-                    check_one(avx2::RaBitQFloatMultiBitIPByLookup, bits2, expected[1]);
-                    check_one(avx2::RaBitQFloatMultiBitIPByLookup, bits3, expected[2]);
-                    check_one(avx2::RaBitQFloatMultiBitIPByLookup, bits4, expected[3]);
+                    check_one(single, bits1, expected[0]);
+                    check_one(single, bits2, expected[1]);
+                    check_one(single, bits3, expected[2]);
+                    check_one(single, bits4, expected[3]);
+                };
+                check_backend(generic::RaBitQFloatMultiBitIPByLookup,
+                              generic::RaBitQFloatMultiBitIPBatch4ByLookup);
+                check_backend(RaBitQFloatMultiBitIPByLookup, RaBitQFloatMultiBitIPBatch4ByLookup);
+                if (SimdStatus::SupportSSE()) {
+                    check_backend(sse::RaBitQFloatMultiBitIPByLookup,
+                                  sse::RaBitQFloatMultiBitIPBatch4ByLookup);
+                }
+                if (SimdStatus::SupportNEON()) {
+                    check_backend(neon::RaBitQFloatMultiBitIPByLookup,
+                                  neon::RaBitQFloatMultiBitIPBatch4ByLookup);
+                }
+                if (SimdStatus::SupportSVE()) {
+                    check_backend(sve::RaBitQFloatMultiBitIPByLookup,
+                                  sve::RaBitQFloatMultiBitIPBatch4ByLookup);
+                }
+                if (SimdStatus::SupportAVX2()) {
+                    check_backend(avx2::RaBitQFloatMultiBitIPByLookup,
+                                  avx2::RaBitQFloatMultiBitIPBatch4ByLookup);
                 }
                 if (SimdStatus::SupportAVX512()) {
-                    avx512::RaBitQFloatMultiBitIPBatch4ByLookup(lookup.data(),
-                                                                bits1,
-                                                                bits2,
-                                                                bits3,
-                                                                bits4,
-                                                                dim,
-                                                                reorder_bits,
-                                                                filter_bits,
-                                                                result);
-                    check_result(result);
-                    check_one(avx512::RaBitQFloatMultiBitIPByLookup, bits1, expected[0]);
-                    check_one(avx512::RaBitQFloatMultiBitIPByLookup, bits2, expected[1]);
-                    check_one(avx512::RaBitQFloatMultiBitIPByLookup, bits3, expected[2]);
-                    check_one(avx512::RaBitQFloatMultiBitIPByLookup, bits4, expected[3]);
+                    check_backend(avx512::RaBitQFloatMultiBitIPByLookup,
+                                  avx512::RaBitQFloatMultiBitIPBatch4ByLookup);
                 }
             }
         }
@@ -1251,7 +1439,7 @@ TEST_CASE("RaBitQ FP32 supplement-code SIMD Compute Codes", "[ut][simd]") {
 }
 
 TEST_CASE("RaBitQ packed supplement layout and SIMD parity", "[ut][simd][rabitq]") {
-    const std::vector<uint64_t> dims = {0, 1, 7, 8, 63, 64, 65, 960};
+    const std::vector<uint64_t> dims = {0, 1, 7, 8, 15, 16, 17, 63, 64, 65, 79, 80, 81, 960};
     for (const uint64_t dim : dims) {
         const uint64_t plane_bytes = (dim + 7U) / 8U;
         std::vector<uint8_t> scalar_codes(dim);
@@ -1348,6 +1536,21 @@ TEST_CASE("RaBitQ packed supplement layout and SIMD parity", "[ut][simd][rabitq]
             };
             check_pack(generic::RaBitQPackScalarToSplitCode);
             check_pack(RaBitQPackScalarToSplitCode);
+#if defined(ENABLE_SSE)
+            if (SimdStatus::SupportSSE()) {
+                check_pack(sse::RaBitQPackScalarToSplitCode);
+            }
+#endif
+#if defined(ENABLE_NEON)
+            if (SimdStatus::SupportNEON()) {
+                check_pack(neon::RaBitQPackScalarToSplitCode);
+            }
+#endif
+#if defined(ENABLE_SVE)
+            if (SimdStatus::SupportSVE()) {
+                check_pack(sve::RaBitQPackScalarToSplitCode);
+            }
+#endif
             if (SimdStatus::SupportAVX2()) {
                 check_pack(avx2::RaBitQPackScalarToSplitCode);
             }
@@ -1362,6 +1565,21 @@ TEST_CASE("RaBitQ packed supplement layout and SIMD parity", "[ut][simd][rabitq]
             };
             check_ip(generic::RaBitQFloatPackedSupplementCodeIP);
             check_ip(RaBitQFloatPackedSupplementCodeIP);
+#if defined(ENABLE_SSE)
+            if (SimdStatus::SupportSSE()) {
+                check_ip(sse::RaBitQFloatPackedSupplementCodeIP);
+            }
+#endif
+#if defined(ENABLE_NEON)
+            if (SimdStatus::SupportNEON()) {
+                check_ip(neon::RaBitQFloatPackedSupplementCodeIP);
+            }
+#endif
+#if defined(ENABLE_SVE)
+            if (SimdStatus::SupportSVE()) {
+                check_ip(sve::RaBitQFloatPackedSupplementCodeIP);
+            }
+#endif
             if (SimdStatus::SupportAVX2()) {
                 check_ip(avx2::RaBitQFloatPackedSupplementCodeIP);
             }
@@ -1408,6 +1626,24 @@ TEST_CASE("RaBitQ HNSW 7-bit ExData SIMD", "[ut][simd]") {
     REQUIRE(std::abs(expected - generic::RaBitQFloatExCode7IP(query.data(), packed.data(), dim)) <
             1e-3F);
     REQUIRE(std::abs(expected - RaBitQFloatExCode7IP(query.data(), packed.data(), dim)) < 1e-3F);
+#if defined(ENABLE_SSE)
+    if (SimdStatus::SupportSSE()) {
+        REQUIRE(std::abs(expected - sse::RaBitQFloatExCode7IP(query.data(), packed.data(), dim)) <
+                1e-3F);
+    }
+#endif
+#if defined(ENABLE_NEON)
+    if (SimdStatus::SupportNEON()) {
+        REQUIRE(std::abs(expected - neon::RaBitQFloatExCode7IP(query.data(), packed.data(), dim)) <
+                1e-3F);
+    }
+#endif
+#if defined(ENABLE_SVE)
+    if (SimdStatus::SupportSVE()) {
+        REQUIRE(std::abs(expected - sve::RaBitQFloatExCode7IP(query.data(), packed.data(), dim)) <
+                1e-3F);
+    }
+#endif
     if (SimdStatus::SupportAVX2()) {
         REQUIRE(std::abs(expected - avx2::RaBitQFloatExCode7IP(query.data(), packed.data(), dim)) <
                 1e-3F);
@@ -1502,6 +1738,59 @@ TEST_CASE("RaBitQ HNSW ExData reconstruction SIMD", "[ut][simd]") {
     for (uint64_t d = 0; d < dim; ++d) {
         REQUIRE(std::abs(expected[d] - result[d]) < 1e-4F);
     }
+
+    auto check_backend = [&](auto compute_bytes, auto compute_vector) {
+        std::vector<uint8_t> bytes(dim, 0xa5);
+        uint64_t sum = 0;
+        uint64_t squares = 0;
+        REQUIRE(compute_bytes(filter.data(), packed.data(), dim, bytes.data(), &sum, &squares));
+        REQUIRE(bytes == codes);
+        uint64_t expected_sum = 0;
+        uint64_t expected_squares = 0;
+        for (const uint8_t code : codes) {
+            expected_sum += code;
+            expected_squares += static_cast<uint64_t>(code) * code;
+        }
+        REQUIRE(sum == expected_sum);
+        REQUIRE(squares == expected_squares);
+        REQUIRE(compute_bytes(filter.data(), packed.data(), dim, bytes.data(), &sum, nullptr));
+        REQUIRE(sum == expected_sum);
+        REQUIRE_FALSE(
+            compute_bytes(filter.data(), packed.data(), dim - 1, bytes.data(), &sum, nullptr));
+        REQUIRE(compute_vector(filter.data(),
+                               packed.data(),
+                               centroid.data(),
+                               residual_scale,
+                               full_center,
+                               dim,
+                               result.data()));
+        for (uint64_t d = 0; d < dim; ++d) {
+            REQUIRE(std::abs(result[d] - expected[d]) < 1e-4F);
+        }
+        REQUIRE_FALSE(compute_vector(filter.data(),
+                                     packed.data(),
+                                     centroid.data(),
+                                     residual_scale,
+                                     full_center,
+                                     dim - 1,
+                                     result.data()));
+    };
+#if defined(ENABLE_SSE)
+    if (SimdStatus::SupportSSE()) {
+        check_backend(sse::RaBitQExCode7ToBytes, sse::RaBitQExCode7ToVector);
+    }
+#endif
+#if defined(ENABLE_NEON)
+    if (SimdStatus::SupportNEON()) {
+        check_backend(neon::RaBitQExCode7ToBytes, neon::RaBitQExCode7ToVector);
+    }
+#endif
+#if defined(ENABLE_SVE)
+    if (SimdStatus::SupportSVE()) {
+        check_backend(sve::RaBitQExCode7ToBytes, sve::RaBitQExCode7ToVector);
+    }
+#endif
+    check_backend(RaBitQExCode7ToBytes, RaBitQExCode7ToVector);
 
     // The byte-output twin used by the code-domain pairwise inner product is bit exact.
     for (int which = 0; which < 2; ++which) {
@@ -1927,6 +2216,16 @@ TEST_CASE("SIMD FlipSign Correctness with Patterns", "[ut][simd]") {
 
             generic::FlipSign(test.flip_pattern.data(), gt_data.data(), dim);
 
+            auto check_x86 = [&](bool supported, FlipSignType fn, std::vector<float>& data) {
+                if (supported) {
+                    fn(test.flip_pattern.data(), data.data(), dim);
+                    REQUIRE(data == gt_data);
+                }
+            };
+            check_x86(SimdStatus::SupportSSE(), sse::FlipSign, sse_data);
+            check_x86(SimdStatus::SupportAVX(), avx::FlipSign, avx_data);
+            check_x86(SimdStatus::SupportAVX2(), avx2::FlipSign, avx2_data);
+
             if (SimdStatus::SupportAVX512()) {
                 avx512::FlipSign(test.flip_pattern.data(), avx512_data.data(), dim);
                 for (int i = 0; i < dim; i++) {
@@ -2006,6 +2305,11 @@ TEST_CASE("RaBitQ scalar code to split planes SIMD", "[ut][simd][rabitq]") {
 
                 check(generic::RaBitQPackScalarToSplitPlanes);
                 check(RaBitQPackScalarToSplitPlanes);
+#if defined(ENABLE_SSE)
+                if (SimdStatus::SupportSSE()) {
+                    check(sse::RaBitQPackScalarToSplitPlanes);
+                }
+#endif
                 if (SimdStatus::SupportAVX2()) {
                     check(avx2::RaBitQPackScalarToSplitPlanes);
                 }
@@ -2021,4 +2325,219 @@ TEST_CASE("RaBitQ scalar code to split planes SIMD", "[ut][simd][rabitq]") {
             }
         }
     }
+}
+
+TEST_CASE("Fused 3+5 full IP batches preserve all code bits and tails",
+          "[ut][simd][rabitq_fused_full_batch]") {
+    // Five records exercise the scalar fallback beyond the four specialized lanes.
+    constexpr uint32_t kFallbackCount = 5;
+    std::mt19937 random(45261);
+    std::uniform_real_distribution<float> values(-0.05F, 0.05F);
+    for (const uint64_t dim :
+         {1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 959, 960, 961, 1024}) {
+        for (const uint64_t offset : {0, 1, 5}) {
+            const uint64_t plane_bytes = (dim + 7) / 8;
+            std::vector<float> query(dim + offset);
+            double query_sum = 0.0;
+            for (uint64_t d = 0; d < dim; ++d) {
+                query[d + offset] = values(random);
+                query_sum += query[d + offset];
+            }
+            std::array<std::vector<uint8_t>, kFallbackCount> filters;
+            std::array<std::vector<uint8_t>, kFallbackCount> supplements;
+            const uint8_t* filter_codes[kFallbackCount]{};
+            const uint8_t* supplement_codes[kFallbackCount]{};
+            double expected[kFallbackCount]{};
+            double absolute_sum[kFallbackCount]{};
+            for (uint32_t i = 0; i < kFallbackCount; ++i) {
+                filters[i].resize(3 * plane_bytes + offset);
+                supplements[i].resize(5 * plane_bytes + offset);
+                for (auto& byte : filters[i]) {
+                    byte = static_cast<uint8_t>(random());
+                }
+                for (auto& byte : supplements[i]) {
+                    byte = static_cast<uint8_t>(random());
+                }
+                filter_codes[i] = filters[i].data() + offset;
+                supplement_codes[i] = supplements[i].data() + offset;
+                for (uint64_t d = 0; d < dim; ++d) {
+                    uint32_t code = 0;
+                    for (uint32_t bit = 0; bit < 3; ++bit) {
+                        code |= ((filter_codes[i][bit * plane_bytes + d / 8] >> (d % 8)) & 1U)
+                                << (7 - bit);
+                    }
+                    for (uint32_t bit = 0; bit < 5; ++bit) {
+                        code |= ((supplement_codes[i][bit * plane_bytes + d / 8] >> (d % 8)) & 1U)
+                                << bit;
+                    }
+                    const double product = static_cast<double>(query[d + offset]) *
+                                           (static_cast<double>(code) - 127.5);
+                    expected[i] += product;
+                    absolute_sum[i] += std::abs(product);
+                }
+            }
+            for (uint32_t count = 0; count <= kFallbackCount; ++count) {
+                CAPTURE(dim, offset, count);
+                const auto check = [&](RaBitQFloatThreePlusFiveBitBatch4Type kernel) {
+                    std::array<float, kFallbackCount + 1> actual;
+                    actual.fill(-777.0F);
+                    kernel(query.data() + offset,
+                           filter_codes,
+                           supplement_codes,
+                           dim,
+                           count,
+                           static_cast<float>(query_sum),
+                           actual.data());
+                    for (uint32_t i = 0; i < count; ++i) {
+                        CHECK(std::abs(actual[i] - expected[i]) <= 1e-5 + 3e-6 * absolute_sum[i]);
+                    }
+                    for (uint32_t i = count; i < actual.size(); ++i) {
+                        CHECK(actual[i] == -777);
+                    }
+                };
+                check(generic::RaBitQFloatThreePlusFiveBitIPBatch4);
+                if (count < kFallbackCount) {
+                    check(RaBitQFloatThreePlusFiveBitIPBatch4);
+                }
+                if (SimdStatus::SupportAVX512()) {
+                    check(avx512::RaBitQFloatThreePlusFiveBitIPBatch4);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("FHT register blocks preserve butterfly results", "[ut][simd][fused_fht_register]") {
+    for (const uint64_t dim : {16, 32, 64, 128, 256, 512, 1024, 2048, 4096}) {
+        for (const uint64_t offset : {0, 1, 3}) {
+            CAPTURE(dim, offset);
+            std::vector<float> expected(dim + offset);
+            for (uint64_t i = 0; i < dim; ++i) {
+                expected[i + offset] = std::sin(static_cast<float>(i) * 0.019F);
+            }
+            auto actual = expected;
+            generic::FHTRotate(expected.data() + offset, dim);
+            FHTRotate(actual.data() + offset, dim);
+            for (uint64_t i = 0; i < dim; ++i) {
+                CHECK(actual[i + offset] == expected[i + offset]);
+            }
+        }
+    }
+}
+
+TEST_CASE("FlipSign handles its final full AVX-512 block", "[ut][simd][fused_fht_register]") {
+    for (const uint64_t dim : {63, 64, 65, 128, 960}) {
+        std::vector<float> expected(dim);
+        std::vector<float> actual(dim);
+        std::vector<uint8_t> signs((dim + 7) / 8, 0xA5);
+        for (uint64_t d = 0; d < dim; ++d) {
+            expected[d] = static_cast<float>(d) - 31.0F;
+        }
+        actual = expected;
+        generic::FlipSign(signs.data(), expected.data(), dim);
+        FlipSign(signs.data(), actual.data(), dim);
+        CHECK(std::memcmp(actual.data(), expected.data(), dim * sizeof(float)) == 0);
+    }
+}
+
+TEST_CASE("MCI split Batch4 decodes plane orders and short unaligned tails",
+          "[ut][simd][mci_fused_refinement]") {
+    const uint32_t bits = GENERATE(3U, 5U);
+    // Five records exercise the scalar fallback beyond the four specialized lanes.
+    constexpr uint32_t kFallbackCount = 5;
+    std::mt19937 random(11423);
+    for (uint64_t dim : {1, 7, 8, 15, 16, 17, 63, 64, 65, 959, 960, 961, 1024}) {
+        for (uint64_t offset : {0, 1, 3}) {
+            std::vector<float> query(dim + offset);
+            std::array<std::vector<uint8_t>, kFallbackCount> storage;
+            const uint8_t* codes[kFallbackCount];
+            double expected[kFallbackCount]{};
+            double magnitudes[kFallbackCount]{};
+            for (uint64_t d = 0; d < dim; ++d) {
+                query[d + offset] =
+                    static_cast<float>(static_cast<int32_t>(random() % 2001) - 1000) / 1000;
+            }
+            const uint64_t stride = (dim + 7) / 8;
+            for (uint32_t i = 0; i < kFallbackCount; ++i) {
+                storage[i].resize(bits * stride + offset);
+                for (auto& byte : storage[i]) {
+                    byte = static_cast<uint8_t>(random());
+                }
+                codes[i] = storage[i].data() + offset;
+                for (uint64_t d = 0; d < dim; ++d) {
+                    uint32_t code = 0;
+                    for (uint32_t b = 0; b < bits; ++b) {
+                        code |= ((codes[i][b * stride + d / 8] >> (d % 8)) & 1U)
+                                << (bits == 3 ? bits - 1 - b : b);
+                    }
+                    const double term =
+                        static_cast<double>(query[d + offset]) * (code - 0.5 * ((1U << bits) - 1));
+                    expected[i] += term;
+                    magnitudes[i] += std::abs(term);
+                }
+            }
+            for (uint32_t count = 0; count <= kFallbackCount; ++count) {
+                CAPTURE(dim, offset, count);
+                const auto check = [&](RaBitQRefineBatch4 kernel) {
+                    std::array<float, kFallbackCount + 1> actual;
+                    actual.fill(-777.0F);
+                    double sum = 0;
+                    for (uint64_t d = 0; d < dim; ++d) {
+                        sum += query[d + offset];
+                    }
+                    kernel(query.data() + offset,
+                           codes,
+                           dim,
+                           count,
+                           static_cast<float>(sum),
+                           actual.data());
+                    for (uint32_t i = 0; i < count; ++i) {
+                        CHECK(std::abs(actual[i] - expected[i]) <= 1e-5 + 3e-6 * magnitudes[i]);
+                    }
+                    for (uint32_t i = count; i < actual.size(); ++i) {
+                        CHECK(actual[i] == -777);
+                    }
+                };
+                check(bits == 3 ? generic::rabitq_three_bit_centered_batch4
+                                : generic::rabitq_five_bit_centered_batch4);
+                if (count < kFallbackCount) {
+                    check(bits == 3 ? rabitq_three_bit_centered_batch4
+                                    : rabitq_five_bit_centered_batch4);
+                }
+                if (SimdStatus::SupportAVX512()) {
+                    check(bits == 3 ? avx512::rabitq_three_bit_centered_batch4
+                                    : avx512::rabitq_five_bit_centered_batch4);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("RaBitQ unpacks eight bit planes into exact bytes and their sum",
+          "[ut][simd][scalar_unpack]") {
+    const auto unpack = vsag::RaBitQUnpackEightBitPlanes;
+    if (unpack == nullptr) {
+        SKIP("No eight-plane unpack kernel for this architecture");
+    }
+    const uint64_t dim = GENERATE(64U, 128U, 192U);
+    const auto stride = dim / 8 + 1;
+    std::vector<uint8_t> packed(8 * stride, 0);
+    std::vector<uint8_t> expected(dim);
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < dim; ++i) {
+        expected[i] = static_cast<uint8_t>((73U * i + 255U) % 256U);
+        sum += expected[i];
+        for (uint32_t bit = 0; bit < 8; ++bit) {
+            packed[bit * stride + 1 + i / 8] |= ((expected[i] >> bit) & 1U) << (i % 8);
+        }
+    }
+    std::array<const uint8_t*, 8> planes{};
+    for (size_t bit = 0; bit < planes.size(); ++bit) {
+        planes[bit] = packed.data() + bit * stride + 1;
+    }
+    std::vector<uint8_t> output(dim + 2, 0xA5);
+    REQUIRE(unpack(planes.data(), dim, output.data() + 1) == sum);
+    REQUIRE(std::equal(expected.begin(), expected.end(), output.begin() + 1));
+    REQUIRE(output.front() == 0xA5);
+    REQUIRE(output.back() == 0xA5);
 }

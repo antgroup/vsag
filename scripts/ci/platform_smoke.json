@@ -15,5 +15,17 @@
     "105_index_brute_force",
     "106_index_ivf",
     "402_persistent_streaming"
-  ]
+  ],
+  "branch_regressions": {
+    "unittests": [
+      "PiPNN small leaf candidates match exhaustive directed selection",
+      "QuantizerAdapter Serialize AND Deserialize",
+      "ProductQuantizer Compute"
+    ],
+    "functests": [
+      "Pyramid duplicate cache roundtrips and membership changes",
+      "Pyramid PiPNN shares the supported NSW root contract",
+      "PiPNN public cache round trip"
+    ]
+  }
 }

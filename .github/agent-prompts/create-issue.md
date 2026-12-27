@@ -13,7 +13,7 @@ project's templates and labelling policy, then submit it via `gh`.
 * `.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md`
 * `.github/ISSUE_TEMPLATE/*.yml`
 * In-repo `docs/` and source under `include/`, `src/`
-* The official site: <https://vsag.io/docs> (use WebFetch / equivalent)
+* The official site: <https://vsag.io/docs/en/> (use WebFetch / equivalent)
 
 ## Inputs you must collect
 
@@ -83,6 +83,9 @@ project's templates and labelling policy, then submit it via `gh`.
     Add the selected `module/*` and `area/*` values when those labels exist.
     Do not add labels for `not applicable` or `other`.
     Never add `kind/epic`; it is reserved for maintainers.
+    Do not pass `--milestone` when creating an issue; milestones are reserved
+    for issues scheduled for upcoming unreleased versions and are managed
+    during triage or by `vsag-bot` (see `.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md`).
     On `gh` failure, fall back to `gh issue create --web --title ... --body-file ...`
     so the user can finish in a browser.
 
@@ -148,8 +151,8 @@ Build throughput within 10% of v0.17.2.
 Build wall time 612s vs 198s on v0.17.2 (same machine, same params).
 
 ### References
-- src/algorithm/hgraph/hgraph_builder.cpp:142
-- https://vsag.io/docs/en/indexes/hgraph
+- src/algorithm/hgraph/hgraph_build.cpp:142
+- https://vsag.io/docs/en/indexes/hgraph.html
 
 ## Related issues
 - #812 hgraph build slowdown on AVX2 hosts
@@ -161,7 +164,7 @@ _Drafted with AI assistant: OpenCode:claude-opus-4.7_
 
 ### Example 2 — feature request grounded in a docs page
 
-User pastes: <https://vsag.io/docs/en/indexes/hgraph>, intent: "make
+User pastes: <https://vsag.io/docs/en/indexes/hgraph.html>, intent: "make
 `build_thread_count` adjustable at runtime".
 
 Title: `[feat](hgraph): support runtime adjustment of build_thread_count`
@@ -172,7 +175,7 @@ docs URL.
 
 ### Example 3 — documentation typo
 
-User pastes: <https://vsag.io/docs/en/indexes/ivf>, intent: "the `nlist`
+User pastes: <https://vsag.io/docs/en/indexes/ivf.html>, intent: "the `nlist`
 default is wrong, code says 1024 but docs say 256".
 
 Title: `[docs](ivf): correct default value of nlist`

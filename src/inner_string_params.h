@@ -58,6 +58,7 @@ const char* const HGRAPH_MCI_SEED_COUNT_KEY = "mci_seed_count";
 const char* const HGRAPH_MCI_KNNG_PATH_KEY = "mci_knng_path";
 const char* const HGRAPH_MCI_INCREMENTAL_JOIN_RATIO_THRESHOLD_KEY =
     "mci_incremental_join_ratio_threshold";
+const char* const HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL = "mci_clique_retirement_interval";
 const char* const HGRAPH_MCI_INCREMENTAL_DEGREE_MIN_KEY = "mci_incremental_degree_min";
 const char* const HGRAPH_MCI_INCREMENTAL_DEGREE_N_DIVISOR_KEY = "mci_incremental_degree_n_divisor";
 const char* const HGRAPH_MCI_INCREMENTAL_DEGREE_MCS_DIVISOR_KEY =
@@ -205,6 +206,7 @@ const char* const IVF_TRAIN_TYPE_KEY = "ivf_train_type";
 const char* const IVF_TRAIN_TYPE_RANDOM = "random";
 const char* const IVF_TRAIN_TYPE_KMEANS = "kmeans";
 const char* const IVF_TRAIN_TYPE_E_MEANS = "e_means";
+const char* const IVF_TRAIN_TYPE_KMEDOIDS = "kmedoids";
 
 const char* const TRAIN_SAMPLE_COUNT_KEY =
     "train_sample_count";  // used after v0.18 for both Hgraph and IVF
@@ -249,6 +251,9 @@ const char* const SUPPORT_AUTOTUNE = "support_autotune";
 const char* const DATACELL_OFFSETS = "datacell_offsets";
 const char* const DATACELL_SIZES = "datacell_sizes";
 const char* const BASIC_INFO = "basic_info";
+// Footer metadata key recording the VSAG version that wrote the file; Footer::Write stamps it and
+// IndexInspector reads it back.
+const char* const FOOTER_VERSION_KEY = "_version";
 
 const char* const CODES_TYPE_KEY = "codes_type";
 const char* const FLATTEN_CODES = "flatten";

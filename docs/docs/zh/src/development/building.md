@@ -1,282 +1,254 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # 编译构建
 
-VSAG 使用 CMake 构建。Full VSAG 的内部 CPU 源码使用 C++20，Linux 保留 GCC 9.4.0+ / Clang 13.0.0+ 的源码编译器基线，开发和 CI 固定使用 GCC 13 / Clang 20，并单独验证旧基线。公开头文件和 API 保持 C++17 可用；CUDA 源文件、Node.js 绑定和独立 Lite 继续使用 C++17。clang-format 和 clang-tidy 固定为版本 20。
+本页介绍如何从源码编译 VSAG、打包产物以及发布版本。
 
-支持的平台包括 Ubuntu 20.04+、CentOS 7+，以及 Apple Silicon 上的 macOS 15+。
-macOS 使用 Xcode Command Line Tools 提供的 Apple Clang 和 Homebrew 依赖；当前支持范围是
-arm64 核心 C++ 构建，预编译 C++ 包与 Python wheel 仍以 Linux 为主。首次构建前运行：
+## 环境要求
+
+- **操作系统**：Ubuntu 20.04+、CentOS 7+，或 Apple Silicon 上的 macOS 15+。
+- **编译器**：GCC 10.5.0+、Clang 13.0.0+，或 Xcode Command Line Tools 自带的 Apple Clang。
+- **CMake**：3.18.0+。
+- **Ninja**：可用时优先使用，否则回退到 Unix Makefiles。
+- **clang-format / clang-tidy**：必须为 20 版本，CI 会强制检查。
+- 可选依赖：HDF5（`tools/eval/eval_performance` 需要）、libaio（`async_io` 后端）、liburing（Linux 上的 `uring_io`）以及 Intel MKL。
+
+官方 Docker 开发镜像已包含匹配的工具链：
 
 ```bash
+docker pull vsaglib/vsag:ubuntu
+```
+
+## 快速开始
+
+```bash
+git clone https://github.com/antgroup/vsag.git
+cd vsag
 ./scripts/deps/install_deps.sh
-```
-
-脚本会自动选择 Linux 发行版或 macOS 对应的依赖安装流程。
-
-如果需要启用 Linux `io_uring` 后端，请安装 liburing，并在直接配置 CMake 时添加
-`-DENABLE_LIBURING=ON`。默认值为 `OFF`；在非 Linux 平台或未找到 liburing 时，
-请求 `uring_io` 的配置会打印一次性告警并回退到 `buffer_io`。
-
-如果需要构建可选的 CUDA 后端，请安装 NVIDIA 工具链（`nvcc` 在 `PATH` 中或设置
-`CMAKE_CUDA_COMPILER`），并在直接配置 CMake 时添加 `-DENABLE_CUDA=ON`。默认值为 `OFF`；
-关闭时会编译一份导出相同符号的空实现，调用方无条件链接、在运行时判断是否有设备。
-
-在 CMake 配置中，有许多参数和编译目标。为了方便使用，我们将常用的编译目标（或命令）写到了 Makefile 中，以避免记忆各种配置或者从命令行输入大段参数。当存在可用的 `ninja` 且 CMake 支持 Ninja 生成器时，这些目标会优先使用 Ninja；否则会回退到 Unix Makefiles。显式设置的 `CMAKE_GENERATOR` 始终优先，例如可以使用 `make debug CMAKE_GENERATOR='Unix Makefiles'` 直接指定回退生成器。由于 CMake 构建目录与生成器绑定，更换现有构建目录的生成器前应先运行对应的清理目标。这些编译目标（或命令）可以通过在项目根目录运行 `make help` 查看：
-
-```bash
-Usage: make <target>
-
-Targets:
-help:                    ## Show the help.
-##
-## ================ development ================
-debug:                   ## Build vsag with debug options.
-dev:                     ## Build full developer configuration.
-test:                    ## Build and run unit tests.
-asan:                    ## Build with AddressSanitizer option.
-test_asan: asan          ## Run unit tests with AddressSanitizer option.
-tsan:                    ## Build with ThreadSanitizer option.
-test_tsan: tsan          ## Run unit tests with ThreadSanitizer option.
-clean:                   ## Clear build/ directory.
-##
-## ================ integration ================
-fmt:                     ## Format codes.
-cov:                     ## Build unit tests with code coverage enabled.
-lint:                    ## Check coding styles defined in `.clang-tidy`.
-fix-lint:                ## Fix coding style issues in-place via clang-apply-replacements, use it be careful!!!
-test_parallel:           ## Run all tests parallel (used in CI).
-test_asan_parallel: asan ## Run unit tests parallel with AddressSanitizer option.
-test_tsan_parallel: tsan ## Run unit tests parallel with ThreadSanitizer option.
-##
-## ================ distribution ================
-release:                 ## Build vsag with release options.
-dist-pre-cxx11-abi:      ## Build vsag with distribution options.
-dist-cxx11-abi:          ## Build vsag with distribution options.
-dist-libcxx:             ## Build vsag using libc++.
-pyvsag:                  ## Build the pyvsag wheel (one py3-none wheel per architecture) into wheelhouse/.
-clean-release:           ## Clear build-release/ directory.
-install:                 ## Build and install the release version of vsag.
-```
-
-## 构建阶段与缓存报告
-
-采集器在干净构建、暖缓存重建和未改动的 no-op 阶段间保留 Ninja 历史。
-只有命令成功且可用的 Ninja 数据记录零条构建边时，才验证为 no-op；缺少数据时明确标记为未验证。
-JSON 和 Markdown 包含所有类别，包括 datacell 等嵌套生产模块、工具、示例及未分类工作。
-多输出边只计一次。累计边耗时包含并行重叠时间，不等于墙钟时间；嵌套 ExternalProject
-工作计入父边，而非逐个命令单独计时。
-
-可缓存请求命中率为 `hits / (hits + misses)`。可用的不可缓存原因（包括
-`could_not_use_precompiled_header`）单独报告；缺失计数及零分母在 JSON 中为 `null`，
-在 Markdown 中为 `n/a`。由于未统计绕过 ccache 的编译器调用，整体缓存覆盖率不可用。
-JSON 保留原始计数。报告不会修改 PCH 或缓存正确性设置。
-
-依赖准备计时只覆盖 configure 前的源码准备和压缩包恢复，不代表全部依赖工作；后续下载、
-配置、编译和安装位于配置或构建阶段。`/usr/bin/time -v` 的 Peak RSS 是被计时命令及其
-等待子进程所报告的最大驻留集大小，并非所有同时运行构建进程的内存总和。
-
-## 依赖大小指标
-
-构建指标 JSON 使用 schema 版本 3。每个依赖的 `local_bytes`（Markdown 报告中的
-**Local size**）是文件大小的合计，而不是实际分配的磁盘空间。它替代了 `source_bytes` 和
-`build_bytes`：HDF5 和 OpenBLAS 在源码目录内构建，ANTLR4 的二进制目录也位于源码目录内，
-因此无法可靠地将源码和构建产物分开统计。
-
-对于 ExternalProject 依赖，合计值将整个依赖前缀目录统计一次，包含源码、构建产物、安装文件及
-前缀目录内的元数据。共享 `BUILD_INFO_DIR`（默认为 `.vsag-build-info`）中的临时文件、
-stamp、日志和元数据不计入 `local_bytes`，也不计入准备阶段表格的 `external_build_bytes`；
-这两项均不代表 ExternalProject 的全部存储。对于 FetchContent 依赖，合计同级的 `<name>-src` 和 `<name>-build` 目录。
-不统计符号链接项。单独缓存的 ExternalProject 归档在准备阶段表格中报告，不计入 `local_bytes`。
-系统依赖显示为零，因为不测量主机上的安装文件；未分类或缺失的目录也贡献零字节。这是被测本地目录
-的快照，既不是纯源码大小，也不是单独的构建产物大小。
-## PR ASan 构建与独立构建基准
-
-> **[ #2899 ](https://github.com/antgroup/vsag/pull/2899) 修复前，旧版 no-op 测量不可信。** 独立工作流会对缺少受支持 schema 3 `true_noop` 报告能力的 collector 明确预检失败。拆分 PR 构建本身并不修复 collector；前置 PR 尚未合并时，定时任务会失败，而不是发布误导性的旧版基线。
-
-PR CI 的 **ASan Build X86** 只运行一次 `make asan COMPILE_JOBS=3`，保留 Ninja、compile commands、system OpenBLAS、examples 和 tools。Makefile 仍启用 tests、Sanitize 和 ASan/UBSan，changed-source lint、下游测试、兼容性检查及构建产物契约保持不变。`ccache --zero-stats` 只重置统计，**不删除缓存对象**。构建步骤记录耗时，always 步骤输出 verbose/兼容回退缓存诊断，不掩盖真实构建失败；ccache 仍启用并使用一次性 GitHub-hosted VM 上的默认目录，不跨 job 恢复或保存编译缓存。PR X86 的依赖归档缓存有意从恢复并保存改为**只恢复**（`actions/cache/restore@v5`），防止 PR 上下文将归档写回共享缓存；这项策略并不只适用于独立 benchmark。
-
-**Nightly CI / Build Performance X86** 配置（`.github/workflows/daily_test.yml`, `profile=build-performance`）每周一 UTC 03:23 测 upstream `main`，也可通过 Actions 手动运行。它不是 PR required check，使用独立 concurrency、Ubuntu 24.04 hosted runner、180 分钟超时和 14 天报告保留期。工作流进入默认分支后，可运行：
-
-```bash
-gh workflow run daily_test.yml --ref main -f profile=build-performance -f ref=main
-# 或指定本仓库 main 历史中可达的完整 40 位 commit SHA：
-gh workflow run daily_test.yml --ref main -f profile=build-performance -f ref=<full-main-history-sha>
-```
-
-工作流本身必须从 `main` dispatch（其他工作流分支会被跳过），并显式 checkout `antgroup/vsag` upstream `main`，只接受 `main` 或该已获取 upstream 历史中的完整 SHA，并将实际 checkout 的 SHA（不是 dispatch 事件 SHA）及 main 基线写入 `target.txt`。PR ref、任意分支和未合并功能提交均被有意拒绝，因此迁移草稿分支无法通过此入口测量自己；hosted dispatch 和端到端验收需等工作流及受支持 collector 进入 main 后完成。fork 的定时任务被禁用。
-
-安全边界采取保守策略：contents 只读权限、不使用业务 secrets、不保留 checkout 凭据，通过环境变量传递并引用输入，校验 SHA 及祖先关系；Ubuntu 安装使用工作流自身固定的包列表，而不以特权运行目标 ref 的安装脚本。包列表与 PR 的 OpenBLAS-only host 准备一致，后续应保持同步。现有 composite action checkout 固定版本的依赖源码；下载归档缓存只恢复、**不保存**，编译缓存完全不跨运行恢复或保存。全新 benchmark job 独占 `build/` 和 `.benchmark-ccache`，`--clear-ccache` 不触碰普通 PR 缓存；保留默认 `build/` 以兼容现有 collector/Makefile API。
-
-“Cold”表示全新构建和空的**编译缓存**，不意味着网络或依赖下载也是冷启动。保持 collector 原有 CLI，流程为 configure → cold build → clean → warm ccache rebuild → no-op，warm 与 no-op 之间不再 clean。报告保留 JSON、Markdown、分阶段日志、峰值 RSS、Ninja 统计和 ccache 细项；`toolchain.txt` 记录工具版本和工作流实际环境变量值，`collector-command.txt` 记录工作流执行的、经过 shell 转义的 collector 调用命令。底层构建命令/选项以 collector 的分阶段日志为准，其报告保留依赖准备耗时与缓存元数据。compiler-cache key 只是说明性元数据，不证明恢复过缓存。并行累计 edge 时间不是墙钟时间，命中率不覆盖 bypass/PCH/link 工作；缺失遥测不能当作零。
-
-预检不执行 collector，只检查已知 schema 3 能力，不证明测量逻辑本身正确。采集结束后还要求成功状态、Ninja 遥测可用、`true_noop: true` 和零 build edges。#2899 在 no-op 为 false 时可以只报告而不返回失败，因此此工作流会额外使该运行失败，并保留原始报告供诊断。残余生成/检查 edge 需要结合日志和 collector 的 build-edge 分类解释。未来未知 schema 也会保守失败，等待审核后适配。这是以暂时的红灯/缺失基线换取避免错误标记的权衡，不应绕过预检恢复旧报告。#2899 合并后需重新核验最终 API 及测试，包括日志缺失、历史重写、多输出 edge、源文件/头文件修改后的重建。本迁移不修改 collector、PCH、编译选项或持久化缓存。
-
-## 编译 VSAG 库
-
-`make debug` 是我们开发中最常用的命令，它会以开发模式编译整个项目，禁用大多数优化（`-O0`）并生成调试信息（`-g`）。该目标默认关闭测试、示例、工具和 Python 绑定；如需同时启用它们，可使用 `make dev`。
-
-在默认设置下，开发模式的编译产物会生成在 `./build/` 目录中。可以通过如下命令运行单元测试：
-
-```bash
-./build/tests/unittests
-```
-
-以及通过如下命令运行功能测试：
-
-```bash
-./build/tests/functests
-```
-
-## 运行测试用例
-
-除了上面提到的方法——编译后手动运行测试用例，VSAG 还支持用一条命令完成编译和运行所有测试：
-
-```bash
-make test
-```
-
-在我们的开发工作流中，代码修改完成后需要使用上述命令通过所有测试后，才会提交到 GitHub 仓库中。
-
-## 内存和多线程测试
-
-VSAG 是一个索引库，有大量的内存分配和并行计算的代码。我们依赖 AddressSanitizer 和 ThreadSanitizer 来检查发现内存和多线程的问题。当你在开发过程中遇到可疑的内存问题或者多线程问题，可以使用 `make test_asan` 或者 `make test_tsan` 来帮助问题发现。
-
-## 清除编译工作区
-
-当你在调试第三方库引入，或者 CMake options 时，可能会遇到明明修改了 cmake 文件却没有变化的问题，不妨试试 `make clean` 指令。它会清除掉 `build/` 目录的所有内容，然后你就可以像刚下载的新项目一样从头编译了。
-
-## 格式化代码
-
-我们使用 clang-format 工具来保持代码风格的统一，对应的配置文件路径是 `vsag/.clang-format`。
-
-`make fmt` 命令会自动将 VSAG 的源代码格式化。这个命令需要你的环境中安装有 [clang-format](https://clang.llvm.org/docs/ClangFormat.html)。GitHub CI 会在每一个 Pull Request 中运行代码风格检查，以保证合并进主分支的代码风格一致。
-
-## 代码覆盖率统计
-
-`make cov` 会使用 coverage 参数来编译 VSAG 项目，使得测试用例运行后能够得到代码覆盖率统计文件。
-
-## 静态代码分析
-
-VSAG 使用 [clang-tidy](https://clang.llvm.org/extra/clang-tidy/) 工具来实现静态代码分析，旨在提前暴露一些编程规范上的问题，对应的配置文件路径是 `vsag/.clang-tidy`。
-
-使用 `make lint` 可以在本地执行静态代码分析任务。同样地，可以使用 `make fix-lint` 来自动完成代码修复。
-
-> 需要注意的是，fix-lint 命令会在源文件上直接修改，请确定你希望这样做！
-
-## 编译发布模式
-
-在生产环境中，我们需要使用发布模式的 VSAG 库。在此模式下，编译器会尽可能优化代码生成，以实现更好的运行性能。使用以下命令生成发布模式的 VSAG 库：
-
-```bash
 make release
 ```
 
-为了和开发模式的产物区分开，发布模式的产物默认生成在 `./build-release/` 目录中。
+依赖脚本会根据 Linux 发行版或 macOS 自动选择安装流程。官方 `pyvsag` 预编译 wheel 同时发布 Linux（`manylinux_2_28_x86_64`、`manylinux_2_28_aarch64`）与 Apple Silicon macOS 15+（`macosx_15_0_arm64`）版本；独立 C++ 与 C 归档包面向 Linux `x86_64`。直接运行 `make release` 会生成 `build-release/src/libvsag.{a,so}`（macOS 为 `.dylib`）。
 
-如果你需要分发预编译产物，可使用以下目标以控制 ABI：
+## Makefile 目标
 
-- `make dist-pre-cxx11-abi`：使用 `-D_GLIBCXX_USE_CXX11_ABI=0` 构建（pre-C++11 ABI）；
-- `make dist-cxx11-abi`：使用 `-D_GLIBCXX_USE_CXX11_ABI=1` 构建（C++11 ABI）；
-- `make dist-libcxx`：使用 `libc++` 代替 `libstdc++` 构建。
+完整列表可通过 `make help` 查看，常用目标如下：
 
-## 编译 pyvsag 包
-
-pyvsag 是 VSAG 的 Python 版本。通过 `pip install pyvsag` 下载安装的 wheel 包就是通过 `make pyvsag` 命令构建出来的。
-
-wheel 为 `py3-none` 平台包，不区分 Python 版本，每个架构只需构建一次，即可适用于所有受支持的 CPython（3.10+）：
-
-```bash
-make pyvsag
-pip install wheelhouse/pyvsag-*.whl
+```text
+debug       调试构建（默认不编译测试、工具和示例）
+release     发布构建（默认不编译测试、工具和示例）
+dev         开发者构建：debug + 测试 + 工具 + 示例
+test        启用测试并运行单元测试和功能测试
+cov         启用覆盖率插桩
+asan / tsan 使用 AddressSanitizer / ThreadSanitizer 构建
+test_asan / test_tsan  在 Sanitizer 下运行单元测试
+fmt         运行 clang-format
+lint        运行 clang-tidy
+fix-lint    就地应用 clang-tidy 修复（会直接改源码）
+pyvsag      构建 py3-none 的 pyvsag wheel
+dist-pre-cxx11-abi / dist-cxx11-abi / dist-libcxx  构建可分发的压缩包
+clean / clean-release  清理构建目录
 ```
 
-`make pyvsag` 在仓库根目录运行 `scripts/python/local_build_wheel.sh`，并把 wheel 写入 `wheelhouse/`。
-有 Docker 时通过 cibuildwheel 在 `manylinux_2_28` 镜像中构建，并在镜像内运行 `tests/python` 的一部分用例，
-不会改动宿主机环境，随后运行 `scripts/python/check_wheel_libs.py`，如果 wheel 打包或链接了 libgfortran、libquadmath、libaio、liburing 就会失败（当 `VSAG_USE_SYSTEM_DEPS` 不是 `OFF` 时跳过，因为系统 OpenBLAS 会引入 libgfortran）。没有 Docker 时退回普通的 `python -m build`，把 wheel 安装到当前虚拟环境，并针对它运行
-`tests/python`；这样得到的 wheel 带 `linux_<arch>` 标签，而不是 `manylinux_2_28`。如果当前不在虚拟环境中，
-脚本会在仓库内创建 `.venv/`。
+存在可用的 `ninja` 时使用 Ninja，否则使用 Unix Makefiles。显式指定的生成器优先，例如 `make debug CMAKE_GENERATOR='Unix Makefiles'`。构建目录与生成器绑定，切换生成器前先运行对应的清理目标。
 
-wheel 中包含 `libvsag_c`，使用 `ENABLE_PYBINDS=ON` 和 `ENABLE_LIBAIO=OFF` 构建。不使用 Docker 的构建可以用
-`VSAG_ENABLE_LIBAIO=ON` 覆盖（例如 `VSAG_ENABLE_LIBAIO=ON python -m build --wheel python`）；该变量不会被转发到
-Docker 构建中。安装 wheel、使用源码树中的构建结果以及运行时行为，见 [pyvsag](../guide/pyvsag.md)。
+`DEBUG_BUILD_DIR` 传入普通路径即可，例如 `make asan DEBUG_BUILD_DIR="custom build"`。Makefile 调用 CMake 时会自动加引号，变量值里不要再写字面引号。
 
 ## 环境变量
 
-在 Makefile 文件的开始可以看到一些 VSAG 编译系统定义的环境变量。这些变量可以通过命令行运行 `export` 命令，或者在 `.bashrc` / `.zshrc` 等 shell 配置文件中设置来修改。
+Makefile 会把 `VSAG_ENABLE_*` 变量转换为 CMake 缓存选项（`ENABLE_*`）。下表默认值对应直接运行 `make release` 的情况。
 
-环境变量说明如下：
+| Makefile 变量 | CMake 选项 | 默认值 | 作用 |
+| --- | --- | --- | --- |
+| `VSAG_ENABLE_INTEL_MKL` | `ENABLE_INTEL_MKL` | `OFF` | 使用 Intel MKL 作为 BLAS 后端，否则使用 OpenBLAS |
+| `VSAG_ENABLE_LIBAIO` | `ENABLE_LIBAIO` | Linux 上为 `ON` | 通过 libaio 启用 `async_io` 后端 |
+| `VSAG_ENABLE_TOOLS` | `ENABLE_TOOLS` | `OFF` | 编译 `tools/` 下的工具 |
+| `VSAG_ENABLE_EXAMPLES` | `ENABLE_EXAMPLES` | `OFF` | 编译 `examples/cpp/` 下的示例 |
+| 无 | `ENABLE_LIBURING` | `OFF` | 安装 liburing 后启用 Linux `uring_io` 后端 |
+| 无 | `ENABLE_CUDA` | `OFF` | 编译可选的 CUDA 后端，需要 NVIDIA 工具链 |
+| 无 | `CMAKE_BUILD_TYPE` | 由目标决定 | Debug 或 Release |
 
-- `CMAKE_GENERATOR`：显式指定 CMake 使用的生成器；未设置时优先选择可用的 Ninja，否则回退到 Unix Makefiles。其他可选值请参考 [CMake Generators](https://cmake.org/cmake/help/latest/manual/cmake-generators.7.html)；
-- `CMAKE_INSTALL_PREFIX`：安装路径，即运行 `make install` 后头文件和库文件会被安装到哪里，一般不需要修改；
-- `COMPILE_JOBS`：编译并行度，默认是 6 并行编译，建议设置成你的 CPU 核数以提高编译速度；
-- `DEBUG_BUILD_DIR`：开发模式产物目录，非必要不修改；
-- `RELEASE_BUILD_DIR`：发布模式产物目录，非必要不修改；
-- `VSAG_ENABLE_INTEL_MKL`：是否启用 Intel MKL 作为 BLAS 后端，默认 `OFF`；关闭时使用 OpenBLAS；
-- `VSAG_ENABLE_LIBAIO`：是否启用 `libaio`，默认 `ON`。
+其他 Makefile 变量：`COMPILE_JOBS`（默认 `6`）、`DEBUG_BUILD_DIR`（默认 `./build/`）、`RELEASE_BUILD_DIR`（默认 `./build-release/`）、`CMAKE_INSTALL_PREFIX` 和 `CMAKE_GENERATOR`。
 
-配置和构建目标的 `DEBUG_BUILD_DIR` 应传入普通路径，例如 `make asan DEBUG_BUILD_DIR="custom build"`。命令行引号由 shell 去除，Makefile 在调用 CMake 时会为路径加引号；不要在变量值中嵌入字面引号。
-
-## 离线 / 内网环境构建
-
-VSAG 会在配置 / 构建阶段下载第三方库。在离线或网络受限的环境中，可以设置按依赖的
-`VSAG_THIRDPARTY_*` 环境变量，从本地路径或内网镜像（内网 HTTP 服务、OSS 存储桶等）获取每个
-压缩包。完整的变量列表与示例见[离线 / 内网环境构建](offline_build.md)。
-
-## 发布流程
-
-如果要在 GitHub 上手动发布 Release，请到 GitHub Actions 页面运行 `Build and Publish Release` 工作流，并填写以下参数：
-
-- `branch`：要发布的分支、tag 或 commit SHA
-- `tag_name`：新的发布标签，例如 `v1.0.0`
-- `prerelease`：是否标记为预发布版本
-
-如果你想在本地手动执行同样的打包流程，可以运行：
+直接调用 CMake 时使用缓存选项名：
 
 ```bash
-COMPILE_JOBS=6 bash ./scripts/release/dist.sh
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DENABLE_INTEL_MKL=ON
+cmake --build build-release -j
 ```
 
-如需加速两个 ABI 容器中的依赖下载，可将 `VSAG_THIRDPARTY_ENV_FILE` 设置为宿主机上可读的普通文件路径（路径包含空格时需要引号）：
-
-```bash
-VSAG_THIRDPARTY_ENV_FILE="/path/to/dependency urls.env" bash ./scripts/release/dist.sh
-```
-
-文件使用 ASCII `VSAG_THIRDPARTY_<NAME>=URL` 行，变量名仅包含大写字母、数字和下划线，支持[带版本后缀的变量名](offline_build.md)。
-URL 必须以 `https://` 等协议开头且不含空白；不要使用 `export`、引号或行尾注释。
-允许空行和整行 `#` 注释，支持 LF、CRLF 和末行无换行符。
-值按字面传递，保留 `=`、`&`、`#` 和 `$`，不执行 shell 展开。重复键、无效条目及超过 65,534 字节的行（不含行尾符）会在构建镜像前报错。
-文件值覆盖镜像默认值；不会转发或修改宿主机的依赖环境变量。
-CMake 优先使用带版本后缀的变量，再使用旧变量，并保留默认 URL 作为下载回退。
-不设置该路径时保持原有行为；显式设置为空或不可读路径会报错。
-
-如果机器内存足够，可以适当调大 `COMPILE_JOBS`；默认值会比较保守，以避免 CI 里再次触发
-内存不足。
+在非 Linux 平台或未安装 liburing 时，请求 `uring_io` 的配置会打印一次告警并回退到 `buffer_io`。`ENABLE_CUDA=OFF` 时会编译一份导出相同符号的空实现，调用方可以无条件链接，在运行时再判断是否有设备。
 
 ### Datacell 编译并行度
 
-`COMPILE_JOBS` 控制整个项目的编译并行度。`DATACELL_COMPILE_JOBS=0`（默认值）
-不添加单独上限，datacell 和 RaBitQ factory 文件与其他文件共享总并行额度。
-使用 Ninja 且内存有限时，可设置正整数，让这两个对象库共用一个编译上限：
+`COMPILE_JOBS` 控制整个项目的编译并行度。`DATACELL_COMPILE_JOBS=0`（默认值）不设单独上限。使用 Ninja 且内存有限时，可以设为正整数，让 datacell 和 RaBitQ factory 两个对象库共用这个上限：
 
 ```bash
 make asan COMPILE_JOBS=24                         # 所有源文件共享 24 路
 make asan COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1   # ARM CI：datacell 最多同时编译一个文件
 ```
 
-直接调用 CMake 时使用 `-DVSAG_DATACELL_COMPILE_JOBS=N`。该上限适用于所有构建模式，
-不改变编译选项或测试范围，实际并行度仍受全局上限约束。
-正整数设置要求 Ninja；其他生成器使用 `0` 并通过全局并行度限制资源。
-ARM Linux/macOS ASan 任务显式设为 `1`，其他任务跟随全局并行度。
-提高并行度需要更多内存；这个调度选项不能解决缓存未命中问题。
+直接调用 CMake 时使用 `-DVSAG_DATACELL_COMPILE_JOBS=N`。该上限对所有构建模式生效，且不会超过全局上限。正整数要求 Ninja，其他生成器只能用 `0`。ARM Linux/macOS 的 ASan 任务显式设为 `1`，其他任务跟随全局并行度。
+
+### 构建性能基准
+
+每周的构建性能基准是 nightly 工作流的一个 profile。从 `main` 触发，`ref` 可以是 `main`，也可以是 `main` 历史中的完整 commit SHA：
+
+```bash
+gh workflow run nightly-ci.yml --ref main -f profile=build-performance -f ref=main
+gh workflow run nightly-ci.yml --ref main -f profile=build-performance -f ref=<full-main-history-sha>
+```
+
+## 离线 / 内网环境构建
+
+VSAG 在配置和构建阶段下载第三方库。网络受限时，可以通过按依赖划分的 `VSAG_THIRDPARTY_*` 变量指向本地路径或内网镜像，详见[离线 / 内网环境构建](offline_build.md)。
 
 ## 工具链分层验证
 
-Linux 开发以 GCC 13 为主编译器、Clang 20 为第二编译器。分别使用独立目录执行 `make test DEBUG_BUILD_DIR=build_gcc13 EXTRA_DEFINED="-DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13"` 和 `make test DEBUG_BUILD_DIR=build_clang20 EXTRA_DEFINED="-DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20"`。
+Full VSAG 的 CPU 目标使用 C++20 编译；安装后的公开头文件和 `vsag::vsag` 目标支持 C++17 客户端。CUDA 源文件、Node.js 绑定和独立 Lite 继续使用 C++17。
 
-Ubuntu 自动依赖安装脚本要求 Ubuntu 24.04+，安装 GCC 13 和 LLVM 20（必要时使用 apt.llvm.org）；其他发行版需要自行准备对应工具链。源码编译器要求不改变预编译包的 glibc 基线或 libstdc++ ABI 选择，客户端仍可使用 C++17。
+Linux 开发以 GCC 13 为主编译器、Clang 20 为第二编译器。GCC 10.5.0 / Clang 13.0.0 基线保留为兼容性验证目标：Nightly CI 用它编译库和测试，发布流程只复查库本身。Ubuntu 依赖安装脚本要求 Ubuntu 24.04+，会安装 GCC 13 和 LLVM 20；其他发行版需要自行准备工具链。CI 镜像基于 Ubuntu 26.04，Ubuntu 24.04 仍是开发与运行兼容目标。发布包保持原有 manylinux/glibc 基线，客户端不需要 C++20 编译器。
 
-开发工具链版本不等于客户端或源码构建的最低编译器版本。GCC 9.4.0 / Clang 13.0.0 的既有源码基线保持为兼容性验证目标；这里的 C++20 表示本库采用的构建模式，不代表旧编译器完整实现了所有 C++20 特性。
+每个编译器使用独立的构建目录：
 
-启用 CUDA 时，必须单独选择已安装 CUDA toolkit 支持的 host compiler。CMake 默认将 `CMAKE_CUDA_HOST_COMPILER` 设为 CPU 编译器；如果该组合不受 toolkit 支持，请通过 `EXTRA_DEFINED="-DENABLE_CUDA=ON -DCMAKE_CUDA_HOST_COMPILER=/path/to/toolkit-supported-g++"` 显式指定。CUDA 使用 C++17 并不改变 nvcc 对 host compiler 的支持范围；CPU 检查不能替代实际 CUDA toolkit 的构建验证。
+```bash
+make test DEBUG_BUILD_DIR=build_gcc13 EXTRA_DEFINED="-DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13"
+make test DEBUG_BUILD_DIR=build_clang20 EXTRA_DEFINED="-DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20"
+```
 
-维护中的 CI 容器镜像以 Ubuntu 26.04 为基线，使用 GCC 13 和 LLVM 20。Ubuntu 24.04 是开发与运行兼容性目标。发布包继续保持既有 manylinux/glibc 基线；Ubuntu 24.04 上的运行兼容性应独立于 Ubuntu 26.04 的 CI 构建进行验证。
+启用 CUDA 时，需要选择已安装 CUDA toolkit 支持的 host compiler。CMake 默认把 `CMAKE_CUDA_HOST_COMPILER` 设为 CPU 编译器；组合不受支持时，用 `EXTRA_DEFINED="-DENABLE_CUDA=ON -DCMAKE_CUDA_HOST_COMPILER=/path/to/toolkit-supported-g++"` 显式指定。只做 CPU 检查无法验证 CUDA 构建。
+
+## 编译 pyvsag 包
+
+```bash
+make pyvsag
+pip install wheelhouse/pyvsag-*.whl
+```
+
+- wheel 为 `py3-none` 包，每个架构构建一次即可覆盖所有 CPython 3.10+。
+- `make pyvsag` 运行 `scripts/python/local_build_wheel.sh`，产物写入 `wheelhouse/`。
+- 在安装有 Docker 的 Linux 上，cibuildwheel 在 `manylinux_2_28` 镜像中构建并运行部分 `tests/python` 用例；随后 `scripts/python/check_wheel_libs.py` 检查 wheel 是否打包或链接了 libgfortran、libquadmath、libaio 或 liburing（只有 `VSAG_USE_SYSTEM_DEPS=OFF` 时才执行该检查）。
+- 在未安装 Docker 的 Linux 或 Apple Silicon macOS 15+（`arm64`）上，脚本构建本机 wheel（Linux 标签为 `linux_<arch>`，macOS 标签为 `macosx_15_0_arm64` 并静态链接 OpenBLAS 与 LLVM OpenMP 20.1.8），安装到当前虚拟环境（或新建的 `.venv/`）并运行 `tests/python`。
+- wheel 内含 `libvsag_c`，以 `ENABLE_PYBINDS=ON` 和 `ENABLE_LIBAIO=OFF` 构建。不用 Docker 时可以通过 `VSAG_ENABLE_LIBAIO=ON python -m build --wheel python` 覆盖。
+
+安装方式与运行时行为见 [pyvsag](../guide/pyvsag.md)。
+
+## 分发压缩包
+
+```bash
+make dist-pre-cxx11-abi   # _GLIBCXX_USE_CXX11_ABI=0
+make dist-cxx11-abi       # _GLIBCXX_USE_CXX11_ABI=1
+make dist-libcxx          # libc++（Clang）
+```
+
+压缩包包含头文件、静态库、动态库和版本元数据。在本地试跑发布打包脚本：
+
+```bash
+COMPILE_JOBS=6 bash ./scripts/release/dist.sh
+VSAG_THIRDPARTY_ENV_FILE="/path/to/dependency urls.env" bash ./scripts/release/dist.sh
+```
+
+`VSAG_THIRDPARTY_ENV_FILE` 可选，文件每行写一条 ASCII 格式的 `VSAG_THIRDPARTY_<NAME>=URL`，也支持[带版本标识的变量名](offline_build.md)。值按字面解析，不要写 `export`、引号或行尾注释。重复键或非法行会在构建镜像前报错；显式设为空或不可读的路径同样报错。只有机器内存充足时才调高 `COMPILE_JOBS`。
+
+### 独立 C 产物包
+
+`bash scripts/release/dist_c.sh` 在 `manylinux_2_28` 镜像中构建 `dist/vsag-c-<tag>-linux-x86_64.tar.gz`，需要 Docker。它沿用 `python/setup.py` 中 `vsag_c` 的编译选项，因此与 `pyvsag` 加载的是同一个库。压缩包包含 `include/vsag/vsag_c_api.h`、`include/vsag/vsag_eval_c_api.h`、`lib/libvsag_c.so`（静态链接 `libstdc++` 与 `libgcc`，只导出 `vsag_*` 符号）、说明运行时依赖的 `README.txt`，以及源码树中存在时附带的 `LICENSE` 和 `NOTICE`。
+
+运行环境为 glibc 2.28+ 的 Linux x86_64，需要 `libgomp.so.1`，不需要 C++ 运行时：
+
+```bash
+cc -std=c11 -I<prefix>/include client.c -L<prefix>/lib -lvsag_c
+```
+
+`bash scripts/release/check_c_archive.sh <archive> <tag>` 会检查目录结构、glibc 符号版本、导出符号、`DT_NEEDED`、`RPATH`，以及精确的 `VSAG_RELEASE_VERSION=<tag>` 标记，然后把 `tests/c_client/vsag_c_client.c` 作为纯 C 客户端编译运行。发布工作流在 AlmaLinux 8（glibc 2.28）容器中执行该检查。
+
+### 发布用 C++ 压缩包
+
+发布时基于固定的 `source_sha` 只构建一次两个 Linux x86_64 压缩包：`vsag-vX.Y.Z-pre-cxx11-abi.tar.gz`（glibc 2.17 基线）和 `vsag-vX.Y.Z-cxx11-abi.tar.gz`（glibc 2.28 基线）。构建前 `scripts/release/tag_source.sh` 会先打标签，确保 `libvsag.so` 与 `BUILD_INFO` 中记录的是发布版本。
+
+每个压缩包都会在干净的 Ubuntu 24.04 环境中安装，并分别用 GCC 13 和 Clang 20 按对应的 libstdc++ ABI 测试。客户端需要 C++17 工具链，且 `-D_GLIBCXX_USE_CXX11_ABI` 取值必须匹配。运行时依赖满足基线的 glibc、`libaio.so.1`、`libgomp.so.1`、`libm` 和 `libgcc_s`；C++ 标准库已静态链接。Ubuntu 24.04 及以后只提供 `libaio.so.1t64`，需要手动创建 `libaio.so.1` 兼容链接。
+
+## 发布流程
+
+只有拥有 `Maintain` 或 `Admin` 角色的用户才能运行 `Release` 工作流（`.github/workflows/release.yml`），且只能从 `main` 触发。所有 job 都基于同一个固定提交构建，不支持预发布版本。
+
+### 正式发布（operation=release）
+
+输入参数：`release_version`（不带 `v` 前缀的 `X.Y.Z`，远端不能已存在 `vX.Y.Z` 标签）与 `source_sha`（`main` 上可达的完整 40 位 SHA，且 `src/vsag.cpp` 中必须包含 `VSAG_RELEASE_VERSION` 标记行）。
+
+一次运行会构建并校验六个文件：`vsag-vX.Y.Z-pre-cxx11-abi.tar.gz`、`vsag-vX.Y.Z-cxx11-abi.tar.gz`、`vsag-c-vX.Y.Z-linux-x86_64.tar.gz`、`pyvsag-X.Y.Z-py3-none-manylinux_2_28_x86_64.whl`、`pyvsag-X.Y.Z-py3-none-manylinux_2_28_aarch64.whl` 与 `pyvsag-X.Y.Z-py3-none-macosx_15_0_arm64.whl`。每个 wheel 的版本必须为 `X.Y.Z`，原生库中必须嵌入精确的 `VSAG_RELEASE_VERSION=vX.Y.Z` 标记，并在目标平台上通过安装测试。
+
+### 封存已验证的发布文件
+
+所有检查通过后，`release-manifest` job 调用 `scripts/release/make_release_manifest.py create` 生成记录大小与 SHA-256 的 `release-manifest.json`，并上传保留 30 天的 `release-bundle-vX.Y.Z`（六个文件和 manifest）与 `release-reports-vX.Y.Z`（全部校验报告）。运行摘要会显示恢复截止时间，过期后只能重新发起发布。校验已下载的 bundle：
+
+```bash
+python3 scripts/release/make_release_manifest.py verify --manifest release-manifest.json --files-dir files [--version X.Y.Z --tag vX.Y.Z --source-sha <sha>]
+```
+
+### 审批并发布
+
+- 封存时会读取仓库变量 `VSAG_RELEASE_PYPI`（默认 `testpypi`，可设为 `pypi`）并记录下来，之后再修改变量不影响本次运行。
+- `publish` job 等待受保护环境 `release` 的审批人批准。
+- 批准后先重新校验 bundle，再在 `source_sha` 上创建 `vX.Y.Z` 标签。
+- 随后把六个文件和 manifest 上传到草稿 GitHub Release，通过 PyPI Trusted Publishing 上传 wheel，最后公开 Release。已存在且一致的文件会跳过，内容冲突则中止。
+- 目标为 `testpypi` 时，GitHub Release 保持草稿状态。
+- `publish-verify` 在三个平台上检查公开产物并运行 `scripts/release/smoke_pyvsag.py`。
+
+这是唯一的发布途径，不使用 PyPI API token。标签由工作流创建，不会触发兼容性索引生成，公开发布后需要手动触发：
+
+```bash
+gh workflow run release.yml -f operation=index -f version=vX.Y.Z
+```
+
+切换生产发布到 PyPI：先完成[预演](#预演发布)，为 `pyvsag` 注册 PyPI Trusted Publisher（工作流 `release.yml`、环境 `release`），把 `release` 环境限制为 `main` 分支，设置 `VSAG_RELEASE_PYPI=pypi` 并完成首次发布，最后删除 `PYPI_API_TOKEN` secret 并吊销该 token。
+
+### 恢复中断的发布
+
+如果 `publish` 中途失败，且 bundle 仍在有效期内，不要重新发起发布，而是执行：
+
+```bash
+gh workflow run release.yml -f operation=recover -f original_run_id=<release run id>
+```
+
+原运行必须已成功封存，且恰好有一个未过期的 bundle 及对应的发布意图记录。`publish` 重新审批后只上传缺失的文件；遇到哈希冲突或标签指向其他提交时会中止。
+
+### 开发版发布（operation=dev）
+
+`Maintain` 或 `Admin` 可以把某个 `main` 提交的 pyvsag wheel 作为开发版发布：
+
+```bash
+gh workflow run release.yml --ref main -f operation=dev
+gh workflow run release.yml --ref main -f operation=dev -f source_sha=<sha>
+```
+
+- 版本号为 `X.(Y+1).0.devN`：`vX.Y.Z` 是最近的稳定标签，`N` 是其后的提交数。例如 `v1.1.0` 之后 240 个提交对应 `1.2.0.dev240`。
+- 已打标签的提交会被拒绝，应改用 `operation=release`。
+- 开发版只发布 wheel，不创建标签或 GitHub Release，不构建压缩包，也跳过兼容性和并发检查。
+- 同一版本只能发布一次。nightly TestPyPI 工作流使用相同的版本规则，因此对它已发布过的提交运行 `testpypi` 开发版会提前失败。
+- 用户通过 `pip install --pre pyvsag` 安装。从 TestPyPI 安装：
+
+```bash
+pip install --index-url https://test.pypi.org/simple/ \
+    --extra-index-url https://pypi.org/simple/ pyvsag==<version>
+```
+
+### 每周自动开发版发布
+
+`release.yml` 每周一 UTC 02:00 把 `main` 最新提交发布为开发版，只在 `antgroup/vsag` 中运行。若该提交已有标签或版本已存在则跳过。定时任务使用 `dev-release` 环境：无需审批、只允许 `main`，并拒绝非开发版版本号。PyPI 上需要为 `dev-release` 环境另行注册一个 Trusted Publisher。如需暂停，由 Admin 给 `dev-release` 添加必需审批人。
+
+### 处理有缺陷的发布
+
+不要删除或移动已发布的标签和 GitHub Release。
+
+1. 修改 Release 标题和说明，写明缺陷内容以及替代版本。
+2. 评估是否 [yank](https://docs.pypi.org/project-management/yanking/) 该版本；安装行为有误的 wheel 应当 yank。
+3. 不要复用版本号，通过新的发布运行发布 `X.Y.(Z+1)`。
+
+### 预演发布
+
+首次正式发布前，在 fork 仓库中针对 TestPyPI 完整预演：为工作流 `release.yml`、环境 `release` 注册 TestPyPI Trusted Publisher，保持 `VSAG_RELEASE_PYPI=testpypi` 并使用未用过的版本号，在 fork 的 `scripts/release/release_candidate.py` 中调整 `REPOSITORY` 和 `REF`。依次验证正常发布、中断后执行 `operation=recover`，以及哈希冲突时 `publish` 能正确中止。运行链接记录在 [#3541](https://github.com/antgroup/vsag/issues/3541)。

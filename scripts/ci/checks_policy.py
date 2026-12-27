@@ -7,7 +7,7 @@ import re
 import subprocess
 
 PATHS = json.loads(Path(__file__).with_name('checks_paths.json').read_text())
-DEFAULT_ACTIONS = {'opened', 'synchronize', 'reopened'}
+DEFAULT_ACTIONS = {'opened', 'synchronize', 'reopened', 'ready_for_review'}
 
 
 def matches(path, pattern):
@@ -16,9 +16,11 @@ def matches(path, pattern):
     return re.fullmatch(expression, path) is not None
 
 
-def code_event(event):
-    return event['action'] in DEFAULT_ACTIONS or (
-        event['action'] == 'edited' and 'base' in event.get('changes', {}))
+def code_event(event, event_name='pull_request'):
+    if event_name == 'pull_request_review':
+        return event.get('action') in {'submitted', 'dismissed'}
+    return event.get('action') in (DEFAULT_ACTIONS | {'converted_to_draft'}) or (
+        event.get('action') == 'edited' and 'base' in event.get('changes', {}))
 
 
 def select(event_name, event, paths, action_revision_paths=()):
@@ -34,12 +36,16 @@ def select(event_name, event, paths, action_revision_paths=()):
         for key in ('format', 'docs', 'lite'):
             selected[key] = choice == key
         return selected
-    if event_name == 'pull_request':
+    if event_name in ('pull_request', 'pull_request_review'):
         branch = event['pull_request']['base']['ref']
         maintained = branch == 'main' or bool(re.fullmatch(r'0\.[^/]*', branch))
-        action = event['action']
-        selected['issue'] = maintained and action in DEFAULT_ACTIONS | {'edited', 'labeled', 'unlabeled'}
-        if code_event(event):
+        action = event.get('action')
+        selected['issue'] = (
+            event_name == 'pull_request'
+            and maintained
+            and action in DEFAULT_ACTIONS | {'edited', 'labeled', 'unlabeled'}
+        )
+        if code_event(event, event_name):
             for key in ('docs', 'simd', 'lite'):
                 eligible = key == 'docs' or (key == 'simd' and branch == 'main') or (key == 'lite' and maintained)
                 selected[key] = eligible and any(
@@ -57,17 +63,72 @@ def git(*args):
     return subprocess.check_output(['git', *args])
 
 
+def _commit_parents(rev):
+    try:
+        tokens = git('rev-list', '--parents', '-n', '1', rev).decode().split()
+    except subprocess.CalledProcessError:
+        return []
+    return tokens[1:]
+
+
+def _resolve_remote_branch(base_ref):
+    if not isinstance(base_ref, str) or not base_ref or base_ref.startswith('/'):
+        return None
+    remote_ref = f'refs/remotes/origin/{base_ref}'
+    try:
+        git('check-ref-format', remote_ref)
+        sha = git('rev-parse', '--verify', '--quiet', f'{remote_ref}^{{commit}}').decode().strip()
+    except subprocess.CalledProcessError:
+        return None
+    return sha.lower() if re.fullmatch('[0-9a-fA-F]{40}', sha) else None
+
+
+def _is_ancestor(ancestor, descendant):
+    try:
+        git('merge-base', '--is-ancestor', ancestor, descendant)
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+def pr_merge_base(event):
+    pr = event['pull_request']
+    event_base, head = pr['base']['sha'], pr['head']['sha']
+    for sha in (event_base, head):
+        if not re.fullmatch('[0-9a-fA-F]{40}', sha):
+            raise ValueError('Invalid PR SHA')
+    base, head = event_base.lower(), head.lower()
+
+    # GitHub pull_request/pull_request_review payloads can retain a stale base.sha
+    # after a rebase/force-push or workflow rerun. Prefer the actual merge parent
+    # when HEAD is the synthetic merge of head (unless strictly older than event_base),
+    # and advance to origin/<base.ref> when it descends from base without already
+    # absorbing head.
+    head_parents = _commit_parents('HEAD')
+    if len(head_parents) == 2 and head_parents[1] == head:
+        merge_parent = head_parents[0]
+        if merge_parent != base and not _is_ancestor(merge_parent, base):
+            base = merge_parent
+
+    remote_base = _resolve_remote_branch(pr['base'].get('ref'))
+    if (
+        remote_base
+        and remote_base != base
+        and _is_ancestor(base, remote_base)
+        and not _is_ancestor(head, remote_base)
+    ):
+        base = remote_base
+
+    return git('merge-base', base, head).decode().strip(), head
+
+
 def changed_paths(event_name, event):
     if event_name == 'push' and event.get('deleted') is True:
         return []
-    if event_name == 'workflow_dispatch' or (event_name == 'pull_request' and not code_event(event)):
+    if event_name == 'workflow_dispatch' or (event_name in ('pull_request', 'pull_request_review') and not code_event(event, event_name)):
         return []
-    if event_name == 'pull_request':
-        base, head = event['pull_request']['base']['sha'], event['pull_request']['head']['sha']
-        for sha in (base, head):
-            if not re.fullmatch('[0-9a-fA-F]{40}', sha):
-                raise ValueError('Invalid PR SHA')
-        base = git('merge-base', base, head).decode().strip()
+    if event_name in ('pull_request', 'pull_request_review'):
+        base, head = pr_merge_base(event)
     else:
         base, head = event['before'], event['after']
         for sha in (base, head):
@@ -90,7 +151,7 @@ def changed_paths(event_name, event):
 
 def action_revision_paths(event_name, event, paths):
     """Narrow only SIMD selection; other checks retain their original paths."""
-    if event_name != 'pull_request' or not code_event(event):
+    if event_name not in ('pull_request', 'pull_request_review') or not code_event(event, event_name):
         return set()
     candidates = [p for p in paths if p.endswith(('.yml', '.yaml'))
                   and p.startswith(('.github/workflows/', '.github/actions/'))
@@ -102,10 +163,7 @@ def action_revision_paths(event_name, event, paths):
         from scripts.ci.action_revision_diff import action_revision_only
     except ModuleNotFoundError:
         from action_revision_diff import action_revision_only
-    base, head = event['pull_request']['base']['sha'], event['pull_request']['head']['sha']
-    if not all(re.fullmatch('[0-9a-fA-F]{40}', sha) for sha in (base, head)):
-        raise ValueError('Invalid PR SHA')
-    base = git('merge-base', base, head).decode().strip()
+    base, head = pr_merge_base(event)
     ignored = set()
     for path in candidates:
         try:

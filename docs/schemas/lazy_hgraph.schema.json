@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/lazy_hgraph.schema.json",
+  "title": "VSAG LazyHGraph Index Parameters",
+  "description": "Build and search JSON Schema definitions for the Tier 2 'lazy_hgraph' flat-to-HGraph adaptive index.",
+  "x-vsag-tier": 2,
+  "$defs": {
+    "index_param": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "LazyHGraph build options placed under top-level 'lazy_hgraph' (preferred) or 'index_param'.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "transition_threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1000,
+          "description": "Positive live-vector count (>= 1) at which the index promotes in place from exact flat storage to HGraph.",
+          "x-vsag-tier": 2
+        },
+        "hgraph": {
+          "description": "Target HGraph build parameters applied upon promotion ('user_defined_io' is unsupported).",
+          "x-vsag-tier": 2,
+          "allOf": [
+            {
+              "$ref": "hgraph.schema.json#/$defs/index_param"
+            },
+            {
+              "not": {
+                "properties": {
+                  "precise_io_type": { "const": "user_defined_io" }
+                },
+                "required": ["precise_io_type"]
+              }
+            }
+          ]
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dtype", "metric_type", "dim"],
+      "description": "CreateIndex('lazy_hgraph', ...) JSON configuration envelope.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "dtype": {
+          "$ref": "common.schema.json#/$defs/dense_float_dtype"
+        },
+        "metric_type": {
+          "$ref": "common.schema.json#/$defs/metric_type"
+        },
+        "dim": {
+          "$ref": "common.schema.json#/$defs/dim"
+        },
+        "repr": {
+          "type": "string",
+          "const": "dense",
+          "description": "Optional record layout ('dense' for LazyHGraph).",
+          "x-vsag-tier": 2
+        },
+        "extra_info_size": {
+          "$ref": "common.schema.json#/$defs/extra_info_size"
+        },
+        "use_old_serial_format": {
+          "$ref": "common.schema.json#/$defs/use_old_serial_format"
+        },
+        "lazy_hgraph": {
+          "$ref": "#/$defs/index_param"
+        },
+        "index_param": {
+          "$ref": "#/$defs/index_param"
+        }
+      }
+    },
+    "search": {
+      "$ref": "hgraph.schema.json#/$defs/search"
+    }
+  },
+  "$ref": "#/$defs/build"
+}

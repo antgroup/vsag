@@ -57,6 +57,19 @@ TEST_CASE("IVF Partition Strategy Parameters CheckCompatibility",
     REQUIRE_FALSE(param->CheckCompatibility(other_type_param));
 }
 
+TEST_CASE("IVF partition compatibility requires matching kmedoids mode",
+          "[ut][IVFPartitionStrategyParameters][kmedoids]") {
+    auto medoids = std::make_shared<vsag::IVFPartitionStrategyParameters>();
+    medoids->FromString(R"({"partition_strategy_type":"ivf","ivf_train_type":"kmedoids"})");
+    auto same = std::make_shared<vsag::IVFPartitionStrategyParameters>();
+    same->FromJson(medoids->ToJson());
+    auto means = std::make_shared<vsag::IVFPartitionStrategyParameters>();
+    means->FromString(R"({"partition_strategy_type":"ivf","ivf_train_type":"kmeans"})");
+    REQUIRE(medoids->CheckCompatibility(same));
+    REQUIRE_FALSE(medoids->CheckCompatibility(means));
+    REQUIRE_FALSE(means->CheckCompatibility(medoids));
+}
+
 TEST_CASE("IVF Partition Strategy Routing Parameters", "[ut][IVFPartitionStrategyParameters]") {
     auto param = std::make_shared<vsag::IVFPartitionStrategyParameters>();
     param->FromString(R"(

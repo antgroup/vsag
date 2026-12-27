@@ -94,6 +94,17 @@ HGraphParameter::FromJson(const JsonType& json) {
     if (json.Contains(HGRAPH_RABITQ_FUSED_DATACELL_KEY)) {
         this->rabitq_fused_datacell = json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].GetBool();
     }
+    fused_use_e_means = false;
+    if (json.Contains(HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY)) {
+        CHECK_ARGUMENT(rabitq_fused_datacell,
+                       "rabitq_fused_train_type requires rabitq_fused_datacell");
+        const auto& option = json[HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY];
+        CHECK_ARGUMENT(option.IsString(), "rabitq_fused_train_type must be a string");
+        const auto type = option.GetString();
+        CHECK_ARGUMENT(type == "kmeans" || type == "e_means",
+                       "rabitq_fused_train_type must be kmeans or e_means");
+        fused_use_e_means = type == "e_means";
+    }
     external_fused_supplement = false;
     if (json.Contains(HGRAPH_RABITQ_FUSED_LAYOUT_KEY)) {
         const auto layout = json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].GetString();
@@ -157,6 +168,8 @@ HGraphParameter::FromJson(const JsonType& json) {
     if (json.Contains(EF_CONSTRUCTION_KEY)) {
         this->ef_construction = json[EF_CONSTRUCTION_KEY].GetUint64();
         CHECK_ARGUMENT(this->ef_construction > 0, "ef_construction must be positive");
+        CHECK_ARGUMENT(this->ef_construction <= INT64_MAX,
+                       "ef_construction exceeds signed search range");
     }
 
     // FromJson replaces the whole sub-struct, so it must run before any field that lives on
@@ -187,10 +200,44 @@ HGraphParameter::FromJson(const JsonType& json) {
         }
     }
 
+    use_d2graph = false;
+    d2_dim = 0;
+    if (graph_json.Contains("use_d2graph")) {
+        const auto enabled = graph_json["use_d2graph"];
+        CHECK_ARGUMENT(enabled.IsBool(), "use_d2graph must be a boolean");
+        use_d2graph = enabled.GetBool();
+    }
+    if (graph_json.Contains("d2_dim")) {
+        const bool compatible = !graph_json.Contains("use_d2graph") || use_d2graph;
+        CHECK_ARGUMENT(compatible, "d2_dim conflicts with use_d2graph=false");
+        use_d2graph = true;
+        const auto value = graph_json["d2_dim"];
+        const bool valid_dim = value.IsNumberUnsigned() && value.GetUint64() > 0 &&
+                               value.GetUint64() <= 2048 && value.GetUint64() % 64 == 0;
+        CHECK_ARGUMENT(valid_dim, "d2_dim must be a multiple of 64 in [64, 2048]");
+        d2_dim = static_cast<int>(value.GetUint64());
+    }
+    if (graph_json.Contains(PIPNN_PARAMETER_CNG_REVERSE)) {
+        const auto enabled = graph_json[PIPNN_PARAMETER_CNG_REVERSE];
+        CHECK_ARGUMENT(enabled.IsBool(), "pipnn_cng_reverse must be a boolean");
+        if (enabled.GetBool()) {
+            CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
+                           "pipnn_cng_reverse requires graph_type=pipnn");
+        }
+    }
     if (graph_json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING) and
         graph_json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].GetBool()) {
         CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
                        "pipnn_adaptive_pruning requires graph_type=pipnn");
+    }
+    if (graph_json.Contains(PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE)) {
+        CHECK_ARGUMENT(graph_json[PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].IsString(),
+                       "PiPNN pipnn_build_quantization_type must be a string");
+        if (graph_json[PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].GetString() !=
+            QUANTIZATION_TYPE_VALUE_FP32) {
+            CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
+                           "pipnn_build_quantization_type requires graph_type=pipnn");
+        }
     }
 
     if (json.Contains(SUPPORT_DUPLICATE)) {
@@ -225,6 +272,7 @@ HGraphParameter::FromJson(const JsonType& json) {
         this->use_conjugate_graph = json[PARAMETER_USE_CONJUGATE_GRAPH].GetBool();
     }
     // MCI opt-in: any MCI key present is enough, plus the legacy explicit use_mci flag.
+    this->mci_parameters.clique_retirement_interval = 0;
     this->mci_parameters.enabled =
         HGraphMCIFieldsPresent(json) or
         (json.Contains(HGRAPH_USE_MCI) and json[HGRAPH_USE_MCI].GetBool());
@@ -249,8 +297,6 @@ HGraphParameter::FromJson(const JsonType& json) {
         hierarchical_graph_param->use_reverse_edges_ = true;
     }
     if (this->rabitq_fused_datacell) {
-        CHECK_ARGUMENT(not this->mci_parameters.enabled,
-                       "rabitq_fused_datacell does not support MCI");
         CHECK_ARGUMENT(not this->deduplicate_storage,
                        "rabitq_fused_datacell does not support deduplicate_storage");
         CHECK_ARGUMENT(not this->support_force_remove,
@@ -287,6 +333,10 @@ HGraphParameter::FromJson(const JsonType& json) {
                                     or supplement_io_type == IO_TYPE_VALUE_BUFFER_IO
 #endif
                                    );
+        if (external_fused_supplement) {
+            CHECK_ARGUMENT(not this->mci_parameters.enabled,
+                           "external_supplement requires MCI to be disabled");
+        }
         CHECK_ARGUMENT(in_memory or external_disk, "unsupported fused RaBitQ supplement IO");
     }
 }
@@ -301,6 +351,9 @@ HGraphParameter::ToJson() const {
     json[HGRAPH_USE_ELP_OPTIMIZER_KEY].SetBool(this->use_elp_optimizer);
     json[HGRAPH_IGNORE_REORDER_KEY].SetBool(this->ignore_reorder);
     json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetBool(this->rabitq_fused_datacell);
+    if (fused_use_e_means) {
+        json[HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY].SetString("e_means");
+    }
     if (external_fused_supplement) {
         json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetString("external_supplement");
     }
@@ -310,6 +363,12 @@ HGraphParameter::ToJson() const {
     if (this->graph_type == GRAPH_TYPE_VALUE_PIPNN) {
         graph_json[GRAPH_TYPE_KEY].SetString(this->graph_type);
         graph_json.UpdateJson(this->pipnn_param.ToJson());
+    }
+    if (use_d2graph) {
+        graph_json["use_d2graph"].SetBool(true);
+        if (d2_dim != 0) {
+            graph_json["d2_dim"].SetUint64(d2_dim);
+        }
     }
     json[GRAPH_KEY].SetJson(graph_json);
     json[EF_CONSTRUCTION_KEY].SetUint64(this->ef_construction);
@@ -369,6 +428,10 @@ HGraphParameter::CheckCompatibility(const ParamPtr& other) const {
     CHECK_FIELD_EQ(*this, *p, support_force_remove);
     CHECK_FIELD_EQ(*this, *p, rabitq_fused_datacell);
     CHECK_FIELD_EQ(*this, *p, external_fused_supplement);
+    if (!pipnn_param.CanLoadIncremental(p->pipnn_param)) {
+        return false;
+    }
+    CHECK_FIELD_EQ(*this, *p, pipnn_param.cng_reverse);
     CHECK_FIELD_EQ(*this, *p, pipnn_param.adaptive_pruning);
     if (this->pipnn_param.adaptive_pruning) {
         CHECK_FIELD_EQ(*this, *p, graph_type);
@@ -522,10 +585,33 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
                        "ef_search exceeds int64_t range");
     }
     obj.ef_search = ef_search_json.GetInt();
+    if (params[INDEX_TYPE_HGRAPH].Contains("d2_rerank")) {
+        const auto value = params[INDEX_TYPE_HGRAPH]["d2_rerank"];
+        const bool valid_rerank = value.IsNumberUnsigned() && value.GetUint64() <= 10000000;
+        CHECK_ARGUMENT(valid_rerank, "invalid d2_rerank");
+        obj.d2_rerank = static_cast<int>(value.GetUint64());
+        CHECK_ARGUMENT(obj.d2_rerank > 0, "invalid d2_rerank");
+        // D2 owns both navigation and reranking. Do not silently drop ordinary tuning knobs.
+        const auto& options = params[INDEX_TYPE_HGRAPH];
+        for (const auto& item : options.GetInnerJson()->items()) {
+            const auto& key = item.key();
+            const bool supported = key == HGRAPH_PARAMETER_EF_RUNTIME || key == "d2_rerank" ||
+                                   key == SEARCH_NO_LOCK_KEY ||
+                                   (key == PARAMETER_USE_CONJUGATE_GRAPH_SEARCH &&
+                                    item.value().is_boolean() && !item.value().get<bool>());
+            CHECK_ARGUMENT(supported,
+                           fmt::format("unsupported hgraph option with d2_rerank: {}", key));
+        }
+    }
 
     // From here on every parameter is optional and goes through the same presence-guarded reader,
     // so the only per-key code left is the range rule that applies to that one field.
     const auto& hgraph = params[INDEX_TYPE_HGRAPH];
+    // ef_search has already been validated. If it is the only key, all optional
+    // parameters retain their defaults and no optional-key lookup is necessary.
+    if (hgraph.GetInnerJson()->size() == 1) {
+        return obj;
+    }
 
     if (hgraph.Contains(HGRAPH_PARAMETER_EARLY_STOP)) {
         const auto& early_stop = hgraph[HGRAPH_PARAMETER_EARLY_STOP];
@@ -559,6 +645,7 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
                        "rabitq_rerank_candidates must be positive");
     }
     read_optional_bool(hgraph, HGRAPH_USE_MCI, obj.use_mci);
+    read_optional_bool(hgraph, "use_pathseer", obj.use_pathseer);
     read_optional_bool(hgraph, HGRAPH_USE_HYBRID_TRAVERSAL, obj.use_hybrid_traversal);
 
     read_optional_bool(hgraph, SEARCH_NO_LOCK_KEY, obj.search_no_lock);
@@ -611,6 +698,7 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
     }
     if (read_optional_float(
             hgraph, HGRAPH_PARAMETER_BRUTE_FORCE_THRESHOLD, obj.brute_force_threshold)) {
+        obj.has_brute_force_threshold = true;
         CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
             0.0F <= obj.brute_force_threshold and obj.brute_force_threshold <= 1.0F,
             fmt::format("brute_force_threshold({}) must in range[0.0, 1.0]",

@@ -3,6 +3,15 @@ description: Shared steps for automatic and manual checks
 runs:
   using: composite
   steps:
-    - name: Check documentation structure and links
+    - name: Check full-tree docs, schemas, C++ parameter truth, snippets, and llms.txt bundles
       shell: bash
       run: node .github/scripts/check-docs.mjs
+    - name: Run documentation checker unit tests
+      shell: bash
+      run: >-
+        node --test
+        .github/scripts/check-docs.test.mjs
+        .github/scripts/validate-doc-schemas.test.mjs
+        .github/scripts/generate-llms-txt.test.mjs
+        .github/scripts/check-param-truth.test.mjs
+        .github/scripts/check-doc-snippets.test.mjs

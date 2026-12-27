@@ -11,7 +11,9 @@ The multi-job team workflow is under validation. Its storage and runner prerequi
 
 The router runs without checking out PR code. It resolves the canonical repository's `main` commit and reads `.github/ci-routing.json` and `.github/maintainers.json` at that exact commit. Personal forks are supported; eligibility depends on the PR author, not the actor who starts or reruns CI. The maintainer policy was supplied in [PR #3146](https://github.com/antgroup/vsag/pull/3146); the routing configuration is supplied separately in [PR #3150](https://github.com/antgroup/vsag/pull/3150).
 
-The live PR must be open and its head/base commits must match the event. Missing or malformed policy, API errors, stale events, an invalid image, or a disabled switch select community CI. Labels do not affect routing. Manual workflow dispatches also select community CI.
+The live PR must be open and match the event's target repository, target branch and head commit. If only the base SHA changes while a PR waits for approval on `main`, the router logs both base SHAs and continues checking the current Team policy. The run keeps its original test merge and Team still verifies the workflow digests for that merge. Other branches require an exact base SHA match.
+
+The **Select CI route** job logs the reason for falling back to community CI. Missing or malformed policy, API errors, stale events, an invalid image, or a disabled switch select community CI. Labels do not affect routing. Manual workflow dispatches also select community CI.
 
 Routing is not an authorization boundary against modified workflow files. Keep **Require approval for all outside collaborators** enabled and review workflow changes before approving execution. Approval automation is outside this change. Do not use `pull_request_target` to build PR code.
 
@@ -41,12 +43,18 @@ By default, the caller serializes the complete team reusable-workflow invocation
 For relevant C++ and CI changes, the workflow follows this sequence:
 
 1. **Build and hosted checks:** run the complete formatting and helper-script checks in a separate GitHub-hosted job while Build restores an optional private compiler cache, compiles ASan binaries once with 24 compiler jobs and precompiled headers disabled, and lints changed sources with clang-tidy 20. CMake receives the absolute build-directory path; the checkout's `build` symlink is only a convenience for existing tools.
-2. **Inventory and plan:** enumerate the unit, functional and three tool-test binaries using Catch2's XML listing. Preserve the existing non-daily test scope, verify that filtering does not drop tool tests, and assign test IDs using each case's name, tags and source location. Cases matched by the same case-insensitive name filter in one binary stay in an indivisible scheduling group, with each case counted separately. Use available duration history to balance work and a fixed seed for reproducibility. Also enumerate every numbered example executable and bind its relative path, size and SHA-256 to the same inventory.
-3. **Test:** each shard runs up to four test processes in batches targeting 25 seconds and normally capped at 32 cases; a case-insensitive name group is never split to meet the batch size. Each process has separate working directories, temporary directories and logs. Examples are assigned across all four shards using the existing Catch2 load estimates and their recorded durations, longest first. Historical example weights use a namespaced executable-relative path identity so they survive ordinary binary rebuilds; the size and SHA-256 bound to the current inventory still authenticate execution. Only examples without a matching history entry use the conservative 300-second fallback. These values are scheduling weights, not runtime limits: long examples and Catch2 batches start first in the shared worker queue. Each shard schedules its assigned examples and Catch2 batches in the same four-worker pool, so examples can overlap test batches without increasing the process limit. Every shard first verifies the complete example inventory; each example keeps its own working directory, temporary directory and log, with its original 1,800-second timeout. Those checks remain mandatory, and a failed case cannot be hidden by another shard succeeding. Existing Catch2 skips are retained: exit code 4 is accepted only when a complete report proves that every planned case in that batch was skipped without a failure.
+2. **Inventory and plan:** enumerate the unit, functional and three tool-test binaries using Catch2's XML listing. Exclude `[daily]` and `[nightly_matrix]` from the PR inventory, verify that filtering does not drop tool tests, and assign test IDs using each case's name, tags and source location. Cases matched by the same case-insensitive name filter in one binary stay in an indivisible scheduling group, with each case counted separately. Use available duration history to balance work and a fixed seed for reproducibility. Also enumerate every numbered example executable and bind its relative path, size and SHA-256 to the same inventory.
+3. **Test:** each shard runs up to five test processes in batches targeting 25 seconds and normally capped at 32 cases; a case-insensitive name group is never split to meet the batch size. Each process has separate working directories, temporary directories and logs. Examples are assigned across all four shards using the existing Catch2 load estimates and their recorded durations, longest first. Historical example weights use a namespaced executable-relative path identity so they survive ordinary binary rebuilds; the size and SHA-256 bound to the current inventory still authenticate execution. Measured initial example weights cover runs with incomplete history. New examples
+without either duration use the conservative 300-second weight. These values are scheduling weights, not runtime limits: long examples and Catch2 batches start first in the shared worker queue. Each shard schedules its assigned examples and Catch2 batches in the same five-worker pool, so examples can overlap test batches without increasing the process limit. Every shard first verifies the complete example inventory; each example keeps its own working directory, temporary directory and log, with its original 1,800-second timeout. Those checks remain mandatory, and a failed case cannot be hidden by another shard succeeding. Existing Catch2 skips are retained: exit code 4 is accepted only when a complete report proves that every planned case in that batch was skipped without a failure.
 4. **Compatibility:** an independent job starts after Build, alongside the four test shards. It uses the same approved inline source-verification bootstrap and runtime setup through YAML aliases, a private workspace, and read-only artifacts and compatibility inputs. It verifies the complete required release manifest before executing all maintained compatibility checks, then uploads a separate small result bound to the full run context and separate diagnostic logs.
 5. **Summary:** a GitHub-hosted job requires the formatting/helper and independent compatibility jobs to succeed and verifies the plan, all four result manifests, the independent compatibility result and the additional check outcomes. The compatibility result must match the repository, run, attempt, PR head, tested SHA and image, and prove both artifact initialization and compatibility execution succeeded; missing, stale, failed, skipped or cancelled results fail the gate. Missing, duplicate, unexpected or unsuccessful cases or examples fail the result. Example results must also match their assigned shard and planned executable hashes, cover the global example inventory exactly once, and report exit code zero. If the existing change filter selects no relevant files, the summary explicitly reports the intentional skip.
 
-The workflow uses `--batch-target-seconds 25 --batch-size 32` to pack known short groups from one binary while keeping slow, unknown and oversized indivisible groups alone. All identity and XML checks remain mandatory. Disabling precompiled headers can change source locations reported by Catch2, so duration hints must match the freshly generated inventory's exact IDs. Old path identities are not normalized by the PR workflow; unmatched hints are ignored and unmatched groups run alone.
+The workflow uses `--batch-target-seconds 25 --batch-size 32` to pack short groups from one binary and isolate slow or oversized indivisible
+groups. Cases without exact history use a small set of measured initial weights
+for recurring long cases and a one-second default for other cases. Those
+defaults permit bounded batching when the duration snapshot is incomplete. All identity and XML checks remain mandatory. Disabling precompiled headers can change source locations reported by Catch2, so duration hints must match the freshly generated inventory's exact IDs. Old path identities are not normalized by the PR workflow. The checked-in
+initial weights apply only when exact case or example history is unavailable,
+and affect scheduling only.
 
 Team CI reads scheduling weights from the cache's read-only `history.json` after verifying it against the sealed cache manifest. The planner receives that file through `--durations` and keeps only exact IDs in the current test and example inventory. If the history is missing or fails verification, Team CI plans the full inventory using its default estimates.
 
@@ -287,9 +295,10 @@ checks or runner deployment settings change. Regression coverage lives in
 
 ## Main integration and daily regression
 
-Tracking plan: [CI layers #3225](https://github.com/antgroup/vsag/issues/3225).
-Update that issue's original body before changing a layer and after verification;
-do not post progress comments. PR policy above remains unchanged.
+The completed [Layered CI epic #3225](https://github.com/antgroup/vsag/issues/3225)
+records the design and acceptance evidence. Track follow-up work in separate issues.
+Keep each issue's scope and acceptance criteria in its body and record implementation
+and validation updates in dated comments.
 
 `main-ci.yml` handles main pushes independently: no branch-wide cancellation and
 no migration to private runners. The classifier compares the entire immutable
@@ -342,14 +351,19 @@ change is part of this migration.
 ## Consolidated checks and event isolation
 
 Code checks are grouped by `pr-ci.yml` (PR CI) and `main-ci.yml` (Branch CI).
-PR CI has exactly six top-level jobs: Select CI route, CI Routing Tests, Select
+PR CI has seven top-level jobs: Check PR CI admission, Select CI route, CI Routing Tests, Select
 checks, Community, Team and PR CI Gate. Docs, SIMD Coverage and Lite live inside
 Community, which denotes hosted resources and still runs for Team-routed PRs.
 They execute once and do not extend the internal Team concurrency lock.
-Metadata validation lives in `pr-issue-link.yml` (PR Metadata), and manual entry
-points live in `manual-checks.yml` (Manual Checks). Body/title and label edits
-only trigger PR Metadata, never an empty PR CI run. PR CI listens only to
-opened, reopened and synchronize events. After changing the target branch,
+Metadata validation lives in `pr-issue-link.yml` (PR Metadata), review and draft
+intake signals live in `pr-ci-review-intake.yml` + `pr-ci-review-dispatch.yml`,
+administrator emergency overrides live in `pr-ci-emergency.yml` (PR CI Emergency Override),
+and manual entry points live in `manual-checks.yml` (Manual Checks). Body/title and
+label edits only trigger PR Metadata, never an empty PR CI run. PR CI itself listens
+strictly to `pull_request` (`opened`, `reopened`, `synchronize`) events (excluding
+`edited`, `ready_for_review`, `converted_to_draft`, and `pull_request_review`) so review
+and draft events never create separate check suites under `PR CI` or reset a passing
+required `PR CI Gate` to `Expected` in the PR merge box. After changing the target branch,
 push a new commit (an empty commit is sufficient) to validate the new base;
 do not rely on a successful Gate from the previous target branch.
 Job names are short and fixed; only Lite includes its matrix mode.
@@ -470,16 +484,20 @@ job runners, dependencies, selection and permissions. No workflow generator is n
 
 - PR CI retains the required `PR CI Gate` name. PR Metadata alone handles body/label
   edits. Retargeting a PR still requires pushing a new commit before code validation.
-- Branch CI retains a separate run for each main commit. Main uses platform smoke,
-  TSan, selected lint and Python x86 wheel/install/ordinary tests; version branches retain their full standalone
-  scopes, including Coverage and compatibility. SIMD path checks are also here.
+- Branch CI creates an independent run for each push to `main`. For a multi-commit
+  push it checks the final SHA and classifies the full push diff. Main uses platform
+  smoke, TSan, selected lint and Python x86 wheel/install/ordinary tests. Version
+  branches retain their full standalone scopes, including Coverage and compatibility.
+  On `main`, the AArch64 smoke lane also runs the explicit Branch CI regression
+  inventory in `scripts/ci/platform_smoke.json`. These six longer Catch2 cases
+  use `[nightly_matrix]`, so Nightly and Coverage also retain them.
+  SIMD path checks are also here.
 - Manual Checks offers full PR/branch profiles and individual ASan, TSan, Python,
   lint, Coverage, compatibility, SIMD, toolchain and performance checks. The actual
   selected jobs appear inside that manual run, not a separately dispatched run.
-- Nightly CI runs complete regression on upstream main at 21:17 Asia/Shanghai daily
-  (`17 13 * * *` UTC), including supplemental x86 work and the final Nightly Summary.
-  The workflow filename remains `daily_test.yml`; manual regression is available
-  through that entry. The two performance jobs also support the read-only
+- Nightly CI runs complete regression on upstream main at 17:01 Asia/Shanghai daily
+  (`1 9 * * *` UTC), including supplemental x86 work and the final Nightly Summary.
+  Use `nightly-ci.yml` for manual regression. The two performance jobs also support the read-only
   `nightly-performance.yml` reusable workflow used by Manual Checks. Runtime
   performance remains manual. The weekly build-performance schedule is unchanged
   and never selects regression. No compiler-cache or package-publishing schedule changes.
@@ -501,6 +519,31 @@ state is repository-wide, so disabling an old entry while a version branch still
 uses it would suppress that branch's checks. Keep historical run records unless
 separate deletion is explicitly requested. A smaller workflow directory does not
 by itself remove historical entries from the Actions sidebar.
+
+### Hosted compiler cache generations
+
+Branch CI and Nightly share the AArch64 ASan and x86 ASan MKL compiler caches.
+The scheduled upstream Nightly regression publishes ARM ASan, Nightly TSan,
+x86 ASan MKL, and x86 ASan with bundled OpenBLAS. MKL and bundled OpenBLAS
+use separate lanes. Upstream `main` pushes publish the system-OpenBLAS TSan
+and Branch SIMD caches.
+PRs, manual runs, and forks only restore these caches. Nightly TSan and Branch
+TSan use different build environments. The three Branch SIMD flags have separate
+keys. Nightly SIMD continues to use a per-job cache.
+
+Linux cache keys include the lane, build configuration and UTC ISO week. ARM64 ASan,
+source-OpenBLAS ASan and Nightly TSan append the commit SHA. New commits can restore
+the newest compatible snapshot. ARM64 ASan can also restore its legacy cache prefix.
+
+Only the scheduled upstream Nightly regression publishes macOS ASan snapshots.
+Branch builds restore the newest compatible snapshot without uploading a copy
+for each push. Manual runs and forks also restore only.
+
+Maintenance prunes managed main-branch Linux and macOS ASan snapshots on each
+upstream main push and again when its Branch CI finishes publishing caches. The
+combined budget is **8 GiB** for managed snapshots only. It keeps at most one
+snapshot each for ARM64 ASan and macOS ASan and two per other lane, removing older generations first
+under space pressure. Legacy macOS keys remain available for migration.
 
 ### Performance profile source and concurrency
 
@@ -539,9 +582,14 @@ run ID or source SHA). Only successful canonical-main **Nightly CI** scheduled/m
 save, and only on an exact-key miss; PR, Branch and TestPyPI restore only. Thus unchanged
 configuration writes at most two snapshots a week. Older snapshots remain subject to GitHub
 cache eviction; this cap is not a repository-wide storage guarantee. New namespaces start cold.
-Changes to hashed build inputs (including `python/setup.py`, `extern/**/*.cmake` and the
-shared build action) create a new namespace: without a compatible entry, PR builds stay cold
-until that configuration reaches main and a successful Nightly CI build populates it.
+The Linux x86 wheel restores the exact weekly key first, then an earlier generation of the
+same configuration, then the newest entry for the same build environment. The last lookup
+is scoped to the same architecture, digest-pinned manylinux image, container bootstrap
+command and ccache settings. The pinned x86 image matches the default of the pinned
+cibuildwheel version. Update both together when changing the build environment.
+ccache checks the compiler contents and compilation inputs for each object, and the x86
+build does not ignore source time macros. Existing x86 v2 caches are outside the new
+namespace. Linux AArch64 remains scoped to its existing configuration-specific prefix.
 Fork PRs can read base-branch caches subject to GitHub's cache scope rules; they do not write
 trusted main entries. Restoring an entry does not prove compilation hits.
 
@@ -563,7 +611,7 @@ conservatively select Python. Branch Summary rejects missing, failed, cancelled 
 unexpectedly skipped selected Python jobs. Version/manual routing keeps its scope.
 No OpenMP dependency requirement is added to the main PR or Branch primary lane.
 
-See [the Nightly Linux matrix](daily-regression.md#linux-python-matrix) for mandatory
+See [the Nightly Python installed-wheel matrix](daily-regression.md#python-installed-wheel-matrix) for mandatory
 Python/NumPy compatibility and OpenMP environments. The independent `pyvsag TestPyPI`
 workflow builds macOS arm64 wheels with `make pyvsag`, audits Mach-O contents and tests
 one provenance-verified artifact in ten clean environments on `macos-15`: eight ordinary
@@ -608,7 +656,7 @@ Manual `publish: false` skips both uploads and the round trip and permits a bran
 including from a fork; publication remains main-only. The checkout uses the immutable triggering SHA; its resolved HEAD supplies both matrix
 generation and every later checkout. The extra equality assertion is a maintenance guard against
 a future intervening checkout, not an independent check of branch resolution.
-This does not change `daily_test.yml` or enable macOS publication in the production PyPI flow.
+This does not change `nightly-ci.yml` or enable macOS publication in the production PyPI flow.
 
 ## Branch ARM build diagnostics
 
@@ -750,7 +798,94 @@ CPU-core consumption. The initial cutoff is an operating target, not a guarantee
 against GitHub capacity delays. No separate Weekly full rerun is introduced: the
 seven-day planned union still needs execution evidence, and release-only scope
 remains a separate obligation. Scheduled regression uses the same checked execution
-and reporting path as manual regression. The intended 21:17–07:17 window may shift
+and reporting path as manual regression. The intended 17:01–03:01 window may shift
 when GitHub delays dispatch; the ten-hour allowance is measured from attempt start.
 
 Daily diagnostic identity (source SHA, run ID, attempt, job and job status) is required. Missing identity fails with an explicit diagnostic; optional compiler-cache measurements may be unavailable without failing collection. Full functional inventories must match every configured quarantine exactly; stale or core-targeted rules fail planning instead of silently disappearing.
+
+## Dual-bot review admission for main-target PR CI
+
+Tracked in [#3268](https://github.com/antgroup/vsag/issues/3268). When enabled, pull requests targeting canonical `antgroup/vsag:main` run only the lightweight, checkout-free `Check PR CI admission` (`admit`) job until both designated reviewers (`vsag-bot`, account ID `276218163`, and `vsag-lgtm`, account ID `39795306`) hold active, non-dismissed, non-superseded `APPROVED` reviews on the exact current PR head SHA. Version branches (`0.*`), other non-`main` target branches, and manual `workflow_dispatch` runs retain their existing behavior.
+
+### Policy configuration and rollout
+
+The policy lives in a dedicated file, `.github/ci-approval.json`, read from canonical `antgroup/vsag` `main` at a single resolved commit SHA (keeping `.github/ci-routing.json` unchanged so open PRs using older router revisions do not reject unknown keys):
+
+```json
+{
+  "enabled": false,
+  "pilot_prs": null,
+  "required_reviewers": [
+    { "id": 276218163, "login": "vsag-bot" },
+    { "id": 39795306, "login": "vsag-lgtm" }
+  ]
+}
+```
+
+- Set `"enabled": true` with `"pilot_prs": [<pr_number>, ...]` to validate on specific PRs first, then `"pilot_prs": null` for all `main`-targeted PRs.
+- To roll back globally, set `"enabled": false` on canonical `main`.
+- Rotating `required_reviewers` to a new account ID requires updating both `.github/ci-approval.json` and the matching reviewer-ID filter in `.github/workflows/pr-ci-review-intake.yml` (enforced by `tests/scripts/ci_pr_approval.test.cjs`, which verifies that `pr-ci-review-intake.yml` covers every ID listed in `.github/ci-approval.json` so a known bot can be temporarily removed from or restored to `.github/ci-approval.json` without editing workflows).
+- Any API error, missing file, or schema validation failure on an enforced `main` PR **fails closed**: no builds or tests start, `PR CI Gate` is not published, and the job reports recovery via **Re-run all jobs**.
+
+### Workflow separation, concurrency, and Gate identity
+
+- **Separated review/draft intake and dispatch:** `.github/workflows/pr-ci.yml` triggers **only** on `pull_request: [opened, reopened, synchronize]` (and `workflow_call`). Review events (`pull_request_review: [submitted, dismissed]`), draft toggles (`pull_request: [ready_for_review, converted_to_draft]`), and superseded-run cleanup (`pull_request: [synchronize]`) are handled by two separate workflows:
+  1. `.github/workflows/pr-ci-review-intake.yml` (read-only `permissions: {}`, zero checkout): emits `Record review or draft signal` (`intake`) only for `antgroup/vsag:main` draft toggles and non-comment designated-bot reviews (skipping human Code Owner approvals, bot `COMMENTED` reviews, and non-`main` PRs), and emits `Record superseded push signal` (`cancel-superseded`) on `main` `synchronize` pushes.
+  2. `.github/workflows/pr-ci-review-dispatch.yml` (`on: workflow_run` for `"PR CI Review Intake"` and `"PR CI"` on canonical `main`, `permissions: actions: write, checks: write`, zero checkout, FIFO concurrency `pr-ci-review-dispatch-<head_sha>` with `queue: max`): on `Record superseded push signal`, re-checks live PR head freshness and cancels only verified older-head `pr-ci.yml` runs belonging to that PR (matching explicit `pull_requests` or exact `(head_repository, head_branch)` excluding other open PRs across all base branches and runs created after the push, never calling `reRunWorkflow`); on `Record review or draft signal` (or after an admission-only, revocation-gate, or cancelled `PR CI` run completes when a PR-bound recovery signal—revocation predating cancellation, newer designated-bot approval, newer verified emergency override, or newer `ready_for_review` timeline event on that exact PR—exists, preserving approval signals even if an active run took >90s to settle; and reconciling live PR state if intake job inspection fails after retries), validates canonical `.github/ci-approval.json`, leaves disabled/non-pilot PRs and `action_required` fork runs untouched, matches empty-`pull_requests` fork runs only when `pr.number` is unambiguously the sole PR on that fork branch and commit SHA across all base branches, and—only when an enforced PR needs a state transition—calls `actions.reRunWorkflow` or `actions.cancelWorkflowRun` on the PR's existing `pull_request` `pr-ci.yml` run (handling HTTP 409 already-completed races without skipping Gate revocation, re-checking head freshness immediately before re-running, and falling back to publishing a failing `PR CI Gate` Check Run directly via `checks.create` with `conclusion: 'failure'` if a revocation rerun cannot execute—for example when no unambiguous run exists or after GitHub's 30-day workflow rerun window expires). Because no review check suite is ever created under `pr-ci.yml`, GitHub branch protection never resets a passing `PR CI Gate` back to `Expected`.
+- **Per-PR attempt-1 cancellation and rerun isolation:** In `pr-ci.yml`, attempt-1 code-revision pushes (and all attempts on version/non-`main` branches and forks) share `pr-ci-<PR>` (`cancel-in-progress: true`) so new pushes cancel older runs natively, while reruns (`run_attempt != '1'`) on canonical `antgroup/vsag:main` are scoped per `(PR, head_sha)` (`pr-ci-<PR>-<head_sha>`) so a stale-head rerun can never cancel a newer push's workflow; `pr-ci-review-dispatch.yml` cancels still-active older-head attempt >= 2 runs when `synchronize` arrives. Non-`pull_request` / non-`workflow_dispatch` `workflow_call` callers stay isolated in `pr-ci-call-<run_id>` (`cancel-in-progress: false`). Downstream `community` (`pr-ci-exec-community-<PR>-<head_sha>`) and `team` (`vsag-team-pr-<PR>-<head_sha>` / `vsag-team-vm`, `queue: max`, `cancel-in-progress: false`) guard execution; approval-enforced PRs retain the slotted Team dispatch guard (`slot_app_id != ''`) and otherwise fall back to hosted Community Linux checks.
+- **Gate isolation:** Non-admitted `pr-ci.yml` runs (waiting, draft, closed, retargeted, stale SHA, or attempt-1 admission error without a prior passing Gate) instantiate `PR CI Admission` via the `gate` matrix instead of `PR CI Gate`. Skipped downstream checks never produce a passing `PR CI Gate`.
+- **Revocation and live re-verification:** Draft PRs remain blocked until `ready_for_review` with dual approval (or a verified, un-revoked emergency override pinned to the exact head SHA). If a designated bot revokes approval (`dismissed` or `changes_requested`) or a PR is converted to draft while admitted CI is running, `pr-ci-review-dispatch.yml` cancels the active `pr-ci.yml` run via `actions.cancelWorkflowRun`. Converting a PR to draft while its dual-bot approval or pinned emergency override remains intact intentionally preserves an already-passing `PR CI Gate` (since GitHub blocks merging drafts natively and neither code nor authorization changed); if a designated bot revokes approval after `PR CI Gate` already passed for that head SHA (even while the PR is a draft, or even if the dismissal timeline lookup is unavailable), `pr-ci-review-dispatch.yml` re-runs the existing `pr-ci.yml` run and `admit` emits a failing `PR CI Gate` (`revoke_gate=true`) to prevent merging an unapproved revision (if the original run is missing or outside GitHub's 30-day rerun window, `pr-ci-review-dispatch.yml` directly publishes a failing `PR CI Gate` Check Run via `checks.create` so revocation never depends on rerun eligibility). If `admit` hits an API or policy error at any stage (including early `main`/policy/PR reads) while a prior passing `PR CI Gate` exists or on an unverified rerun (`run_attempt > 1`), `PR CI Gate` fails closed as well. Live PR state, frozen `head_sha`, strict `.github/ci-approval.json` schema validation, and approval/override+timeline validity are re-verified at every execution handoff: at the end of `select-checks`, at the start of `pr-ci-community.yml`'s `changes` job before hosted builds, in `pr-ci-team.yml`'s hosted `slot` job before self-hosted builds, and finally inside `PR CI Gate`.
+- **Trust boundary:** Like `route`, inline admission in `pr-ci.yml` is not an authorization boundary against PRs that edit `.github/workflows/pr-ci.yml` itself; workflow integrity is enforced externally by **Require approval for all outside collaborators** (fork PRs—preserved because `pr-ci-review-dispatch.yml` never re-runs `action_required` runs), `main`'s `require_code_owner_review` ruleset with `.github/CODEOWNERS`, and the Team CI Slot Dispatcher's workflow-digest review (self-hosted Team runners).
+- **Retries:** Selecting **Re-run all jobs** (`run_attempt > 1`) on the PR's `pull_request` `pr-ci.yml` run re-verifies live approval or verified emergency override state and runs full CI on the same check suite.
+
+### Administrator emergency override
+
+When a review bot is unavailable, a repository administrator (`admin` permission on `antgroup/vsag`) can bypass only the dual-bot wait—never CI checks, fork workflow approvals, Team workflow digest review, or `PR CI Gate`—by posting a single-line comment on the PR:
+
+```text
+/ci emergency-run <40-char-lowercase-head-sha> <reason>
+```
+
+`.github/workflows/pr-ci-emergency.yml` runs on canonical `main` (`issue_comment: [created]`, no PR checkout), rejects workflow reruns (`run_attempt > 1`), verifies that the triggering actor matches the command author and holds live `admin` permission via `repos.getCollaboratorPermissionLevel`, verifies the PR is open, non-draft, targets `antgroup/vsag:main`, and matches the exact pinned `head_sha`, pins `grantedAt` to the immutable `comment.created_at`, then publishes a neutral `PR CI Emergency Override` Check Run on `head_sha` and posts a confirmation comment linking an override-capable `pull_request` PR CI run matched to that PR number. The administrator then selects **Re-run all jobs** on that PR CI run. `admit`, `slot`, and `PR CI Gate` independently cross-verify the Check Run against the originating `run_attempt == 1` `pr-ci-emergency.yml` `issue_comment` run on `main`, the exact PR comment, and an event-independent per-head revocation cutoff derived from both designated-bot `CHANGES_REQUESTED` timestamps and `review_dismissed` PR timeline timestamps (`issues.listEventsForTimeline`); pushing a new commit or any newer bot `CHANGES_REQUESTED` or review dismissal invalidates the override across every workflow rerun regardless of which event originated the run.
+
+### External Team CI Slot Dispatcher contract
+
+Before enabling `.github/ci-approval.json` for Team-routed `main` PRs, verify that the external Team CI Slot Dispatcher (GitHub App `5831739`):
+
+1. Approves the updated workflow digests of `.github/workflows/pr-ci.yml` and `.github/workflows/pr-ci-team.yml`.
+2. Handles re-runs (`run_attempt >= 2`) of `pull_request` runs cleanly (resolving the PR number, `headSha` from `pull_request.head.sha`, and `testSha` from the workflow run's `head_sha` / `refs/pull/<N>/merge`).
+
+### PR CI Gate machine-readable test summary (`vsag-ci-test-counts:v1`)
+
+When an admitted PR CI run finishes (`PR CI Gate` or `Docs Gate`, excluding `PR CI Admission` waiting runs), `.github/workflows/pr-ci.yml` downloads per-suite JSON count artifacts (`pr-ci-counts-*-<run_id>-<run_attempt>`) produced by `scripts/ci/pr_test_counts.py` and `scripts/check_compatibility.sh` across `routing-tests`, `pr-ci-team.yml`, `pr-ci-community.yml`, `.github/actions/check-lite/action.yml`, and `.github/actions/tsan-build-and-test-test-tsan/action.yml`, validates `(schema_version, head_sha, run_id, run_attempt)` without checking out PR code, and publishes the aggregated `vsag-ci-test-counts:v1` payload via two surfaces:
+
+1. **Machine-readable workflow artifact (primary transport for external `vsag-bot`):** `pr-ci-gate-test-counts-<run_id>-<run_attempt>` containing `pr-ci-gate-test-counts.json`. Because `actions/upload-artifact` works on both same-repo and fork PRs under read-only token permissions (without requiring `checks: write`), external consumers read this JSON artifact directly via the GitHub Actions Artifacts API (`GET /repos/{owner}/{repo}/actions/runs/{run_id}/artifacts`).
+2. **Human-readable Actions Job Summary (`$GITHUB_STEP_SUMMARY`):** renders a Markdown breakdown table alongside the hidden `<!-- vsag-ci-test-counts:v1 {...} -->` marker in the workflow run UI (note: GitHub does not mirror `$GITHUB_STEP_SUMMARY` into the Check Run REST API `output.summary` field).
+
+Payload schema (`pr-ci-gate-test-counts.json`):
+
+```json
+{"schema_version":1,"head_sha":"...","run_id":"...","run_attempt":"...","gate":"PR CI Gate","conclusion":"success","route":"team","counts_available":true,"passed":1210,"skipped":10,"failed":0,"total":1220,"failed_jobs":[],"failed_cases":[],"unavailable_reasons":[],"suites":[],"run_url":"..."}
+```
+
+Honesty rules enforced for external `vsag-bot` consumption (#3352 / #3674):
+- `counts_available: true` is emitted **only** when every expected manifest (`community`, plus `team` when Team route is selected) and every expected test suite in those manifests (plus `routing-tests` for core runs) produced valid, identity-matched, complete counts where `passed + skipped + failed == total`.
+- Build failures, skipped required upstream workflows (`select-checks`, `route`, `Community`), pytest collection/interruption errors (`pytest_exit_code` not in `{0, 1}` or JUnit collection `<error>`), early aborts (Community Catch2 `-a` or fail-fast compatibility/example exits), missing/corrupted reports, stale SHAs, or docs-only runs with no test-case suites set `counts_available: false` and `passed = skipped = failed = total = null` (never fabricated or coerced to `0`), while still reporting `failed_jobs`, `failed_cases`, `unavailable_reasons`, and `run_url`.
+
+### Validation for dual-bot admission
+
+```bash
+node --test \
+  tests/scripts/ci_runner_route.test.cjs \
+  tests/scripts/ci_team_slot.test.cjs \
+  tests/scripts/ci_pr_approval.test.cjs \
+  tests/scripts/ci_emergency_override.test.cjs \
+  tests/scripts/hosted_cache_policy.test.cjs
+python3 -m unittest \
+  tests/scripts/test_checks_policy.py \
+  tests/scripts/test_team_workflow.py \
+  tests/scripts/test_workflow_entries.py \
+  tests/scripts/test_dependency_workflows.py \
+  tests/scripts/test_pr_test_counts.py
+node .github/scripts/check-docs.mjs
+```

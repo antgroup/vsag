@@ -17,12 +17,17 @@
 import os
 import re
 import sys
+import threading
 
 import cffi
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 _HEADER_NAME = "vsag_c_api.h"
-EXPECTED_C_API_VERSION = 1
+EXPECTED_C_API_VERSION = 3
+# Mirrors VSAG_FILE_IO_PREFIX in the C header: the C ABI reports file-I/O failures
+# through a message prefix (not a dedicated error code), so the Python side routes
+# them to OSError by matching this exact prefix ("file I/O: ").
+FILE_IO_PREFIX = "file I/O: "
 
 
 def _find_header():
@@ -66,10 +71,50 @@ def _cdef_from_header(path):
 
 ffi = cffi.FFI()
 ffi.cdef(_cdef_from_header(_find_header()))
-lib = ffi.dlopen(_find_library())
+_LIBRARY_PATH = _find_library()
+_handle = None
+_load_lock = threading.Lock()
 
-if lib.vsag_c_api_version() != EXPECTED_C_API_VERSION:
-    raise ImportError(
-        "pyvsag is incompatible with the loaded libvsag_c (C API version %d, expected %d)"
-        % (lib.vsag_c_api_version(), EXPECTED_C_API_VERSION)
-    )
+
+def _load():
+    """Open libvsag_c on first use and check its C API version."""
+    global _handle
+    if _handle is not None:
+        return _handle
+    with _load_lock:
+        if _handle is None:
+            # Keep libvsag_c mapped across interpreter shutdown so late cyclic ffi.gc
+            # finalizers (which CPython runs after clearing module globals) never jump into
+            # unmapped code. Python index teardown runs on the caller/GC thread (not a native
+            # pool worker), so ~DefaultThreadPool() joins its workers synchronously; if native
+            # code ever drops a shared DefaultThreadPool from inside a worker task, its
+            # DeferredWorkerReaper static destructor flushes deferred joins before DSO unload
+            # while RTLD_NODELETE / ELF DF_1_NODELETE (-Wl,-z,nodelete) keeps libvsag_c
+            # resident across interpreter shutdown (covering glibc/musl/dyld and PYVSAG_LIBRARY).
+            flags = getattr(ffi, "RTLD_LAZY", 0) | getattr(ffi, "RTLD_NODELETE", 0)
+            handle = ffi.dlopen(_LIBRARY_PATH, flags)
+            version = handle.vsag_c_api_version()
+            if version != EXPECTED_C_API_VERSION:
+                raise ImportError(
+                    "pyvsag is incompatible with the loaded libvsag_c "
+                    "(C API version %d, expected %d)" % (version, EXPECTED_C_API_VERSION)
+                )
+            _handle = handle
+    return _handle
+
+
+class _LazyLibrary:
+    """The cffi library object, opened on first attribute access.
+
+    libvsag_c prints its start-up banner while it is loaded. Deferring the load keeps
+    ``import pyvsag`` silent, so a caller such as ``pyvsag-analyze-index`` can route native
+    output before the library starts. Looked-up attributes are cached on the proxy.
+    """
+
+    def __getattr__(self, name):
+        value = getattr(_load(), name)
+        setattr(self, name, value)
+        return value
+
+
+lib = _LazyLibrary()

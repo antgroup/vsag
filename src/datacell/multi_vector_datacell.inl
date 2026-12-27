@@ -22,6 +22,7 @@
 
 #include "common.h"
 #include "multi_vector_datacell.h"
+#include "simd/pipnn_half_simd.h"
 #include "utils/byte_buffer.h"
 #include "vsag/options.h"
 
@@ -71,7 +72,45 @@ template <typename QuantTmpl, typename IOTmpl>
 void
 MultiVectorDataCell<QuantTmpl, IOTmpl>::InsertVector(const void* vector, InnerIdType idx) {
     CHECK_ARGUMENT(vector != nullptr, "multi-vector data is nullptr");
-    const MultiVector* multi_vector = static_cast<const MultiVector*>(vector);
+    this->insert_document(*static_cast<const MultiVector*>(vector), idx, nullptr);
+}
+
+template <typename QuantTmpl, typename IOTmpl>
+bool
+MultiVectorDataCell<QuantTmpl, IOTmpl>::SupportsTokenTrainingRows() const {
+    return QuantTmpl::SupportsTrainingRows();
+}
+
+template <typename QuantTmpl, typename IOTmpl>
+void
+MultiVectorDataCell<QuantTmpl, IOTmpl>::TrainTokenRows(const TrainingRows& rows) {
+    CHECK_ARGUMENT(this->quantizer_->TrainRows(rows), "multi-vector token training failed");
+}
+
+template <typename QuantTmpl, typename IOTmpl>
+ComputerInterfacePtr
+MultiVectorDataCell<QuantTmpl, IOTmpl>::MakeFloat16QueryComputer(const MultiVector16& query) {
+    auto computer = std::make_shared<MultiVectorComputer>(multi_vector_dim_, metric_, allocator_);
+    computer->SetFloat16Query(query.vectors_, query.len_);
+    return computer;
+}
+
+template <typename QuantTmpl, typename IOTmpl>
+void
+MultiVectorDataCell<QuantTmpl, IOTmpl>::InsertFloat16Document(const MultiVector16& document,
+                                                              InnerIdType idx,
+                                                              float* scratch) {
+    CHECK_ARGUMENT(scratch != nullptr, "FP16 insertion requires a decode scratch buffer");
+    this->insert_document(document, idx, scratch);
+}
+
+template <typename QuantTmpl, typename IOTmpl>
+template <typename Document>
+void
+MultiVectorDataCell<QuantTmpl, IOTmpl>::insert_document(const Document& document,
+                                                        InnerIdType idx,
+                                                        float* scratch) {
+    const auto* multi_vector = &document;
     CHECK_ARGUMENT(multi_vector->len_ > 0, "multi-vector token count must be greater than 0");
     CHECK_ARGUMENT(multi_vector->vectors_ != nullptr, "multi-vector tokens are nullptr");
     CHECK_ARGUMENT(multi_vector_dim_ > 0, "multi-vector dim must be greater than 0");
@@ -81,7 +120,8 @@ MultiVectorDataCell<QuantTmpl, IOTmpl>::InsertVector(const void* vector, InnerId
         if (idx == std::numeric_limits<InnerIdType>::max()) {
             idx = total_count_.fetch_add(1, std::memory_order_acq_rel);
         } else {
-            total_count_.store(std::max(total_count_.load(std::memory_order_relaxed), idx + 1), std::memory_order_release);
+            total_count_.store(std::max(total_count_.load(std::memory_order_relaxed), idx + 1),
+                               std::memory_order_release);
         }
     }
 
@@ -90,8 +130,15 @@ MultiVectorDataCell<QuantTmpl, IOTmpl>::InsertVector(const void* vector, InnerId
     ByteBuffer codes(code_size, allocator_);
     std::memcpy(codes.data, &multi_vector->len_, sizeof(uint32_t));
     for (uint32_t token = 0; token < multi_vector->len_; ++token) {
-        const float* token_vector =
-            multi_vector->vectors_ + static_cast<uint64_t>(token) * multi_vector_dim_;
+        const auto offset = static_cast<uint64_t>(token) * multi_vector_dim_;
+        const float* token_vector;
+        if constexpr (std::is_same_v<Document, MultiVector16>) {
+            pipnn_half::GetDispatch().decode_fp16(
+                multi_vector->vectors_ + offset, scratch, multi_vector_dim_);
+            token_vector = scratch;
+        } else {
+            token_vector = multi_vector->vectors_ + offset;
+        }
         this->quantizer_->EncodeOne(
             token_vector,
             codes.data + sizeof(uint32_t) + static_cast<uint64_t>(token) * code_size_per_token);
@@ -134,7 +181,8 @@ template <typename QuantTmpl, typename IOTmpl>
 void
 MultiVectorDataCell<QuantTmpl, IOTmpl>::Resize(InnerIdType new_capacity) {
     std::lock_guard lock(mutex_);
-    const InnerIdType effective_capacity = std::max(new_capacity, total_count_.load(std::memory_order_relaxed));
+    const InnerIdType effective_capacity =
+        std::max(new_capacity, total_count_.load(std::memory_order_relaxed));
     if (effective_capacity <= this->max_capacity_) {
         return;
     }
@@ -161,7 +209,8 @@ template <typename QuantTmpl, typename IOTmpl>
 const uint8_t*
 MultiVectorDataCell<QuantTmpl, IOTmpl>::GetCodesById(InnerIdType id, bool& need_release) const {
     std::shared_lock lock(mutex_);
-    CHECK_ARGUMENT(id < total_count_.load(std::memory_order_acquire), "MultiVectorDataCell id is out of range");
+    CHECK_ARGUMENT(id < total_count_.load(std::memory_order_acquire),
+                   "MultiVectorDataCell id is out of range");
     const uint64_t offset = layout_.ReadLocation(id);
     uint32_t length = 0;
     if (not layout_.Payload().Read(offset, sizeof(length), reinterpret_cast<uint8_t*>(&length))) {
@@ -281,7 +330,8 @@ MultiVectorDataCell<QuantTmpl, IOTmpl>::Query(float* result_dists,
     CHECK_ARGUMENT(idx != nullptr, "MultiVectorDataCell query ids are null");
     std::shared_lock lock(mutex_);
     for (InnerIdType i = 0; i < id_count; ++i) {
-        CHECK_ARGUMENT(idx[i] < total_count_.load(std::memory_order_relaxed), "MultiVectorDataCell query id is out of range");
+        CHECK_ARGUMENT(idx[i] < total_count_.load(std::memory_order_relaxed),
+                       "MultiVectorDataCell query id is out of range");
     }
 
     SearchStatistics* stats = ctx != nullptr ? ctx->stats : nullptr;

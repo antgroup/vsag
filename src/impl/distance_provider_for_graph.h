@@ -16,6 +16,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "basic_types.h"
@@ -200,6 +201,7 @@ private:
     BucketIdType bucket_id_;
     ComputerInterfacePtr computer_;
     ComputerFactory computer_factory_;
+    std::optional<float> query_bias_;
     const InnerIdType* inner_ids_;
     BucketIdType buckets_per_data_;
 };

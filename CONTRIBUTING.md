@@ -48,6 +48,106 @@ git pull upstream main
 git checkout -b my-topic-branch
 ```
 
+### VSAG Bot slash commands
+
+When opening an Issue or PR, use these commands to set labels you can confidently
+identify. Pick the right Issue template first, then post any needed commands in
+a comment after filing. PR authors can put `/kind` and `/version` on separate
+lines in the PR description when opening or editing it. For example:
+
+```text
+/kind feature
+/version 1.2
+```
+
+Set a version only if you know the target release (or the affected release for
+a bug Issue); the example version is not a default. Verify the labels after
+the bot runs. Use an Issue comment, not the Issue description. In PR
+descriptions, put commands outside code blocks, quotes, and HTML comments.
+
+| Command | What it does | Who can use it |
+| --- | --- | --- |
+| `/kind <kind>` | Switch to an existing `kind/*` label. | Anyone, including first-time contributors. |
+| `/version <x.y>`, `/unversion <x.y>` | Set or remove a version. PRs keep one target version; bug Issues can track multiple affected versions. | Contributors and above. |
+| `/module <module>`, `/area <area>` | Add an existing module or area label. | Contributors and above. |
+| `/label <label>`, `/unlabel <label>` | Add or remove a label, subject to label-specific restrictions. | Contributors and above. |
+| `/assign [@user]`, `/unassign [@user]` | Add or remove an assignee; omit the username to act on yourself. | Contributors and above. |
+| `/handover [@user]` | Replace current assignees with one user, or yourself if omitted. | Contributors and above. |
+| `/review [#PR]` | Request an AI review of the current or specified PR. | Contributors and above. |
+| `/ignore <reason>`, `/unignore` | [Ignore or restore an inline finding](#ignoring-a-review-finding) by replying to the bot in its thread. | PR author (P1/P2) or allowlisted maintainer (P0/P1/P2). |
+| `/approve`, `/approve cancel` | [Grant or revoke early maintainer merge authorization](#maintainer-approval-and-automatic-squash-merge) for a `main`-target PR. | Allowlisted maintainers. |
+| `/retest`, `/test all` | Rerun failed CI or all CI for the PR's current commit, respectively. | Contributors and above. |
+| `/investigate-versions` | Request an affected-version investigation on a `kind/bug` Issue. | Contributors and above. |
+| `/ai-fix` | Request an AI fix for an eligible Issue. | Contributors and above. |
+
+“Contributors and above” means GitHub identifies you as a contributor,
+collaborator, member, or owner. First-time contributors can use `/kind` but
+should leave other label changes to triage. Apart from the two PR description
+commands, use comments. Tasks such as AI Review and CI reruns also depend on
+the associated feature being available.
+
+### Ignoring a review finding
+
+If a finding from `@vsag-bot` does not apply, **reply directly to that
+inline finding**, not in the main PR conversation. Start your reply with
+`/ignore` and give a specific reason (at least 10 visible characters):
+
+```text
+/ignore The API allows any result order. Sorting would change the performance contract.
+```
+
+- **P1 and P2:** the PR author or an allowlisted maintainer can ignore the finding.
+- **P0:** only an allowlisted maintainer can ignore the finding.
+
+The bot resolves the thread and updates a single **Ignored findings**
+comment. The `@vsag-bot Review` cell links to it as `Ignored: N (Ref)`
+while any decisions are active. Resolving a thread manually is not an
+ignore decision.
+
+When a complete review of the current commit has no remaining P0/P1
+blockers, the bot can submit **APPROVED** with a link to the summary.
+This satisfies the bot review requirement for PR CI without bypassing
+other checks. You do not need to post `/review` just to apply the decision.
+
+To withdraw, reply `/unignore` directly in the thread or reopen it.
+An allowlisted maintainer can withdraw any decision. The PR author can
+withdraw P1/P2 decisions or their own. A restored blocker causes the bot
+to request changes again. Unrelated pushes can preserve an ignore, but
+changed code or a different finding at that location requires fresh review.
+
+### Maintainer approval and automatic squash merge
+
+For PRs targeting `main`, early maintainer authorization is tracked separately
+from the automated reviews (`@vsag-bot` and `@vsag-lgtm`, configured in
+`.github/ci-approval.json`) that release PR CI (tracked in
+[Epic #3352](https://github.com/antgroup/vsag/issues/3352); behavior depends on
+bot rollout):
+
+- **Grant or revoke authorization:** an allowlisted maintainer can comment
+  `/approve` on a PR to authorize merging once both designated review bots,
+  required branch checks (`DCO`, `Mergify Merge Protections`—including
+  `kind/*`, `version/*`, and a linked issue for `kind/bug` / `kind/feature`—and
+  `PR CI Gate`), and the external `@vsag-bot` **Risk Check** stage (displayed
+  in the PR Progress table to verify readiness and change risk before landing)
+  all pass on the current commit. Valid authorization persists across
+  subsequent pushes until revoked with `/approve cancel`.
+- **Maintainer-authored PRs:** a non-draft PR targeting `main` opened by an
+  allowlisted maintainer is implicitly authorized and will be squash-merged
+  directly by `@vsag-bot` (separate from the opt-in Mergify merge queue) once
+  all automated reviews, required checks, and Risk Check pass.
+- **How to hold a PR:** if a PR should **not** be automatically merged, keep it
+  as a **Draft** or apply the `kind/hold` label (for example via
+  `/label kind/hold`). `kind/hold` is enforced by the external `@vsag-bot`
+  auto-merge workflow rather than `.github/mergify.yml`; removing `kind/hold`
+  or marking the PR ready for review resumes `@vsag-bot` merge evaluation.
+- **Active ignored findings pause auto-merge:** if a PR has any active `/ignore`
+  decision (`Ignored: N (Ref)` with `N > 0`), `@vsag-bot` will not auto-merge
+  it; a human maintainer must review the ignored-findings summary and merge
+  manually.
+
+The PR progress table at the top of the description is display-only; editing
+table text or emojis never grants authorization or bypasses checks.
+
 ### General guidelines
 
 Before sending your pull requests for review, make sure your changes are consistent with the guidelines and follow the vsag coding style.
@@ -161,6 +261,8 @@ Every pull request **must** have the following two labels before it can be merge
 `vsag-bot` applies these labels automatically; you do not need to supply them when creating a PR. Check the result after automation runs and correct missing or inaccurate labels, or ask a maintainer if you lack permissions. Do not copy a version label from an old example. Mergify also adds path-based `area/*` and `module/*` labels.
 
 The current Mergify label-presence protections apply to PRs targeting `main`: merging is blocked until both categories are present. See the [agent label guidance](docs/agents/contribution-workflow.md#pull-request-labels) for details.
+
+Do not assign a milestone to a pull request. Milestones are reserved for issues scheduled for future, unreleased versions (including bugs that should be fixed before release) and are managed during triage or by `vsag-bot`; see [`.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md`](.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md#milestones).
 
 ## Linking an Issue
 

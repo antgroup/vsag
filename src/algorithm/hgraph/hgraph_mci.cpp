@@ -21,13 +21,17 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <numeric>
+#include <optional>
 #include <vector>
 
 #include "../mci/mci_builder.h"
 #include "../mci/mci_clique_activation.h"
 #include "../mci/mci_coverage.h"
 #include "../mci/mci_local_builder.h"
+#include "../mci/mci_seed_clique.h"
 #include "datacell/graph_interface.h"
+#include "datacell/rabitq_split_datacell.h"
 #include "datacell/sparse_graph_datacell_parameter.h"
 #include "hgraph.h"
 #include "hgraph_mci_add.h"
@@ -37,6 +41,7 @@
 #include "impl/odescent/odescent_graph_parameter.h"
 #include "index_common_param.h"
 #include "simd/fp32_simd.h"
+#include "utils/byte_buffer.h"
 #include "utils/search_lock.h"
 
 namespace vsag {
@@ -628,6 +633,18 @@ HGraph::MCIHybridSearchResult::MakeStatistics(const SearchStatistics& stats) con
     return json;
 }
 
+bool
+HGraph::can_use_mci(const SearchRequest& request,
+                    const HGraphSearchParameters& params,
+                    const InnerSearchParam& search_param) const {
+    return params.use_mci and this->mci_parameters_.enabled and
+           not request.enable_attribute_filter_ and not request.enable_bitset_filter_ and
+           search_param.executors.empty() and
+           (has_valid_id_source(request.filter_) or has_bitset_source(request.filter_)) and
+           this->mci_cliques_ != nullptr and
+           this->mci_cliques_->HasCliqueIndex(this->total_count_.load());
+}
+
 HGraph::MCIHybridSearchResult
 HGraph::try_mci_search(const SearchRequest& request,
                        const HGraphSearchParameters& params,
@@ -637,12 +654,9 @@ HGraph::try_mci_search(const SearchRequest& request,
                        QueryContext* ctx) const {
     MCIHybridSearchResult result(params, inner_filter);
     const bool bitset_seed_source = has_bitset_source(request.filter_);
-    const bool can_use_mci = params.use_mci and this->mci_parameters_.enabled and
-                             search_param.executors.empty() and
-                             (has_valid_id_source(request.filter_) or bitset_seed_source) and
-                             this->mci_cliques_ != nullptr and
-                             this->mci_cliques_->HasCliqueIndex(this->total_count_.load());
-    if (not can_use_mci) {
+    // MCI's seeds and packed/bitmap fast paths describe request.filter_, not additional
+    // attribute or request-bitset predicates. Keep those queries on the composed HGraph path.
+    if (not this->can_use_mci(request, params, search_param)) {
         return result;
     }
 
@@ -710,6 +724,13 @@ HGraph::try_mci_search(const SearchRequest& request,
 
     auto codes_lock = make_search_read_lock(this->persistent_codes_mutex_);
     auto precise_flatten = this->get_precise_codes();
+    if (precise_flatten.get() == this->basic_flatten_codes_.get() and
+        this->rabitq_split_codes_ != nullptr and this->use_reorder_ and
+        params.rabitq_one_bit_search and not this->support_duplicate_ and
+        not(this->use_conjugate_graph_ and params.use_conjugate_graph_search)) {
+        mci_param.fused_refinement = this->rabitq_split_codes_.get();
+        mci_param.fused_refinement_topk = request.topk_;
+    }
     if (precise_flatten != nullptr) {
         uint64_t precise_vector_stride = 0;
         mci_param.precise_vectors =
@@ -1026,6 +1047,7 @@ HGraph::build_mci_clique_index(const void* vectors) {
     }
     std::scoped_lock build_lock(this->mci_build_mutex_);
     this->mci_pending_mutations_ = 0;
+    this->mci_pending_single_add_ = false;
     auto codes_lock = make_search_read_lock(this->persistent_codes_mutex_);
 
     const auto total = this->total_count_.load();
@@ -1082,12 +1104,17 @@ HGraph::build_mci_clique_index(const void* vectors) {
         } else if (contiguous_vectors != nullptr) {
             query = contiguous_vectors + static_cast<uint64_t>(inner_id) * contiguous_stride;
         } else {
-            auto codes = precise_codes->AcquireCodesById(inner_id);
-            CHECK_ARGUMENT(codes, "failed to read hgraph mci query vector");
-            const auto decoded =
-                precise_codes->Decode(codes.Data(), decoded_queries[worker_id].data());
-            CHECK_ARGUMENT(decoded, "failed to decode hgraph mci query vector");
-            query = decoded_queries[worker_id].data();
+            auto* row = decoded_queries[worker_id].data();
+            // Finalized fused base codes live in the graph record, outside the stored-row buffer.
+            const bool decoded =
+                this->TryDecodeStoredRow(inner_id, row) or
+                (rabitq_fused_datacell_ != nullptr and precise_codes == basic_flatten_codes_ and
+                 rabitq_split_codes_ != nullptr and
+                 rabitq_split_codes_->DecodeFusedById(inner_id, row));
+            CHECK_ARGUMENT(
+                decoded,
+                fmt::format("failed to decode hgraph mci query vector for inner id {}", inner_id));
+            query = row;
         }
         CHECK_ARGUMENT(query != nullptr, "failed to prepare hgraph mci query vector");
         return this->search_mci_knn(inner_id, query, total);
@@ -1498,12 +1525,26 @@ HGraph::build_mci_clique_index(const void* vectors) {
             std::atomic<uint64_t> seed_cursor{0};
             std::vector<std::future<void>> futures;
             futures.reserve(active_thread_count);
-            for (uint64_t thread_id = 0; thread_id < active_thread_count; ++thread_id) {
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(
-                    worker, thread_id, std::cref(batch_seeds), std::ref(seed_cursor)));
+            std::exception_ptr first_exception = nullptr;
+            try {
+                for (uint64_t thread_id = 0; thread_id < active_thread_count; ++thread_id) {
+                    futures.emplace_back(this->thread_pool_->GeneralEnqueue(
+                        worker, thread_id, std::cref(batch_seeds), std::ref(seed_cursor)));
+                }
+            } catch (...) {
+                first_exception = std::current_exception();
             }
             for (auto& future : futures) {
-                future.get();
+                try {
+                    future.get();
+                } catch (...) {
+                    if (first_exception == nullptr) {
+                        first_exception = std::current_exception();
+                    }
+                }
+            }
+            if (first_exception != nullptr) {
+                std::rethrow_exception(first_exception);
             }
             for (const auto& one_thread_cliques : thread_cliques) {
                 for (const auto& clique : one_thread_cliques) {
@@ -2263,7 +2304,175 @@ MciIncrementalAddExecutor::merge_incremental_mci_clique_plans(Vector<MciAddPlan>
 }
 
 void
-MciIncrementalAddExecutor::Run(const HGraph::AddBatch& batch, const DatasetPtr& data) {
+HGraph::build_single_add_cliques(InnerIdType seed, const Vector<InnerIdType>& knn_ids) {
+    // Single-row Add allocated this ID at the tail; it has no earlier memberships.
+    const auto total = static_cast<uint64_t>(seed) + 1;
+    const auto degree_target = this->mci_parameters_.IncrementalDegreeTarget(
+        static_cast<uint64_t>(this->GetNumElements()));
+    UnorderedSet<InnerIdType> neighbors(this->allocator_);
+    // Keep the distance cache and raw FP32 reads consistent with concurrent UpdateVector.
+    std::shared_lock codes_lock(this->persistent_codes_mutex_);
+    const auto codes = this->get_precise_codes();
+    uint64_t stride = 0;
+    const auto* raw = this->metric_ == MetricType::METRIC_TYPE_L2SQR
+                          ? codes->TryGetContiguousRawFloatData(&stride)
+                          : nullptr;
+    auto stored_distance = [&](InnerIdType lhs, InnerIdType rhs) {
+        if (raw != nullptr and stride >= this->dim_) {
+            return FP32ComputeL2Sqr(raw + lhs * stride, raw + rhs * stride, this->dim_);
+        }
+        return codes->ComputePairVectors(lhs, rhs);
+    };
+
+    Vector<InnerIdType> ids(this->allocator_);
+    UnorderedSet<InnerIdType> seen(this->allocator_);
+    Vector<float> seed_distances(this->allocator_);
+    Vector<size_t> memberships(this->allocator_);
+    ids.reserve(knn_ids.size());
+    seed_distances.reserve(knn_ids.size());
+    memberships.reserve(knn_ids.size());
+    Vector<InnerIdType> incident(this->allocator_);
+    for (auto id : knn_ids) {
+        if (id >= seed or this->label_table_->IsRemoved(id) or not seen.insert(id).second) {
+            continue;
+        }
+        const auto dist = stored_distance(seed, id);
+        if (not IsFiniteFloatBits(dist)) {
+            continue;
+        }
+        ids.push_back(id);
+        seed_distances.push_back(dist);
+        incident.clear();
+        this->mci_cliques_->CollectNodeCliqueIds(id, incident);
+        memberships.push_back(incident.size());
+    }
+
+    // Reuse pair distances across radius retries, witness extension and successive
+    // cliques for this seed. Large user-supplied pools use the same uncached metric.
+    constexpr size_t max_cached_candidates = 1024;
+    std::optional<ByteBuffer> cache;
+    Vector<bool> known(this->allocator_);
+    if (ids.size() > 1 and ids.size() <= max_cached_candidates) {
+        const auto pairs = ids.size() * (ids.size() + 1) / 2;
+        cache.emplace(pairs * sizeof(float), this->allocator_);
+        known.resize(pairs);
+    }
+    auto* distances = cache ? reinterpret_cast<float*>(cache->data) : nullptr;
+    auto pair_distance = [&](size_t a, size_t b) {
+        if (a < b) {
+            std::swap(a, b);
+        }
+        if (distances == nullptr) {
+            return stored_distance(ids[a], ids[b]);
+        }
+        const size_t offset = a * (a + 1) / 2 + b;
+        if (not known[offset]) {
+            distances[offset] = stored_distance(ids[a], ids[b]);
+            known[offset] = true;
+        }
+        return distances[offset];
+    };
+
+    // The seed is the only vertex requiring its first membership. A candidate with
+    // no memberships has the same priority as one with a single membership.
+    auto coverage = [&](InnerIdType id) { return std::max<size_t>(1, memberships[id]); };
+    const auto node_limit = std::max<uint64_t>(3, total / 100);
+    Vector<InnerIdType> local_ids(ids.size(), this->allocator_);
+    while (neighbors.size() < degree_target) {
+        // The local builder numbers uncovered candidates first, preserving candidate
+        // order in both partitions. Keep that order for tied distances and coverage.
+        std::iota(local_ids.begin(), local_ids.end(), 0);
+        const auto covered = std::stable_partition(local_ids.begin(), local_ids.end(), [&](auto i) {
+            return neighbors.find(ids[i]) == neighbors.end();
+        });
+        const auto uncovered = static_cast<uint64_t>(covered - local_ids.begin());
+        if (uncovered == 0) {
+            break;
+        }
+        const auto threshold = std::min<uint64_t>({degree_target - neighbors.size(),
+                                                   this->mci_parameters_.incremental_clique_max - 1,
+                                                   uncovered});
+        Vector<InnerIdType> witness_order(local_ids.begin(), covered, this->allocator_);
+        const auto saturated =
+            std::stable_partition(witness_order.begin(), witness_order.end(), [&](auto i) {
+                return coverage(i) < node_limit;
+            });
+        if (static_cast<uint64_t>(saturated - witness_order.begin()) >= threshold) {
+            witness_order.erase(saturated, witness_order.end());
+        }
+        std::sort(witness_order.begin(), witness_order.end(), [&](auto a, auto b) {
+            return seed_distances[a] < seed_distances[b];
+        });
+        float nearest = seed_distances[witness_order.front()];
+        // Coincident vectors still form a clique. An open zero radius would exclude
+        // those vectors at every alpha and prevent the seed from acquiring neighbors.
+        if (nearest <= 0 and this->metric_ != MetricType::METRIC_TYPE_IP) {
+            const auto positive = std::find_if(witness_order.begin(),
+                                               witness_order.end(),
+                                               [&](auto i) { return seed_distances[i] > 0; });
+            nearest = positive == witness_order.end() ? std::numeric_limits<float>::min()
+                                                      : seed_distances[*positive];
+        }
+        std::stable_sort(witness_order.begin(), witness_order.end(), [&](auto a, auto b) {
+            return coverage(a) < coverage(b);
+        });
+        std::stable_sort(local_ids.begin(), local_ids.end(), [&](auto a, auto b) {
+            if (coverage(a) != coverage(b)) {
+                return coverage(a) < coverage(b);
+            }
+            return seed_distances[a] < seed_distances[b];
+        });
+        std::vector<InnerIdType> chosen;
+        // At the retry limit, relax only the witness size so the seed still grows to a
+        // maximal clique in this pool at the final radius. Batch Add's coverage fallback
+        // can emit a group without checking pair distances.
+        float alpha = this->mci_parameters_.alpha;
+        for (;;) {
+            const float radius = mci::ExpandSeedRadius(nearest, alpha, this->metric_);
+            chosen = mci::FindMaximalSeedNeighbors(
+                local_ids, witness_order, seed_distances, radius, threshold, pair_distance);
+            if (not chosen.empty()) {
+                break;
+            }
+            const bool expand_cosine =
+                this->metric_ == MetricType::METRIC_TYPE_COSINE and radius > 0 and radius < 2;
+            if ((alpha > 100.0F and not expand_cosine) or
+                alpha >= std::numeric_limits<float>::max() / 2) {
+                witness_order.clear();
+                chosen = mci::FindMaximalSeedNeighbors(
+                    local_ids, witness_order, seed_distances, radius, 0, pair_distance);
+                break;
+            }
+            alpha *= 2.0F;
+        }
+        if (chosen.empty()) {
+            break;
+        }
+        const auto previous_degree = neighbors.size();
+        Vector<InnerIdType> clique(this->allocator_);
+        clique.reserve(chosen.size() + 1);
+        clique.push_back(seed);
+        for (auto local : chosen) {
+            clique.push_back(ids[local]);
+            ++memberships[local];
+            neighbors.insert(ids[local]);
+        }
+        this->mci_cliques_->AppendNewClique(clique, total);
+        if (neighbors.size() == previous_degree) {
+            break;
+        }
+    }
+    if (neighbors.empty()) {
+        Vector<InnerIdType> singleton(this->allocator_);
+        singleton.push_back(seed);
+        this->mci_cliques_->AppendNewClique(singleton, total);
+    }
+}
+
+void
+MciIncrementalAddExecutor::Run(const HGraph::AddBatch& batch,
+                               const DatasetPtr& data,
+                               Vector<InnerIdType> single_add_candidates) {
     const auto row_count = static_cast<uint64_t>(batch.rows.size());
     const auto thread_count = std::max<uint64_t>(
         1, std::min<uint64_t>(static_cast<uint64_t>(hgraph_.build_thread_count_), row_count));
@@ -2273,6 +2482,20 @@ MciIncrementalAddExecutor::Run(const HGraph::AddBatch& batch, const DatasetPtr& 
     logger::info("hgraph mci incremental add started, added={}, threads={}",
                  row_count,
                  use_workers ? thread_count : 1);
+    // A batch with a single survivor is still a batch. Keep the existing join/repair
+    // policy for batches and for indexes that did not opt into retirement.
+    if (data->GetNumElements() == 1 and row_count == 1 and
+        hgraph_.mci_parameters_.clique_retirement_interval != 0) {
+        const auto& row = batch.rows.front();
+        if (single_add_candidates.empty()) {
+            single_add_candidates = hgraph_.search_mci_knn(row.inner_id,
+                                                           hgraph_.get_data(data, row.input_idx),
+                                                           static_cast<uint64_t>(row.inner_id) + 1);
+        }
+        hgraph_.build_single_add_cliques(row.inner_id, single_add_candidates);
+        hgraph_.maybe_compact_mci(1, true);
+        return;
+    }
     if (not use_workers) {
         for (const auto& row : batch.rows) {
             hgraph_.incremental_update_mci_clique(row.inner_id,
@@ -2334,15 +2557,29 @@ MciIncrementalAddExecutor::Run(const HGraph::AddBatch& batch, const DatasetPtr& 
                     plan_incremental_mci_clique(view, knn_ids, visible_total, degree_target, plan);
                 }
             };
-            for (uint64_t worker_id = 0; worker_id < workers_here; ++worker_id) {
-                if (hgraph_.thread_pool_ != nullptr) {
-                    workers.emplace_back(hgraph_.thread_pool_->GeneralEnqueue(plan_one_row));
-                } else {
-                    workers.emplace_back(std::async(std::launch::async, plan_one_row));
+            std::exception_ptr first_exception = nullptr;
+            try {
+                for (uint64_t worker_id = 0; worker_id < workers_here; ++worker_id) {
+                    if (hgraph_.thread_pool_ != nullptr) {
+                        workers.emplace_back(hgraph_.thread_pool_->GeneralEnqueue(plan_one_row));
+                    } else {
+                        workers.emplace_back(std::async(std::launch::async, plan_one_row));
+                    }
                 }
+            } catch (...) {
+                first_exception = std::current_exception();
             }
             for (auto& worker : workers) {
-                worker.get();
+                try {
+                    worker.get();
+                } catch (...) {
+                    if (first_exception == nullptr) {
+                        first_exception = std::current_exception();
+                    }
+                }
+            }
+            if (first_exception != nullptr) {
+                std::rethrow_exception(first_exception);
             }
         }
         const auto phase_t1 = std::chrono::steady_clock::now();
@@ -2568,6 +2805,7 @@ HGraph::force_remove_with_mci(const std::vector<int64_t>& ids) {
     force_lock.lock();
     this->mci_cliques_->Flush(total);
     this->mci_pending_mutations_ = 0;
+    this->mci_pending_single_add_ = false;
     {
         std::unique_lock<std::shared_mutex> codes_lock(this->persistent_codes_mutex_);
         // A later Add must resize all slot-indexed storage, including graph version rows.
@@ -2582,24 +2820,58 @@ HGraph::force_remove_with_mci(const std::vector<int64_t>& ids) {
 }
 
 void
-HGraph::maybe_compact_mci(uint64_t changed_count) {
+HGraph::flush_pending_mci_single_adds() const {
+    if (not this->mci_pending_single_add_) {
+        return;
+    }
+    const auto total = this->total_count_.load();
+    const auto target = this->mci_parameters_.IncrementalDegreeTarget(this->GetNumElements());
+    if (this->mci_parameters_.clique_retirement_interval == 1) {
+        this->mci_cliques_->RetireRedundantCliquesIncremental(total, target);
+    } else {
+        this->mci_cliques_->RetireRedundantCliques(total, target);
+    }
+    this->mci_cliques_->Flush(total);
+    this->mci_pending_single_add_ = false;
+    this->mci_pending_mutations_ = 0;
+    this->mark_memory_usage_dirty();
+}
+
+void
+HGraph::maybe_compact_mci(uint64_t changed_count, bool single_add) {
     if (changed_count == 0) {
         return;
     }
-    // Saturate instead of adding: a very large batch must neither overflow the counter nor reset
-    // it to 0, which would delay the next compaction by a full interval. The batch that reaches the
-    // threshold is compacted in full, so the excess is not carried over and the effective mutation
-    // span between two compactions is at most 2 * K_MCI_COMPACTION_INTERVAL - 1.
+    // Saturate even when an opted-in single-row stream exceeds the regular interval.
+    // The next batch Add or MARK_REMOVE is then eligible for ordinary compaction.
     // A failed compaction keeps the count and retries on the next successful change.
     this->mci_pending_mutations_ +=
         std::min(changed_count, K_MCI_COMPACTION_INTERVAL - this->mci_pending_mutations_);
-    if (this->mci_pending_mutations_ < K_MCI_COMPACTION_INTERVAL) {
+    const auto interval = this->mci_parameters_.clique_retirement_interval;
+    if (single_add) {
+        this->mci_pending_single_add_ = true;
+        if (this->total_count_.load() % interval != 0) {
+            return;
+        }
+    } else if (this->mci_pending_mutations_ < K_MCI_COMPACTION_INTERVAL) {
         return;
     }
     try {
         // The caller already serializes mutations. Storage replacement pins out query views.
-        this->mci_cliques_->Flush(this->total_count_.load());
-        this->mci_pending_mutations_ = 0;
+        if (single_add and interval == 1) {
+            // Keep the live delta pending until publication or pressure-driven reclamation.
+            this->mci_cliques_->RetireRedundantCliquesIncremental(
+                this->total_count_.load(),
+                this->mci_parameters_.IncrementalDegreeTarget(this->GetNumElements()));
+        } else if (single_add) {
+            this->flush_pending_mci_single_adds();
+        } else {
+            // Batch Add and MARK_REMOVE materialize their changes without retiring
+            // cliques ahead of the next single-row checkpoint.
+            this->mci_cliques_->Flush(this->total_count_.load());
+            this->mci_pending_mutations_ = 0;
+            this->mci_pending_single_add_ = false;
+        }
     } catch (const std::bad_alloc&) {
         // Automatic compaction is optional maintenance: preserve a completed Add/Remove and
         // its valid delta if replacement allocation fails. Flush publishes only after allocation.

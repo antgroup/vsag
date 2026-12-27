@@ -19,6 +19,7 @@
 #include "impl/allocator/safe_allocator.h"
 #include "quantization/quantizer_test.h"
 #include "unittest.h"
+#include "utils/float_utils.h"
 using namespace vsag;
 
 const auto dims = fixtures::get_common_used_dims(3, 225);
@@ -87,6 +88,26 @@ TEST_CASE("FP16 Serialize and Deserialize", "[ut][FP16Quantizer]") {
             TestSerializeAndDeserializeMetricFP16<metrics[0]>(dim, count, error);
             TestSerializeAndDeserializeMetricFP16<metrics[1]>(dim, count, error);
             TestSerializeAndDeserializeMetricFP16<metrics[2]>(dim, count, error);
+        }
+    }
+}
+
+TEST_CASE("FP16 storage decode preserves legacy bit mapping", "[ut][FP16Quantizer]") {
+    // One partial final vector exercises both vectorized rows and the tail.
+    constexpr uint64_t dim = 257;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    FP16Quantizer<MetricType::METRIC_TYPE_IP> quantizer(dim, allocator.get());
+    std::vector<uint16_t> codes(dim);
+    std::vector<float> decoded(dim);
+    for (uint32_t start = 0; start < (1U << 16U); start += dim) {
+        for (uint64_t i = 0; i < dim; ++i) {
+            codes[i] = static_cast<uint16_t>(start + i);
+        }
+        REQUIRE(
+            quantizer.DecodeOne(reinterpret_cast<const uint8_t*>(codes.data()), decoded.data()));
+        for (uint64_t i = 0; i < dim; ++i) {
+            REQUIRE(BitCast<uint32_t>(decoded[i]) ==
+                    BitCast<uint32_t>(generic::FP16ToFloat(codes[i])));
         }
     }
 }

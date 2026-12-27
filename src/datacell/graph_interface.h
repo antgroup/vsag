@@ -204,10 +204,9 @@ public:
 
     uint64_t
     CalcSerializeSize() {
-        auto calSizeFunc = [](uint64_t cursor, uint64_t size, void* buf) { return; };
-        WriteFuncStreamWriter writer(calSizeFunc, 0);
+        CountingStreamWriter writer;
         this->Serialize(writer);
-        return writer.cursor_;
+        return writer.GetCursor();
     }
 
     [[nodiscard]] virtual InnerIdType

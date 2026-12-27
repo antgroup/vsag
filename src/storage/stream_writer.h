@@ -59,6 +59,12 @@ public:
     }
 
 public:
+    // Only sizing writers may skip conversion to the on-disk representation.
+    [[nodiscard]] virtual bool
+    IsForSizing() const {
+        return false;
+    }
+
     virtual void
     Write(const char* data, uint64_t size) = 0;
 
@@ -100,6 +106,11 @@ private:
 
 class CountingStreamWriter : public StreamWriter {
 public:
+    [[nodiscard]] bool
+    IsForSizing() const override {
+        return true;
+    }
+
     void
     Write(const char* data, uint64_t size) override;
 };

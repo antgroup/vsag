@@ -94,6 +94,17 @@ def test_build_and_search_with_recall(dataset):
     assert search["search_mode"] == "knn"
 
 
+def test_build_and_search_with_dict_index_params(dataset):
+    index = pyvsag.Index("hgraph", json.loads(HGRAPH_PARAMS))
+    build = evaluate_build(index, dataset)
+    assert build["action"] == "build"
+    assert build["index"] == "hgraph"
+    assert build["index_info"]["metric_type"] == "l2"
+
+    search = evaluate_search(index, dataset, top_k=TOP_K, search_param=HGRAPH_SEARCH, **QUICK)
+    assert search["recall_avg"] >= 0.95
+
+
 def test_brute_force_has_perfect_recall(dataset):
     index = pyvsag.Index("brute_force", BRUTE_FORCE_PARAMS)
     evaluate_build(index, dataset)

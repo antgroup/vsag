@@ -67,7 +67,7 @@ def count_cases(results):
             execution = (*scope, unit["key"])
             record = records.get(unit["key"], {}) if unit["key"] in owned else {}
             status = record.get("status", "not_run")
-            if status not in ("passed", "failed", "timeout", "error"):
+            if status not in ("passed", "failed", "timeout", "error", "capability_excluded"):
                 status = "not_run"
             if unit.get("tests"):
                 if execution not in executions or status != "not_run":
@@ -82,19 +82,23 @@ def count_cases(results):
             elif unit["key"] in owned:
                 states = commands[lane]
                 states[execution] = status
+    active_executions = {k: v for k, v in executions.items() if v != "capability_excluded"}
+    active_selected = {identity: {k: v for k, v in states.items() if v != "capability_excluded"}
+                       for identity, states in selected.items()}
+    active_selected = {identity: states for identity, states in active_selected.items() if states}
     passed = failed = 0
-    for states in selected.values():
+    for states in active_selected.values():
         if any(s in ("failed", "timeout", "error") for s in states.values()):
             failed += 1
         elif states and all(s == "passed" for s in states.values()):
             passed += 1
-    return {"passed": passed, "failed": failed, "selected": len(selected),
-            "global": len(inventory), "pending": len(selected) - passed - failed,
+    return {"passed": passed, "failed": failed, "selected": len(active_selected),
+            "global": len(inventory), "pending": len(active_selected) - passed - failed,
             "legacy_inventory": legacy_inventory,
-            "configurations": {"selected": len(executions),
-                               "passed": sum(s == "passed" for s in executions.values()),
-                               "failed": sum(s in ("failed", "timeout", "error") for s in executions.values()),
-                               "pending": sum(s == "not_run" for s in executions.values())},
+            "configurations": {"selected": len(active_executions),
+                               "passed": sum(s == "passed" for s in active_executions.values()),
+                               "failed": sum(s in ("failed", "timeout", "error") for s in active_executions.values()),
+                               "pending": sum(s == "not_run" for s in active_executions.values())},
             "command_groups": {name: ("passed" if all(s == "passed" for s in states.values())
                                        else "not_passed") for name, states in sorted(commands.items())}}
 

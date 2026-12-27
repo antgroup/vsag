@@ -196,7 +196,10 @@ class TimingTest(unittest.TestCase):
         for name in ('build', 'test', 'compatibility'):
             self.assertNotIn('name: Report {} timing budget'.format(name), text)
         self.assertIn("if: always() && needs.changes.outputs.cpp == 'true'\n        continue-on-error: true", text)
-        self.assertEqual(text.count('actions: read'), 1)
+        # actions: read is restricted to hosted control-plane jobs (slot and summary), never runner jobs.
+        self.assertEqual(text.count('actions: read'), 2)
+        self.assertNotIn('actions: read', text.split('  build:\n', 1)[1].split('  summary:\n', 1)[0])
+        self.assertNotIn('actions: read', text.split('jobs:\n', 1)[0])
         self.assertNotIn('GITHUB_STEP_SUMMARY', text.split('  summary:')[0])
         self.assertIn('--kind aggregate --directory ci-summary', text)
         self.assertIn('Require all Team jobs to pass or be intentionally skipped', text)

@@ -17,6 +17,7 @@
 #include "algorithm/bruteforce/bruteforce.h"
 #include "algorithm/bruteforce/bruteforce_parameter.h"
 #include "algorithm/inner_index_interface.h"
+#include "centroid_model.h"
 #include "index_common_param.h"
 #include "ivf_nearest_partition.h"
 #include "ivf_partition_strategy.h"
@@ -34,6 +35,13 @@ public:
     void
     Train(const DatasetPtr dataset) override;
 
+    TrainingCapabilities
+    GetTrainingCapabilities() const override {
+        return {true,
+                ivf_partition_strategy_param_->enable_gpu_build,
+                std::max(bucket_count_s_, bucket_count_t_)};
+    }
+
     void
     TrainRows(const TrainingRows& input);
 
@@ -47,7 +55,8 @@ public:
     ClassifyDatasForSearch(const void* datas,
                            int64_t count,
                            const InnerSearchParam& param,
-                           QueryContext* ctx) override;
+                           QueryContext* ctx,
+                           Vector<RoutedBucket>* routed = nullptr) override;
 
     void
     GetCentroid(BucketIdType bucket_id, Vector<float>& centroid) override;
@@ -65,14 +74,10 @@ public:
     std::shared_ptr<BruteForceParameter> param_ptr_{nullptr};
     BucketIdType bucket_count_s_{0};
     BucketIdType bucket_count_t_{0};
-    Vector<float> data_centroids_s_;
-    Vector<float> data_centroids_t_;
-    // precomputed terms for S and T to speed up the distance computation
-    Vector<float> norms_s_;
-    Vector<float> norms_t_;
-    Vector<float> precomputed_terms_st_;
 
 private:
+    AdditiveCentroidModel model_;
+
     Vector<BucketIdType>
     inner_classify_datas(BruteForce& route_index, const float* datas, int64_t count);
 

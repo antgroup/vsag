@@ -3,27 +3,45 @@ description: Shared build_asan_simd execution; callers own runners and dependenc
 inputs:
   matrix-simd-option:
     description: Caller matrix.simd_option
-    required: false
-    default: ''
+    required: true
 runs:
   using: composite
   steps:
-    - name: Load Cache
-      uses: hendrikmuhs/ccache-action@v1.2.25
+    - name: Select SIMD cache lane
+      id: variant
+      shell: bash
+      env:
+        SIMD_OPTION: ${{ inputs.matrix-simd-option }}
+      run: |
+        case "$SIMD_OPTION" in
+          'avx;-DDISABLE_AVX2_FORCE=1'|'sse;-DDISABLE_AVX_FORCE=1'|'generic;-DDISABLE_SSE_FORCE=1')
+            echo "name=${SIMD_OPTION%%;*}" >> "$GITHUB_OUTPUT"
+            ;;
+          *) echo 'Unsupported SIMD build configuration' >&2; exit 1 ;;
+        esac
+    - name: Restore compiler cache
+      id: compiler-cache
+      uses: ./.github/actions/setup-hosted-compiler-cache
       with:
-        job-summary: ${{ env.VSAG_DAILY_AGGREGATE != '1' && 'CCache Statistics' || '' }}
-        max-size: "5G"
-        save: ${{ github.event_name != 'pull_request' }}
-        key: build-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+        lane: x86-asan-simd-${{ steps.variant.outputs.name }}
     - name: Make Asan
       shell: sh
+      env:
+        SIMD_OPTION: ${{ inputs.matrix-simd-option }}
+        EXTRA_KEY: ${{ steps.variant.outputs.name }}
       run: |
-        export EXTRA_DEFINED=`echo "${{ inputs.matrix-simd-option }}" | awk -F';' '{print $2}'`
-        export EXTRA_KEY=`echo "${{ inputs.matrix-simd-option }}" | awk -F';' '{print $1}'`
+        export EXTRA_DEFINED="${SIMD_OPTION#*;}"
         echo ${EXTRA_DEFINED}
         echo ${EXTRA_KEY}
         echo "SIMD_KEY=${EXTRA_KEY}" >> $GITHUB_ENV
         export VSAG_ENABLE_INTEL_MKL=ON CMAKE_GENERATOR="Ninja"; make asan COMPILE_JOBS=4
+    - name: Save weekly compiler cache
+      if: ${{ success() && steps.compiler-cache.outputs.hit != 'true' && github.event_name == 'push' && github.workflow_ref == 'antgroup/vsag/.github/workflows/main-ci.yml@refs/heads/main' }}
+      continue-on-error: true
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ${{ steps.compiler-cache.outputs.key }}
     - name: Clean
       shell: sh
       run: find ./build -type f -name "*.o" -exec rm -f {} +

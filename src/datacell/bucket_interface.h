@@ -15,6 +15,7 @@
 
 #pragma once
 #include <limits>
+#include <optional>
 #include <string>
 
 #include "algorithm/ivf/ivf_partition_strategy.h"
@@ -71,6 +72,20 @@ public:
     QueryOneById(const ComputerInterfacePtr& computer,
                  const BucketIdType& bucket_id,
                  const InnerIdType& offset_id) = 0;
+
+    // Optional exact query-specific correction, scoped to this bucket and computer.
+    virtual std::optional<float>
+    PrepareQueryBias(const ComputerInterfacePtr&, BucketIdType) {
+        return std::nullopt;
+    }
+
+    virtual float
+    QueryOneWithBias(const ComputerInterfacePtr& computer,
+                     BucketIdType bucket_id,
+                     InnerIdType offset_id,
+                     std::optional<float> bias) {
+        return QueryOneById(computer, bucket_id, offset_id);
+    }
 
     [[nodiscard]] virtual bool
     SupportSplitCodeStorage() const {
@@ -179,6 +194,21 @@ public:
                       const InnerIdType* inner_ids,
                       InnerIdType count,
                       InnerIdType* out_offsets) = 0;
+
+    // Appends count vectors that all belong to bucket_id and writes each one's offset to
+    // out_offsets. Calls may run concurrently, for the same bucket or different ones. The
+    // default inserts the vectors one at a time; implementations can encode the run together
+    // and store it with a single write.
+    virtual void
+    AppendVectorsToBucket(BucketIdType bucket_id,
+                          const void* const* vectors,
+                          const InnerIdType* inner_ids,
+                          InnerIdType count,
+                          InnerIdType* out_offsets) {
+        for (InnerIdType i = 0; i < count; ++i) {
+            out_offsets[i] = this->InsertVector(vectors[i], bucket_id, inner_ids[i]);
+        }
+    }
 
     // Fixed-offset inserts may create holes: GetBucketSize() includes reserved offsets and
     // GetInnerIds() reports holes as InnerIdType::max(). Therefore inner_id must not be max.

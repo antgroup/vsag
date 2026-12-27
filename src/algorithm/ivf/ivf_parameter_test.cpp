@@ -15,16 +15,37 @@
 
 #include "ivf_parameter.h"
 
+#include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
+#include <sstream>
+#include <string>
+#include <vector>
 
+#include "attr/executor/executor.h"
+#include "datacell/bucket_datacell_parameter.h"
+#include "datacell/bucket_interface.h"
+#include "datacell/graph_datacell_parameter.h"
+#include "datacell/graph_interface.h"
+#include "impl/heap/standard_heap.h"
+#include "impl/reasoning/reasoning_context.h"
+#include "io/memory_io/memory_io_parameter.h"
 #include "ivf.h"
 #include "parameter_test.h"
+#include "quantization/fp32_quantizer_parameter.h"
 #include "quantization/rabitq_quantization/rabitq_quantizer_parameter.h"
+#include "rabitq_split_bucket_searcher.h"
+#include "storage/serialization.h"
+#include "storage/serialization_tags.h"
+#include "storage/stream_reader.h"
+#include "storage/stream_writer.h"
+#include "storage/tlv_section.h"
 #include "unittest.h"
 #include "utils/util_functions.h"
 #include "vsag/factory.h"
+#include "vsag/load_parameters.h"
 #include "vsag_exception.h"
 
 struct IVFDefaultParam {
@@ -1116,5 +1137,647 @@ TEST_CASE("IVF e_means training parameters", "[ut][IVFParameter]") {
                 "second_order_buckets_count": 4
             }
         })")));
+    }
+}
+
+namespace {
+
+struct StreamingBlockRecord {
+    vsag::StreamBlockHeader header;
+    std::string payload;
+};
+
+struct ParsedStreamingData {
+    vsag::MetadataPtr metadata;
+    std::vector<StreamingBlockRecord> blocks;
+};
+
+ParsedStreamingData
+parse_ivf_streaming_bytes(const std::string& bytes) {
+    std::istringstream iss(bytes);
+    vsag::IOStreamReader reader(iss);
+    ParsedStreamingData parsed;
+    parsed.metadata = vsag::StreamHeader::Read(reader);
+    while (true) {
+        auto header = vsag::StreamBlockHeader::Read(reader);
+        if (header.IsSectionEnd()) {
+            break;
+        }
+        std::string payload(header.value_len, '\0');
+        if (header.value_len > 0) {
+            reader.Read(payload.data(), header.value_len);
+        }
+        parsed.blocks.push_back({header, std::move(payload)});
+    }
+    return parsed;
+}
+
+std::string
+encode_ivf_streaming_bytes(const ParsedStreamingData& data) {
+    std::ostringstream oss;
+    vsag::IOStreamWriter writer(oss);
+    vsag::StreamHeader::Write(writer, data.metadata);
+    for (const auto& block : data.blocks) {
+        auto header = block.header;
+        header.value_len = block.payload.size();
+        header.payload_checksum = vsag::StreamHeader::CalculateChecksum(block.payload);
+        vsag::StreamBlockHeader::Write(writer, header);
+        if (not block.payload.empty()) {
+            writer.Write(block.payload.data(), block.payload.size());
+        }
+    }
+    vsag::StreamBlockHeader::WriteSectionEnd(writer);
+    return oss.str();
+}
+
+vsag::IndexCommonParam
+make_ivf_coverage_common_param(int64_t dim = 16) {
+    vsag::IndexCommonParam common_param;
+    common_param.dim_ = dim;
+    common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common_param.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common_param.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    return common_param;
+}
+
+std::shared_ptr<vsag::IVFParameter>
+make_ivf_coverage_param(const IVFDefaultParam& cfg, int64_t graph_build_threshold = 0) {
+    auto json = vsag::JsonType::Parse(generate_ivf_param(cfg));
+    if (graph_build_threshold > 0) {
+        json[vsag::GRAPH_BUILD_THRESHOLD_KEY].SetInt(graph_build_threshold);
+    }
+    auto param = std::make_shared<vsag::IVFParameter>();
+    param->FromJson(json);
+    param->ivf_partition_strategy_parameter->use_route_graph = false;
+    return param;
+}
+
+vsag::DatasetPtr
+make_ivf_coverage_dataset(int64_t count,
+                          int64_t dim,
+                          std::vector<float>& vectors,
+                          std::vector<int64_t>& ids) {
+    vectors.resize(static_cast<uint64_t>(count * dim));
+    ids.resize(static_cast<uint64_t>(count));
+    for (int64_t i = 0; i < count; ++i) {
+        ids[static_cast<uint64_t>(i)] = i;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[static_cast<uint64_t>(i * dim + d)] =
+                static_cast<float>((i * 7 + d * 3) % 29) * 0.1F + 0.05F;
+        }
+    }
+    return vsag::Dataset::Make()
+        ->NumElements(count)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->Float32Vectors(vectors.data())
+        ->Owner(false);
+}
+
+std::string
+serialize_graph_bytes(const vsag::GraphInterfacePtr& graph) {
+    std::ostringstream oss;
+    vsag::IOStreamWriter writer(oss);
+    graph->Serialize(writer);
+    return oss.str();
+}
+
+std::string
+make_footer_bucket_graphs_payload(
+    int64_t threshold,
+    const std::string& graph_param_json,
+    const std::vector<std::pair<vsag::BucketIdType, std::string>>& graphs) {
+    std::ostringstream oss;
+    vsag::IOStreamWriter writer(oss);
+    vsag::StreamWriter::WriteObj(writer, threshold);
+    vsag::StreamWriter::WriteString(writer, graph_param_json);
+    const auto graph_count = static_cast<int64_t>(graphs.size());
+    vsag::StreamWriter::WriteObj(writer, graph_count);
+    for (const auto& [bid, graph_bytes] : graphs) {
+        vsag::StreamWriter::WriteObj(writer, bid);
+        writer.Write(graph_bytes.data(), graph_bytes.size());
+    }
+    return oss.str();
+}
+
+std::string
+make_streaming_bucket_graphs_payload(
+    int64_t threshold,
+    const std::string& graph_param_json,
+    uint64_t declared_graph_count,
+    const std::vector<std::pair<vsag::BucketIdType, std::string>>& graphs) {
+    std::ostringstream oss;
+    vsag::IOStreamWriter writer(oss);
+    vsag::StreamWriter::WriteObj(writer, threshold);
+    vsag::StreamWriter::WriteString(writer, graph_param_json);
+    vsag::StreamWriter::WriteObj(writer, declared_graph_count);
+    for (const auto& [bid, graph_bytes] : graphs) {
+        bool has_graph = true;
+        vsag::StreamWriter::WriteObj(writer, has_graph);
+        vsag::StreamWriter::WriteObj(writer, bid);
+        writer.Write(graph_bytes.data(), graph_bytes.size());
+    }
+    return oss.str();
+}
+
+class BucketPredicateFilter final : public vsag::Filter {
+public:
+    explicit BucketPredicateFilter(std::function<bool(int64_t)> pred) : pred_(std::move(pred)) {
+    }
+
+    [[nodiscard]] bool
+    CheckValid(int64_t id) const override {
+        return pred_(id);
+    }
+
+private:
+    std::function<bool(int64_t)> pred_;
+};
+
+class BucketPredicateExecutor final : public vsag::Executor {
+public:
+    BucketPredicateExecutor(vsag::Allocator* allocator, std::function<bool(int64_t)> pred)
+        : BucketPredicateExecutor(allocator,
+                                  vsag::AttributeInvertedInterface::MakeInstance(allocator, false),
+                                  std::move(pred)) {
+    }
+
+    vsag::Filter*
+    Run(vsag::BucketIdType /*bucket_id*/) override {
+        return &owned_filter_;
+    }
+
+private:
+    BucketPredicateExecutor(vsag::Allocator* allocator,
+                            vsag::AttrInvertedInterfacePtr attr_index,
+                            std::function<bool(int64_t)> pred)
+        : vsag::Executor(allocator, nullptr, attr_index),
+          owned_attr_index_(std::move(attr_index)),
+          owned_filter_(std::move(pred)) {
+    }
+
+    vsag::AttrInvertedInterfacePtr owned_attr_index_;
+    BucketPredicateFilter owned_filter_;
+};
+
+}  // namespace
+
+TEST_CASE("IVF serialization covers streaming, legacy v0.14, footer, and reader_io errors",
+          "[ut][ivf][coverage]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 16;
+    auto common_param = make_ivf_coverage_common_param(dim);
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    auto dataset = make_ivf_coverage_dataset(count, dim, vectors, ids);
+
+    IVFDefaultParam cfg;
+    cfg.bucket_quantization_type = "fp32";
+    cfg.buckets_count = 2;
+    cfg.use_residual = false;
+    cfg.use_reorder = true;
+    cfg.use_attribute_filter = true;
+    cfg.ivf_train_type = "random";
+
+    // High threshold ensures no bucket has a fresh graph -> covers has_any_fresh_bucket_graph false.
+    auto param = make_ivf_coverage_param(cfg, 100);
+    vsag::IVF index(param, common_param);
+    REQUIRE(index.Build(dataset).empty());
+
+    // Footer serialize and streaming serialize.
+    std::ostringstream footer_out;
+    {
+        vsag::IOStreamWriter writer(footer_out);
+        index.Serialize(writer);
+    }
+    const std::string footer_bytes = footer_out.str();
+
+    std::ostringstream stream_out;
+    index.SerializeStreaming(stream_out);
+    const std::string stream_bytes = stream_out.str();
+
+    SECTION("streaming round-trip with attribute filter and incompatibility errors") {
+        vsag::IVF restored(param, common_param);
+        std::istringstream in(stream_bytes);
+        REQUIRE_NOTHROW(restored.DeserializeStreaming(in));
+        REQUIRE(restored.GetNumElements() == count);
+
+        IVFDefaultParam mismatch_cfg = cfg;
+        mismatch_cfg.buckets_count = 3;
+        vsag::IVF mismatch_index(make_ivf_coverage_param(mismatch_cfg), common_param);
+        std::istringstream mismatch_stream(stream_bytes);
+        REQUIRE_THROWS_AS(mismatch_index.DeserializeStreaming(mismatch_stream),
+                          vsag::VsagException);
+
+        std::istringstream mismatch_footer(footer_bytes);
+        vsag::IOStreamReader mismatch_footer_reader(mismatch_footer);
+        REQUIRE_THROWS_AS(mismatch_index.Deserialize(mismatch_footer_reader), vsag::VsagException);
+    }
+
+    SECTION("streaming missing attribute filter block and unsupported block versions") {
+        auto parsed = parse_ivf_streaming_bytes(stream_bytes);
+
+        // Missing attribute filter block.
+        ParsedStreamingData no_attr = parsed;
+        no_attr.blocks.erase(
+            std::remove_if(no_attr.blocks.begin(),
+                           no_attr.blocks.end(),
+                           [](const StreamingBlockRecord& rec) {
+                               return rec.header.tag ==
+                                      static_cast<uint32_t>(
+                                          vsag::StreamSerializationTag::ATTRIBUTE_FILTER);
+                           }),
+            no_attr.blocks.end());
+        vsag::IVF missing_attr_idx(param, common_param);
+        std::istringstream no_attr_in(encode_ivf_streaming_bytes(no_attr));
+        REQUIRE_THROWS_AS(missing_attr_idx.DeserializeStreaming(no_attr_in), vsag::VsagException);
+
+        // Critical block with unsupported version throws.
+        ParsedStreamingData bad_crit = parsed;
+        bad_crit.blocks[0].header.block_version = 999;
+        bad_crit.blocks[0].header.flags = vsag::StreamBlockHeader::kCriticalFlag;
+        vsag::IVF bad_crit_idx(param, common_param);
+        std::istringstream bad_crit_in(encode_ivf_streaming_bytes(bad_crit));
+        REQUIRE_THROWS_AS(bad_crit_idx.DeserializeStreaming(bad_crit_in), vsag::VsagException);
+
+        // Non-critical block with unsupported version is skipped cleanly.
+        ParsedStreamingData skip_noncrit = parsed;
+        StreamingBlockRecord extra;
+        extra.header.tag = static_cast<uint32_t>(vsag::StreamSerializationTag::IVF_BUCKET_GRAPH);
+        extra.header.block_version = 999;
+        extra.header.flags = 0;
+        extra.payload = "skip";
+        skip_noncrit.blocks.push_back(extra);
+        vsag::IVF skip_idx(param, common_param);
+        std::istringstream skip_in(encode_ivf_streaming_bytes(skip_noncrit));
+        REQUIRE_NOTHROW(skip_idx.DeserializeStreaming(skip_in));
+        REQUIRE(skip_idx.GetNumElements() == count);
+    }
+
+    SECTION("streaming reader_io precise_codes validates precise_reader presence and non-null") {
+        IVFDefaultParam reader_cfg = cfg;
+        reader_cfg.precise_codes_io_type = "reader_io";
+        auto reader_param = make_ivf_coverage_param(reader_cfg);
+
+        // Missing LoadParameters (load_parameters == nullptr).
+        vsag::IVF reader_idx1(reader_param, common_param);
+        std::istringstream in1(stream_bytes);
+        REQUIRE_THROWS_AS(reader_idx1.DeserializeStreaming(in1), vsag::VsagException);
+
+        // LoadParameters with null precise_reader.
+        vsag::IVF reader_idx2(reader_param, common_param);
+        std::istringstream in2(stream_bytes);
+        vsag::IOStreamReader stream_reader(in2);
+        auto metadata = vsag::StreamHeader::Read(stream_reader);
+        vsag::LoadParameters load_params;
+        load_params.SetReader("precise_reader", nullptr);
+        REQUIRE_THROWS_AS(reader_idx2.LoadStreamingBody(stream_reader, metadata, load_params),
+                          vsag::VsagException);
+    }
+
+    SECTION("empty footer and legacy v0.14 format without footer") {
+        // Empty index footer returns early.
+        auto empty_meta = std::make_shared<vsag::Metadata>();
+        empty_meta->SetEmptyIndex(true);
+        std::ostringstream empty_oss;
+        {
+            vsag::IOStreamWriter w(empty_oss);
+            vsag::Footer empty_footer(empty_meta);
+            empty_footer.Write(w);
+        }
+        std::istringstream empty_iss(empty_oss.str());
+        vsag::IOStreamReader empty_reader(empty_iss);
+        vsag::IVF empty_idx(param, common_param);
+        REQUIRE_NOTHROW(empty_idx.Deserialize(empty_reader));
+
+        // Reconstruct a v0.14 (footer-less) stream from the datacell slices in footer_bytes.
+        std::istringstream footer_iss(footer_bytes);
+        vsag::IOStreamReader footer_reader(footer_iss);
+        auto parsed_footer = vsag::Footer::Parse(footer_reader);
+        REQUIRE(parsed_footer != nullptr);
+        auto meta = parsed_footer->GetMetadata();
+        auto offsets = meta->Get(vsag::DATACELL_OFFSETS);
+        auto sizes = meta->Get(vsag::DATACELL_SIZES);
+
+        std::ostringstream v014_oss;
+        {
+            vsag::IOStreamWriter w(v014_oss);
+            int64_t total_elems = count;
+            bool use_reorder = true;
+            bool is_trained = true;
+            vsag::StreamWriter::WriteObj(w, total_elems);
+            vsag::StreamWriter::WriteObj(w, use_reorder);
+            vsag::StreamWriter::WriteObj(w, is_trained);
+            for (const char* name : {"bucket",
+                                     "partition_strategy",
+                                     "label_table",
+                                     "reorder_codes",
+                                     "attr_filter_index"}) {
+                const auto off = static_cast<uint64_t>(offsets[name].GetInt());
+                const auto sz = static_cast<uint64_t>(sizes[name].GetInt());
+                w.Write(footer_bytes.data() + off, sz);
+            }
+        }
+        std::istringstream v014_iss(v014_oss.str());
+        vsag::IOStreamReader v014_reader(v014_iss);
+        vsag::IVF v014_idx(param, common_param);
+        REQUIRE_NOTHROW(v014_idx.Deserialize(v014_reader));
+        REQUIRE(v014_idx.GetNumElements() == count);
+    }
+
+    SECTION("precise_bucket rejects missing INDEX_PARAM and legacy v0.14 format") {
+        IVFDefaultParam pb_cfg = cfg;
+        pb_cfg.precise_codes_layout = "bucket";
+        pb_cfg.use_attribute_filter = false;
+        auto pb_param = make_ivf_coverage_param(pb_cfg);
+        vsag::IVF pb_index(pb_param, common_param);
+        REQUIRE(pb_index.Build(dataset).empty());
+
+        // Legacy v0.14 (no footer) rejected when precise_bucket_ != nullptr.
+        std::string raw_no_footer(64, '\0');
+        std::istringstream legacy_iss(raw_no_footer);
+        vsag::IOStreamReader legacy_reader(legacy_iss);
+        vsag::IVF pb_target1(pb_param, common_param);
+        REQUIRE_THROWS_AS(pb_target1.Deserialize(legacy_reader), vsag::VsagException);
+
+        // Footer without INDEX_PARAM rejected when precise_bucket_ != nullptr.
+        std::ostringstream pb_footer_oss;
+        {
+            vsag::IOStreamWriter w(pb_footer_oss);
+            pb_index.Serialize(w);
+        }
+        const std::string pb_footer_bytes = pb_footer_oss.str();
+        std::istringstream pb_iss(pb_footer_bytes);
+        vsag::IOStreamReader pb_reader(pb_iss);
+        auto parsed_footer = vsag::Footer::Parse(pb_reader);
+        REQUIRE(parsed_footer != nullptr);
+        auto meta = parsed_footer->GetMetadata();
+        auto basic_info = meta->Get(vsag::BASIC_INFO);
+        basic_info.Erase(vsag::INDEX_PARAM);
+        meta->Set(vsag::BASIC_INFO, basic_info);
+
+        std::ostringstream patched_footer_oss;
+        {
+            vsag::IOStreamWriter w(patched_footer_oss);
+            const auto body_len = pb_footer_bytes.size() - parsed_footer->Length();
+            w.Write(pb_footer_bytes.data(), body_len);
+            vsag::Footer new_footer(meta);
+            new_footer.Write(w);
+        }
+        std::istringstream patched_iss(patched_footer_oss.str());
+        vsag::IOStreamReader patched_reader(patched_iss);
+        vsag::IVF pb_target2(pb_param, common_param);
+        REQUIRE_THROWS_AS(pb_target2.Deserialize(patched_reader), vsag::VsagException);
+
+        // Streaming without INDEX_PARAM rejected when precise_bucket_ != nullptr.
+        std::ostringstream pb_stream_oss;
+        pb_index.SerializeStreaming(pb_stream_oss);
+        auto parsed_stream = parse_ivf_streaming_bytes(pb_stream_oss.str());
+        auto stream_basic = parsed_stream.metadata->Get(vsag::BASIC_INFO);
+        stream_basic.Erase(vsag::INDEX_PARAM);
+        parsed_stream.metadata->Set(vsag::BASIC_INFO, stream_basic);
+        std::istringstream bad_stream_iss(encode_ivf_streaming_bytes(parsed_stream));
+        vsag::IVF pb_target3(pb_param, common_param);
+        REQUIRE_THROWS_AS(pb_target3.DeserializeStreaming(bad_stream_iss), vsag::VsagException);
+    }
+}
+
+TEST_CASE("IVF bucket graph serialization rejects corrupt parameters and graph payloads",
+          "[ut][ivf][coverage]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 12;
+    auto common_param = make_ivf_coverage_common_param(dim);
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    auto dataset = make_ivf_coverage_dataset(count, dim, vectors, ids);
+
+    IVFDefaultParam cfg;
+    cfg.bucket_quantization_type = "fp32";
+    cfg.buckets_count = 1;
+    cfg.use_residual = false;
+    cfg.use_reorder = false;
+    cfg.use_attribute_filter = false;
+    cfg.ivf_train_type = "random";
+
+    auto param = make_ivf_coverage_param(cfg, 4);
+    vsag::IVF index(param, common_param);
+    REQUIRE(index.Build(dataset).empty());
+    index.RebuildBucketGraphs();
+
+    std::ostringstream footer_oss;
+    {
+        vsag::IOStreamWriter w(footer_oss);
+        index.Serialize(w);
+    }
+    const std::string footer_bytes = footer_oss.str();
+
+    std::ostringstream stream_oss;
+    index.SerializeStreaming(stream_oss);
+    const auto parsed_stream = parse_ivf_streaming_bytes(stream_oss.str());
+
+    // Helper to build a valid GraphInterface with customizable degree/count/neighbors.
+    auto make_graph = [&](uint32_t max_degree,
+                          vsag::InnerIdType total_nodes,
+                          const std::vector<vsag::InnerIdType>& node0_nbrs,
+                          uint32_t override_max_degree = 0) {
+        auto gp = std::make_shared<vsag::GraphDataCellParameter>();
+        gp->io_parameter_ = std::make_shared<vsag::MemoryIOParameter>();
+        gp->max_degree_ = max_degree;
+        gp->support_remove_ = false;
+        gp->init_max_capacity_ = total_nodes;
+        auto g = vsag::GraphInterface::MakeInstance(gp, common_param);
+        g->Resize(total_nodes);
+        g->SetTotalCount(total_nodes);
+        vsag::Vector<vsag::InnerIdType> empty_nbrs(common_param.allocator_.get());
+        for (vsag::InnerIdType nid = 0; nid < total_nodes; ++nid) {
+            g->InsertNeighborsById(nid, empty_nbrs);
+        }
+        if (not node0_nbrs.empty()) {
+            vsag::Vector<vsag::InnerIdType> nbrs(
+                node0_nbrs.begin(), node0_nbrs.end(), common_param.allocator_.get());
+            g->InsertNeighborsById(0, nbrs);
+        }
+        if (override_max_degree > 0) {
+            g->SetMaximumDegree(override_max_degree);
+        }
+        return serialize_graph_bytes(g);
+    };
+
+    const std::string valid_graph_param =
+        R"({"graph_storage_type":"flat","io_params":{"type":"memory_io"},"max_degree":4,"support_remove":false})";
+
+    // Helper to patch footer bytes with a custom bucket_graphs payload and test Deserialize.
+    auto check_footer_graph_error = [&](const std::string& bad_graph_payload) {
+        std::istringstream iss(footer_bytes);
+        vsag::IOStreamReader reader(iss);
+        auto parsed_footer = vsag::Footer::Parse(reader);
+        REQUIRE(parsed_footer != nullptr);
+        auto meta = parsed_footer->GetMetadata();
+        auto offsets = meta->Get(vsag::DATACELL_OFFSETS);
+        auto sizes = meta->Get(vsag::DATACELL_SIZES);
+        const uint64_t body_len = footer_bytes.size() - parsed_footer->Length();
+        offsets["bucket_graphs"].SetInt(static_cast<int64_t>(body_len));
+        sizes["bucket_graphs"].SetInt(static_cast<int64_t>(bad_graph_payload.size()));
+        meta->Set(vsag::DATACELL_OFFSETS, offsets);
+        meta->Set(vsag::DATACELL_SIZES, sizes);
+
+        std::ostringstream patched;
+        {
+            vsag::IOStreamWriter w(patched);
+            w.Write(footer_bytes.data(), body_len);
+            w.Write(bad_graph_payload.data(), bad_graph_payload.size());
+            vsag::Footer new_footer(meta);
+            new_footer.Write(w);
+        }
+        std::istringstream patched_iss(patched.str());
+        vsag::IOStreamReader patched_reader(patched_iss);
+        vsag::IVF target(param, common_param);
+        REQUIRE_THROWS_AS(target.Deserialize(patched_reader), vsag::VsagException);
+    };
+
+    // Helper to patch streaming IVF_BUCKET_GRAPH payload and test DeserializeStreaming.
+    auto check_stream_graph_error = [&](const std::string& bad_graph_payload) {
+        ParsedStreamingData modified = parsed_stream;
+        bool replaced = false;
+        for (auto& blk : modified.blocks) {
+            if (blk.header.tag ==
+                static_cast<uint32_t>(vsag::StreamSerializationTag::IVF_BUCKET_GRAPH)) {
+                blk.payload = bad_graph_payload;
+                replaced = true;
+            }
+        }
+        REQUIRE(replaced);
+        std::istringstream iss(encode_ivf_streaming_bytes(modified));
+        vsag::IVF target(param, common_param);
+        REQUIRE_THROWS_AS(target.DeserializeStreaming(iss), vsag::VsagException);
+    };
+
+    // 1. Invalid graph_param JSON variants (covers get_ivf_graph_param lines 44, 51, 57).
+    check_footer_graph_error(
+        make_footer_bucket_graphs_payload(4, R"({"graph_storage_type":"invalid"})", {}));
+    check_footer_graph_error(make_footer_bucket_graphs_payload(
+        4,
+        R"({"graph_storage_type":"flat","io_params":{"type":"memory_io"},"max_degree":4,"support_remove":true})",
+        {}));
+    check_footer_graph_error(make_footer_bucket_graphs_payload(
+        4,
+        R"({"graph_storage_type":"flat","io_params":{"type":"mmap_io","file_path":"/tmp/ivf_graph_bad_io"},"max_degree":4,"support_remove":false})",
+        {}));
+
+    // 2. Streaming graph_count > bucket_count (lines 433, 435).
+    check_stream_graph_error(make_streaming_bucket_graphs_payload(4, valid_graph_param, 5, {}));
+
+    // 3. Corrupt total count != expected bucket size (lines 453 and 629).
+    const std::string bad_total_graph = make_graph(4, 2, {1});
+    check_footer_graph_error(
+        make_footer_bucket_graphs_payload(4, valid_graph_param, {{0, bad_total_graph}}));
+    check_stream_graph_error(
+        make_streaming_bucket_graphs_payload(4, valid_graph_param, 1, {{0, bad_total_graph}}));
+
+    // 4. Corrupt neighbor count > maximum degree (lines 459 and 635).
+    const std::string bad_degree_graph = make_graph(4, count, {1, 2, 3}, 2);
+    check_footer_graph_error(
+        make_footer_bucket_graphs_payload(4, valid_graph_param, {{0, bad_degree_graph}}));
+    check_stream_graph_error(
+        make_streaming_bucket_graphs_payload(4, valid_graph_param, 1, {{0, bad_degree_graph}}));
+}
+
+TEST_CASE("RaBitQSplitBucketSearcher covers fallback stats, executors, filters, and range search",
+          "[ut][ivf][coverage]") {
+    constexpr int64_t dim = 4;
+    auto common_param = make_ivf_coverage_common_param(dim);
+    auto* alloc = common_param.allocator_.get();
+
+    auto bucket_param = std::make_shared<vsag::BucketDataCellParameter>();
+    bucket_param->buckets_count = 1;
+    bucket_param->io_parameter = std::make_shared<vsag::MemoryIOParameter>();
+    bucket_param->quantizer_parameter = std::make_shared<vsag::FP32QuantizerParameter>();
+    auto bucket = vsag::BucketInterface::MakeInstance(bucket_param, common_param);
+    REQUIRE(bucket != nullptr);
+    REQUIRE_FALSE(bucket->SupportSplitCodeStorage());
+
+    const float train_vec[dim] = {0.0F, 0.0F, 0.0F, 0.0F};
+    bucket->Train(train_vec, 1);
+
+    // Leave offset 0 as a hole (InnerIdType::max()) and populate offsets 1..6.
+    const float vecs[6][dim] = {
+        {0.5F, 0.0F, 0.0F, 0.0F},
+        {1.0F, 0.0F, 0.0F, 0.0F},
+        {1.5F, 0.0F, 0.0F, 0.0F},
+        {2.0F, 0.0F, 0.0F, 0.0F},
+        {10.0F, 0.0F, 0.0F, 0.0F},
+        {std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F, 0.0F},
+    };
+    for (vsag::InnerIdType i = 0; i < 6; ++i) {
+        bucket->InsertVectorWithOffset(vecs[i], 0, i + 1, i + 1);
+    }
+
+    const float query[dim] = {0.0F, 0.0F, 0.0F, 0.0F};
+    auto computer = bucket->FactoryComputer(query);
+    vsag::RaBitQSplitBucketSearcher searcher;
+    vsag::Vector<float> dist_buf(alloc);
+    vsag::Vector<vsag::InnerIdType> scanned_ids(alloc);
+
+    SECTION("KNN fast path skips holes and records fallback approximate distance stats") {
+        vsag::SearchStatistics stats;
+        vsag::QueryContext qctx;
+        qctx.alloc = alloc;
+        qctx.stats = &stats;
+
+        vsag::InnerSearchParam param;
+        param.search_mode = vsag::KNN_SEARCH;
+        param.enable_reorder = false;
+        param.query_context = &qctx;
+
+        vsag::DistHeapPtr heap = std::make_shared<vsag::StandardHeap<true, false>>(alloc, -1);
+        searcher.Search(0, bucket, computer, param, 0, 2, 1, heap, dist_buf, scanned_ids, nullptr);
+        REQUIRE(heap->Size() == 2);
+        REQUIRE(stats.distance_evaluations.load() > 0);
+    }
+
+    SECTION("KNN filtered path covers executor, distance_threshold, and reasoning rejections") {
+        vsag::ReasoningContext reasoning_ctx(alloc);
+        auto attr_exec = std::make_shared<BucketPredicateExecutor>(
+            alloc, [](int64_t offset) { return offset != 2; });
+        auto id_filter = std::make_shared<BucketPredicateFilter>(
+            [](int64_t origin_id) { return origin_id != 3; });
+
+        vsag::InnerSearchParam param;
+        param.search_mode = vsag::KNN_SEARCH;
+        param.enable_reorder = false;
+        param.distance_threshold = 5.0F;
+        param.is_inner_id_allowed = id_filter;
+        param.executors.push_back(attr_exec);
+
+        vsag::DistHeapPtr heap = std::make_shared<vsag::StandardHeap<true, false>>(alloc, -1);
+        searcher.Search(
+            0, bucket, computer, param, 0, 1, 1, heap, dist_buf, scanned_ids, &reasoning_ctx);
+        REQUIRE(heap->Size() == 1);
+        REQUIRE(heap->Top().second == 1);
+    }
+
+    SECTION("RANGE_SEARCH covers holes, executor, id filter, eviction, and reasoning") {
+        vsag::ReasoningContext reasoning_ctx(alloc);
+        auto attr_exec = std::make_shared<BucketPredicateExecutor>(
+            alloc, [](int64_t offset) { return offset != 2; });
+        auto id_filter = std::make_shared<BucketPredicateFilter>(
+            [](int64_t origin_id) { return origin_id != 3; });
+
+        vsag::InnerSearchParam param;
+        param.search_mode = vsag::RANGE_SEARCH;
+        param.radius = 5.0F;
+        param.is_inner_id_allowed = id_filter;
+        param.executors.push_back(attr_exec);
+
+        // Push offset 4 (dist=4.0) before offset 1 (dist=0.25) by pre-filling or using topk=1:
+        // offset 1 is pushed first (size=1, cur_heap_top=0.25), so let's test topk=1 with radius=5
+        // and a second search where offset 1 is larger than offset 4 so eviction triggers!
+        const float query_near_four[dim] = {2.0F, 0.0F, 0.0F, 0.0F};
+        auto comp_near_four = bucket->FactoryComputer(query_near_four);
+        vsag::DistHeapPtr heap = std::make_shared<vsag::StandardHeap<true, false>>(alloc, -1);
+        searcher.Search(
+            0, bucket, comp_near_four, param, 0, 1, 1, heap, dist_buf, scanned_ids, &reasoning_ctx);
+        REQUIRE(heap->Size() == 1);
+        REQUIRE(heap->Top().second == 4);
     }
 }

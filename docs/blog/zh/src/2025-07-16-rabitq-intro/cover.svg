@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 96">
+  <title>Binary quantization</title>
+  <rect width="128" height="96" fill="#e7e9df"/>
+  <g transform="translate(23 27) skewY(-12)">
+    <rect width="82" height="60" fill="#c6cdbb"/>
+    <path fill="#616d58" d="M0 0h10v10H0z M20 0h10v10H20z M60 0h10v10H60z
+      M10 10h10v10H10z M40 10h10v10H40z M70 10h12v10H70z M0 20h10v10H0z
+      M30 20h10v10H30z M50 20h10v10H50z M20 30h10v10H20z M60 30h10v10H60z
+      M0 40h10v10H0z M30 40h10v10H30z M70 40h12v10H70z M10 50h10v10H10z
+      M40 50h10v10H40z M60 50h10v10H60z"/>
+    <path fill="none" stroke="#e7e9df" stroke-width="2"
+      d="M10 0v60m10-60v60m10-60v60m10-60v60m10-60v60m10-60v60m10-60v60
+        M0 10h82M0 20h82M0 30h82M0 40h82M0 50h82"/>
+  </g>
+</svg>

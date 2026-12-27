@@ -1,38 +1,30 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # Filing Issues with an AI Agent
 
-You can use an AI coding agent (Claude Code, OpenCode, or Codex) together with
-the VSAG repository's built-in `/create-issue` slash command to draft and
-submit a high-quality GitHub issue for VSAG. The agent maps your request onto
-the project's issue templates, fills in the required fields, and submits the
-issue through GitHub CLI.
+Use an AI coding agent (Claude Code, OpenCode, or Codex) with VSAG's `/create-issue` slash command to draft and submit a GitHub issue. The agent selects the matching issue template, fills in required fields, and creates the issue through GitHub CLI (`gh`) after you approve the draft.
 
-This page walks through the end-to-end setup. The canonical workflow that the
-agent itself follows lives in
-[`.github/agent-prompts/create-issue.md`](https://github.com/antgroup/vsag/blob/main/.github/agent-prompts/create-issue.md);
-this page focuses on the user-facing steps.
+This page covers the user-facing steps. The canonical prompt that the agent executes lives in [`.github/agent-prompts/create-issue.md`](https://github.com/antgroup/vsag/blob/main/.github/agent-prompts/create-issue.md).
 
 ## Prerequisites
 
 - A GitHub account.
-- One of the supported AI coding agents installed and configured locally:
-  [Claude Code](https://docs.claude.com/en/docs/claude-code/overview),
-  [OpenCode](https://opencode.ai/), or Codex.
-- `git` available on your machine.
+- One supported AI coding agent installed locally: [Claude Code](https://docs.claude.com/en/docs/claude-code/overview), [OpenCode](https://opencode.ai/), or Codex.
+- `git` installed on your machine.
 
 ## 1. Install and sign in to GitHub CLI (`gh`)
 
-First, install `gh` by following the official quickstart for your platform:
-
-<https://docs.github.com/en/github-cli/github-cli/quickstart>
-
-Then sign in from your terminal:
+Install `gh` using the [GitHub CLI quickstart](https://docs.github.com/en/github-cli/github-cli/quickstart), then sign in from your terminal:
 
 ```bash
 gh auth login
 ```
 
-Choose **GitHub.com**, pick an authentication protocol (HTTPS is fine), and
-follow the browser prompts to complete sign-in.
+Select **GitHub.com**, choose an authentication protocol (such as HTTPS), and finish the browser sign-in flow.
 
 ## 2. Verify your `gh` login
 
@@ -49,13 +41,11 @@ git clone https://github.com/antgroup/vsag.git
 cd vsag
 ```
 
-The `/create-issue` command and its prompt files live inside the repository,
-so the agent must be launched from within the `vsag/` working directory to
-pick them up.
+Start your agent inside the `vsag/` directory so it loads `/create-issue` and its prompt files from the repository.
 
 ## 4. Launch your agent inside the repo
 
-From the `vsag/` directory, start one of the supported agents:
+From `vsag/`, start your agent:
 
 ```bash
 # Claude Code
@@ -70,35 +60,28 @@ codex
 
 ## 5. Run `/create-issue`
 
-In the agent prompt, invoke the slash command and describe your need in
-natural language. For example:
+Invoke `/create-issue` in the agent prompt and describe the problem or request in plain text:
 
-```
+```text
 /create-issue HGraph build crashes when dim=0; want a clear error instead.
 ```
 
-The agent will:
+The agent runs five steps:
 
-1. Pick the most appropriate template under
-   [`.github/ISSUE_TEMPLATE/`](https://github.com/antgroup/vsag/tree/main/.github/ISSUE_TEMPLATE).
-2. Ask follow-up questions if required fields are missing.
-3. Draft the issue body with code/doc references in `path:line` form.
-4. Show you the final draft for confirmation.
-5. Submit the issue via `gh issue create` once you approve.
+1. Selects the matching template under [`.github/ISSUE_TEMPLATE/`](https://github.com/antgroup/vsag/tree/main/.github/ISSUE_TEMPLATE).
+2. Asks follow-up questions when required fields are missing.
+3. Drafts the issue body with code or doc references in `path:line` form.
+4. Shows the draft for your review.
+5. Submits the issue with `gh issue create` after you confirm.
 
-You can iterate with the agent freely — ask it to revise wording, add
-reproduction steps, switch templates, or attach logs before it submits.
+Ask the agent to revise wording, add reproduction steps, change templates, or attach logs before confirming submission.
 
 ## Tips
 
-- Be specific: include the index type, parameters, dataset shape, error
-  message, and platform when filing a bug.
-- For feature requests, describe the use case and the expected API or
-  behavior. The agent will mirror this into the template's required fields.
-- Issues do **not** carry `Signed-off-by:` — DCO applies only to commits.
-- If you prefer to drive the workflow without an interactive agent, see the
-  shell wrapper at
-  [`tools/issue-helper/new-issue.sh`](https://github.com/antgroup/vsag/blob/main/tools/issue-helper/new-issue.sh).
+- Include the index type, JSON parameters, dataset shape, error message, and platform when reporting a bug.
+- Describe the workload and expected API or behavior when requesting a feature.
+- Do **not** add `Signed-off-by:` to issues; DCO sign-off applies only to commits.
+- To create issues from the shell without an interactive agent, run [`tools/issue-helper/new-issue.sh`](https://github.com/antgroup/vsag/blob/main/tools/issue-helper/new-issue.sh).
 
 ## See also
 

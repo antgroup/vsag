@@ -18,4 +18,4 @@ before-all = "yum install -y gcc gcc-c++ ca-certificates"
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 # libgomp comes from gcc-toolset; auditwheel must find it to bundle it into the wheel.
-repair-wheel-command = "LD_LIBRARY_PATH=$(dirname $(gcc -print-file-name=libgomp.so.1)):$LD_LIBRARY_PATH auditwheel repair -w {dest_dir} {wheel}"
+repair-wheel-command = "LD_LIBRARY_PATH=$(dirname $(gcc -print-file-name=libgomp.so.1)):$LD_LIBRARY_PATH auditwheel repair --only-plat -w {dest_dir} {wheel}"

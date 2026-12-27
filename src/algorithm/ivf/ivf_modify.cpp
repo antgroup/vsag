@@ -24,10 +24,24 @@ IVF::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
     uint32_t delete_count = 0;
     if (mode == RemoveMode::MARK_REMOVE) {
         std::scoped_lock label_lock(this->label_lookup_mutex_);
+        if (partition_strategy_->MedoidLabels() != nullptr) {
+            // Validate the entire batch before modifying the label table.
+            for (auto id : ids) {
+                CHECK_ARGUMENT(not partition_strategy_->IsMedoidLabel(id),
+                               "cannot remove an IVF medoid ID");
+            }
+        }
         delete_count = this->label_table_->MarkRemove(ids);
         delete_count_ += delete_count;
     }
     return delete_count;
+}
+
+bool
+IVF::UpdateId(int64_t old_id, int64_t new_id) {
+    const bool renames_medoid = old_id != new_id && partition_strategy_->IsMedoidLabel(old_id);
+    CHECK_ARGUMENT(not renames_medoid, "cannot rename an IVF medoid ID");
+    return InnerIndexInterface::UpdateId(old_id, new_id);
 }
 
 void

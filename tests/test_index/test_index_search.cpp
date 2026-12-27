@@ -43,11 +43,19 @@ TestIndex::TestKnnSearchCompare(const IndexPtr& index_weak,
                 auto res = index_weak->KnnSearch(query, topk, search_param);
                 auto ed = std::chrono::high_resolution_clock::now();
                 time_cost_weak += std::chrono::duration<double>(ed - st).count();
+                if (expected_success) {
+                    REQUIRE(res.has_value());
+                    REQUIRE(res.value()->GetDim() == topk);
+                }
             } else {
                 auto st = std::chrono::high_resolution_clock::now();
                 auto res = index_strong->KnnSearch(query, topk, search_param);
                 auto ed = std::chrono::high_resolution_clock::now();
                 time_cost_strong += std::chrono::duration<double>(ed - st).count();
+                if (expected_success) {
+                    REQUIRE(res.has_value());
+                    REQUIRE(res.value()->GetDim() == topk);
+                }
             }
         }
     }
@@ -81,7 +89,7 @@ TestIndex::TestKnnSearch(const IndexPtr& index,
             if (res.has_value()) {
                 REQUIRE(res.value()->GetDim() == 0);
             }
-            return 0.0F;
+            continue;
         } else {
             REQUIRE(res.has_value() == true);
         }
@@ -91,6 +99,9 @@ TestIndex::TestKnnSearch(const IndexPtr& index,
         const auto val = count_knn_hits ? count_knn_hits(i, res.value())
                                         : Intersection(gt, gt_topK, result, topk);
         cur_recall += static_cast<float>(val) / static_cast<float>(gt_topK);
+    }
+    if (not expected_success) {
+        return 0.0F;
     }
     if (cur_recall <= expected_recall * query_count) {
         WARN(fmt::format("cur_result({}) <= expected_recall * query_count({})",
@@ -130,7 +141,7 @@ TestIndex::TestRangeSearch(const IndexPtr& index,
             REQUIRE(res.has_value() == expected_success);
         }
         if (!expected_success) {
-            return 0.0F;
+            continue;
         }
         if (limited_size > 0) {
             REQUIRE(res.value()->GetDim() <= limited_size);
@@ -146,6 +157,9 @@ TestIndex::TestRangeSearch(const IndexPtr& index,
         if (denominator > 0) {
             cur_recall += static_cast<float>(val) / static_cast<float>(denominator);
         }
+    }
+    if (not expected_success) {
+        return 0.0F;
     }
     if (cur_recall <= expected_recall * query_count) {
         WARN(fmt::format("cur_result({}) <= expected_recall * query_count({})",
@@ -229,31 +243,34 @@ TestIndex::TestKnnSearchIter(const IndexPtr& index,
             REQUIRE(res.has_value() == expected_success);
         }
         if (!expected_success) {
-            return 0.0F;
+            delete filter_ctx;
+            continue;
         }
         int64_t get_cnt = res.value()->GetDim();
         REQUIRE(res.value()->GetDim() == first_top);
         memcpy(ids.data(), res.value()->GetIds(), sizeof(int64_t) * first_top);
         auto res2 = index->KnnSearch(query, second_top, search_param, filter, filter_ctx, false);
-        REQUIRE(res2.has_value() == expected_success);
-        if (!expected_success) {
-            return 0.0F;
-        }
+        REQUIRE(res2.has_value());
         REQUIRE(res2.value()->GetDim() == second_top);
         memcpy(ids.data() + first_top, res2.value()->GetIds(), sizeof(int64_t) * second_top);
         auto res3 = index->KnnSearch(query, third_top, search_param, filter, filter_ctx, false);
-        REQUIRE(res3.has_value() == expected_success);
-        if (!expected_success) {
-            return 0.0F;
-        }
+        REQUIRE(res3.has_value());
         REQUIRE(res3.value()->GetDim() == third_top);
         memcpy(ids.data() + first_top + second_top,
                res3.value()->GetIds(),
                sizeof(int64_t) * third_top);
+        if (not use_ex_filter) {
+            for (const auto id : ids) {
+                REQUIRE(filter->CheckValid(id));
+            }
+        }
         auto gt = gts->GetIds() + gt_topK * i;
         auto val = Intersection(gt, gt_topK, ids.data(), topk);
         cur_recall += static_cast<float>(val) / static_cast<float>(gt_topK);
         delete filter_ctx;
+    }
+    if (not expected_success) {
+        return 0.0F;
     }
     if (cur_recall <= expected_recall * query_count) {
         WARN(fmt::format("cur_result({}) <= expected_recall * query_count({})",
@@ -295,10 +312,17 @@ TestIndex::TestFilterSearch(const TestIndex::IndexPtr& index,
                 dataset->filter_function_, dataset->ex_filter_function_, 1.0F);
             auto obj_res = index->KnnSearch(query, topk, search_param, filter);
             if (expected_success) {
+                REQUIRE(res.has_value());
+                REQUIRE(obj_res.has_value());
+                REQUIRE(res.value()->GetDim() == topk);
+                REQUIRE(obj_res.value()->GetDim() == topk);
                 for (int j = 0; j < topk; ++j) {
+                    REQUIRE(filter->CheckValid(obj_res.value()->GetIds()[j]));
                     REQUIRE(std::abs(obj_res.value()->GetDistances()[j] -
                                      res.value()->GetDistances()[j]) <= 2e-6);
                 }
+            } else if (obj_res.has_value()) {
+                REQUIRE(obj_res.value()->GetDim() == 0);
             }
         }
         if (not expected_success) {
@@ -309,9 +333,12 @@ TestIndex::TestFilterSearch(const TestIndex::IndexPtr& index,
             REQUIRE(res.has_value() == expected_success);
         }
         if (!expected_success) {
-            return;
+            continue;
         }
         REQUIRE(res.value()->GetDim() == topk);
+        for (int64_t j = 0; j < topk; ++j) {
+            REQUIRE_FALSE(dataset->filter_function_(res.value()->GetIds()[j]));
+        }
         auto gt = gts->GetIds() + gt_topK * i;
         if (support_filter_range) {
             const auto range_gt_count = gt_topK - 1;
@@ -335,6 +362,9 @@ TestIndex::TestFilterSearch(const TestIndex::IndexPtr& index,
         const auto hits = count_knn_hits ? count_knn_hits(i, res.value())
                                          : Intersection(gt, gt_topK, res.value()->GetIds(), topk);
         cur_recall += static_cast<float>(hits) / static_cast<float>(gt_topK);
+    }
+    if (not expected_success) {
+        return;
     }
     if (cur_recall <= expected_recall * query_count) {
         WARN(fmt::format("cur_result({}) <= expected_recall * query_count({})",
@@ -416,7 +446,7 @@ TestIndex::TestSearchAllocator(const TestIndex::IndexPtr& index,
             REQUIRE(res.has_value() == expected_success);
         }
         if (!expected_success) {
-            return;
+            continue;
         }
         REQUIRE(res.value()->GetDim() == topk);
         auto result = res.value()->GetIds();
@@ -427,6 +457,9 @@ TestIndex::TestSearchAllocator(const TestIndex::IndexPtr& index,
         cur_recall += static_cast<float>(val) / static_cast<float>(gt_topK);
         allocator.Deallocate((void*)result);
         allocator.Deallocate((void*)dis);
+    }
+    if (not expected_success) {
+        return;
     }
     if (cur_recall <= expected_recall * query_count) {
         WARN(fmt::format("cur_result({}) <= expected_recall * query_count({})",
@@ -504,7 +537,6 @@ TestIndex::TestKnnSearchExFilter(const IndexPtr& index,
     auto extra_info_size = dataset->base_->GetExtraInfoSize();
     float cur_recall = 0.0f;
     auto topk = gt_topK;
-    auto f = std::make_shared<FilterObj>(dataset->filter_function_, nullptr, dataset->valid_ratio_);
     auto filter = std::make_shared<FilterObj>(
         dataset->filter_function_, dataset->ex_filter_function_, dataset->valid_ratio_);
     for (auto i = 0; i < query_count; ++i) {
@@ -519,23 +551,25 @@ TestIndex::TestKnnSearchExFilter(const IndexPtr& index,
             REQUIRE(res.has_value() == expected_success);
         }
         if (!expected_success) {
-            return;
+            continue;
         }
         REQUIRE(res.has_value() == true);
         REQUIRE(res.value()->GetDim() == topk);
         auto result = res.value()->GetIds();
         if (extra_info_size > 0) {
             const char* extra_infos = res.value()->GetExtraInfos();
-            REQUIRE(f->CheckValid(extra_infos) == true);
             REQUIRE(extra_infos != nullptr);
-            int64_t num = res.value()->GetNumElements();
-            for (int j = 0; j < num; ++j) {
-                REQUIRE((extra_infos + j * extra_info_size) != nullptr);
+            REQUIRE(res.value()->GetExtraInfoSize() == extra_info_size);
+            for (int64_t j = 0; j < res.value()->GetDim(); ++j) {
+                REQUIRE(filter->CheckValid(extra_infos + j * extra_info_size));
             }
         }
         auto gt = gts->GetIds() + gt_topK * i;
         auto val = Intersection(gt, gt_topK, result, topk);
         cur_recall += static_cast<float>(val) / static_cast<float>(gt_topK);
+    }
+    if (not expected_success) {
+        return;
     }
     if (cur_recall <= expected_recall * query_count) {
         WARN(fmt::format("cur_result({}) <= expected_recall * query_count({})",

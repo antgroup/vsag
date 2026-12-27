@@ -31,7 +31,8 @@ def main():
         standards = [arg.split("=", 1)[1] for arg in arguments if arg.startswith("-std=")]
         expected = "20" if kind == "cpu" else "17"
         accepted = {"c++" + expected, "gnu++" + expected}
-        # GCC 9 names its C++20 draft mode c++2a; CMake's CXX_STANDARD is still 20.
+        # Older GCC (e.g. 10) may spell its C++20 draft mode c++2a; the CMake
+        # CXX_STANDARD value is still 20, so accept both spellings.
         if kind == "cpu":
             accepted.update({"c++2a", "gnu++2a"})
         else:

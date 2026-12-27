@@ -142,7 +142,8 @@ class TeamWorkflowTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             events = [json.loads(line) for line in (root / 'listing-events.jsonl').read_text().splitlines()]
-            self.assertEqual([event['filter'] for event in events], ['', '~[daily]'] * 3)
+            self.assertEqual([event['filter'] for event in events],
+                         ['', '~[daily]~[nightly_matrix]'] * 3)
 
     def test_tool_inventory_preflight_signal_reaps_running_listing(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -239,7 +240,7 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertIn('cancel-in-progress: false', team)
         self.assertIn('uses: ./.github/workflows/pr-ci-team.yml', team)
         self.assertNotIn('concurrency:', TEAM)
-        self.assertIn("group: pr-ci-${{ github.event.pull_request.number || github.ref }}", CALLER)
+        self.assertIn("format('pr-ci-{0}', github.event.pull_request.number || github.ref)", CALLER)
         self.assertIn('      runner:\n        type: string\n        default: vsag-linux-x64', TEAM)
 
     def test_build_publishes_fresh_identity_and_refuses_to_overwrite(self):
@@ -300,7 +301,7 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertIn('shard: [0, 1, 2, 3]', tests)
         self.assertIn('max-parallel: 4', tests)
         self.assertIn('fail-fast: false', tests)
-        self.assertIn('--workers 4 --batch-size 32 --batch-target-seconds 25', tests)
+        self.assertIn('--workers 5 --batch-size 32 --batch-target-seconds 25', tests)
         advisory = ('Download build timing diagnostics', 'Report Team execution budget')
         gate_source = TEAM
         for name in advisory:
@@ -447,7 +448,7 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertNotIn('||', compatibility)
         self.assertIn('--examples-directory examples/cpp', inventory)
         mixed = step(TEAM, 'Run Catch2 shard and assigned examples')
-        self.assertIn('--workers 4', mixed)
+        self.assertIn('--workers 5', mixed)
         self.assertIn('--example-timeout 1800', mixed)
         self.assertNotIn('- name: Run examples', TEAM)
         self.assertIn("EXAMPLES_OUTCOME: ${{ steps.catch2.outcome }}", TEAM)
@@ -456,6 +457,16 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertNotIn("example_shard", TEAM)
         self.assertIn('Lint changed sources', TEAM)
         self.assertIn('clang-tidy-20', step(TEAM, 'Lint changed sources'))
+
+    def test_pr_test_routes_exclude_only_daily_and_nightly_matrices(self):
+        selection = "~[daily]~[nightly_matrix]"
+        inventory = step(TEAM, "Publish test inventory and shard plan")
+        self.assertIn(f"--filter '{selection}'", inventory)
+        self.assertIn(f"module.listing(binary, '{selection}'", inventory)
+        community = (ROOT / ".github/workflows/pr-ci-community.yml").read_text()
+        for suite in ("unittests", "functests"):
+            self.assertIn(f"./scripts/testing/test_parallel_by_name.sh {suite} '{selection}'",
+                          community)
 
     def test_summary_downloads_only_small_result_artifacts(self):
         summary = job(TEAM, 'summary')

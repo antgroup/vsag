@@ -20,6 +20,7 @@
 #include <mutex>
 #include <numeric>
 
+#include "simd/rabitq_lane.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "utils/byte_buffer.h"
@@ -76,18 +77,22 @@ HGraphRaBitQFusedDataCell::HGraphRaBitQFusedDataCell(
     uint64_t one_bit_code_size,
     uint64_t supplement_code_size,
     const IndexCommonParam& common_param,
-    std::shared_ptr<FusedSupplementStorage> external_supplement)
+    std::shared_ptr<FusedSupplementStorage> external_supplement,
+    bool split_three_five)
     : external_supplement_(std::move(external_supplement)),
       failed_updates_(common_param.allocator_.get()),
       one_bit_code_size_(one_bit_code_size),
       supplement_code_size_(supplement_code_size),
       dim_(common_param.dim_) {
     CHECK_ARGUMENT(graph_param != nullptr, "fused graph parameter must not be null");
+    CHECK_ARGUMENT(graph_param->max_degree_ > 0, "fused graph maximum degree must be positive");
     CHECK_ARGUMENT(graph_param->max_degree_ <= std::numeric_limits<uint32_t>::max(),
                    "fused graph maximum degree exceeds uint32 range");
     CHECK_ARGUMENT(graph_param->init_max_capacity_ <= std::numeric_limits<InnerIdType>::max(),
                    "fused graph initial capacity exceeds id range");
     allocator_ = common_param.allocator_.get();
+    lane_packed_ = split_three_five and dim_ > 0 and CanUseRaBitQLane(dim_) and
+                   one_bit_code_size_ >= static_cast<uint64_t>(dim_) / 8 * 3;
     maximum_degree_ = static_cast<uint32_t>(graph_param->max_degree_);
     max_capacity_ = static_cast<InnerIdType>(graph_param->init_max_capacity_);
     CHECK_ARGUMENT(not graph_param->support_remove_, "fused RaBitQ graph does not support removal");
@@ -245,24 +250,105 @@ HGraphRaBitQFusedDataCell::SetLabel(InnerIdType id, LabelType label) {
 
 bool
 HGraphRaBitQFusedDataCell::GetFusedCodeView(InnerIdType id, RaBitQFusedCodeView& view) const {
-    // Logical duplicate aliases own encoded records but no graph edges, so their IDs may be
-    // greater than the graph-node high-water mark. Callers validate logical IDs through the
-    // label table; this layer only enforces the allocated record capacity.
-    if (id >= max_capacity_) {
-        view = {};
+    if (!GetFusedFilterView(id, view)) {
         return false;
     }
-    const auto* record = GetNodeRecord(id);
-    view.one_bit_code = record + one_bit_offset_;
     if (external_supplement_ != nullptr) {
         view.owned_supplement = std::make_shared<ByteBuffer>(supplement_code_size_, allocator_);
         ReadSupplements(&id, 1, view.owned_supplement->data);
         view.supplement_code = view.owned_supplement->data;
-    } else {
-        view.supplement_code = record + supplement_offset_;
     }
-    std::memcpy(&view.cluster_id, record + cluster_id_offset_, sizeof(view.cluster_id));
     return true;
+}
+
+bool
+HGraphRaBitQFusedDataCell::GetFusedCodeViews(const InnerIdType* ids,
+                                             uint64_t count,
+                                             RaBitQFusedCodeView* views,
+                                             bool prefetch) const {
+    if (HasExternalSupplement() and not lane_packed_) {
+        return RabitQFusedInterface::GetFusedCodeViews(ids, count, views, prefetch);
+    }
+    constexpr uint64_t batch_size = 64;
+    const uint8_t* records[batch_size];
+    for (uint64_t begin = 0; begin < count;) {
+        const auto size = std::min(batch_size, count - begin);
+        // Resolve each slab address once and overlap independent cluster-header loads.
+        for (uint64_t i = 0; i < size; ++i) {
+            if (ids[begin + i] >= max_capacity_) {
+                return false;
+            }
+            records[i] = GetNodeRecord(ids[begin + i]);
+            if (prefetch) {
+                __builtin_prefetch(records[i] + cluster_id_offset_, 0, 3);
+            }
+        }
+        // Each returned view may outlive its siblings. Share the allocation, not the slot.
+        std::shared_ptr<ByteBuffer> filters;
+        std::shared_ptr<ByteBuffer> supplements;
+        if (lane_packed_) {
+            CHECK_ARGUMENT(one_bit_code_size_ <= std::numeric_limits<uint64_t>::max() / size,
+                           "fused filter batch size overflow");
+            filters = std::make_shared<ByteBuffer>(size * one_bit_code_size_, allocator_);
+        }
+        if (HasExternalSupplement()) {
+            CHECK_ARGUMENT(supplement_code_size_ <= std::numeric_limits<uint64_t>::max() / size,
+                           "fused supplement batch size overflow");
+            supplements = std::make_shared<ByteBuffer>(size * supplement_code_size_, allocator_);
+            ReadSupplements(ids + begin, size, supplements->data);
+        }
+        for (uint64_t i = 0; i < size; ++i) {
+            auto& view = views[begin + i];
+            view = {};
+            view.one_bit_code = records[i] + one_bit_offset_;
+            if (filters) {
+                view.owned_filter = filters;
+                auto* out = filters->data + i * one_bit_code_size_;
+                RestoreFilter(view.one_bit_code, out);
+                view.one_bit_code = out;
+            }
+            view.owned_supplement = supplements;
+            view.supplement_code = supplements ? supplements->data + i * supplement_code_size_
+                                               : records[i] + supplement_offset_;
+            std::memcpy(&view.cluster_id, records[i] + cluster_id_offset_, sizeof(view.cluster_id));
+        }
+        begin += size;
+    }
+    return true;
+}
+
+bool
+HGraphRaBitQFusedDataCell::GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
+    if (!GetScoringFilterView(id, view)) {
+        return false;
+    }
+    if (lane_packed_) {
+        view.owned_filter = std::make_shared<ByteBuffer>(one_bit_code_size_, allocator_);
+        RestoreFilter(view.one_bit_code, view.owned_filter->data);
+        view.one_bit_code = view.owned_filter->data;
+    }
+    return true;
+}
+
+bool
+HGraphRaBitQFusedDataCell::GetScoringFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
+    // Logical aliases own codes even when they have no adjacency row.
+    view = {};
+    if (id >= max_capacity_) {
+        return false;
+    }
+    const auto code = GetCodeView(id);
+    view.one_bit_code = code.one_bit_code;
+    view.supplement_code = code.supplement_code;
+    view.cluster_id = code.cluster_id;
+    return true;
+}
+
+void
+HGraphRaBitQFusedDataCell::RestoreFilter(const uint8_t* packed, uint8_t* out) const {
+    const auto bytes = dim_ / 8 * 3;
+    UnpackRaBitQLane(packed, out, dim_);
+    std::memcpy(out + bytes, packed + bytes, one_bit_code_size_ - bytes);
 }
 
 void
@@ -280,10 +366,19 @@ HGraphRaBitQFusedDataCell::SetFusedCodes(InnerIdType id,
     if (external_supplement_ != nullptr) {
         external_supplement_->WriteSupplement(id, supplement_code);
     } else {
-        std::memcpy(record + supplement_offset_, supplement_code, supplement_code_size_);
+        if (record + supplement_offset_ != supplement_code) {
+            std::memcpy(record + supplement_offset_, supplement_code, supplement_code_size_);
+        }
     }
     std::memcpy(record + cluster_id_offset_, &cluster_id, sizeof(cluster_id));
-    std::memcpy(record + one_bit_offset_, one_bit_code, one_bit_code_size_);
+    auto* dst = record + one_bit_offset_;
+    if (lane_packed_) {
+        PackRaBitQLane(one_bit_code, dst, dim_);
+        const auto bytes = dim_ / 8 * 3;
+        std::memcpy(dst + bytes, one_bit_code + bytes, one_bit_code_size_ - bytes);
+    } else {
+        std::memcpy(dst, one_bit_code, one_bit_code_size_);
+    }
 }
 
 void
@@ -372,7 +467,24 @@ HGraphRaBitQFusedDataCell::Serialize(StreamWriter& writer) {
     StreamWriter::WriteString(writer, codec_model_);
     const uint64_t bytes = static_cast<uint64_t>(max_capacity_) * record_size_;
     StreamWriter::WriteObj(writer, bytes);
-    storage_->WriteRecords(writer, max_capacity_);
+    // Size accounting only needs the unchanged record lengths, not canonical bytes.
+    if (!lane_packed_ or writer.IsForSizing()) {
+        storage_->WriteRecords(writer, max_capacity_);
+    } else {
+        // Keep snapshots canonical without mutating records visible to readers.
+        const auto batch = std::max<uint64_t>(1, 65536 / record_size_);
+        ByteBuffer scratch(batch * record_size_, allocator_);
+        for (uint64_t first = 0; first < max_capacity_; first += batch) {
+            const auto count = std::min<uint64_t>(batch, max_capacity_ - first);
+            for (uint64_t i = 0; i < count; ++i) {
+                const auto* src = GetNodeRecord(first + i);
+                auto* dst = scratch.data + i * record_size_;
+                std::memcpy(dst, src, record_size_);
+                UnpackRaBitQLane(src + one_bit_offset_, dst + one_bit_offset_, dim_);
+            }
+            writer.Write(reinterpret_cast<const char*>(scratch.data), count * record_size_);
+        }
+    }
     if (not failed_updates_.empty()) {
         // Write a canonical snapshot even when a previously published file row needs repair.
         const auto size = static_cast<uint64_t>(max_capacity_) * supplement_code_size_;
@@ -495,6 +607,14 @@ HGraphRaBitQFusedDataCell::Deserialize(StreamReader& reader) {
     auto replacement = std::make_unique<AlignedBlockLayout>(record_size_, allocator_);
     replacement->Reserve(max_capacity_);
     replacement->ReadRecords(reader, max_capacity_);
+    if (lane_packed_) {
+        ByteBuffer scratch(dim_ / 8 * 3, allocator_);
+        for (InnerIdType i = 0; i < max_capacity_; ++i) {
+            auto* filter = replacement->GetMutableRecord(i) + one_bit_offset_;
+            PackRaBitQLane(filter, scratch.data, dim_);
+            std::memcpy(filter, scratch.data, dim_ / 8 * 3);
+        }
+    }
     if (external_supplement_ != nullptr) {
         const bool valid_extent =
             supplement_code_size_ != 0 and

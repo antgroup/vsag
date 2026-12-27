@@ -14,6 +14,7 @@
 
 #include "simq_analyzer.h"
 
+#include "analyze_options.h"
 #include "json_types.h"
 
 namespace vsag {
@@ -25,10 +26,20 @@ SIMQAnalyzer::GetStats() {
     return JsonType::Parse(simq_->GetStats());
 }
 
+AnalyzeOptionSupport
+SIMQAnalyzer::make_analyze_support() {
+    AnalyzeOptionSupport analyze_support{false, false, false, ""};
+    analyze_support.base_path_reason = "simq analysis does not use base_path";
+    analyze_support.groundtruth_path_reason = "simq analysis does not use groundtruth_path";
+    analyze_support.save_groundtruth_path_reason =
+        "simq analysis does not use save_groundtruth_path";
+    return analyze_support;
+}
+
 JsonType
-SIMQAnalyzer::AnalyzeIndexBySearch(const SearchRequest& /*request*/) {
-    JsonType stats;
-    return stats;
+SIMQAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
+    // SIMQ query analysis does not compute a recall reference, so the reference stays `none`.
+    return search_analyzer_.AnalyzeIndexBySearch(request);
 }
 
 }  // namespace vsag

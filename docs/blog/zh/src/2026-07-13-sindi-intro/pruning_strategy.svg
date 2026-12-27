@@ -124,7 +124,7 @@
   <rect x="837" y="518" width="466" height="240" class="layer-index"/>
   <text x="1070" y="540" text-anchor="middle" class="subtitle">索引层面：倒排列表侧剪枝</text>
   <text x="1070" y="574" text-anchor="middle" class="small">
-    term_prune_ratio = 0.3，扫描 70% posting
+    term_prune_ratio = 0.3
   </text>
   <rect x="866" y="588" width="404" height="132" class="panel"/>
   <g transform="translate(892,606)">
@@ -133,7 +133,7 @@
     <text x="76" y="25" text-anchor="middle" class="mono">D3</text>
     <rect x="120" width="64" height="38" class="scan"/>
     <text x="152" y="25" text-anchor="middle" class="mono">D8</text>
-    <rect x="196" width="64" height="38" class="scan"/>
+    <rect x="196" width="64" height="38" class="skip"/>
     <text x="228" y="25" text-anchor="middle" class="mono">D1</text>
     <rect x="272" width="64" height="38" class="skip"/>
     <text x="304" y="25" text-anchor="middle" class="mono">D6</text>
@@ -144,13 +144,13 @@
     <text x="76" y="25" text-anchor="middle" class="mono">D2</text>
     <rect x="120" width="64" height="38" class="scan"/>
     <text x="152" y="25" text-anchor="middle" class="mono">D3</text>
-    <rect x="196" width="64" height="38" class="scan"/>
+    <rect x="196" width="64" height="38" class="skip"/>
     <text x="228" y="25" text-anchor="middle" class="mono">D9</text>
     <rect x="272" width="64" height="38" class="skip"/>
     <text x="304" y="25" text-anchor="middle" class="mono">D5</text>
   </g>
-  <path d="M 1164 600 L 1164 700" class="cut"/>
-  <text x="1070" y="742" text-anchor="middle" class="small">每条列表扫描前 70%，跳过后 30%</text>
+  <path d="M 1082 600 L 1082 700" class="cut"/>
+  <text x="1070" y="742" text-anchor="middle" class="small">4 × 0.7 = 2.8，向下取整后扫描前 2 个 posting</text>
 
   <g transform="translate(130,800)">
     <rect width="22" height="18" class="keep"/>

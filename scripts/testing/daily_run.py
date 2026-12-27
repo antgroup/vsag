@@ -10,8 +10,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import signal
+import subprocess
 import sys
 import threading
 import xml.etree.ElementTree as ET
@@ -30,23 +32,137 @@ def test_source(root, test):
     return path
 
 
-def capability_inventory(binary, tests):
-    """Exclude only exact tests unsupported by explicit build capabilities.
+REQUIRED_AVX512_CPU_FLAGS = frozenset({
+    "sse4_1", "avx", "avx2", "fma", "popcnt",
+    "avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512cd",
+})
+REQUIRED_DARWIN_AVX512_FEATURES = frozenset({
+    "SSE4.1", "AVX1.0", "AVX2", "FMA", "POPCNT",
+    "AVX512F", "AVX512DQ", "AVX512BW", "AVX512VL", "AVX512CD",
+})
+NON_X86_MACHINES = frozenset({
+    "aarch64", "arm64", "arm", "armv7l", "armv8l", "ppc64le", "s390x", "riscv64",
+})
 
-    Missing build metadata never authorizes an exclusion. Such tests still run,
-    and any unexpected runtime SKIP fails reconciliation.
+
+def parse_cmake_bool(raw, *, allow_empty_false=False):
+    value = raw.strip().upper()
+    if value in ("ON", "TRUE", "1", "YES", "Y"):
+        return True
+    if value in ("OFF", "FALSE", "0", "NO", "N") or (allow_empty_false and value == ""):
+        return False
+    return None
+
+
+def parse_linux_avx512_flags(cpuinfo_text):
+    matches = re.findall(r"^flags\s*:\s*(.*)$", cpuinfo_text, re.MULTILINE)
+    if not matches:
+        return None
+    per_cpu = [line.split() for line in matches]
+    if any(not tokens for tokens in per_cpu):
+        return None
+    return all(REQUIRED_AVX512_CPU_FLAGS.issubset(tokens) for tokens in per_cpu)
+
+
+def parse_darwin_avx512_features(features_text):
+    tokens = {token.upper() for token in features_text.split() if token}
+    if not tokens:
+        return None
+    return REQUIRED_DARWIN_AVX512_FEATURES.issubset(tokens)
+
+
+def detect_host_capabilities(system=None, machine=None, cpuinfo_path=Path("/proc/cpuinfo")):
+    host_os = platform.system() if system is None else system
+    host_machine = platform.machine() if machine is None else machine
+    host_linux = (host_os == "Linux") if host_os else None
+    machine_lower = (host_machine or "").lower()
+    host_avx512 = None
+    if machine_lower in NON_X86_MACHINES:
+        host_avx512 = False
+    elif machine_lower in ("x86_64", "amd64"):
+        if host_os == "Linux":
+            try:
+                host_avx512 = parse_linux_avx512_flags(Path(cpuinfo_path).read_text(errors="replace"))
+            except OSError:
+                host_avx512 = None
+        elif host_os == "Darwin":
+            try:
+                base = subprocess.run(
+                    ["sysctl", "-n", "machdep.cpu.features"],
+                    capture_output=True, text=True, timeout=5, check=False)
+                if base.returncode == 0 and base.stdout.strip():
+                    combined = base.stdout
+                    leaf7 = subprocess.run(
+                        ["sysctl", "-n", "machdep.cpu.leaf7_features"],
+                        capture_output=True, text=True, timeout=5, check=False)
+                    if leaf7.returncode == 0:
+                        combined = combined + "\n" + leaf7.stdout
+                    host_avx512 = parse_darwin_avx512_features(combined)
+            except (OSError, subprocess.SubprocessError):
+                host_avx512 = None
+    return {"os": host_os or None, "machine": host_machine or None,
+            "linux": host_linux, "avx512": host_avx512}
+
+
+def capability_inventory(binary, tests, host_capabilities=None):
+    """Exclude only exact tests unsupported by deterministic build or platform capabilities.
+
+    Volatile per-runner x86 CPU ISA flags (such as AVX-512) are intentionally
+    kept out of the shared parent plan so sharded lanes share an identical
+    parent digest; those are checked per-shard at execution time. Missing build
+    or platform metadata never authorizes an exclusion, and any unexpected
+    runtime SKIP fails reconciliation.
     """
     cache = binary.parent.parent / "CMakeCache.txt"
     flags = {}
+    simd_flags = {}
+    seen_simd_keys = set()
     evidence = {"cache_sha256": None, "flags": flags}
     if cache.is_file():
         contents = cache.read_bytes()
+        text = contents.decode()
         evidence["cache_sha256"] = hashlib.sha256(contents).hexdigest()
-        for key, value in re.findall(r"^(ENABLE_ASAN|ENABLE_CUDA):BOOL=(ON|OFF)$",
-                                     contents.decode(), re.MULTILINE):
-            if key in flags:
+        seen_build_keys = set()
+        for key, value in re.findall(r"^(ENABLE_ASAN|ENABLE_CUDA):BOOL=([^\r\n]*)$",
+                                     text, re.MULTILINE):
+            if key in seen_build_keys:
                 raise dp.PlanError("Duplicate build capability: " + key)
-            flags[key] = value == "ON"
+            seen_build_keys.add(key)
+            parsed = parse_cmake_bool(value, allow_empty_false=False)
+            if parsed is not None:
+                flags[key] = parsed
+        for key, value in re.findall(
+                r"^(DISABLE_(?:SSE|AVX|AVX2|AVX512)_FORCE):BOOL=([^\r\n]*)$",
+                text, re.MULTILINE):
+            if key in seen_simd_keys:
+                raise dp.PlanError("Duplicate build capability: " + key)
+            seen_simd_keys.add(key)
+            parsed = parse_cmake_bool(value, allow_empty_false=False)
+            if parsed is not None:
+                simd_flags[key] = parsed
+        for key, value in re.findall(
+                r"^(COMPILER_(?:SSE|AVX|AVX2|AVX512)_SUPPORTED):INTERNAL=([^\r\n]*)$",
+                text, re.MULTILINE):
+            if key in seen_simd_keys:
+                raise dp.PlanError("Duplicate build capability: " + key)
+            seen_simd_keys.add(key)
+            parsed = parse_cmake_bool(value, allow_empty_false=True)
+            if parsed is not None:
+                simd_flags[key] = parsed
+        disable_keys = ("DISABLE_SSE_FORCE", "DISABLE_AVX_FORCE",
+                        "DISABLE_AVX2_FORCE", "DISABLE_AVX512_FORCE")
+        compiler_keys = ("COMPILER_SSE_SUPPORTED", "COMPILER_AVX_SUPPORTED",
+                         "COMPILER_AVX2_SUPPORTED", "COMPILER_AVX512_SUPPORTED")
+        if (any(simd_flags.get(key) is True for key in disable_keys)
+                or any(simd_flags.get(key) is False for key in compiler_keys)):
+            flags["ENABLE_AVX512"] = False
+        elif (all(simd_flags.get(key) is False for key in disable_keys)
+              and all(simd_flags.get(key) is True for key in compiler_keys)):
+            flags["ENABLE_AVX512"] = True
+    host = detect_host_capabilities() if host_capabilities is None else host_capabilities
+    platform_evidence = {"os": host.get("os"), "machine": host.get("machine"),
+                         "linux": host.get("linux")}
+    capabilities = {**flags, "HOST_LINUX": platform_evidence["linux"]}
     rules = [
         ("Kmeans bounds the resident pass by a named budget only",
          "src/impl/cluster/kmeans_cluster_test.cpp", "ENABLE_CUDA", False,
@@ -54,13 +170,19 @@ def capability_inventory(binary, tests):
         ("DefaultAllocator Reallocate Failure Keeps Tracking",
          "src/impl/allocator/default_allocator_test.cpp", "ENABLE_ASAN", True,
          "ASan aborts allocation-failure probes; this case remains selected in non-ASan builds"),
+        ("RaBitQ unpacks eight bit planes into exact bytes and their sum",
+         "src/simd/rabitq_simd_test.cpp", "ENABLE_AVX512", False,
+         "AVX-512 disabled or unsupported in this build; AVX-512 eight-plane unpack kernel is not validated"),
+        ("Optimistic reverse edge linking via VSAG_OPTIMISTIC_EDGE",
+         "src/impl/pruning_strategy_test.cpp", "HOST_LINUX", False,
+         "Non-Linux host lacks /proc/self/exe; optimistic reverse-edge subprocess test is not validated"),
     ]
     selected, excluded = [], []
     for test in tests:
         source = test["source_file"].replace("\\", "/")
         match = next((r for r in rules if test["name"] == r[0]
                       and (source == r[1] or source.endswith("/" + r[1]))
-                      and flags.get(r[2]) is r[3]), None)
+                      and capabilities.get(r[2]) is r[3]), None)
         if match:
             excluded.append({"test": test, "reason": match[4],
                              "capability": match[2], "value": match[3]})
@@ -68,7 +190,9 @@ def capability_inventory(binary, tests):
             selected.append(test)
     if {t["name"].lower() for t in selected} & {e["test"]["name"].lower() for e in excluded}:
         raise dp.PlanError("Capability exclusion splits a case-insensitive Catch2 group")
-    return selected, {"build_capabilities": evidence, "exclusions": excluded}
+    return selected, {"build_capabilities": evidence,
+                      "platform_capabilities": platform_evidence,
+                      "exclusions": excluded}
 
 
 def inventory_timeout(deadline, maximum=120):
@@ -350,21 +474,34 @@ def main():
     dp.write(output / "plan.json", plan)
     if args.plan_only:
         return 0
+    host_capabilities = detect_host_capabilities()
     records = []
+    runnable = []
+    for i, unit in enumerate(plan["selected"]):
+        exclusion = dp.match_runtime_capability_exclusion(unit, host_capabilities)
+        if exclusion is not None:
+            record = {"key": unit["key"], "status": "capability_excluded",
+                      "seconds": 0.0, "tests": [], "exclusion": exclusion}
+            records.append(record)
+            print(json.dumps({"case": unit["tests"][0]["name"], "key": unit["key"],
+                              "status": record["status"], "seconds": 0.0}), flush=True)
+        else:
+            runnable.append((i, unit))
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         pending = [pool.submit(run_unit, u, i, output, args.timeout, cancel, deadline)
-                   for i, u in enumerate(plan["selected"])]
+                   for i, u in runnable]
         for future in as_completed(pending):
             records.append(future.result())
     result = dp.sealed({"schema_version": 1, "kind": "daily-result", "plan": plan,
-                        "lane": args.lane, "records": records})
+                        "lane": args.lane, "host_capabilities": host_capabilities,
+                        "records": records})
     dp.write(output / "daily-result.json", result)
     units = {u["key"]: u for u in plan["selected"]}
     blocking = False
     for record in records:
         if dp.advisory_rotation_timeout(plan, args.lane, units[record["key"]], record):
             print(f"::warning::Nightly rotation timed out in {args.lane}: {record['key']}")
-        elif record["status"] != "passed":
+        elif record["status"] not in ("passed", "capability_excluded"):
             blocking = True
     return int(blocking)
 

@@ -109,13 +109,20 @@ public:
      * result ordering instead of their built-in vector metric. Graph traversal can
      * score filtered IDs to keep the graph connected, but filtered IDs are never
      * returned as results.
+     * For IVF trained with kmedoids and no explicit bucket_ids_, this callback first
+     * scores the document ID of every medoid to select buckets. Routing does not
+     * apply candidate filters. All medoid IDs must remain scoreable.
      * IVF parallel search may invoke this callback and the request filter concurrently.
      * Both must support concurrent calls, including any captured/shared state. Filter
      * decisions must be stable within a request and independent of call order. Scores
      * must be stable within a request and independent of batch composition or call order.
-     * IVF applies attribute filtering before scoring, then checks the local top-k score
-     * threshold before invoking the request filter. Rejected candidates never enter
-     * the result heap; candidates that cannot improve a full heap skip the filter.
+     * IVF applies attribute filtering before scoring. With an attribute index and both
+     * attribute and request filtering enabled, searches without a configured timeout
+     * filter candidates in global score order using a bounded parallel rank window.
+     * Ranked admission does not evict heap entries; untested candidates are not
+     * reported as filter rejects or evictions in reasoning diagnostics.
+     * Other searches check the local top-k score threshold before invoking the request
+     * filter. Rejected candidates never enter the result heap.
      */
     SearchDistanceBatchFunc distance_batch_func_{nullptr};
 

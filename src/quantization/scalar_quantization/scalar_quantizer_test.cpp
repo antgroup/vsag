@@ -99,6 +99,38 @@ TEST_CASE("SQ4 Serialize and Deserialize", "[ut][SQ4Quantizer]") {
     }
 }
 
+TEST_CASE("SQ4 rounds each packed coordinate to the nearest level", "[ut][SQ4Quantizer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    SQ4Quantizer<MetricType::METRIC_TYPE_L2SQR> quantizer(3, allocator.get());
+    const float train[] = {0, 0, 0, 15, 15, 15};
+    const float values[] = {7.25F, 7.5F, 14.75F, 7.75F, -1, 16};
+    const std::vector<uint8_t> expected = {0x87, 0x0F, 0x08, 0x0F};
+    std::vector<uint8_t> codes(expected.size());
+    REQUIRE(quantizer.Train(train, 2));
+    REQUIRE(quantizer.EncodeBatch(values, codes.data(), 2));
+    REQUIRE(codes == expected);
+}
+
+TEST_CASE("SQ8 nearest encoding uses the existing decoder grid", "[ut][SQ8Quantizer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    SQ8Quantizer<MetricType::METRIC_TYPE_L2SQR> quantizer(1, allocator.get());
+    const float train[] = {0, 255};
+    const float values[] = {-2, std::nextafter(0.5F, 0.0F), 0.5F, 127.5F, 253.75F, 257};
+    const std::vector<uint8_t> expected = {0, 0, 1, 128, 254, 255};
+    std::vector<uint8_t> codes(expected.size());
+    REQUIRE(quantizer.Train(train, 2));
+    REQUIRE(quantizer.EncodeBatch(values, codes.data(), expected.size()));
+    REQUIRE(codes == expected);
+    for (uint64_t i = 0; i < expected.size(); ++i) {
+        uint8_t single = 0;
+        float decoded = 0;
+        REQUIRE(quantizer.EncodeOne(values + i, &single));
+        REQUIRE(single == codes[i]);
+        REQUIRE(quantizer.DecodeOne(&single, &decoded));
+        REQUIRE(decoded == static_cast<float>(single));
+    }
+}
+
 TEST_CASE("SQ8 Encode handles NaN delta before uint8 cast", "[ut][SQ8Quantizer]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     SQ8Quantizer<MetricType::METRIC_TYPE_L2SQR> quantizer(2, allocator.get());
@@ -111,10 +143,10 @@ TEST_CASE("SQ8 Encode handles NaN delta before uint8 cast", "[ut][SQ8Quantizer]"
     REQUIRE(quantizer.EncodeOne(query.data(), codes.data()));
     REQUIRE(quantizer.DecodeOne(codes.data(), decoded.data()));
     REQUIRE(codes[0] == 0);
-    REQUIRE(codes[1] == static_cast<uint8_t>(255.0F * 0.5F));
+    REQUIRE(codes[1] == 128);
     REQUIRE(std::isfinite(decoded[0]));
     REQUIRE(std::abs(decoded[0]) <= 1e-6F);
-    REQUIRE(std::abs(decoded[1] - 127.0F / 255.0F) <= 1e-6F);
+    REQUIRE(std::abs(decoded[1] - 128.0F / 255.0F) <= 1e-6F);
 }
 
 TEST_CASE("SQ4 Encode handles NaN delta before uint8 cast", "[ut][SQ4Quantizer]") {
@@ -129,10 +161,10 @@ TEST_CASE("SQ4 Encode handles NaN delta before uint8 cast", "[ut][SQ4Quantizer]"
     REQUIRE(quantizer.EncodeOne(query.data(), codes.data()));
     REQUIRE(quantizer.DecodeOne(codes.data(), decoded.data()));
     REQUIRE((codes[0] & 0x0F) == 0);
-    REQUIRE(((codes[0] >> 4) & 0x0F) == static_cast<uint8_t>(15.0F * 0.5F));
+    REQUIRE(((codes[0] >> 4) & 0x0F) == 8);
     REQUIRE(std::isfinite(decoded[0]));
     REQUIRE(std::abs(decoded[0]) <= 1e-6F);
-    REQUIRE(std::abs(decoded[1] - 7.0F / 15.0F) <= 1e-6F);
+    REQUIRE(std::abs(decoded[1] - 8.0F / 15.0F) <= 1e-6F);
 }
 
 template <MetricType metric>

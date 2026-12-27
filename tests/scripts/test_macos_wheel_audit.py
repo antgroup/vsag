@@ -57,9 +57,10 @@ class MacOSWheelAuditTest(unittest.TestCase):
         self.assertIn("passed", self.check())
 
     def test_eval_exports_match_the_packaged_header_exactly(self):
+        # vsag_string_destroy belongs to the core C API header, not the eval header.
         symbols = ("_vsag_init\n_vsag_destroy\n_vsag_eval_build\n_vsag_eval_search\n"
-                   "_vsag_eval_set_num_threads_building\n_vsag_string_destroy")
-        self.assertIn("exports=6", self.check(include_eval=True, symbol=symbols))
+                   "_vsag_eval_set_num_threads_building")
+        self.assertIn("exports=5", self.check(include_eval=True, symbol=symbols))
         for exports in (symbols.replace("\n_vsag_eval_build", ""), symbols + "\n_vsag_eval_extra"):
             with self.subTest(exports=exports), self.assertRaisesRegex(ValueError, "export mismatch"):
                 self.check(include_eval=True, symbol=exports)

@@ -19,9 +19,16 @@
 #include <cstring>
 
 #include "attr/argparse.h"
+#include "d2_graph.h"
+#include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "dataset_impl.h"
 #include "hgraph.h"  // IWYU pragma: keep
+#include "impl/bitset/fast_bitset.h"
+#include "impl/bitset/sparse_bitset.h"
+#include "impl/filter/black_list_filter.h"
+#include "impl/filter/combined_filter.h"
+#include "impl/filter/inner_id_wrapper_filter.h"
 #include "impl/filter/iterator_filter.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/query_computer_pool.h"
@@ -33,6 +40,242 @@
 
 namespace vsag {
 namespace {
+constexpr uint64_t ORDINARY_SCAN_ID_LIMIT = 1024;
+
+// Only bypass heap replay when every returned rank is unambiguous. Include the
+// first discarded candidate so a tie across the top-k boundary also falls back.
+bool
+try_select_unique_topk(const DistanceHeap& heap, uint64_t k, DistanceRecordVector& records) {
+    const auto size = heap.Size();
+    if (size < 64 or k > size / 2 or heap.StoresAuxiliary()) {
+        return false;
+    }
+    const auto* data = heap.GetData();
+    if (std::any_of(data, data + size, [](const auto& item) { return std::isnan(item.first); })) {
+        return false;
+    }
+    records.resize(k + 1);
+    std::partial_sort_copy(
+        data, data + size, records.begin(), records.end(), DistanceHeap::CompareMax{});
+    for (uint64_t i = 0; i < k; ++i) {
+        if (records[i].first == records[i + 1].first) {
+            records.clear();
+            return false;
+        }
+    }
+    records.pop_back();
+    return true;
+}
+
+class FusedLabelFilter final : public Filter {
+public:
+    FusedLabelFilter(FilterPtr filter,
+                     FilterPtr deleted,
+                     const LabelTable& labels,
+                     uint64_t identity_limit)
+        : filter_(std::move(filter)),
+          deleted_(std::move(deleted)),
+          labels_(labels),
+          identity_limit_(identity_limit) {
+    }
+
+    [[nodiscard]] bool
+    CheckValid(int64_t id) const override {
+        return id >= 0 and (deleted_ == nullptr or deleted_->CheckValid(id)) and
+               filter_->CheckValid(static_cast<uint64_t>(id) < identity_limit_
+                                       ? id
+                                       : labels_.GetLabelById(static_cast<InnerIdType>(id)));
+    }
+
+    [[nodiscard]] float
+    ValidRatio() const override {
+        return filter_->ValidRatio();
+    }
+
+    [[nodiscard]] Distribution
+    FilterDistribution() const override {
+        return filter_->FilterDistribution();
+    }
+
+    void
+    GetValidIds(const int64_t** ids, int64_t& count) const override {
+        filter_->GetValidIds(ids, count);
+    }
+
+    const uint8_t*
+    GetValidBitmap(uint64_t* size) const override {
+        if (identity_limit_ > 0 and deleted_ == nullptr) {
+            uint64_t source_size = 0;
+            const auto* bitmap = filter_->GetValidBitmap(&source_size);
+            if (size != nullptr) {
+                *size = std::min(source_size, identity_limit_);
+            }
+            return bitmap;
+        }
+        if (size != nullptr) {
+            *size = 0;
+        }
+        return nullptr;
+    }
+
+private:
+    FilterPtr filter_;
+    FilterPtr deleted_;
+    const LabelTable& labels_;
+    uint64_t identity_limit_;
+};
+
+// A sample selects whether to enumerate the predicate. Scan routing uses the exact enumeration.
+class PreparedSearchFilter final : public Filter {
+public:
+    PreparedSearchFilter(FilterPtr source,
+                         InnerIdType count,
+                         float scan_threshold,
+                         Allocator* allocator,
+                         uint64_t max_materialized_ids,
+                         Vector<InnerIdType>* attribute_ids = nullptr,
+                         const FilterPtr& remaining_filter = nullptr,
+                         Timer* time_cost = nullptr,
+                         const Vector<InnerIdType>* unfinished_ids = nullptr)
+        : source_(std::move(source)), ids_(allocator) {
+        const auto ready = [unfinished_ids](InnerIdType id) {
+            return unfinished_ids == nullptr or
+                   not std::binary_search(unfinished_ids->begin(), unfinished_ids->end(), id);
+        };
+        const auto expired = [time_cost]() {
+            return time_cost != nullptr and time_cost->CheckOvertime();
+        };
+        if (expired()) {
+            return;
+        }
+        if (attribute_ids != nullptr) {
+            ids_ = std::move(*attribute_ids);
+            uint64_t kept = 0;
+            for (uint64_t i = 0; i < ids_.size(); ++i) {
+                if (i % 64 == 0 and expired()) {
+                    ids_.clear();
+                    return;
+                }
+                const auto id = ids_[i];
+                if (id < count and ready(id) and
+                    (remaining_filter == nullptr or remaining_filter->CheckValid(id))) {
+                    ids_[kept++] = id;
+                }
+            }
+            ids_.resize(kept);
+            complete_ = true;
+            ratio_ =
+                count == 0 ? 0.0F : static_cast<float>(ids_.size()) / static_cast<float>(count);
+            return;
+        }
+        // Read the caller's hint once, including for small sets that are fully enumerated.
+        const float hinted_ratio = source_->ValidRatio();
+        constexpr uint64_t sample_limit = 256;
+        const auto samples = std::min<uint64_t>(count, sample_limit);
+        uint64_t accepted = 0;
+        uint64_t random = 73;
+        for (uint64_t i = 0; i < samples; ++i) {
+            if (i % 64 == 0 and expired()) {
+                return;
+            }
+            const uint64_t begin = i * count / samples;
+            const uint64_t end = (i + 1) * count / samples;
+            random = random * 6364136223846793005ULL + 1442695040888963407ULL;
+            const auto id = static_cast<InnerIdType>(begin + random % (end - begin));
+            accepted += static_cast<uint64_t>(ready(id) and source_->CheckValid(id));
+        }
+        ratio_ = samples == 0 ? 0.0F : static_cast<float>(accepted) / static_cast<float>(samples);
+        const bool enumerate =
+            count <= sample_limit or
+            (scan_threshold > 0.0F and
+             (hinted_ratio <= scan_threshold or ratio_ <= std::min(1.0F, 2.0F * scan_threshold)));
+        if (enumerate) {
+            accepted = 0;
+            for (InnerIdType id = 0; id < count; ++id) {
+                if (id % 64 == 0 and expired()) {
+                    ids_.clear();
+                    return;
+                }
+                if (ready(id) and source_->CheckValid(id)) {
+                    ++accepted;
+                    if (materialized_) {
+                        if (ids_.size() == max_materialized_ids) {
+                            Vector<InnerIdType> empty(allocator);
+                            ids_.swap(empty);
+                            materialized_ = false;
+                        } else {
+                            ids_.push_back(id);
+                        }
+                    }
+                    // Stop as soon as the matching set is too dense for a scan. No N-byte
+                    // bitmap or second copy of a dense attribute result is needed.
+                    if (scan_threshold > 0.0F and
+                        static_cast<float>(accepted) / static_cast<float>(count) > scan_threshold) {
+                        Vector<InnerIdType> empty(allocator);
+                        ids_.swap(empty);
+                        return;
+                    }
+                }
+            }
+            complete_ = true;
+            ratio_ = count == 0 ? 0.0F : static_cast<float>(accepted) / static_cast<float>(count);
+        }
+    }
+
+    [[nodiscard]] bool
+    CheckValid(int64_t id) const override {
+        if (complete_ and materialized_) {
+            return id >= 0 and
+                   static_cast<uint64_t>(id) <= std::numeric_limits<InnerIdType>::max() and
+                   std::binary_search(ids_.begin(), ids_.end(), static_cast<InnerIdType>(id));
+        }
+        return source_->CheckValid(id);
+    }
+
+    [[nodiscard]] float
+    ValidRatio() const override {
+        return ratio_;
+    }
+
+    [[nodiscard]] Distribution
+    FilterDistribution() const override {
+        return source_->FilterDistribution();
+    }
+
+    void
+    GetValidIds(const int64_t** ids, int64_t& count) const override {
+        source_->GetValidIds(ids, count);
+    }
+
+    const uint8_t*
+    GetValidBitmap(uint64_t* size) const override {
+        if (complete_ and materialized_) {
+            if (size != nullptr) {
+                *size = 0;
+            }
+            return nullptr;
+        }
+        return source_->GetValidBitmap(size);
+    }
+
+    [[nodiscard]] bool
+    ShouldScan(float threshold) const {
+        return complete_ and threshold > 0.0F and ratio_ <= threshold;
+    }
+
+    [[nodiscard]] const Vector<InnerIdType>*
+    ValidIds() const {
+        return materialized_ ? &ids_ : nullptr;
+    }
+
+private:
+    FilterPtr source_;
+    Vector<InnerIdType> ids_;
+    float ratio_{1.0F};
+    bool complete_{false};
+    bool materialized_{true};
+};
+
 // Pin one deletion generation while filtering; release it before any label lookup.
 void
 filter_deleted_candidates(const DistHeapPtr& result,
@@ -65,6 +308,46 @@ struct HGraphVisitedListGuard {
         }
     }
 };
+
+// Reorder decision extracted as a pure function to eliminate 3 copy-paste sites.
+// Returns which flatten to use for reorder. NONE means skip reorder.
+enum class ReorderTarget : uint8_t { NONE = 0, REORDER_FLATTEN = 1, BASIC_FLATTEN = 2 };
+
+[[nodiscard]] constexpr ReorderTarget
+choose_reorder_target(bool use_reorder, bool enable_reorder, bool rabitq_one_bit_search) {
+    if (use_reorder and enable_reorder) {
+        return ReorderTarget::REORDER_FLATTEN;
+    }
+    if (enable_reorder and rabitq_one_bit_search) {
+        return ReorderTarget::BASIC_FLATTEN;
+    }
+    return ReorderTarget::NONE;
+}
+
+// ChooseReorderTarget truth table pinned by compile-time checks.
+// The first three static_asserts guard enum integrity; the remaining
+// checks lock every input combination of the constexpr helper, so
+// changing the decision logic, reordering enum values, or adding a
+// branch will fire a static_assert at build time.
+static_assert(static_cast<uint8_t>(ReorderTarget::NONE) == 0U,
+              "ReorderTarget::NONE must be 0 (no-op)");
+static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) >
+                  static_cast<uint8_t>(ReorderTarget::NONE),
+              "BASIC_FLATTEN must be reachable only as a non-null destination");
+static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) >
+                  static_cast<uint8_t>(ReorderTarget::NONE),
+              "REORDER_FLATTEN must be reachable only as a non-null destination");
+static_assert(choose_reorder_target(false, false, false) == ReorderTarget::NONE, "(F,F,F) -> NONE");
+static_assert(choose_reorder_target(false, false, true) == ReorderTarget::NONE, "(F,F,T) -> NONE");
+static_assert(choose_reorder_target(false, true, false) == ReorderTarget::NONE, "(F,T,F) -> NONE");
+static_assert(choose_reorder_target(false, true, true) == ReorderTarget::BASIC_FLATTEN,
+              "(F,T,T) -> BASIC_FLATTEN");
+static_assert(choose_reorder_target(true, false, false) == ReorderTarget::NONE, "(T,F,F) -> NONE");
+static_assert(choose_reorder_target(true, false, true) == ReorderTarget::NONE, "(T,F,T) -> NONE");
+static_assert(choose_reorder_target(true, true, false) == ReorderTarget::REORDER_FLATTEN,
+              "(T,T,F) -> REORDER_FLATTEN");
+static_assert(choose_reorder_target(true, true, true) == ReorderTarget::REORDER_FLATTEN,
+              "(T,T,T) -> REORDER_FLATTEN");
 
 }  // namespace
 
@@ -260,23 +543,20 @@ HGraph::KnnSearch(const DatasetPtr& query,
                                                    &ctx,
                                                    rabitq_candidates_ptr);
 
-            if (use_reorder_ and search_param.enable_reorder) {
+            auto reorder_target_itr = choose_reorder_target(
+                use_reorder_, search_param.enable_reorder, params.rabitq_one_bit_search);
+            if (reorder_target_itr != ReorderTarget::NONE) {
                 this->reorder(query_data,
-                              this->get_reorder_codes(),
+                              reorder_target_itr == ReorderTarget::REORDER_FLATTEN
+                                  ? this->get_reorder_codes()
+                                  : this->basic_flatten_codes_,
                               search_result,
                               k,
                               iter_filter_ctx,
                               ctx,
-                              rabitq_candidates_ptr,
-                              threshold);
-            } else if (search_param.enable_reorder and params.rabitq_one_bit_search) {
-                this->reorder(query_data,
-                              this->basic_flatten_codes_,
-                              search_result,
-                              k,
-                              iter_filter_ctx,
-                              ctx,
-                              nullptr,
+                              reorder_target_itr == ReorderTarget::REORDER_FLATTEN
+                                  ? rabitq_candidates_ptr
+                                  : nullptr,
                               threshold);
             }
         }
@@ -338,6 +618,13 @@ HGraph::KnnSearch(const DatasetPtr& query,
     }
 }
 
+// Overload for standard (non-iterator) search: supports RaBitQ fused fast path,
+// parallel multi-thread search, and fused_search_finalized tracking.
+// The fused fast path is taken only when find_duplicate is false and
+// (parallel_search_thread_count <= 1 OR support_duplicate_
+//  OR rabitq_fused_datacell_->HasExternalSupplement()).
+// When HasExternalSupplement() is true the fused path also runs with
+// parallel_search_thread_count > 1 and support_duplicate_ == false.
 template <InnerSearchMode mode>
 DistHeapPtr
 HGraph::search_one_graph(const void* query,
@@ -389,7 +676,10 @@ HGraph::search_one_graph(const void* query,
     const bool parallel_search_requested = inner_search_param.parallel_search_thread_count > 1;
     const bool has_parallel_search_executor =
         this->thread_pool_ != nullptr and static_cast<bool>(this->parallel_searcher_);
-    if (result == nullptr and parallel_search_requested and has_parallel_search_executor) {
+    const bool run_inline_on_current_pool =
+        has_parallel_search_executor and this->thread_pool_->IsCurrentThread();
+    if (result == nullptr and parallel_search_requested and has_parallel_search_executor and
+        not run_inline_on_current_pool) {
         result = this->parallel_searcher_->Search(
             graph,
             flatten,
@@ -400,7 +690,8 @@ HGraph::search_one_graph(const void* query,
             ctx,
             rabitq_candidates == nullptr ? nullptr : &rabitq_candidates->generic);
     } else if (result == nullptr) {
-        if (parallel_search_requested and ctx != nullptr and ctx->stats != nullptr) {
+        if (parallel_search_requested and not run_inline_on_current_pool and ctx != nullptr and
+            ctx->stats != nullptr) {
             ctx->stats->parallel_search_fallback_count.fetch_add(1, std::memory_order_relaxed);
         }
         result = this->searcher_->Search(
@@ -419,6 +710,9 @@ HGraph::search_one_graph(const void* query,
     return result;
 }
 
+// Overload for iterator-based search (paged KnnSearch): supports RaBitQ fused
+// fast path on first use only (via IsFirstUsed). Does NOT support parallel search
+// because iterator state (discard heap, pagination) must remain serial.
 template <InnerSearchMode mode>
 DistHeapPtr
 HGraph::search_one_graph(const void* query,
@@ -483,7 +777,9 @@ HGraph::brute_force_search(const void* query,
                            int64_t topk,
                            float radius,
                            QueryContext* ctx,
-                           const std::optional<float>& threshold) const {
+                           const std::optional<float>& threshold,
+                           const Vector<InnerIdType>* valid_ids,
+                           Timer* time_cost) const {
     auto codes_lock = make_search_read_lock(this->persistent_codes_mutex_);
     Allocator* alloc = (ctx != nullptr && ctx->alloc != nullptr) ? ctx->alloc : this->allocator_;
 
@@ -520,14 +816,36 @@ HGraph::brute_force_search(const void* query,
     Vector<InnerIdType> batch_ids(brute_force_batch_size, alloc);
     Vector<float> batch_dists(brute_force_batch_size, alloc);
 
-    InnerIdType cursor = 0;
-    while (cursor < total) {
+    uint64_t cursor = 0;
+    const uint64_t scan_count = valid_ids == nullptr ? total : valid_ids->size();
+    // The publication watermark can cover holes left by slower Add workers. The codes lock
+    // pins this readiness map until all distance batches finish; never score an unfinished slot.
+    const bool has_pending_writes = not this->pending_code_writes_.empty();
+    while (cursor < scan_count) {
+        if (time_cost != nullptr and time_cost->CheckOvertime()) {
+            if (ctx != nullptr and ctx->stats != nullptr) {
+                ctx->stats->is_timeout.store(true, std::memory_order_relaxed);
+            }
+            break;
+        }
         InnerIdType batch_count = 0;
-        while (cursor < total && batch_count < brute_force_batch_size) {
-            if (filter == nullptr || filter->CheckValid(cursor)) {
-                batch_ids[batch_count++] = cursor;
+        while (cursor < scan_count && batch_count < brute_force_batch_size) {
+            const auto id =
+                valid_ids == nullptr ? static_cast<InnerIdType>(cursor) : (*valid_ids)[cursor];
+            if (id < total and
+                (not has_pending_writes or
+                 this->pending_code_writes_.find(id) == this->pending_code_writes_.end()) and
+                (valid_ids != nullptr or filter == nullptr or filter->CheckValid(id))) {
+                batch_ids[batch_count++] = id;
             }
             ++cursor;
+            if (valid_ids == nullptr and (cursor % brute_force_batch_size) == 0 and
+                time_cost != nullptr and time_cost->CheckOvertime()) {
+                if (ctx != nullptr and ctx->stats != nullptr) {
+                    ctx->stats->is_timeout.store(true, std::memory_order_relaxed);
+                }
+                return result;
+            }
         }
         if (batch_count == 0) {
             continue;
@@ -555,7 +873,9 @@ HGraph::brute_force_search<InnerSearchMode::KNN_SEARCH>(const void*,
                                                         int64_t,
                                                         float,
                                                         QueryContext*,
-                                                        const std::optional<float>&) const;
+                                                        const std::optional<float>&,
+                                                        const Vector<InnerIdType>*,
+                                                        Timer*) const;
 
 template DistHeapPtr
 HGraph::brute_force_search<InnerSearchMode::RANGE_SEARCH>(const void*,
@@ -563,7 +883,9 @@ HGraph::brute_force_search<InnerSearchMode::RANGE_SEARCH>(const void*,
                                                           int64_t,
                                                           float,
                                                           QueryContext*,
-                                                          const std::optional<float>&) const;
+                                                          const std::optional<float>&,
+                                                          const Vector<InnerIdType>*,
+                                                          Timer*) const;
 
 DatasetPtr
 HGraph::RangeSearch(const DatasetPtr& query,
@@ -651,8 +973,15 @@ HGraph::search_range_with_request(const SearchRequest& request,
     MCIHybridSearchResult mci_result(params, filter);
     if (params.brute_force_threshold > 0.0F &&
         mci_result.valid_ratio <= params.brute_force_threshold) {
-        search_result = this->brute_force_search<InnerSearchMode::RANGE_SEARCH>(
-            raw_query, filter, request.limited_size_, request.radius_, &ctx);
+        search_result =
+            this->brute_force_search<InnerSearchMode::RANGE_SEARCH>(raw_query,
+                                                                    filter,
+                                                                    request.limited_size_,
+                                                                    request.radius_,
+                                                                    &ctx,
+                                                                    request.threshold_,
+                                                                    nullptr,
+                                                                    search_param.time_cost.get());
         brute_force_used = true;
         mci_result.route = "brute_force";
     } else {
@@ -671,23 +1000,21 @@ HGraph::search_range_with_request(const SearchRequest& request,
                                                rabitq_candidates_ptr);
     }
 
-    if (mci_result.route != "mci" && not brute_force_used && use_reorder_ &&
-        search_param.enable_reorder) {
-        this->reorder(raw_query,
-                      this->get_reorder_codes(),
-                      search_result,
-                      request.limited_size_,
-                      nullptr,
-                      ctx,
-                      rabitq_candidates_ptr);
-    } else if (mci_result.route != "mci" && not brute_force_used && search_param.enable_reorder &&
-               params.rabitq_one_bit_search) {
-        this->reorder(raw_query,
-                      this->basic_flatten_codes_,
-                      search_result,
-                      request.limited_size_,
-                      nullptr,
-                      ctx);
+    if (mci_result.route != "mci" && not brute_force_used) {
+        auto reorder_target_range = choose_reorder_target(
+            use_reorder_, search_param.enable_reorder, params.rabitq_one_bit_search);
+        if (reorder_target_range != ReorderTarget::NONE) {
+            this->reorder(
+                raw_query,
+                reorder_target_range == ReorderTarget::REORDER_FLATTEN ? this->get_reorder_codes()
+                                                                       : this->basic_flatten_codes_,
+                search_result,
+                request.limited_size_,
+                nullptr,
+                ctx,
+                reorder_target_range == ReorderTarget::REORDER_FLATTEN ? rabitq_candidates_ptr
+                                                                       : nullptr);
+        }
     }
 
     if (mci_result.route != "mci") {
@@ -709,50 +1036,134 @@ HGraph::search_range_with_request(const SearchRequest& request,
 }
 
 [[nodiscard]] DatasetPtr
-HGraph::SearchWithRequest(const SearchRequest& request) const {
-    ValidateSearchThreshold(request.threshold_);
+HGraph::search_iterator_with_request(const SearchRequest& request) const {
+    CHECK_ARGUMENT(request.query_ != nullptr, "iterator search requires a query");
+    CHECK_ARGUMENT(request.query_->GetNumElements() == 1,
+                   "iterator-based search only supports single query (NumElements=1)");
+    CHECK_ARGUMENT(request.p_iter_ctx_ != nullptr,
+                   "p_iter_ctx_ must be non-null when enable_iterator_search_ is true");
+    CHECK_ARGUMENT(request.mode_ != SearchMode::RANGE_SEARCH,
+                   "iterator search only supports KNN, not range search");
+    CHECK_ARGUMENT(request.distance_batch_func_ == nullptr,
+                   "iterator search does not support custom query scoring");
+    CHECK_ARGUMENT(not request.enable_attribute_filter_,
+                   "iterator search does not support attribute filters");
+    CHECK_ARGUMENT(request.expected_labels_.empty(),
+                   "iterator search does not support reasoning (expected_labels_)");
 
-    // Iterator search: delegate to the iterator-aware KnnSearch overload.
-    if (request.enable_iterator_search_) {
-        CHECK_ARGUMENT(request.query_ != nullptr, "iterator search requires a query");
-        CHECK_ARGUMENT(request.query_->GetNumElements() == 1,
-                       "iterator-based search only supports single query (NumElements=1)");
-        CHECK_ARGUMENT(request.p_iter_ctx_ != nullptr,
-                       "p_iter_ctx_ must be non-null when enable_iterator_search_ is true");
-        CHECK_ARGUMENT(request.mode_ != SearchMode::RANGE_SEARCH,
-                       "iterator search only supports KNN, not range search");
-        CHECK_ARGUMENT(request.distance_batch_func_ == nullptr,
-                       "iterator search does not support custom query scoring");
-        CHECK_ARGUMENT(not request.enable_attribute_filter_,
-                       "iterator search does not support attribute filters");
-        CHECK_ARGUMENT(request.expected_labels_.empty(),
-                       "iterator search does not support reasoning (expected_labels_)");
+    // Match the non-iterator path: request.threshold_ is the sole source of
+    // distance bounding.  Erase any "threshold" key from the params JSON so
+    // that the delegated overload sees only the value we explicitly forward.
+    JsonType iterator_params =
+        JsonType::Parse(request.params_str_.empty() ? "{}" : request.params_str_, true);
+    iterator_params.Erase("threshold");
+    if (request.threshold_.has_value()) {
+        iterator_params["threshold"].SetDouble(static_cast<double>(request.threshold_.value()));
+    }
 
-        // Match the non-iterator path: request.threshold_ is the sole source of
-        // distance bounding.  Erase any "threshold" key from the params JSON so
-        // that the delegated overload sees only the value we explicitly forward.
-        JsonType iterator_params =
-            JsonType::Parse(request.params_str_.empty() ? "{}" : request.params_str_, true);
-        iterator_params.Erase("threshold");
-        if (request.threshold_.has_value()) {
-            iterator_params["threshold"].SetDouble(static_cast<double>(request.threshold_.value()));
+    return this->KnnSearch(request.query_,
+                           request.topk_,
+                           iterator_params.Dump(),
+                           request.filter_,
+                           request.search_allocator_,
+                           *request.p_iter_ctx_,
+                           request.is_last_search_);
+}
+
+DatasetPtr
+HGraph::search_d2(const D2Graph& d2,
+                  const float* raw,
+                  const HGraphSearchParameters& params,
+                  int64_t k,
+                  QueryContext& ctx) const {
+    const auto& stats = *ctx.stats;
+    auto candidates = d2.Candidates(raw,
+                                    static_cast<int>(params.ef_search),
+                                    params.d2_rerank,
+                                    static_cast<int>(k),
+                                    *bottom_graph_,
+                                    ctx.alloc);
+    Vector<float> scores(candidates.size(), 0.0F, ctx.alloc);
+    if (rabitq_fused_datacell_ && get_reorder_codes() == basic_flatten_codes_) {
+        auto* split = rabitq_split_codes_.get();
+        CHECK_ARGUMENT(split != nullptr, "D2 requires split codes for fused scoring");
+        constexpr uint64_t stride = 8;
+        for (uint64_t j = 0; j < stride && j < candidates.size(); ++j) {
+            rabitq_fused_datacell_->PrefetchFusedCodes(candidates[j], true);
         }
-
-        return this->KnnSearch(request.query_,
-                               request.topk_,
-                               iterator_params.Dump(),
-                               request.filter_,
-                               request.search_allocator_,
-                               *request.p_iter_ctx_,
-                               request.is_last_search_);
+        auto computer = split->FactoryFusedComputer(raw);
+        // Navigation scores are PCA dot products, not valid RaBitQ filter-IP hints.
+        rabitq_fused_datacell_->VisitScoringViews(
+            candidates.data(),
+            candidates.size(),
+            true,
+            ctx.alloc,
+            [&](uint64_t i, const auto& code) {
+                if (i + stride < candidates.size()) {
+                    rabitq_fused_datacell_->PrefetchFusedCodes(candidates[i + stride], true);
+                }
+                if (!split->ComputeFusedFull(computer,
+                                             code.cluster_id,
+                                             code.one_bit_code,
+                                             code.supplement_code,
+                                             &scores[i],
+                                             nullptr,
+                                             rabitq_fused_datacell_->UsesLanePacking())) {
+                    throw VsagException(ErrorType::INTERNAL_ERROR, "D2 fused scoring failed");
+                }
+            });
+    } else {
+        const auto& codes = use_reorder_ ? get_reorder_codes() : basic_flatten_codes_;
+        auto computer = codes->FactoryComputer(raw);
+        codes->Query(scores.data(), computer, candidates.data(), candidates.size(), &ctx);
     }
-
-    SearchStatistics stats;
-    QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
-    if (request.search_allocator_ != nullptr) {
-        ctx.alloc = request.search_allocator_;
+    Vector<std::pair<float, InnerIdType>> hits(ctx.alloc);
+    hits.reserve(candidates.size());
+    for (uint64_t i = 0; i < candidates.size(); ++i) {
+        hits.emplace_back(scores[i], candidates[i]);
     }
+    std::partial_sort(hits.begin(), hits.begin() + k, hits.end());
+    hits.resize(k);
+    auto [result, distances, ids] = create_fast_dataset(k, ctx.alloc);
+    char* extra = nullptr;
+    if (extra_info_size_ > 0 && extra_infos_ != nullptr) {
+        extra = static_cast<char*>(ctx.alloc->Allocate(extra_info_size_ * hits.size()));
+        result->ExtraInfos(extra)->ExtraInfoSize(static_cast<int64_t>(extra_info_size_));
+    }
+    for (uint64_t i = 0; i < hits.size(); ++i) {
+        if (extra != nullptr) {
+            extra_infos_->GetExtraInfoById(hits[i].second, extra + i * extra_info_size_);
+        }
+        distances[i] = hits[i].first;
+        ids[i] = label_table_->GetLabelById(hits[i].second);
+    }
+    result->NumElements(1);
+    result->Dim(k);
+    const auto empty_stats = [&]() {
+        if (!stats.complete || stats.early_stop_armed || stats.is_timeout || stats.dist_cmp ||
+            stats.hops || stats.io_cnt || stats.io_time_ms || stats.reorder_distance_count ||
+            stats.reorder_candidate_count || stats.reorder_lower_bound_probe_count ||
+            stats.rabitq_filter_count || stats.rabitq_full_count ||
+            stats.rabitq_filter_fallback_full_count || stats.rabitq_reorder_hint_full_count ||
+            stats.rabitq_reorder_fallback_full_count || stats.query_computer_count ||
+            stats.parallel_search_fallback_count || stats.distance_evaluations) {
+            return false;
+        }
+        const auto zero = [](const auto& n) { return n == 0; };
+        return std::ranges::all_of(stats.distance_evaluations_by_phase, zero) &&
+               std::ranges::all_of(stats.distance_evaluations_by_backend, zero);
+    };
+    if (empty_stats()) {
+        static const auto empty = SearchStatistics{}.Dump();
+        result->Statistics(empty);
+    } else {
+        result->Statistics(stats.Dump());
+    }
+    return result;
+}
 
+void
+HGraph::validate_search_request(const SearchRequest& request) const {
     const auto& query = request.query_;
     bool is_range = (request.mode_ == SearchMode::RANGE_SEARCH);
     auto k = request.topk_;
@@ -789,11 +1200,77 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         }
         CHECK_ARGUMENT(k > 0, fmt::format("k({}) must be greater than 0", k));
     }
+}
 
+#ifdef VSAG_HGRAPH_TEST_TOPK
+thread_local uint64_t hgraph_topk_selections = 0;
+#endif
+
+bool
+HGraph::finalize_knn_candidates(DistHeapPtr& heap,
+                                int64_t k,
+                                const std::optional<float>& threshold,
+                                Allocator* allocator,
+                                DistanceRecordVector& records) {
+    if (not threshold.has_value() and try_select_unique_topk(*heap, k, records)) {
+#ifdef VSAG_HGRAPH_TEST_TOPK
+        ++hgraph_topk_selections;
+#endif
+        return true;
+    }
+    records.reserve(heap->Size());
+    while (not heap->Empty()) {
+        const auto record = heap->Top();
+        heap->Pop();
+        if (not std::isnan(record.first) and
+            (not threshold.has_value() or std::isfinite(record.first))) {
+            records.push_back(record);
+        }
+    }
+    for (const auto& record : records) {
+        heap->Push(record);
+    }
+    filter_search_result_by_threshold(heap, threshold, allocator);
+    while (heap->Size() > k) {
+        heap->Pop();
+    }
+    return false;
+}
+
+[[nodiscard]] DatasetPtr
+HGraph::SearchWithRequest(const SearchRequest& request) const {
+    ValidateSearchThreshold(request.threshold_);
+
+    if (request.enable_iterator_search_) {
+        return this->search_iterator_with_request(request);
+    }
+
+    SearchStatistics stats;
+    QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
+    if (request.search_allocator_ != nullptr) {
+        ctx.alloc = request.search_allocator_;
+    }
+
+    const auto& query = request.query_;
+    bool is_range = (request.mode_ == SearchMode::RANGE_SEARCH);
+    auto k = request.topk_;
+    const bool use_custom_distance = request.distance_batch_func_ != nullptr;
+
+    validate_search_request(request);
     auto params = HGraphSearchParameters::FromJson(request.params_str_);
+    if (request.enable_attribute_filter_) {
+        CHECK_ARGUMENT(this->attr_filter_index_ != nullptr,
+                       "attribute filtering requires use_attribute_filter at build time");
+    }
     const bool external =
         rabitq_fused_datacell_ != nullptr and rabitq_fused_datacell_->HasExternalSupplement();
     const bool conjugate_enhancement = use_conjugate_graph_ and params.use_conjugate_graph_search;
+    if (params.d2_rerank != 0) {
+        CHECK_ARGUMENT(!external, "d2_rerank does not support external_supplement");
+        CHECK_ARGUMENT(!conjugate_enhancement,
+                       "d2_rerank requires use_conjugate_graph_search=false when a conjugate graph "
+                       "is enabled");
+    }
     if (external) {
         const bool vector_knn = not is_range and not use_custom_distance;
         const bool protected_read =
@@ -881,6 +1358,17 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
     k = std::min(k, element_count);
 
+    if (params.d2_rerank != 0) {
+        const auto d2 = d2_snapshot();
+        const bool supported_request =
+            !use_custom_distance && query && query->GetFloat32Vectors() != nullptr && k > 0 && d2 &&
+            d2->count == element_count && !is_range && query_count == 1 && !request.filter_ &&
+            !request.enable_attribute_filter_ && !request.enable_bitset_filter_ &&
+            !request.threshold_ && request.expected_labels_.empty() && params.d2_rerank >= k &&
+            params.ef_search > 0 && params.ef_search <= 10000000;
+        CHECK_ARGUMENT(supported_request, "unsupported D2 request");
+        return search_d2(*d2, query->GetFloat32Vectors(), params, k, ctx);
+    }
     if (!is_range && query_count > 1 && k == 0) {
         auto result = create_fast_dataset(0, ctx.alloc);
         std::get<0>(result)->NumElements(query_count);
@@ -939,8 +1427,6 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             }
             reasoning_ctx->SetTrueDistance(inner_id, dist);  // [reasoning]
         }
-
-        ctx.reasoning_ctx = reasoning_ctx.get();
     }
 
     if (this->entry_point_id_ == INVALID_ENTRY_POINT) {
@@ -962,6 +1448,33 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
 
     FilterPtr ft = this->create_search_filter(request.filter_, params.use_extra_info_filter);
+    if (rabitq_fused_datacell_ != nullptr and not support_duplicate_ and
+        request.filter_ != nullptr and not params.use_extra_info_filter) {
+        // Add can publish new labels under the same global read lock as this query.
+        // Snapshot before checking identity. Other IDs use synchronized label-table reads:
+        // the published watermark can cover holes whose fused records are not initialized yet.
+        const auto identity_count = this->PublishedCount();
+        bool has_unfinished_codes = false;
+        {
+            auto codes_lock = make_search_read_lock(this->persistent_codes_mutex_);
+            has_unfinished_codes = not this->pending_code_writes_.empty();
+        }
+        ft = std::make_shared<FusedLabelFilter>(
+            request.filter_,
+            this->label_table_->GetDeletedIdsFilter(),
+            *this->label_table_,
+            not has_unfinished_codes and this->label_table_->IsIdentityMapping() ? identity_count
+                                                                                 : 0);
+    }
+    const bool has_bitset_filter =
+        request.enable_bitset_filter_ and request.bitset_filter_ != nullptr;
+    if (has_bitset_filter) {
+        auto combined = std::make_shared<CombinedFilter>();
+        combined->AppendFilter(ft);
+        combined->AppendFilter(std::make_shared<InnerIdWrapperFilter>(
+            std::make_shared<BlackListFilter>(request.bitset_filter_), *this->label_table_));
+        ft = combined;
+    }
 
     if (is_range) {
         return this->search_range_with_request(request, params, ft, ctx);
@@ -1008,6 +1521,26 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     // hops_limit only takes effect when it's greater than ef_search
     apply_hops_limit(base_search_param, params);
 
+    // Preserve MCI's selectivity routing when a usable companion and seed source exist.
+    // Explicit scan thresholds still win; unsupported predicates keep fused's scan fallback.
+    const bool fused_mci_routing = rabitq_fused_datacell_ != nullptr and ft != nullptr and
+                                   not use_custom_distance and not params.use_hybrid_traversal and
+                                   this->can_use_mci(request, params, base_search_param) and
+                                   ft->ValidRatio() < params.mci_hgraph_valid_ratio_threshold;
+    const float scan_threshold = external                           ? 0.0F
+                                 : params.has_brute_force_threshold ? params.brute_force_threshold
+                                 : rabitq_fused_datacell_ != nullptr and not fused_mci_routing
+                                     ? 0.02F
+                                     : 0.0F;
+    // A full explicit scan needs no preparation. Other ordinary scans retain exact
+    // selectivity routing while bounding their ID scratch independently of index size.
+    const bool stream_explicit_scan = rabitq_fused_datacell_ == nullptr and scan_threshold == 1.0F;
+    const uint64_t max_prepared_ids = rabitq_fused_datacell_ == nullptr
+                                          ? ORDINARY_SCAN_ID_LIMIT
+                                          : std::numeric_limits<uint64_t>::max();
+    Vector<InnerIdType> attribute_ids(ctx.alloc);
+    FilterPtr remaining_filter = ft;
+    bool have_attribute_ids = false;
     if (request.enable_attribute_filter_ and this->attr_filter_index_ != nullptr) {
         ExprPtr expression = request.expression_;
         if (expression == nullptr) {
@@ -1017,7 +1550,84 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         auto executor =
             Executor::MakeInstance(this->allocator_, expression, this->attr_filter_index_);
         executor->Init();
-        base_search_param.executors.emplace_back(executor);
+        if (rabitq_fused_datacell_ != nullptr or params.brute_force_threshold > 0.0F) {
+            executor->Clear();
+            FilterPtr attribute_filter(executor, executor->Run());
+            if (not stream_explicit_scan and executor->only_bitset_ and scan_threshold > 0.0F and
+                not use_custom_distance) {
+                const auto count = this->PublishedCount();
+                const auto max_ids = std::min(
+                    static_cast<uint64_t>(std::ceil(static_cast<double>(count) * scan_threshold)),
+                    max_prepared_ids);
+                if (const auto* bits = dynamic_cast<const FastBitset*>(executor->bitset_)) {
+                    have_attribute_ids = bits->TryGetSetBits(count, max_ids, attribute_ids);
+                } else if (const auto* sparse =
+                               dynamic_cast<const SparseBitset*>(executor->bitset_)) {
+                    have_attribute_ids = sparse->TryGetSetBits(count, max_ids, attribute_ids);
+                }
+            }
+            auto combined = std::make_shared<CombinedFilter>();
+            combined->AppendFilter(attribute_filter);
+            combined->AppendFilter(ft);
+            ft = combined;
+            base_search_param.is_inner_id_allowed = ft;
+        } else {
+            base_search_param.executors.emplace_back(executor);
+        }
+    }
+
+    std::shared_ptr<PreparedSearchFilter> prepared_filter;
+    if (not stream_explicit_scan and ft != nullptr and not use_custom_distance and
+        (rabitq_fused_datacell_ != nullptr or scan_threshold > 0.0F) and
+        (not fused_mci_routing or scan_threshold > 0.0F)) {
+        // PublishedCount is a high watermark: lower reserved slots can still lack labels.
+        // Snapshot holes under the code lock, then release it before invoking user predicates.
+        const auto prepared_count = this->PublishedCount();
+        Vector<InnerIdType> unfinished_ids(ctx.alloc);
+        {
+            auto codes_lock = make_search_read_lock(this->persistent_codes_mutex_);
+            unfinished_ids.reserve(this->pending_code_writes_.size());
+            for (const auto& entry : this->pending_code_writes_) {
+                unfinished_ids.push_back(entry.first);
+            }
+        }
+        std::sort(unfinished_ids.begin(), unfinished_ids.end());
+        prepared_filter =
+            std::make_shared<PreparedSearchFilter>(ft,
+                                                   prepared_count,
+                                                   scan_threshold,
+                                                   ctx.alloc,
+                                                   max_prepared_ids,
+                                                   have_attribute_ids ? &attribute_ids : nullptr,
+                                                   remaining_filter,
+                                                   base_search_param.time_cost.get(),
+                                                   &unfinished_ids);
+        ft = prepared_filter;
+        base_search_param.is_inner_id_allowed = ft;
+    }
+    const bool prepared_scan =
+        prepared_filter != nullptr and prepared_filter->ShouldScan(scan_threshold);
+
+    // This strategy changes only ordinary bottom-layer KNN expansion.
+    // Explicit scans, MCI and the fused/parallel searchers keep their own routing.
+    // Duplicate groups need the ordinary traversal to check all labels of each representative.
+    if (params.use_pathseer and not support_duplicate_ and not use_custom_distance and
+        not params.use_hybrid_traversal and rabitq_fused_datacell_ == nullptr and
+        params.parallel_search_thread_count == 1 and
+        (request.filter_ != nullptr or has_bitset_filter or request.enable_attribute_filter_)) {
+        base_search_param.use_pathseer = true;
+        // ValidRatio() can be a hint. Only a supplied ID list gives a safe cardinality
+        // bound, and composed predicates can invalidate the source count.
+        if (ft != nullptr and base_search_param.executors.empty()) {
+            const int64_t* ids = nullptr;
+            int64_t count = -1;
+            ft->GetValidIds(&ids, count);
+            // The default GetValidIds leaves -1 untouched. An explicitly empty
+            // list can have a null data pointer.
+            if (count == 0 or (ids != nullptr and count > 0)) {
+                base_search_param.pathseer_valid_count = static_cast<uint64_t>(count);
+            }
+        }
     }
 
     // Single-query preserves the original "dim = actual result count" contract; multi-query
@@ -1099,6 +1709,8 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     ep_search_param.distance_batch_size = request.distance_batch_size_;
 
     uint64_t batch_hgraph_queries = 0;
+    uint64_t batch_pathseer_queries = 0;
+    uint64_t batch_timeout_queries = 0;
     uint64_t batch_mci_queries = 0;
     uint64_t batch_brute_force_queries = 0;
     uint64_t batch_hybrid_queries = 0;
@@ -1147,21 +1759,43 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         search_param.rabitq_fused_computer = nullptr;
         ctx.distance_phase = DistanceEvaluationPhase::APPROXIMATE;
         if (search_param.time_cost != nullptr) {
-            search_param.time_cost->Reset();
+            // Shared preparation is charged to the first query. Subsequent batch rows each
+            // start a new budget; routing must not erase time already spent preparing filters.
+            if (q_idx > 0 or prepared_filter == nullptr) {
+                search_param.time_cost->Reset();
+            }
+            if (prepared_filter != nullptr and search_param.time_cost->CheckOvertime()) {
+                stats.is_timeout.store(true, std::memory_order_relaxed);
+                if (query_count == 1) {
+                    auto timed_stats = batch_mci_result.MakeStatistics(stats);
+                    timed_stats["mci_hybrid_route"].SetString("timeout");
+                    auto empty = DatasetImpl::MakeEmptyDataset();
+                    empty->Statistics(timed_stats.Dump());
+                    if (reasoning_ctx) {
+                        reasoning_ctx->SetTermination(ReasoningTermination::kTimeout);
+                        reasoning_ctx->DiagnoseExpectedTargets();
+                        empty->Reasoning(reasoning_ctx->GenerateReport());
+                    }
+                    return empty;
+                }
+                ++batch_timeout_queries;
+                continue;
+            }
         }
         // MCI collects its own filter-derived seeds and never reads the HGraph entry point.
         // Try it first with either lock policy; an unavailable route still uses HGraph navigation.
         MCIHybridSearchResult mci_result(params, ft);
         bool mci_tried = false;
-        if (not params.use_hybrid_traversal and not use_custom_distance and
-            // NOLINTNEXTLINE(readability-simplify-boolean-expr)
-            not(params.brute_force_threshold > 0.0F and
-                mci_result.valid_ratio <= params.brute_force_threshold)) {
+        const bool hint_scan = not external and prepared_filter == nullptr and
+                               params.brute_force_threshold > 0.0F and
+                               mci_result.valid_ratio <= params.brute_force_threshold;
+        if (not params.use_hybrid_traversal and not use_custom_distance and not prepared_scan and
+            not hint_scan) {
             mci_tried = true;
             mci_result = this->try_mci_search(request, params, ft, raw_query, search_param, &ctx);
         }
         // Per-query entry point search through hierarchical graphs.
-        if (mci_result.route != "mci") {
+        if (mci_result.route != "mci" and not prepared_scan) {
             if (vt == nullptr) {
                 vt = this->pool_->TakeOne();
             }
@@ -1197,9 +1831,16 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             }
             search_param.ep = ep_search_param.ep;
             ctx.distance_phase = DistanceEvaluationPhase::APPROXIMATE;
-            if (search_param.time_cost != nullptr) {
+            if (search_param.time_cost != nullptr and prepared_filter == nullptr) {
                 search_param.time_cost->Reset();
             }
+        }
+
+        // The reasoning trace explains the bottom-graph search only. The route graphs above it
+        // descend greedily with ef = 1, so recording there would mark expected labels as visited
+        // or evicted although the bottom graph never treats them as candidates.
+        if (reasoning_ctx != nullptr) {
+            ctx.reasoning_ctx = reasoning_ctx.get();  // [reasoning]
         }
 
         bool fused_search_finalized = false;
@@ -1209,16 +1850,31 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         // Hgraph neighbours and the MCI clique members together. It reuses the
         // entry point the route graphs produced for the bottom graph, and needs an
         // MCI companion that is published for the current total count.
+        // The entry-point validity is guarded by the hybrid_available runtime
+        // check below. We do not assert(ep != INVALID_ENTRY_POINT) here because
+        // force_remove() (which takes an exclusive lock in hgraph_modify.cpp)
+        // can concurrently reset
+        // entry_point_id_, and the non-hybrid bottom-graph search path must not
+        // abort in debug/CI builds when that race fires.
         const bool hybrid_available =
             params.use_hybrid_traversal and not use_custom_distance and
             search_param.executors.empty() and search_param.ep != INVALID_ENTRY_POINT and
             this->mci_parameters_.enabled and this->mci_cliques_ != nullptr and
             this->mci_cliques_->HasCliqueIndex(hybrid_total_count);
         if (not use_custom_distance) {
-            if (not external and params.brute_force_threshold > 0.0F &&
-                mci_result.valid_ratio <= params.brute_force_threshold) {
+            if (not external and
+                (prepared_scan or
+                 (prepared_filter == nullptr and params.brute_force_threshold > 0.0F and
+                  mci_result.valid_ratio <= params.brute_force_threshold))) {
                 search_result = this->brute_force_search<InnerSearchMode::KNN_SEARCH>(
-                    raw_query, ft, k, 0.0F, &ctx, request.threshold_);
+                    raw_query,
+                    ft,
+                    k,
+                    0.0F,
+                    &ctx,
+                    request.threshold_,
+                    prepared_scan ? prepared_filter->ValidIds() : nullptr,
+                    search_param.time_cost.get());
                 brute_force_used = true;
                 mci_result.route = "brute_force";
             } else if (hybrid_available) {
@@ -1273,6 +1929,9 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                                 k));
                         });
                     }
+                    if (search_param.use_pathseer) {
+                        mci_result.route = "pathseer";
+                    }
                     // Only the bottom-graph traversal runs the distance early stop.
                     ctx.distance_early_stop_alpha = early_stop_alpha;
                     search_result = this->search_one_graph(raw_query,
@@ -1300,35 +1959,28 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         const bool fused_search_already_reranked =
             fused_search_finalized and
             (not use_reorder_ or not search_param.enable_reorder or reorder_by_base_);
-        if (not fused_search_already_reranked && mci_result.route != "mci" && !brute_force_used &&
-            use_reorder_ && search_param.enable_reorder) {
-            auto reorder_limit = k;
-            if (conjugate_enhancement) {
-                reorder_limit = std::max(reorder_limit, LOOK_AT_K);
+
+        if (not fused_search_already_reranked && mci_result.route != "mci" && !brute_force_used) {
+            auto reorder_target_swr = choose_reorder_target(
+                use_reorder_, search_param.enable_reorder, params.rabitq_one_bit_search);
+            if (reorder_target_swr != ReorderTarget::NONE) {
+                auto reorder_limit = k;
+                if (conjugate_enhancement) {
+                    reorder_limit = std::max(reorder_limit, LOOK_AT_K);
+                }
+                this->reorder(raw_query,
+                              reorder_target_swr == ReorderTarget::REORDER_FLATTEN
+                                  ? this->get_reorder_codes()
+                                  : this->basic_flatten_codes_,
+                              search_result,
+                              reorder_limit,
+                              nullptr,
+                              ctx,
+                              reorder_target_swr == ReorderTarget::REORDER_FLATTEN
+                                  ? rabitq_candidates_ptr
+                                  : nullptr,
+                              request.threshold_);
             }
-            this->reorder(raw_query,
-                          this->get_reorder_codes(),
-                          search_result,
-                          reorder_limit,
-                          nullptr,
-                          ctx,
-                          rabitq_candidates_ptr,
-                          request.threshold_);
-        } else if (not fused_search_already_reranked && mci_result.route != "mci" &&
-                   !brute_force_used && search_param.enable_reorder &&
-                   params.rabitq_one_bit_search) {
-            auto reorder_limit = k;
-            if (conjugate_enhancement) {
-                reorder_limit = std::max(reorder_limit, LOOK_AT_K);
-            }
-            this->reorder(raw_query,
-                          this->basic_flatten_codes_,
-                          search_result,
-                          reorder_limit,
-                          nullptr,
-                          ctx,
-                          nullptr,
-                          request.threshold_);
         }
 
         if (conjugate_enhancement and not search_result->Empty()) {
@@ -1394,22 +2046,8 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             filter_deleted_candidates(search_result, this->label_table_, ctx.alloc);
         }
         DistanceRecordVector finite_records(ctx.alloc);
-        finite_records.reserve(search_result->Size());
-        while (not search_result->Empty()) {
-            const auto record = search_result->Top();
-            search_result->Pop();
-            if (not std::isnan(record.first) and
-                (not request.threshold_.has_value() or std::isfinite(record.first))) {
-                finite_records.push_back(record);
-            }
-        }
-        for (const auto& record : finite_records) {
-            search_result->Push(record);
-        }
-        filter_search_result_by_threshold(search_result, request.threshold_, ctx.alloc);
-        while (search_result->Size() > k) {
-            search_result->Pop();
-        }
+        const bool selected = finalize_knn_candidates(
+            search_result, k, request.threshold_, ctx.alloc, finite_records);
 
         // Single-query preserves the original contract: an empty result returns an empty dataset.
         if (query_count == 1 && search_result->Empty()) {
@@ -1433,6 +2071,8 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                 batch_seed_count += mci_result.hybrid_stats.seeded_entries;
             } else if (mci_result.route == "brute_force") {
                 ++batch_brute_force_queries;
+            } else if (mci_result.route == "pathseer") {
+                ++batch_pathseer_queries;
             } else {
                 ++batch_hgraph_queries;
             }
@@ -1450,7 +2090,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             CHECK_ARGUMENT(not this->label_table_->HasActivePaddingLabel(),
                            "batch KNN does not support an index containing external label -1");
         }
-        auto count = static_cast<int64_t>(search_result->Size());
+        const auto count = selected ? k : static_cast<int64_t>(search_result->Size());
         if (reasoning_ctx) {
             reasoning_result_inner_ids.resize(static_cast<size_t>(count));
         }
@@ -1470,35 +2110,25 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                 dataset_results->ExtraInfos(extra_infos);
                 dataset_results->ExtraInfoSize(static_cast<int64_t>(extra_info_size_));
             }
-            for (int64_t j = count - 1; j >= 0; --j) {
-                const auto& top = search_result->Top();
-                dists[j] = top.first;
-                ids[j] = this->label_table_->GetLabelById(top.second);
-                if (reasoning_ctx) {
-                    reasoning_result_inner_ids[static_cast<size_t>(j)] = top.second;
-                }
-                if (extra_infos != nullptr) {
-                    this->extra_infos_->GetExtraInfoById(top.second,
-                                                         extra_infos + extra_info_size_ * j);
-                }
+        }
+        int64_t offset = q_idx * k;
+        for (int64_t j = count - 1; j >= 0; --j) {
+            const auto& top = selected ? finite_records[j] : search_result->Top();
+            dists[offset + j] = top.first;
+            ids[offset + j] = this->label_table_->GetLabelById(top.second);
+            if (reasoning_ctx) {
+                reasoning_result_inner_ids[static_cast<size_t>(j)] = top.second;
+            }
+            if (extra_infos != nullptr) {
+                this->extra_infos_->GetExtraInfoById(top.second,
+                                                     extra_infos + extra_info_size_ * (offset + j));
+            }
+            if (not selected) {
                 search_result->Pop();
             }
+        }
+        if (query_count == 1) {
             dataset_results->Statistics(mci_result.MakeStatistics(stats).Dump());
-        } else {
-            int64_t offset = q_idx * k;
-            for (int64_t j = count - 1; j >= 0; --j) {
-                const auto& top = search_result->Top();
-                dists[offset + j] = top.first;
-                ids[offset + j] = this->label_table_->GetLabelById(top.second);
-                if (reasoning_ctx) {
-                    reasoning_result_inner_ids[static_cast<size_t>(j)] = top.second;
-                }
-                if (extra_infos != nullptr) {
-                    this->extra_infos_->GetExtraInfoById(
-                        top.second, extra_infos + extra_info_size_ * (offset + j));
-                }
-                search_result->Pop();
-            }
         }
     }
 
@@ -1509,17 +2139,25 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     if (query_count > 1) {
         auto batch_stats = batch_mci_result.MakeStatistics(stats);
         batch_stats["mci_hybrid_route"].SetString(
-            batch_mci_queries == static_cast<uint64_t>(query_count)           ? "mci"
+            batch_timeout_queries == static_cast<uint64_t>(query_count)       ? "timeout"
+            : batch_mci_queries == static_cast<uint64_t>(query_count)         ? "mci"
             : batch_brute_force_queries == static_cast<uint64_t>(query_count) ? "brute_force"
             : batch_hybrid_queries == static_cast<uint64_t>(query_count)      ? "hybrid"
+            : batch_pathseer_queries == static_cast<uint64_t>(query_count)    ? "pathseer"
             : batch_hgraph_queries == static_cast<uint64_t>(query_count)      ? "hgraph"
                                                                               : "mixed");
         batch_stats["mci_seed_count"].SetUint64(batch_seed_count);
         batch_stats["mci_raw_float_csr"].SetBool(batch_precise_float_csr);
         batch_stats["batch_routes"]["hgraph"].SetUint64(batch_hgraph_queries);
+        if (batch_pathseer_queries > 0) {
+            batch_stats["batch_routes"]["pathseer"].SetUint64(batch_pathseer_queries);
+        }
         batch_stats["batch_routes"]["mci"].SetUint64(batch_mci_queries);
         batch_stats["batch_routes"]["brute_force"].SetUint64(batch_brute_force_queries);
         batch_stats["batch_routes"]["hybrid"].SetUint64(batch_hybrid_queries);
+        if (batch_timeout_queries > 0) {
+            batch_stats["batch_routes"]["timeout"].SetUint64(batch_timeout_queries);
+        }
         dataset_results->Statistics(batch_stats.Dump());
     }
 

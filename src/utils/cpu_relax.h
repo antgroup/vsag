@@ -26,6 +26,8 @@ inline void
 CpuRelax() noexcept {
 #if defined(__i386__) || defined(__x86_64__)
     _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
 #endif
 }
 

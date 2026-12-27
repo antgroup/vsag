@@ -164,7 +164,7 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn('secrets.', benchmark)
         self.assertNotIn('pull_request:', BENCH)
         self.assertNotIn('pull_request_target', BENCH)
-        nightly = (ROOT / '.github/workflows/daily_test.yml').read_text(encoding='utf-8')
+        nightly = (ROOT / '.github/workflows/nightly-ci.yml').read_text(encoding='utf-8')
         self.assertIn("cron: '23 3 * * 1'", nightly)
         self.assertIn('uses: ./.github/workflows/nightly-performance.yml', nightly)
         self.assertIn('runs-on: ubuntu-24.04', BENCH)

@@ -1,0 +1,293 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/sindi.schema.json",
+  "title": "VSAG SINDI (Legacy) Index Parameters",
+  "description": "[Legacy] Build and search JSON Schema definitions for the Tier 3 window-first 'sindi' sparse index; prefer 'sindi_v2' for all new sparse indexes.",
+  "deprecated": true,
+  "x-vsag-tier": 3,
+  "$defs": {
+    "index_param": {
+      "type": "object",
+      "additionalProperties": false,
+      "deprecated": true,
+      "description": "[Legacy] SINDI build parameters nested under 'index_param'.",
+      "x-vsag-tier": 3,
+      "properties": {
+        "term_id_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000000,
+          "default": 1000000,
+          "description": "Vocabulary upper bound in (0, 50000000].",
+          "x-vsag-tier": 3
+        },
+        "window_size": {
+          "type": "integer",
+          "minimum": 10000,
+          "maximum": 60000,
+          "default": 50000,
+          "description": "Documents grouped per inverted-list window, in [10000, 60000].",
+          "x-vsag-tier": 3
+        },
+        "doc_prune_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "exclusiveMaximum": 1.0,
+          "default": 0.0,
+          "description": "Fraction of lowest-weight terms dropped per document during build, in [0.0, 1.0).",
+          "x-vsag-tier": 3
+        },
+        "term_prune_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "exclusiveMaximum": 1.0,
+          "default": 0.0,
+          "description": "Fraction of lowest-weight postings trimmed per term per window during Build, in [0.0, 1.0).",
+          "x-vsag-tier": 3
+        },
+        "term_retain_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Build-time posting cap per term divided across windows (0 disables).",
+          "x-vsag-tier": 3
+        },
+        "use_quantization": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string", "enum": ["fp32", "fp16", "sq8"] }
+          ],
+          "default": false,
+          "description": "Posting value format: false/'fp32', 'fp16', or true/'sq8'.",
+          "x-vsag-tier": 3
+        },
+        "use_reorder": {
+          "type": "boolean",
+          "default": false,
+          "description": "Retain an in-memory forward store to rescore coarse candidates.",
+          "x-vsag-tier": 3
+        },
+        "rerank_type": {
+          "type": "string",
+          "enum": ["fp32", "fp16", "dmq8"],
+          "default": "fp32",
+          "description": "Forward-store format ('fp16' and 'dmq8' require use_reorder=true).",
+          "x-vsag-tier": 3
+        },
+        "dmq_shared_codebook_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 1024,
+          "description": "Posting-frequency floor for shared DMQ codebooks when rerank_type is 'dmq8'.",
+          "x-vsag-tier": 3
+        },
+        "remap_term_ids": {
+          "type": "boolean",
+          "default": false,
+          "description": "Remap sparse 32-bit external term IDs into dense internal IDs.",
+          "x-vsag-tier": 3
+        },
+        "avg_doc_term_length": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 100,
+          "description": "Average non-zero terms per document hint used by EstimateMemory.",
+          "x-vsag-tier": 3
+        },
+        "immutable": {
+          "type": "boolean",
+          "default": false,
+          "description": "Compact each window immediately during Build (disables incremental Add).",
+          "x-vsag-tier": 3
+        },
+        "deserialize_without_footer": {
+          "type": "boolean",
+          "default": false,
+          "deprecated": true,
+          "description": "Skip trailing footer detection when loading pre-footer legacy snapshots.",
+          "x-vsag-tier": 3
+        },
+        "deserialize_without_buffer": {
+          "type": "boolean",
+          "default": false,
+          "deprecated": true,
+          "description": "Stream mutable snapshot loads directly from Reader without staging a buffer.",
+          "x-vsag-tier": 3
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "rerank_type": { "enum": ["fp16", "dmq8"] }
+            },
+            "required": ["rerank_type"]
+          },
+          "then": {
+            "required": ["use_reorder"],
+            "properties": {
+              "use_reorder": { "const": true }
+            }
+          }
+        }
+      ]
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dtype", "metric_type"],
+      "deprecated": true,
+      "description": "[Legacy] CreateIndex('sindi', ...) JSON configuration envelope; prefer 'sindi_v2'.",
+      "x-vsag-tier": 3,
+      "properties": {
+        "dtype": {
+          "type": "string",
+          "const": "sparse",
+          "description": "Required sparse input data type.",
+          "x-vsag-tier": 3
+        },
+        "metric_type": {
+          "type": "string",
+          "const": "ip",
+          "description": "Required inner-product metric ('distance = 1 - inner_product').",
+          "x-vsag-tier": 3
+        },
+        "dim": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4096,
+          "description": "Optional sparse dimension placeholder (defaults to 4096).",
+          "x-vsag-tier": 3
+        },
+        "repr": {
+          "type": "string",
+          "const": "sparse",
+          "description": "Optional record layout ('sparse').",
+          "x-vsag-tier": 3
+        },
+        "extra_info_size": {
+          "type": "integer",
+          "const": 0,
+          "default": 0,
+          "description": "Legacy 'sindi' rejects extra_info_size > 0; use 'sindi_v2' instead.",
+          "x-vsag-tier": 3
+        },
+        "use_old_serial_format": {
+          "$ref": "common.schema.json#/$defs/use_old_serial_format"
+        },
+        "index_param": {
+          "$ref": "#/$defs/index_param"
+        }
+      }
+    },
+    "search_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "deprecated": true,
+      "description": "[Legacy] Runtime search parameters nested under 'sindi'.",
+      "x-vsag-tier": 3,
+      "properties": {
+        "n_candidate": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Coarse candidate pool budget before reranking (0 uses topk).",
+          "x-vsag-tier": 3
+        },
+        "query_prune_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "exclusiveMaximum": 1.0,
+          "default": 0.0,
+          "description": "Fraction of lowest-weight query terms skipped before scanning postings.",
+          "x-vsag-tier": 3
+        },
+        "term_prune_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "exclusiveMaximum": 1.0,
+          "default": 0.0,
+          "description": "Fraction of lowest-value postings skipped from the tail of each scanned term list.",
+          "x-vsag-tier": 3
+        },
+        "term_retain_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Total posting scan cap per term across windows (0 disables).",
+          "x-vsag-tier": 3
+        },
+        "filter_callback_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Maximum Filter::CheckValid calls per filtered query (0 disables).",
+          "x-vsag-tier": 3
+        },
+        "window_parallelism": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 1,
+          "description": "Execution slots in [1, 16] for parallel KNN on immutable indexes.",
+          "x-vsag-tier": 3
+        },
+        "parallel_n_candidate_ratio": {
+          "type": "number",
+          "minimum": 1.0,
+          "default": 2.0,
+          "description": "Multiplier (>= 1.0) sizing total parallel partition heap capacity.",
+          "x-vsag-tier": 3
+        },
+        "profile_cpu": {
+          "type": "boolean",
+          "default": false,
+          "description": "Record caller and background worker CPU microseconds in search statistics.",
+          "x-vsag-tier": 3
+        },
+        "timeout_ms": {
+          "$ref": "common.schema.json#/$defs/search_timeout_ms"
+        },
+        "parallelism": {
+          "$ref": "common.schema.json#/$defs/search_parallelism"
+        },
+        "factor": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Accepted by the shared parser and ignored on legacy SINDI.",
+          "x-vsag-tier": 3
+        },
+        "enable_reorder": {
+          "type": "boolean",
+          "default": true,
+          "description": "Accepted by the shared parser and ignored on legacy SINDI (build-time use_reorder controls reranking).",
+          "x-vsag-tier": 3
+        },
+        "use_term_lists_heap_insert": {
+          "type": "boolean",
+          "deprecated": true,
+          "description": "[Legacy] Ignored compatibility key.",
+          "x-vsag-tier": 3
+        }
+      }
+    },
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sindi"],
+      "deprecated": true,
+      "description": "[Legacy] Search JSON envelope for 'sindi'.",
+      "x-vsag-tier": 3,
+      "properties": {
+        "threshold": {
+          "$ref": "common.schema.json#/$defs/search_threshold"
+        },
+        "sindi": {
+          "$ref": "#/$defs/search_params"
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/build"
+}

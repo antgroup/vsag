@@ -33,13 +33,13 @@
 #include "impl/filter/filter_callback_limiter.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/reasoning/reasoning_context.h"
+#include "impl/searcher/sindi_cpu_timer.h"
+#include "impl/searcher/sindi_parallel_search.h"
 #include "index_feature_list.h"
 #include "io/memory_block_io/memory_block_io_parameter.h"
 #include "quantization/sparse_quantization/sparse_quantizer_parameter.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
-#include "sindi_cpu_timer.h"
-#include "sindi_parallel_search.h"
 #include "storage/serialization.h"
 #include "storage/serialization_tags.h"
 #include "storage/tlv_section.h"
@@ -222,6 +222,10 @@ SINDI::CheckAndMappingExternalParam(const JsonType& external_param,
         CHECK_ARGUMENT(supported_keys.find(key) != supported_keys.end(),
                        fmt::format("invalid config param: {}", key));
     }
+    // SINDI does not serialize extra-info records, so accepting them would silently drop them on
+    // the next save.
+    CHECK_ARGUMENT(common_param.extra_info_size_ == 0,
+                   "sindi does not support extra_info_size > 0; use sindi_v2 instead");
     auto ptr = std::make_shared<SINDIParameter>();
     ptr->FromJson(external_param);
     return ptr;
@@ -956,17 +960,20 @@ SINDI::search_impl(const SparseTermComputerPtr& computer,
             }
             windows.push_back(static_cast<uint32_t>(cur));
         }
-        const SindiPartitionSearchRequest request{windows,
-                                                  term_datacell_,
-                                                  computer,
-                                                  inner_param,
-                                                  metadata_filter_,
-                                                  metadata_route,
-                                                  search_allocator,
-                                                  window_size_,
-                                                  static_cast<uint64_t>(cur_element_count_.load()),
-                                                  use_term_lists_heap_insert,
-                                                  statistics};
+        const SindiPartitionSearchRequest request{
+            windows,
+            term_datacell_,
+            computer,
+            inner_param,
+            [this, &metadata_route](uint32_t window) {
+                return not metadata_filter_.RequiresFullTermScan(
+                    metadata_route, window, window_size_);
+            },
+            search_allocator,
+            window_size_,
+            static_cast<uint64_t>(cur_element_count_.load()),
+            use_term_lists_heap_insert,
+            statistics};
         SearchSindiPartitions(request, *parallel, heap);
     } else {
         Vector<float> dists(window_size_, 0.0F, search_allocator);
@@ -1517,6 +1524,12 @@ SINDI::Serialize(StreamWriter& writer) const {
 
     JsonType jsonify_basic_info;
     jsonify_basic_info[INDEX_PARAM].SetString(this->create_param_ptr_->ToString());
+    jsonify_basic_info[EXTRA_INFO_SIZE].SetInt(static_cast<int64_t>(extra_info_size_));
+    // Persist the common fields so the index can be rebuilt from the footer alone. Sparse
+    // indexes also take float16/bfloat16 values, which change how inputs are read.
+    jsonify_basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
+    jsonify_basic_info[DIM].SetInt(static_cast<int64_t>(dim_));
+    jsonify_basic_info["metric"].SetInt(static_cast<int64_t>(metric_));
     jsonify_basic_info[SINDI_POSTING_LIST_FORMAT_VERSION_KEY].SetInt(
         SINDI_SORTED_POSTING_LIST_FORMAT_VERSION);
     if (use_reorder_ && rerank_type_ == SPARSE_RERANK_TYPE_DMQ8) {

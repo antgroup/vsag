@@ -155,7 +155,6 @@ ScalarQuantizer<metric, bit>::encode_one_with_scratch(const float* data,
                                                       uint8_t* codes,
                                                       float* normalized) const {
     float delta = 0;
-    uint8_t scaled = 0;
     const float* cur = data;
     if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
         Normalize(data, normalized, this->dim_);
@@ -169,8 +168,8 @@ ScalarQuantizer<metric, bit>::encode_one_with_scratch(const float* data,
             delta = 1.0F * (cur[d] - lower_bound_[d]) / diff_[d];
         }
         delta = ClampScalarQuantizationDelta(delta);
-        scaled = static_cast<uint8_t>(static_cast<float>(MAX_CODE_PER_DIM - 1) * delta);
-        fill_codes(codes, scaled, BIT_PER_DIM, d);
+        const float level = static_cast<float>(MAX_CODE_PER_DIM - 1) * delta;
+        fill_codes(codes, RoundScalarQuantizationLevel(level), BIT_PER_DIM, d);
     }
 
     return true;
@@ -214,6 +213,17 @@ ScalarQuantizer<metric, bit>::ComputeImpl(const uint8_t* codes1, const uint8_t* 
     } else {
         return 0;
     }
+}
+
+template <MetricType metric, int bit>
+void
+ScalarQuantizer<metric, bit>::ComputeCodeDistances4(const uint8_t* source,
+                                                    const uint8_t* const* targets,
+                                                    float* distances) const
+    requires(bit == 8 && metric == MetricType::METRIC_TYPE_L2SQR)
+{
+    SQ8ComputeCodesL2SqrBatch4(
+        source, targets, lower_bound_.data(), diff_.data(), this->dim_, distances);
 }
 
 template <MetricType metric, int bit>

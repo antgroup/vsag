@@ -13,15 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from ._index import Index, _check
+from pathlib import Path
+
+from ._index import Index, VsagError, _check
 from ._lib import lib as _lib
 from ._version import __version__
 
-_LOG_LEVELS = {"off": _lib.VSAG_LOG_OFF, "info": _lib.VSAG_LOG_INFO, "debug": _lib.VSAG_LOG_DEBUG}
+_LOG_LEVELS = {"off": "VSAG_LOG_OFF", "info": "VSAG_LOG_INFO", "debug": "VSAG_LOG_DEBUG"}
 
 
 def _set_log_level(name):
-    _check(_lib.vsag_set_log_level(_LOG_LEVELS[name]), "set log level failed")
+    level = getattr(_lib, _LOG_LEVELS[name])
+    _check(_lib.vsag_set_log_level(level), "set log level failed")
 
 
 def set_logger_off():
@@ -39,5 +42,26 @@ def set_logger_debug():
     _set_log_level("debug")
 
 
-__all__ = ["Index", "set_logger_off", "set_logger_info", "set_logger_debug", "__version__"]
+def get_skill_path() -> Path:
+    """Return the directory containing the bundled ``vsag-usage`` AI agent skill (``SKILL.md``)."""
+    pkg_dir = Path(__file__).resolve().parent
+    candidates = (
+        pkg_dir / "skills" / "vsag-usage",
+        pkg_dir.parent.parent / "skills" / "vsag-usage",
+    )
+    for candidate in candidates:
+        if (candidate / "SKILL.md").is_file():
+            return candidate
+    raise FileNotFoundError("pyvsag cannot find the bundled skills/vsag-usage/SKILL.md directory")
+
+
+__all__ = [
+    "Index",
+    "VsagError",
+    "set_logger_off",
+    "set_logger_info",
+    "set_logger_debug",
+    "get_skill_path",
+    "__version__",
+]
 

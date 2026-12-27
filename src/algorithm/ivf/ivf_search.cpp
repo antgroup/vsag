@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <set>
 #include <string>
 #include <tuple>
@@ -56,6 +57,56 @@ static constexpr BucketIdType INVALID_BUCKET_ID = static_cast<BucketIdType>(-1);
 
 namespace {
 using ProfileClock = std::chrono::steady_clock;
+
+template <typename FutureContainer>
+void
+drain_submitted_futures(FutureContainer& futures, std::exception_ptr error) {
+    for (auto& future : futures) {
+        if (not future.valid()) {
+            continue;
+        }
+        try {
+            future.get();
+        } catch (...) {
+            if (error == nullptr) {
+                error = std::current_exception();
+            }
+        }
+    }
+    if (error != nullptr) {
+        std::rethrow_exception(error);
+    }
+}
+
+struct BatchAllocationGuard {
+    Allocator* alloc{nullptr};
+    int64_t* ids{nullptr};
+    float* distances{nullptr};
+
+    BatchAllocationGuard(Allocator* allocator, int64_t* id_buf, float* dist_buf) noexcept
+        : alloc(allocator), ids(id_buf), distances(dist_buf) {
+    }
+    BatchAllocationGuard(const BatchAllocationGuard&) = delete;
+    BatchAllocationGuard&
+    operator=(const BatchAllocationGuard&) = delete;
+
+    void
+    Release() noexcept {
+        ids = nullptr;
+        distances = nullptr;
+    }
+
+    ~BatchAllocationGuard() noexcept {
+        if (alloc != nullptr) {
+            if (ids != nullptr) {
+                alloc->Deallocate(ids);
+            }
+            if (distances != nullptr) {
+                alloc->Deallocate(distances);
+            }
+        }
+    }
+};
 
 // A null destination performs no clock reads, including in the destructor.
 class ProfileTimer {
@@ -376,7 +427,7 @@ IVF::search(const DatasetPtr& query,
 
     auto bucket_count = candidate_buckets.size();
     auto search_thread_count = param.parallel_search_thread_count;
-    if (this->thread_pool_ == nullptr) {
+    if (this->thread_pool_ == nullptr or this->thread_pool_->IsCurrentThread()) {
         search_thread_count = 1;
     }
     std::vector<DistHeapPtr> heaps(search_thread_count);
@@ -421,19 +472,16 @@ IVF::search(const DatasetPtr& query,
     };
     std::vector<std::future<void>> futures;
     if (this->thread_pool_ != nullptr and search_thread_count > 1) {
-        for (int64_t thread_id = 0; thread_id < search_thread_count; ++thread_id) {
-            auto future = this->thread_pool_->GeneralEnqueue(search_func, thread_id);
-            futures.emplace_back(std::move(future));
+        futures.reserve(search_thread_count);
+        std::exception_ptr submit_error;
+        try {
+            for (int64_t thread_id = 0; thread_id < search_thread_count; ++thread_id) {
+                futures.emplace_back(this->thread_pool_->GeneralEnqueue(search_func, thread_id));
+            }
+        } catch (...) {
+            submit_error = std::current_exception();
         }
-    } else {
-        search_func(0);
-        search_result = heaps[0];
-    }
-
-    if (this->thread_pool_ != nullptr and search_thread_count > 1) {
-        for (auto& future : futures) {
-            future.get();
-        }
+        drain_submitted_futures(futures, submit_error);
         if (collect_candidate_filter_inner_products) {
             search_result =
                 DistanceHeap::MakeInstanceBySizeWithAuxiliary<true, true>(this->allocator_, topk);
@@ -464,6 +512,9 @@ IVF::search(const DatasetPtr& query,
                 }
             }
         }
+    } else {
+        search_func(0);
+        search_result = heaps[0];
     }
 
     // Deduplicate ids when buckets_per_data_ > 1
@@ -505,11 +556,64 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
                                  ReasoningContext* reasoning_ctx) const {
     auto* profile = request.profile_.get();
     const auto* query_data = query->GetFloat32Vectors();
+    auto is_timed_out = [&]() {
+        if (param.time_cost == nullptr or not param.time_cost->CheckOvertime()) {
+            return false;
+        }
+        if (ctx.stats != nullptr) {
+            ctx.stats->is_timeout.store(true, std::memory_order_relaxed);
+        }
+        return true;
+    };
     Vector<BucketIdType> candidate_buckets(allocator_);
     if (not param.bucket_ids.empty()) {
         candidate_buckets.reserve(param.bucket_ids.size());
         for (auto id : param.bucket_ids) {
             candidate_buckets.push_back(static_cast<BucketIdType>(id));
+        }
+    } else if (const auto* medoid_labels = partition_strategy_->MedoidLabels();
+               medoid_labels != nullptr) {
+        const auto& labels = *medoid_labels;
+        const auto limit = static_cast<uint64_t>(std::max(0, param.scan_bucket_size));
+        if (limit > 0) {
+            using RouteKey = std::pair<float, BucketIdType>;
+            auto* alloc = select_query_allocator(ctx.alloc, allocator_);
+            Vector<RouteKey> storage(alloc);
+            storage.reserve(limit);
+            std::priority_queue<RouteKey, Vector<RouteKey>, std::less<>> best(std::less<>{},
+                                                                              std::move(storage));
+            const auto capacity = std::min<uint64_t>(request.distance_batch_size_, labels.size());
+            Vector<float> scores(capacity, alloc);
+            uint64_t first = 0;
+            while (first < labels.size() && not is_timed_out()) {
+                const auto count = std::min<uint64_t>(capacity, labels.size() - first);
+                request.distance_batch_func_(labels.data() + first, count, scores.data());
+                if (ctx.stats != nullptr) {
+                    ctx.stats->AddDistance(SearchStatistics::DistancePhase::ROUTING,
+                                           DistanceEvaluationBackend::UNKNOWN,
+                                           count);
+                }
+                for (uint64_t i = 0; i < count; ++i) {
+                    CHECK_ARGUMENT(std::isfinite(scores[i]),
+                                   "custom query distance callback must return finite scores");
+                    RouteKey key{scores[i], static_cast<BucketIdType>(first + i)};
+                    if (best.size() < limit) {
+                        best.push(key);
+                    } else if (key < best.top()) {
+                        best.pop();
+                        best.push(key);
+                    }
+                }
+                first += count;
+            }
+            if (first == labels.size() && not is_timed_out()) {
+                candidate_buckets.resize(best.size());
+                for (auto& bucket : candidate_buckets) {
+                    bucket = best.top().second;
+                    best.pop();
+                }
+                std::reverse(candidate_buckets.begin(), candidate_buckets.end());
+            }
         }
     } else {
         candidate_buckets = partition_strategy_->ClassifyDatasForSearch(query_data, 1, param, &ctx);
@@ -530,17 +634,10 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
     const auto topk_u = static_cast<uint64_t>(topk);
     const uint64_t batch_capacity = std::min<uint64_t>(
         request.distance_batch_size_, std::max<uint64_t>(1, this->GetNumElements()));
-    auto is_timed_out = [&]() {
-        if (param.time_cost == nullptr or not param.time_cost->CheckOvertime()) {
-            return false;
-        }
-        if (ctx.stats != nullptr) {
-            ctx.stats->is_timeout.store(true, std::memory_order_relaxed);
-        }
-        return true;
-    };
     const auto search_thread_count =
-        this->thread_pool_ == nullptr ? 1 : param.parallel_search_thread_count;
+        (this->thread_pool_ == nullptr or this->thread_pool_->IsCurrentThread())
+            ? int64_t{1}
+            : param.parallel_search_thread_count;
     std::vector<DistHeapPtr> heaps(search_thread_count);
     std::atomic<uint64_t> cur_bucket_num{0};
     if (profile != nullptr) {
@@ -644,6 +741,9 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
                 }
                 const auto origin_id = inner_id / buckets_per_data_;
                 if (attr_filter != nullptr and not attr_filter->CheckValid(offset)) {
+                    if (worker != nullptr) {
+                        ++worker->attr_rejected;
+                    }
                     if (reasoning_ctx != nullptr) {
                         reasoning_ctx->RecordFilterReject(origin_id);  // [reasoning]
                     }
@@ -880,7 +980,9 @@ IVF::search_with_request(const SearchRequest& request,
         const auto total_slots = num_queries * request.topk_;
         auto* alloc = select_query_allocator(ctx.alloc, this->allocator_);
         auto* ids = static_cast<int64_t*>(alloc->Allocate(sizeof(int64_t) * total_slots));
+        BatchAllocationGuard buffer_guard(alloc, ids, nullptr);
         auto* distances = static_cast<float*>(alloc->Allocate(sizeof(float) * total_slots));
+        buffer_guard.distances = distances;
         std::fill_n(ids, total_slots, -1);
         std::fill_n(distances, total_slots, std::numeric_limits<float>::infinity());
 
@@ -970,26 +1072,33 @@ IVF::search_with_request(const SearchRequest& request,
             }
         };
 
-        if (this->thread_pool_ != nullptr and param.parallel_search_thread_count > 1) {
+        if (this->thread_pool_ != nullptr and not this->thread_pool_->IsCurrentThread() and
+            param.parallel_search_thread_count > 1) {
             std::vector<std::future<void>> futures;
-            for (int64_t query_idx = 0; query_idx < num_queries; ++query_idx) {
-                auto future = this->thread_pool_->GeneralEnqueue(search_func, query_idx);
-                futures.emplace_back(std::move(future));
+            futures.reserve(num_queries);
+            std::exception_ptr submit_error;
+            try {
+                for (int64_t query_idx = 0; query_idx < num_queries; ++query_idx) {
+                    futures.emplace_back(
+                        this->thread_pool_->GeneralEnqueue(search_func, query_idx));
+                }
+            } catch (...) {
+                submit_error = std::current_exception();
             }
-            for (auto& future : futures) {
-                future.get();
-            }
+            drain_submitted_futures(futures, submit_error);
         } else {
             for (int64_t query_idx = 0; query_idx < num_queries; ++query_idx) {
                 search_func(query_idx);
             }
         }
         auto result = Dataset::Make()
+                          ->Owner(false)
                           ->NumElements(num_queries)
                           ->Dim(request.topk_)
                           ->Ids(ids)
                           ->Distances(distances)
                           ->Owner(true, alloc);
+        buffer_guard.Release();
         return result;
     }
 
@@ -1056,8 +1165,14 @@ IVF::search_with_request(const SearchRequest& request,
     if (use_custom_distance) {
         param.search_mode = KNN_SEARCH;
         param.topk = request.topk_;
+        // A deadline-bearing request keeps the streaming path: a full scoring barrier
+        // could otherwise consume its entire budget before any result can be filtered.
+        const bool score_ordered = request.enable_filter_ and request.filter_ != nullptr and
+                                   not param.executors.empty() and param.time_cost == nullptr;
         auto search_result =
-            search_with_custom_distance(query, request, param, ctx, reasoning_ctx.get());
+            score_ordered
+                ? search_with_score_ordered_filter(query, request, param, ctx, reasoning_ctx.get())
+                : search_with_custom_distance(query, request, param, ctx, reasoning_ctx.get());
         filter_search_result_by_threshold(
             search_result, request.threshold_, select_query_allocator(ctx.alloc, this->allocator_));
         if (search_result == nullptr || search_result->Empty()) {

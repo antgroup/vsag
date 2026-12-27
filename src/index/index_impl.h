@@ -27,10 +27,13 @@
 #include "index_common_param.h"
 #include "query_context.h"
 #include "search_metrics_internal.h"
+#include "utils/ivf_routing_parameters.h"
 #include "utils/search_lock.h"
 #include "utils/search_threshold.h"
 #include "vsag/index.h"
 namespace vsag {
+
+class GenericLazyIndex;
 
 GENERATE_HAS_STATIC_CLASS_FUNCTION(CheckAndMappingExternalParam,
                                    ParamPtr,
@@ -79,11 +82,12 @@ public:
     if ((query) != nullptr && (query)->GetNumElements() == 0) { \
         return make_empty_search_result();                      \
     }
-#define CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters) \
-    if (GetNumElements() == 0 && !this->ShouldSkipEmptyCheck(parameters) &&       \
-        ((query) == nullptr || (query)->GetNumElements() <= 1 ||                  \
-         this->inner_index_->GetIndexType() != IndexType::HGRAPH)) {              \
-        return make_empty_search_result();                                        \
+#define CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters)    \
+    if (GetNumElements() == 0 && !this->ShouldSkipEmptyCheck(parameters) &&          \
+        ((query) == nullptr || (query)->GetNumElements() <= 1 ||                     \
+         (this->inner_index_->GetIndexType() != IndexType::HGRAPH ||                 \
+          !this->inner_index_->CheckFeature(IndexFeature::SUPPORT_BATCH_SEARCH)))) { \
+        return make_empty_search_result();                                           \
     }
 #define CHECK_IMMUTABLE_INDEX(operation_str)                                       \
     if (this->inner_index_->immutable_.load(std::memory_order_acquire)) {          \
@@ -388,6 +392,9 @@ public:
               const std::string& parameters,
               BitsetPtr invalid = nullptr) const override {
         const SearchLockScope public_search_scope(false);
+        if constexpr (std::is_same_v<T, GenericLazyIndex>) {
+            return generic_knn_search(query, k, parameters, invalid);
+        }
         auto threshold_validation = ValidateThresholdParameters(parameters);
         if (not threshold_validation.has_value()) {
             return tl::unexpected(threshold_validation.error());
@@ -403,6 +410,9 @@ public:
               const std::string& parameters,
               const std::function<bool(int64_t)>& filter) const override {
         const SearchLockScope public_search_scope(false);
+        if constexpr (std::is_same_v<T, GenericLazyIndex>) {
+            return generic_knn_search(query, k, parameters, filter);
+        }
         auto threshold_validation = ValidateThresholdParameters(parameters);
         if (not threshold_validation.has_value()) {
             return tl::unexpected(threshold_validation.error());
@@ -418,6 +428,9 @@ public:
               const std::string& parameters,
               const FilterPtr& filter) const override {
         const SearchLockScope public_search_scope(false);
+        if constexpr (std::is_same_v<T, GenericLazyIndex>) {
+            return generic_knn_search(query, k, parameters, filter);
+        }
         auto threshold_validation = ValidateThresholdParameters(parameters);
         if (not threshold_validation.has_value()) {
             return tl::unexpected(threshold_validation.error());
@@ -526,6 +539,10 @@ public:
                 const std::string& parameters,
                 int64_t limited_size = -1) const override {
         const SearchLockScope public_search_scope(false);
+        auto threshold_validation = ValidateThresholdParameters(parameters);
+        if (not threshold_validation.has_value()) {
+            return tl::unexpected(threshold_validation.error());
+        }
         CHECK_QUERY_RETURN_EMPTY_DATASET(query);
         CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters);
         SAFE_CALL(return this->inner_index_->RangeSearch(query, radius, parameters, limited_size));
@@ -538,6 +555,10 @@ public:
                 BitsetPtr invalid,
                 int64_t limited_size = -1) const override {
         const SearchLockScope public_search_scope(false);
+        auto threshold_validation = ValidateThresholdParameters(parameters);
+        if (not threshold_validation.has_value()) {
+            return tl::unexpected(threshold_validation.error());
+        }
         CHECK_QUERY_RETURN_EMPTY_DATASET(query);
         CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters);
         SAFE_CALL(return this->inner_index_->RangeSearch(
@@ -551,6 +572,10 @@ public:
                 const std::function<bool(int64_t)>& filter,
                 int64_t limited_size = -1) const override {
         const SearchLockScope public_search_scope(false);
+        auto threshold_validation = ValidateThresholdParameters(parameters);
+        if (not threshold_validation.has_value()) {
+            return tl::unexpected(threshold_validation.error());
+        }
         CHECK_QUERY_RETURN_EMPTY_DATASET(query);
         CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters);
         SAFE_CALL(return this->inner_index_->RangeSearch(
@@ -564,6 +589,10 @@ public:
                 const FilterPtr& filter,
                 int64_t limited_size = -1) const override {
         const SearchLockScope public_search_scope(false);
+        auto threshold_validation = ValidateThresholdParameters(parameters);
+        if (not threshold_validation.has_value()) {
+            return tl::unexpected(threshold_validation.error());
+        }
         CHECK_QUERY_RETURN_EMPTY_DATASET(query);
         CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters);
         SAFE_CALL(return this->inner_index_->RangeSearch(
@@ -702,7 +731,8 @@ public:
         // for non-HGraph inner indexes so callers get a clear error rather than
         // silently receiving one-shot results.
         if (effective_request.enable_iterator_search_) {
-            if (this->inner_index_->GetIndexType() != IndexType::HGRAPH) {
+            if (!this->inner_index_->CheckFeature(
+                    IndexFeature::SUPPORT_KNN_ITERATOR_FILTER_SEARCH)) {
                 return tl::unexpected(
                     Error(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                           "iterator search is only supported for HGraph indexes"));
@@ -719,7 +749,8 @@ public:
                     !this->ShouldSkipEmptyCheck(effective_request.params_str_) &&
                     (effective_request.query_ == nullptr ||
                      effective_request.query_->GetNumElements() <= 1 ||
-                     this->inner_index_->GetIndexType() != IndexType::HGRAPH)) {
+                     (this->inner_index_->GetIndexType() != IndexType::HGRAPH ||
+                      !this->inner_index_->CheckFeature(IndexFeature::SUPPORT_BATCH_SEARCH)))) {
                     auto result = make_empty_search_result();
                     if (!effective_request.expected_labels_.empty()) {
                         result->Reasoning(ReasoningContext::MakeStatusReport(
@@ -750,7 +781,8 @@ public:
                     !this->ShouldSkipEmptyCheck(effective_request.params_str_) &&
                     (effective_request.query_ == nullptr ||
                      effective_request.query_->GetNumElements() <= 1 ||
-                     this->inner_index_->GetIndexType() != IndexType::HGRAPH)) {
+                     (this->inner_index_->GetIndexType() != IndexType::HGRAPH ||
+                      !this->inner_index_->CheckFeature(IndexFeature::SUPPORT_BATCH_SEARCH)))) {
                     auto result = make_empty_search_result();
                     if (!effective_request.expected_labels_.empty()) {
                         result->Reasoning(ReasoningContext::MakeStatusReport(
@@ -859,6 +891,27 @@ private:
     }
 
 private:
+    template <typename FilterType>
+    tl::expected<DatasetPtr, Error>
+    generic_knn_search(const DatasetPtr& query,
+                       int64_t k,
+                       const std::string& parameters,
+                       const FilterType& filter) const {
+        try {
+            const auto json = parameters.empty() ? JsonType{} : JsonType::Parse(parameters);
+            const auto threshold = ParseSearchThresholdFromJson(json);
+            CHECK_QUERY_RETURN_EMPTY_DATASET(query);
+            CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters);
+            SAFE_CALL(
+                return static_cast<const T&>(*this->inner_index_)
+                    .KnnSearchWithParsedParameters(query, k, parameters, json, threshold, filter));
+        } catch (const VsagException& e) {
+            return tl::unexpected(e.error_);
+        } catch (const std::exception& e) {
+            return tl::unexpected(Error(ErrorType::UNKNOWN_ERROR, e.what()));
+        }
+    }
+
     tl::expected<void, Error>
     ValidateThresholdParameters(const std::string& parameters) const {
         try {
@@ -896,14 +949,7 @@ private:
         if (GetNumElements() != 0 || params_str.empty()) {
             return false;
         }
-        try {
-            auto params_json = nlohmann::json::parse(params_str);
-            return params_json.contains("ivf") &&
-                   params_json["ivf"].contains("disable_bucket_scan") &&
-                   params_json["ivf"]["disable_bucket_scan"].get<bool>();
-        } catch (const nlohmann::json::exception&) {
-            return false;
-        }
+        return IvfDisableBucketScan(params_str);
     }
 
     InnerIndexPtr inner_index_{nullptr};

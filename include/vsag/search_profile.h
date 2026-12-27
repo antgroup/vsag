@@ -28,8 +28,13 @@ namespace vsag {
  * @brief Minimal request-owned profiling for single-query IVF custom-distance KNN.
  * All stored durations are nanoseconds. Worker start/end are relative to scan start.
  * scan includes worker submission, execution and drain; total includes the public IVF call.
+ * For score-ordered filtering, scan additionally includes ordering and filtering, while
+ * worker timing and CPU fields describe the scoring phase only.
  * Worker CPU is measured on its own thread only, excluding callback-created threads.
  * Attribute and callback timings are wall durations and may include blocking.
+ * Medoid routing callbacks are included in total wall time, but not in scan or worker
+ * timings, candidate counts, or batch counts. SearchStatistics counts the center
+ * evaluations in the ROUTING phase.
  * Worker times overlap: never add them and interpret the sum as wall latency.
  * Read/serialize only after search returns or throws. Do not mutate fields during search.
  */
@@ -38,6 +43,21 @@ public:
     struct Wall {
         uint64_t total_ns{0};
         uint64_t scan_ns{0};
+    };
+
+    // Non-overlapping elapsed times within scan_ns, including worker dispatch and drain.
+    struct RankedStages {
+        // Includes worker-local heap construction.
+        uint64_t score_ns{0};
+        // Initializes the merge queue with worker heads.
+        uint64_t merge_ns{0};
+        // Accumulates selection and deduplication across refills.
+        uint64_t sort_ns{0};
+        // Compatibility field; always zero since deduplication is part of sort_ns.
+        uint64_t dedup_ns{0};
+        uint64_t filter_ns{0};
+        // All post-threshold entries before deduplication, not just the consumed prefix.
+        uint64_t sort_candidates{0};
     };
 
     struct alignas(64) Worker {
@@ -51,7 +71,19 @@ public:
         uint64_t distance_candidates{0};
         uint64_t distance_batches{0};
         bool cpu_available{false};
+        // Use the existing alignment padding; only the caller writes this in worker 0.
+        bool ranked{false};
+        // Valid physical entries rejected before scoring, including replicas. IVF uses
+        // 32-bit inner IDs. Keep this counter in the padding before the ranked stages.
+        uint32_t attr_rejected{0};
+        RankedStages stages{};
     };
+    static_assert(sizeof(Worker) == 128, "Keep the existing profiling worker stride");
+
+    [[nodiscard]] const RankedStages*
+    GetRankedStages() const noexcept {
+        return workers.empty() or not workers.front().ranked ? nullptr : &workers.front().stages;
+    }
 
     Wall wall;
     std::vector<Worker> workers;
@@ -109,6 +141,14 @@ public:
         } else {
             out << "NA";
         }
+        if (const auto* stages = GetRankedStages(); stages != nullptr) {
+            out << " score_wall_ms=" << stages->score_ns / 1e6
+                << " merge_wall_ms=" << stages->merge_ns / 1e6
+                << " sort_wall_ms=" << stages->sort_ns / 1e6
+                << " dedup_wall_ms=" << stages->dedup_ns / 1e6
+                << " filter_wall_ms=" << stages->filter_ns / 1e6
+                << " sort_candidates=" << stages->sort_candidates;
+        }
         out << '\n';
         uint64_t id = 0;
         for (const auto& worker : workers) {
@@ -124,7 +164,8 @@ public:
             out << " buckets=" << worker.buckets << " candidates=" << worker.distance_candidates
                 << " batches=" << worker.distance_batches
                 << " attr_ms=" << worker.attribute_exec_ns / 1e6
-                << " dist_ms=" << worker.distance_callback_ns / 1e6 << '\n';
+                << " dist_ms=" << worker.distance_callback_ns / 1e6
+                << " attr_rejected=" << worker.attr_rejected << '\n';
         }
         return out.str();
     }

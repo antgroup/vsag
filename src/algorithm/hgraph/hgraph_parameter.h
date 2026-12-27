@@ -28,6 +28,8 @@
 #include "vsag/constants.h"
 
 namespace vsag {
+
+inline constexpr char HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY[] = "rabitq_fused_train_type";
 DEFINE_POINTER2(ExtraInfoDataCellParam, ExtraInfoDataCellParameter);
 DEFINE_POINTER2(FlattenInterfaceParam, FlattenInterfaceParameter);
 DEFINE_POINTER2(GraphInterfaceParam, GraphInterfaceParameter);
@@ -47,6 +49,7 @@ struct HGraphMCIParameters {
     std::string knng_source{HGRAPH_MCI_KNNG_SOURCE_HGRAPH};
     std::string knng_path{};
     float incremental_join_ratio_threshold{0.6F};
+    uint64_t clique_retirement_interval{0};  // Zero disables whole-clique retirement.
     uint64_t incremental_degree_min{50};
     uint64_t incremental_degree_n_divisor{10000};
     uint64_t incremental_degree_mcs_divisor{2};
@@ -89,6 +92,8 @@ public:
     SparseGraphDatacellParamPtr hierarchical_graph_param{nullptr};
 
     ODescentParameterPtr odescent_param{nullptr};
+    bool use_d2graph{false};
+    int d2_dim{0};
     PiPNNGraphBuilderParameter pipnn_param{};
 
     std::string graph_type{GRAPH_TYPE_VALUE_NSW};
@@ -97,6 +102,7 @@ public:
     bool ignore_reorder{false};
     bool build_by_base{false};
     bool rabitq_fused_datacell{false};
+    bool fused_use_e_means{false};
     bool external_fused_supplement{false};
 
     uint64_t ef_construction{400};
@@ -144,6 +150,7 @@ public:
     // costs time, so such searches run without it.
     static constexpr double DISTANCE_EARLY_STOP_MIN_EF_TO_K = 1.25;
 
+    int d2_rerank{0};
     int64_t ef_search{30};
     uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
     bool early_stop{false};
@@ -154,6 +161,7 @@ public:
     bool has_rabitq_one_bit_search{false};
     uint32_t rabitq_rerank_candidates{0};
     bool use_mci{true};
+    bool use_pathseer{false};
     // Dynamic neighbor traversal: expand the sparse Hgraph neighbors and the MCI
     // clique members inside one traversal, with the MCI part bounded by the
     // virtual-overhead boundary hybrid_vob.
@@ -189,6 +197,7 @@ public:
     // valid inner ids using the best available flatten codes. Default 0
     // preserves existing behaviour.
     float brute_force_threshold{0.0F};
+    bool has_brute_force_threshold{false};
     float rabitq_error_rate{std::numeric_limits<float>::quiet_NaN()};
     float skip_ratio{0.2F};
     FilterSearchSkipStrategyType skip_strategy_type{

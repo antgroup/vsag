@@ -841,6 +841,12 @@ TEST_CASE("BucketDataCell batch query preserves residual correction", "[ut][Buck
         auto computer = bucket->FactoryComputer(queries.data());
         for (uint64_t i = 0; i < bucket_ids.size(); ++i) {
             expected[i] = bucket->QueryOneById(computer, bucket_ids[i], offset_ids[i]);
+            const auto bias = bucket->PrepareQueryBias(computer, bucket_ids[i]);
+            REQUIRE(bias.has_value());
+            REQUIRE(bucket->QueryOneWithBias(computer, bucket_ids[i], offset_ids[i], bias) ==
+                    expected[i]);
+            REQUIRE(bucket->QueryOneWithBias(
+                        computer, bucket_ids[i], offset_ids[i], std::nullopt) == expected[i]);
         }
         bucket->Query(actual.data(),
                       computer,
@@ -1164,6 +1170,324 @@ TEST_CASE("BucketDataCell batch insert preserves RaBitQ PCA input stride", "[ut]
             REQUIRE(std::abs(actual - expected) < 1e-5F);
         }
     }
+}
+
+TEST_CASE("BucketDataCell append matches one-at-a-time insert", "[ut][BucketDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 37;
+    constexpr uint64_t train_count = 300;
+    constexpr BucketIdType bucket_count = 3;
+    // 900 vectors give runs of up to 300, longer than one encode block of
+    // BucketDataCell::ENCODE_BATCH_ROWS (256).
+    const uint64_t insert_count = GENERATE(40, 900);
+    auto vectors = fixtures::generate_vectors(std::max(train_count, insert_count), dim);
+    auto queries = fixtures::generate_vectors(2, dim, 89);
+
+    const std::vector<std::pair<std::string, std::string>> quantizers = {
+        {"fp32", R"({"type": "fp32"})"},
+        {"sq8", R"({"type": "sq8"})"},
+        {"sq8_uniform", R"({"type": "sq8_uniform"})"},
+        {"sq4", R"({"type": "sq4"})"},
+        {"sq4_uniform", R"({"type": "sq4_uniform"})"},
+        {"fp16", R"({"type": "fp16"})"},
+        {"bf16", R"({"type": "bf16"})"},
+        {"pq", R"({"type": "pq", "pq_dim": 37, "pq_bits": 8})"},
+        {"pqfs", R"({"type": "pqfs", "pq_dim": 37})"},
+        {"rabitq_1bit",
+         R"({"type": "rabitq", "rabitq_bits_per_dim_query": 32, "rabitq_bits_per_dim_base": 1})"},
+        {"rabitq_4bit",
+         R"({"type": "rabitq", "rabitq_bits_per_dim_query": 32, "rabitq_bits_per_dim_base": 4})"},
+    };
+    const MetricType metrics[] = {
+        MetricType::METRIC_TYPE_L2SQR, MetricType::METRIC_TYPE_IP, MetricType::METRIC_TYPE_COSINE};
+
+    for (const auto& [quantizer_name, quantizer_json] : quantizers) {
+        for (auto metric : metrics) {
+            for (bool use_residual : {false, true}) {
+                CAPTURE(insert_count, quantizer_name, static_cast<int>(metric), use_residual);
+                JsonType param_json;
+                param_json["io_params"].SetJson(JsonType::Parse(R"({"type": "memory_io"})"));
+                param_json["quantization_params"].SetJson(JsonType::Parse(quantizer_json));
+                param_json["buckets_count"].SetInt(bucket_count);
+                param_json["use_residual"].SetBool(use_residual);
+                auto param = std::make_shared<BucketDataCellParameter>();
+                param->FromJson(param_json);
+
+                IndexCommonParam common_param;
+                common_param.allocator_ = allocator;
+                common_param.dim_ = dim;
+                common_param.metric_ = metric;
+                auto make_bucket = [&]() {
+                    auto bucket = BucketInterface::MakeInstance(param, common_param);
+                    bucket->SetStrategy(std::make_shared<FixedCentroidPartitionStrategy>(
+                        common_param, bucket_count));
+                    return bucket;
+                };
+                auto incremental = make_bucket();
+                auto appended = make_bucket();
+                incremental->Train(vectors.data(), train_count);
+                incremental->ExportModel(appended);
+
+                // Vector i goes to bucket i % 3; bucket 1 receives two runs so the second run
+                // has to continue after the first.
+                std::vector<InnerIdType> expected_offsets(insert_count);
+                for (uint64_t i = 0; i < insert_count; ++i) {
+                    expected_offsets[i] =
+                        incremental->InsertVector(vectors.data() + i * dim,
+                                                  static_cast<BucketIdType>(i % bucket_count),
+                                                  static_cast<InnerIdType>(1000 + i));
+                }
+                std::vector<InnerIdType> actual_offsets(insert_count);
+                for (BucketIdType bucket_id = 0; bucket_id < bucket_count; ++bucket_id) {
+                    std::vector<uint64_t> members;
+                    for (uint64_t i = bucket_id; i < insert_count; i += bucket_count) {
+                        members.push_back(i);
+                    }
+                    const auto member_count = static_cast<uint64_t>(members.size());
+                    const uint64_t split = bucket_id == 1 ? member_count / 2 : member_count;
+                    for (auto [begin, end] :
+                         {std::pair{uint64_t{0}, split}, std::pair{split, member_count}}) {
+                        if (begin == end) {
+                            continue;
+                        }
+                        std::vector<const void*> run_vectors;
+                        std::vector<InnerIdType> run_ids;
+                        for (auto k = begin; k < end; ++k) {
+                            run_vectors.push_back(vectors.data() + members[k] * dim);
+                            run_ids.push_back(static_cast<InnerIdType>(1000 + members[k]));
+                        }
+                        std::vector<InnerIdType> run_offsets(end - begin);
+                        appended->AppendVectorsToBucket(bucket_id,
+                                                        run_vectors.data(),
+                                                        run_ids.data(),
+                                                        static_cast<InnerIdType>(end - begin),
+                                                        run_offsets.data());
+                        for (auto k = begin; k < end; ++k) {
+                            actual_offsets[members[k]] = run_offsets[k - begin];
+                        }
+                    }
+                }
+                REQUIRE(actual_offsets == expected_offsets);
+
+                const auto code_size = incremental->code_size_;
+                std::vector<uint8_t> expected_code(code_size);
+                std::vector<uint8_t> actual_code(code_size);
+                for (BucketIdType bucket_id = 0; bucket_id < bucket_count; ++bucket_id) {
+                    REQUIRE(appended->GetBucketSize(bucket_id) ==
+                            incremental->GetBucketSize(bucket_id));
+                    for (InnerIdType offset = 0; offset < incremental->GetBucketSize(bucket_id);
+                         ++offset) {
+                        REQUIRE(appended->GetInnerIds(bucket_id)[offset] ==
+                                incremental->GetInnerIds(bucket_id)[offset]);
+                        incremental->GetCodesById(bucket_id, offset, expected_code.data());
+                        appended->GetCodesById(bucket_id, offset, actual_code.data());
+                        REQUIRE(expected_code == actual_code);
+                    }
+                }
+                // PQFS queries read its packed layout; Package is a no-op for the others.
+                incremental->Package();
+                appended->Package();
+                for (uint64_t query_id = 0; query_id < 2; ++query_id) {
+                    auto expected_computer =
+                        incremental->FactoryComputer(queries.data() + query_id * dim);
+                    auto actual_computer =
+                        appended->FactoryComputer(queries.data() + query_id * dim);
+                    for (uint64_t i = 0; i < insert_count; ++i) {
+                        const auto bucket_id = static_cast<BucketIdType>(i % bucket_count);
+                        REQUIRE(
+                            appended->QueryOneById(actual_computer, bucket_id, actual_offsets[i]) ==
+                            incremental->QueryOneById(
+                                expected_computer, bucket_id, expected_offsets[i]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("BucketDataCell append stores each run with one write", "[ut][BucketDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 8;
+    constexpr BucketIdType bucket_count = 3;
+    constexpr uint64_t base_count = 5;
+    constexpr uint64_t code_size = dim * sizeof(float);
+    auto vectors = fixtures::generate_vectors(base_count, dim);
+    auto state = std::make_shared<TrackingWriteIOState>();
+    auto io_param = std::make_shared<TrackingWriteIOParameter>(state);
+    auto quantizer_param = std::make_shared<FP32QuantizerParameter>();
+
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto bucket = std::make_shared<
+        BucketDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, TrackingWriteIO>>(
+        quantizer_param, io_param, common_param, bucket_count);
+    bucket->Train(vectors.data(), base_count);
+
+    std::vector<const void*> first_vectors{vectors.data(), vectors.data() + dim, vectors.data()};
+    std::vector<InnerIdType> first_ids{10, 11, 12};
+    std::vector<InnerIdType> first_offsets(first_ids.size());
+    bucket->AppendVectorsToBucket(
+        2, first_vectors.data(), first_ids.data(), first_ids.size(), first_offsets.data());
+    std::vector<const void*> second_vectors{vectors.data() + 4 * dim, vectors.data() + 3 * dim};
+    std::vector<InnerIdType> second_ids{13, 14};
+    std::vector<InnerIdType> second_offsets(second_ids.size());
+    bucket->AppendVectorsToBucket(
+        2, second_vectors.data(), second_ids.data(), second_ids.size(), second_offsets.data());
+
+    REQUIRE(first_offsets == std::vector<InnerIdType>{0, 1, 2});
+    REQUIRE(second_offsets == std::vector<InnerIdType>{3, 4});
+    REQUIRE(state->writes_by_bucket[0].empty());
+    REQUIRE(state->writes_by_bucket[1].empty());
+    REQUIRE(state->writes_by_bucket[2].size() == 2);
+    REQUIRE(state->writes_by_bucket[2][0].size == 3 * code_size);
+    REQUIRE(state->writes_by_bucket[2][0].offset == 0);
+    REQUIRE(state->writes_by_bucket[2][1].size == 2 * code_size);
+    REQUIRE(state->writes_by_bucket[2][1].offset == 3 * code_size);
+
+    const std::vector<const void*> stored{vectors.data(),
+                                          vectors.data() + dim,
+                                          vectors.data(),
+                                          vectors.data() + 4 * dim,
+                                          vectors.data() + 3 * dim};
+    std::vector<uint8_t> actual(code_size);
+    REQUIRE(bucket->GetBucketSize(2) == stored.size());
+    for (InnerIdType offset = 0; offset < stored.size(); ++offset) {
+        REQUIRE(bucket->GetInnerIds(2)[offset] == 10 + offset);
+        bucket->GetCodesById(2, offset, actual.data());
+        REQUIRE(std::memcmp(actual.data(), stored[offset], code_size) == 0);
+    }
+}
+
+TEST_CASE("BucketDataCell append validates before writing", "[ut][BucketDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 4;
+    constexpr BucketIdType bucket_count = 2;
+    auto vectors = fixtures::generate_vectors(2, dim);
+    auto state = std::make_shared<TrackingWriteIOState>();
+    auto io_param = std::make_shared<TrackingWriteIOParameter>(state);
+    auto quantizer_param = std::make_shared<FP32QuantizerParameter>();
+
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto bucket = std::make_shared<
+        BucketDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, TrackingWriteIO>>(
+        quantizer_param, io_param, common_param, bucket_count);
+    bucket->Train(vectors.data(), 2);
+
+    std::vector<const void*> run_vectors{vectors.data(), vectors.data() + dim};
+    std::vector<InnerIdType> run_ids{1, 2};
+    std::vector<InnerIdType> offsets(2);
+    auto require_unchanged = [&]() {
+        for (BucketIdType bucket_id = 0; bucket_id < bucket_count; ++bucket_id) {
+            REQUIRE(state->writes_by_bucket[bucket_id].empty());
+            REQUIRE(bucket->GetBucketSize(bucket_id) == 0);
+        }
+    };
+
+    REQUIRE_NOTHROW(bucket->AppendVectorsToBucket(0, nullptr, nullptr, 0, nullptr));
+    require_unchanged();
+    REQUIRE_THROWS(bucket->AppendVectorsToBucket(0, nullptr, run_ids.data(), 2, offsets.data()));
+    REQUIRE_THROWS(
+        bucket->AppendVectorsToBucket(0, run_vectors.data(), nullptr, 2, offsets.data()));
+    REQUIRE_THROWS(
+        bucket->AppendVectorsToBucket(0, run_vectors.data(), run_ids.data(), 2, nullptr));
+    REQUIRE_THROWS(bucket->AppendVectorsToBucket(
+        bucket_count, run_vectors.data(), run_ids.data(), 2, offsets.data()));
+    REQUIRE_THROWS(
+        bucket->AppendVectorsToBucket(-1, run_vectors.data(), run_ids.data(), 2, offsets.data()));
+    require_unchanged();
+
+    auto null_vector = run_vectors;
+    null_vector[1] = nullptr;
+    REQUIRE_THROWS(
+        bucket->AppendVectorsToBucket(0, null_vector.data(), run_ids.data(), 2, offsets.data()));
+    auto empty_id = run_ids;
+    empty_id[1] = std::numeric_limits<InnerIdType>::max();
+    REQUIRE_THROWS(
+        bucket->AppendVectorsToBucket(0, run_vectors.data(), empty_id.data(), 2, offsets.data()));
+    require_unchanged();
+}
+
+TEST_CASE("BucketInterface default append inserts one vector at a time",
+          "[ut][BucketDataCell][rabitq_split]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 32;
+    constexpr uint64_t count = 9;
+    auto vectors = fixtures::generate_vectors(64, dim);
+    auto make_bucket = [&]() {
+        auto param = std::make_shared<BucketDataCellParameter>();
+        param->FromJson(JsonType::Parse(R"({
+            "io_params": { "type": "memory_io" },
+            "quantization_params": {
+                "type": "rabitq",
+                "rabitq_version": "split",
+                "rabitq_bits_per_dim_query": 32,
+                "rabitq_bits_per_dim_base": 4,
+                "rabitq_bits_per_dim_filter": 1
+            },
+            "buckets_count": 2
+        })"));
+        IndexCommonParam common_param;
+        common_param.allocator_ = allocator;
+        common_param.dim_ = dim;
+        common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+        return BucketInterface::MakeInstance(param, common_param);
+    };
+    auto incremental = make_bucket();
+    auto appended = make_bucket();
+    incremental->Train(vectors.data(), 64);
+    incremental->ExportModel(appended);
+
+    std::vector<const void*> run_vectors;
+    std::vector<InnerIdType> run_ids;
+    std::vector<InnerIdType> expected_offsets;
+    for (uint64_t i = 0; i < count; ++i) {
+        run_vectors.push_back(vectors.data() + i * dim);
+        run_ids.push_back(static_cast<InnerIdType>(i + 5));
+        expected_offsets.push_back(incremental->InsertVector(
+            vectors.data() + i * dim, 1, static_cast<InnerIdType>(i + 5)));
+    }
+    std::vector<InnerIdType> actual_offsets(count);
+    appended->AppendVectorsToBucket(
+        1, run_vectors.data(), run_ids.data(), count, actual_offsets.data());
+    REQUIRE(actual_offsets == expected_offsets);
+    REQUIRE(appended->GetBucketSize(1) == incremental->GetBucketSize(1));
+    std::vector<uint8_t> expected_code(incremental->code_size_);
+    std::vector<uint8_t> actual_code(incremental->code_size_);
+    for (InnerIdType offset = 0; offset < count; ++offset) {
+        REQUIRE(appended->GetInnerIds(1)[offset] == incremental->GetInnerIds(1)[offset]);
+        incremental->GetCodesById(1, offset, expected_code.data());
+        appended->GetCodesById(1, offset, actual_code.data());
+        REQUIRE(expected_code == actual_code);
+    }
+}
+
+TEST_CASE("BucketDataCell rejects reduced RaBitQ dimensions only for residuals",
+          "[ut][BucketDataCell][residual][pca]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 128;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto make_bucket = [&](bool residual, int pca_dim) {
+        auto json = JsonType::Parse(R"({
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {"type": "rabitq", "rabitq_bits_per_dim_query": 32,
+                                    "rabitq_bits_per_dim_base": 1},
+            "buckets_count": 2, "use_residual": true
+        })");
+        json["use_residual"].SetBool(residual);
+        json["quantization_params"]["pca_dim"].SetInt(pca_dim);
+        auto param = std::make_shared<BucketDataCellParameter>();
+        param->FromJson(json);
+        return BucketInterface::MakeInstance(param, common);
+    };
+    REQUIRE_THROWS_AS(make_bucket(true, 32), VsagException);
+    REQUIRE(make_bucket(false, 32) != nullptr);
+    REQUIRE(make_bucket(true, 128) != nullptr);
 }
 
 TEST_CASE("BucketDataCell supports RabitQ", "[ut][BucketDataCell]") {
@@ -2726,6 +3050,488 @@ TEST_CASE("RaBitQ split bucket validates loaded code IDs before allocating locat
             bucket->ExportModel(source);
             bucket->GetInnerIds(0)[2] = empty_id - 1;
             require_invalid_id([&]() { bucket->MergeOther(source, 0); });
+        }
+    }
+}
+
+TEST_CASE("RaBitQ split bucket IP, COSINE, thread pool, batch insert, and pair queries",
+          "[ut][BucketDataCell][rabitq_split]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 24;
+    constexpr BucketIdType bucket_count = 3;
+    auto vectors = fixtures::generate_vectors(count, dim, true, 701);
+    auto query = fixtures::generate_vectors(1, dim, true, 709);
+
+    auto make_bucket = [&](MetricType metric,
+                           bool use_residual,
+                           uint32_t filter_bits,
+                           const std::shared_ptr<SafeThreadPool>& pool = nullptr) {
+        auto json = JsonType::Parse(R"({
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {
+                "type": "rabitq",
+                "rabitq_version": "split",
+                "rabitq_bits_per_dim_query": 32,
+                "rabitq_bits_per_dim_base": 8,
+                "rabitq_bits_per_dim_filter": 2,
+                "fast_encode_rabitq": true
+            },
+            "buckets_count": 3,
+            "use_residual": false
+        })");
+        json["quantization_params"]["rabitq_bits_per_dim_filter"].SetUint64(filter_bits);
+        json["use_residual"].SetBool(use_residual);
+        auto param = std::make_shared<BucketDataCellParameter>();
+        param->FromJson(json);
+        IndexCommonParam common_param;
+        common_param.allocator_ = allocator;
+        common_param.dim_ = dim;
+        common_param.metric_ = metric;
+        common_param.thread_pool_ = pool;
+        auto bucket = BucketInterface::MakeInstance(param, common_param);
+        bucket->SetStrategy(
+            std::make_shared<FixedCentroidPartitionStrategy>(common_param, bucket_count));
+        return bucket;
+    };
+
+    SECTION("IP and COSINE with use_residual=false/true, BatchInsertVector, Prefetch, Pair") {
+        const auto metric = GENERATE(MetricType::METRIC_TYPE_IP, MetricType::METRIC_TYPE_COSINE);
+        const bool use_residual = GENERATE(false, true);
+        CAPTURE(metric, use_residual);
+
+        auto bucket = make_bucket(metric, use_residual, 2);
+        REQUIRE(bucket->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ);
+        REQUIRE(bucket->GetMetricType() == metric);
+        bucket->Train(vectors.data(), count);
+
+        // BatchInsertVector validation and execution.
+        REQUIRE_NOTHROW(bucket->BatchInsertVector(nullptr, nullptr, nullptr, 0, nullptr));
+        std::vector<BucketIdType> b_ids(count);
+        std::vector<InnerIdType> i_ids(count);
+        std::vector<InnerIdType> offsets(count, std::numeric_limits<InnerIdType>::max());
+        for (InnerIdType i = 0; i < count; ++i) {
+            b_ids[i] = static_cast<BucketIdType>(i % bucket_count);
+            i_ids[i] = i;
+        }
+        REQUIRE_THROWS_AS(
+            bucket->BatchInsertVector(nullptr, b_ids.data(), i_ids.data(), count, offsets.data()),
+            VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->BatchInsertVector(vectors.data(), nullptr, i_ids.data(), count, offsets.data()),
+            VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->BatchInsertVector(vectors.data(), b_ids.data(), nullptr, count, offsets.data()),
+            VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->BatchInsertVector(vectors.data(), b_ids.data(), i_ids.data(), count, nullptr),
+            VsagException);
+
+        bucket->BatchInsertVector(
+            vectors.data(), b_ids.data(), i_ids.data(), count, offsets.data());
+        for (InnerIdType i = 0; i < count; ++i) {
+            REQUIRE(offsets[i] == i / bucket_count);
+        }
+
+        // Prefetch and ComputePairVectors.
+        bucket->Prefetch(0, 0);
+        REQUIRE_THROWS_AS(bucket->Prefetch(bucket_count, 0), VsagException);
+        REQUIRE_THROWS_AS(bucket->Prefetch(0, 999), VsagException);
+        const float pair_dist = bucket->ComputePairVectors(0, 0, 1);
+        REQUIRE(std::isfinite(pair_dist));
+        REQUIRE_THROWS_AS(bucket->ComputePairVectors(bucket_count, 0, 1), VsagException);
+        REQUIRE_THROWS_AS(bucket->ComputePairVectors(0, 0, 999), VsagException);
+
+        // Scan, QueryOneById, QueryWithDistanceHintByInnerId, and QueryWithCandidate...
+        auto computer = bucket->FactoryComputer(query.data());
+        for (BucketIdType b = 0; b < bucket_count; ++b) {
+            const auto bsize = bucket->GetBucketSize(b);
+            std::vector<float> dists(bsize);
+            std::vector<float> fips(bsize);
+            std::vector<InnerIdType> scanned_ids(bsize);
+            InnerIdType scanned_size = 0;
+            const uint64_t ver = bucket->ScanBucketWithFilterInnerProduct(dists.data(),
+                                                                          fips.data(),
+                                                                          computer,
+                                                                          b,
+                                                                          nullptr,
+                                                                          scanned_ids.data(),
+                                                                          bsize,
+                                                                          &scanned_size);
+            REQUIRE(scanned_size == bsize);
+            REQUIRE(std::isfinite(dists[0]));
+            const float one_dist = bucket->QueryOneById(computer, b, 0);
+            REQUIRE(std::isfinite(one_dist));
+
+            float reorder_dist = 0.0F;
+            InnerIdType first_id = scanned_ids[0];
+            InnerIdType zero_offset = 0;
+            bucket->QueryWithCandidateFilterInnerProductBySource(&reorder_dist,
+                                                                 nullptr,
+                                                                 fips.data(),
+                                                                 &b,
+                                                                 &zero_offset,
+                                                                 &ver,
+                                                                 computer,
+                                                                 &first_id,
+                                                                 1);
+            REQUIRE(std::abs(reorder_dist - one_dist) < 1e-3F);
+        }
+
+        // Non-residual stale invalid source bucket falls back to query_current_by_inner_id.
+        float stale_dist = 0.0F;
+        float nan_fip = std::numeric_limits<float>::quiet_NaN();
+        BucketIdType invalid_src_bucket = -1;
+        InnerIdType src_off = 0;
+        uint64_t src_ver = 0;
+        InnerIdType target_id = 0;
+        bucket->QueryWithCandidateFilterInnerProductBySource(&stale_dist,
+                                                             nullptr,
+                                                             &nan_fip,
+                                                             &invalid_src_bucket,
+                                                             &src_off,
+                                                             &src_ver,
+                                                             computer,
+                                                             &target_id,
+                                                             1);
+        REQUIRE(std::abs(stale_dist - bucket->QueryOneById(computer, 0, 0)) < 1e-4F);
+    }
+
+    SECTION("thread_pool != nullptr during Train and filter_bits=4 non-FastScan path") {
+        auto pool = SafeThreadPool::FactoryDefaultThreadPool();
+        pool->SetPoolSize(2);
+        auto l2_res = make_bucket(MetricType::METRIC_TYPE_L2SQR, true, 2, pool);
+        l2_res->Train(vectors.data(), count);
+        l2_res->InsertVector(vectors.data(), 0, 0);
+        auto comp = l2_res->FactoryComputer(query.data());
+        REQUIRE(std::isfinite(l2_res->QueryOneById(comp, 0, 0)));
+
+        // filter_bits = 4 disables FastScan32; exercise non-FastScan scan_bucket_by_id paths.
+        for (const bool use_residual : {false, true}) {
+            CAPTURE(use_residual);
+            auto fb4 = make_bucket(MetricType::METRIC_TYPE_L2SQR, use_residual, 4);
+            fb4->Train(vectors.data(), count);
+            REQUIRE_THROWS_AS(fb4->InsertVector(vectors.data(), 0, 0), VsagException);
+
+            FlattenOptimizedBuildContext build_ctx{pool, 2};
+            REQUIRE(fb4->BeginOptimizedBuild(build_ctx, 4));
+            // Write at offset 1 to leave an EMPTY_INNER_ID hole at offset 0.
+            fb4->InsertVectorWithOffset(vectors.data(), 0, 0, 1);
+            fb4->FinalizeOptimizedBuild();
+
+            auto fb4_comp = fb4->FactoryComputer(query.data());
+            // Empty bucket (bucket 1) returns cleanly through non-FastScan path.
+            InnerIdType scanned_size = 99;
+            fb4->ScanBucketById(nullptr, fb4_comp, 1, nullptr, nullptr, 10, &scanned_size);
+            REQUIRE(scanned_size == 0);
+
+            // Scanning only the hole (max_scan_size = 1) sets FLT_MAX and NaN filter IP.
+            float hole_dist = 0.0F;
+            float hole_fip = 0.0F;
+            InnerIdType hole_id = 0;
+            fb4->ScanBucketWithFilterInnerProduct(
+                &hole_dist, &hole_fip, fb4_comp, 0, nullptr, &hole_id, 1, &scanned_size);
+            REQUIRE(scanned_size == 1);
+            REQUIRE(hole_id == std::numeric_limits<InnerIdType>::max());
+            REQUIRE(hole_dist == std::numeric_limits<float>::max());
+            REQUIRE(std::isnan(hole_fip));
+
+            // Scanning past the hole into the live entry throws due to unpacked filter_bits=4.
+            std::array<float, 2> both_dists{};
+            REQUIRE_THROWS_AS(fb4->ScanBucketById(both_dists.data(), fb4_comp, 0), VsagException);
+
+            // QueryWithDistanceHintByInnerId on filter_bits=4 hits unpack guard.
+            float hint_dist = 0.0F;
+            InnerIdType id0 = 0;
+            REQUIRE_THROWS_AS(
+                fb4->QueryWithDistanceHintByInnerId(&hint_dist, nullptr, fb4_comp, &id0, 1),
+                VsagException);
+        }
+    }
+}
+
+TEST_CASE("RaBitQ split bucket holes, fallback, relocations, merges, and error guards",
+          "[ut][BucketDataCell][rabitq_split]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 32;
+    constexpr BucketIdType bucket_count = 3;
+    auto vectors = fixtures::generate_vectors(count, dim, false, 809);
+    auto query = fixtures::generate_vectors(1, dim, false, 811);
+
+    auto make_bucket = [&](bool use_residual, uint32_t filter_bits, BucketIdType buckets = 3) {
+        auto json = JsonType::Parse(R"({
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {
+                "type": "rabitq",
+                "rabitq_version": "split",
+                "rabitq_bits_per_dim_query": 32,
+                "rabitq_bits_per_dim_base": 8,
+                "rabitq_bits_per_dim_filter": 2,
+                "fast_encode_rabitq": true
+            },
+            "buckets_count": 3,
+            "use_residual": true
+        })");
+        json["quantization_params"]["rabitq_bits_per_dim_filter"].SetUint64(filter_bits);
+        json["buckets_count"].SetInt(buckets);
+        json["use_residual"].SetBool(use_residual);
+        auto param = std::make_shared<BucketDataCellParameter>();
+        param->FromJson(json);
+        IndexCommonParam common_param;
+        common_param.allocator_ = allocator;
+        common_param.dim_ = dim;
+        common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+        auto bucket = BucketInterface::MakeInstance(param, common_param);
+        bucket->SetStrategy(
+            std::make_shared<FixedCentroidPartitionStrategy>(common_param, buckets));
+        return bucket;
+    };
+
+    SECTION("residual holes, FastScan fallback, max_scan_size, and same-bucket relocation") {
+        auto bucket = make_bucket(true, 2);
+        IndexCommonParam strategy_common;
+        strategy_common.allocator_ = allocator;
+        strategy_common.dim_ = dim;
+        strategy_common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+        auto strategy =
+            std::make_shared<FixedCentroidPartitionStrategy>(strategy_common, bucket_count);
+        bucket->SetStrategy(strategy);
+        bucket->Train(vectors.data(), count);
+
+        // Insert a vector equal to bucket 0's centroid so its residual is zero, triggering
+        // FastScan fallback (computed_masks bit == 0) in scan_bucket_by_id.
+        Vector<float> centroid0(dim, allocator.get());
+        strategy->GetCentroid(0, centroid0);
+        bucket->InsertVectorWithOffset(centroid0.data(), 0, 0, 1);
+        bucket->InsertVectorWithOffset(vectors.data() + dim, 0, 1, 3);
+        bucket->InsertVector(vectors.data() + 2 * dim, 1, 2);
+
+        // Same-bucket relocation via InsertVector (append) and InsertVectorWithOffset (sparse +
+        // in-place overwrite + displacing another ID).
+        const InnerIdType appended_off = bucket->InsertVector(vectors.data() + 3 * dim, 0, 1);
+        REQUIRE(appended_off == 4);
+        REQUIRE(bucket->GetInnerIds(0)[3] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(bucket->GetInnerIds(0)[4] == 1);
+
+        bucket->InsertVectorWithOffset(vectors.data() + 4 * dim, 0, 1, 5);
+        REQUIRE(bucket->GetInnerIds(0)[4] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(bucket->GetInnerIds(0)[5] == 1);
+
+        // In-place overwrite at the same offset.
+        bucket->InsertVectorWithOffset(vectors.data() + 5 * dim, 0, 1, 5);
+        REQUIRE(bucket->GetInnerIds(0)[5] == 1);
+
+        // Displace occupant at offset 5 with a new inner ID 3.
+        bucket->InsertVectorWithOffset(vectors.data() + 6 * dim, 0, 3, 5);
+        REQUIRE(bucket->GetInnerIds(0)[5] == 3);
+
+        // Scan with max_scan_size < bucket_size and full scan hitting holes + zero-residual
+        // fallback.
+        auto unrouted_comp = bucket->FactoryComputer(query.data());
+        std::array<float, 3> partial_dists{};
+        std::array<InnerIdType, 3> partial_ids{};
+        InnerIdType scanned_size = 0;
+        bucket->ScanBucketById(
+            partial_dists.data(), unrouted_comp, 0, nullptr, partial_ids.data(), 3, &scanned_size);
+        REQUIRE(scanned_size == 3);
+        REQUIRE(partial_ids[0] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(partial_dists[0] == std::numeric_limits<float>::max());
+        REQUIRE(partial_ids[1] == 0);
+        REQUIRE(std::isfinite(partial_dists[1]));
+
+        const auto full_bsize = bucket->GetBucketSize(0);
+        std::vector<float> full_dists(full_bsize);
+        std::vector<float> full_fips(full_bsize);
+        bucket->ScanBucketWithFilterInnerProduct(
+            full_dists.data(), full_fips.data(), unrouted_comp, 0);
+        REQUIRE(std::isfinite(full_dists[1]));
+        REQUIRE(std::isfinite(full_dists[5]));
+        REQUIRE(full_dists[0] == std::numeric_limits<float>::max());
+        REQUIRE(full_dists[3] == std::numeric_limits<float>::max());
+
+        // QueryWithDistanceHintByInnerId on live IDs across buckets with unrouted computer.
+        std::array<InnerIdType, 3> live_ids{0, 2, 3};
+        std::array<float, 3> hint_dists{};
+        bucket->QueryWithDistanceHintByInnerId(
+            hint_dists.data(), nullptr, unrouted_comp, live_ids.data(), 3);
+        REQUIRE(std::abs(hint_dists[0] - bucket->QueryOneById(unrouted_comp, 0, 1)) < 1e-4F);
+        REQUIRE(std::abs(hint_dists[1] - bucket->QueryOneById(unrouted_comp, 1, 0)) < 1e-4F);
+        REQUIRE(std::abs(hint_dists[2] - bucket->QueryOneById(unrouted_comp, 0, 5)) < 1e-4F);
+
+        // Stale invalid source_bucket_id (-1) in residual mode re-resolves via
+        // query_current_by_inner_id.
+        float re_resolved = 0.0F;
+        float nan_fip = std::numeric_limits<float>::quiet_NaN();
+        BucketIdType bad_bucket = -1;
+        InnerIdType dummy_off = 0;
+        uint64_t dummy_ver = 0;
+        InnerIdType id3 = 3;
+        bucket->QueryWithCandidateFilterInnerProductBySource(&re_resolved,
+                                                             nullptr,
+                                                             &nan_fip,
+                                                             &bad_bucket,
+                                                             &dummy_off,
+                                                             &dummy_ver,
+                                                             unrouted_comp,
+                                                             &id3,
+                                                             1);
+        REQUIRE(std::abs(re_resolved - hint_dists[2]) < 1e-4F);
+
+        // Routed computer validation guards.
+        REQUIRE_THROWS_AS(bucket->FactoryComputerForBuckets(query.data(), nullptr, 1),
+                          VsagException);
+        std::array<BucketIdType, 3> routed{-1, 0, 0};
+        auto routed_comp = bucket->FactoryComputerForBuckets(query.data(), routed.data(), 3);
+        REQUIRE(std::isfinite(bucket->QueryOneById(routed_comp, 0, 1)));
+        REQUIRE_THROWS_AS(bucket->QueryOneById(routed_comp, 1, 0), VsagException);
+        REQUIRE_THROWS_AS(bucket->ScanBucketById(full_dists.data(), routed_comp, 1), VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->ScanBucketWithFilterInnerProduct(full_dists.data(), nullptr, routed_comp, 0),
+            VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->QueryWithCandidateFilterInnerProductBySource(
+                &re_resolved, nullptr, nullptr, nullptr, nullptr, nullptr, routed_comp, &id3, 1),
+            VsagException);
+    }
+
+    SECTION("optimized build no-op finalize/abort, append path, and sparse offset path") {
+        auto bucket = make_bucket(true, 2);
+        bucket->Train(vectors.data(), count);
+        // No-op when not active.
+        REQUIRE_NOTHROW(bucket->FinalizeOptimizedBuild());
+        REQUIRE_NOTHROW(bucket->AbortOptimizedBuild());
+        REQUIRE_FALSE(bucket->IsOptimizedBuildActive());
+
+        auto pool = SafeThreadPool::FactoryDefaultThreadPool();
+        pool->SetPoolSize(2);
+        FlattenOptimizedBuildContext build_ctx{pool, 2};
+        REQUIRE(bucket->BeginOptimizedBuild(build_ctx, 8));
+        REQUIRE(bucket->InsertVector(vectors.data(), 0, 0) == 0);
+        bucket->InsertVectorWithOffset(vectors.data() + dim, 1, 1, 2);
+        bucket->FinalizeOptimizedBuild();
+        REQUIRE_FALSE(bucket->IsOptimizedBuildActive());
+        REQUIRE(bucket->GetBucketSize(0) == 1);
+        REQUIRE(bucket->GetBucketSize(1) == 3);
+        REQUIRE(bucket->GetInnerIds(1)[0] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(bucket->GetInnerIds(1)[2] == 1);
+    }
+
+    SECTION("MergeOther mismatches and holes, ExportModel mismatch, and bad computer") {
+        auto dst = make_bucket(true, 2, 3);
+        dst->Train(vectors.data(), count);
+        dst->InsertVectorWithOffset(vectors.data(), 0, 0, 1);
+
+        auto src = make_bucket(true, 2, 3);
+        dst->ExportModel(src);
+        src->InsertVectorWithOffset(vectors.data() + dim, 0, 0, 1);
+        dst->MergeOther(src, 1);
+        REQUIRE(dst->GetBucketSize(0) == 4);
+        REQUIRE(dst->GetInnerIds(0)[0] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(dst->GetInnerIds(0)[1] == 0);
+        REQUIRE(dst->GetInnerIds(0)[2] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(dst->GetInnerIds(0)[3] == 1);
+
+        // Non-residual merge with holes in both dst and src.
+        auto nr_dst = make_bucket(false, 2, 3);
+        nr_dst->Train(vectors.data(), count);
+        nr_dst->InsertVectorWithOffset(vectors.data(), 0, 0, 1);
+        auto nr_src = make_bucket(false, 2, 3);
+        nr_dst->ExportModel(nr_src);
+        nr_src->InsertVectorWithOffset(vectors.data() + dim, 0, 0, 1);
+        nr_dst->MergeOther(nr_src, 1);
+        REQUIRE(nr_dst->GetBucketSize(0) == 4);
+
+        // Mismatched bucket count & mismatched filter_bits & mismatched concrete type.
+        auto wrong_count = make_bucket(true, 2, 2);
+        REQUIRE_THROWS_AS(dst->MergeOther(wrong_count, 5), VsagException);
+        auto wrong_bits = make_bucket(true, 3, 3);
+        REQUIRE_THROWS_AS(dst->MergeOther(wrong_bits, 5), VsagException);
+
+        auto fp32_param = std::make_shared<BucketDataCellParameter>();
+        fp32_param->FromJson(JsonType::Parse(R"({
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {"type": "fp32"},
+            "buckets_count": 3
+        })"));
+        IndexCommonParam fp32_common;
+        fp32_common.allocator_ = allocator;
+        fp32_common.dim_ = dim;
+        fp32_common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+        auto fp32_bucket = BucketInterface::MakeInstance(fp32_param, fp32_common);
+        REQUIRE_THROWS_AS(dst->MergeOther(fp32_bucket, 5), VsagException);
+        REQUIRE_THROWS_AS(dst->ExportModel(fp32_bucket), VsagException);
+        auto wrong_comp = fp32_bucket->FactoryComputer(query.data());
+        REQUIRE_THROWS_AS(dst->QueryOneById(wrong_comp, 0, 1), VsagException);
+    }
+
+    SECTION("corrupted and legacy Deserialize guards") {
+        auto bucket = make_bucket(true, 2, 3);
+        bucket->Train(vectors.data(), count);
+        bucket->InsertVector(vectors.data(), 0, 0);
+        bucket->InsertVector(vectors.data() + dim, 1, 1);
+
+        std::stringstream ss;
+        IOStreamWriter writer(ss);
+        bucket->Serialize(writer);
+        const std::string valid_bytes = ss.str();
+
+        // Find the packed filter storage magic in the serialized stream.
+        constexpr uint64_t kPackedMagic = 0x3154425346514252ULL;
+        std::string magic_needle(sizeof(kPackedMagic), '\0');
+        std::memcpy(magic_needle.data(), &kPackedMagic, sizeof(kPackedMagic));
+        const auto magic_pos = valid_bytes.find(magic_needle);
+        REQUIRE(magic_pos != std::string::npos);
+
+        auto try_deserialize = [&](const std::string& data, BucketIdType expected_buckets = 3) {
+            auto restored = make_bucket(true, 2, expected_buckets);
+            std::stringstream in(data);
+            IOStreamReader reader(in);
+            restored->Deserialize(reader);
+        };
+
+        // 1. Mismatched bucket count on target instance.
+        REQUIRE_THROWS_AS(try_deserialize(valid_bytes, 2), VsagException);
+
+        // 2. Corrupted magic falls into legacy branch and throws because filter codes were
+        // discarded.
+        {
+            auto bad_magic = valid_bytes;
+            const uint64_t zero = 0;
+            std::memcpy(bad_magic.data() + magic_pos, &zero, sizeof(zero));
+            REQUIRE_THROWS_AS(try_deserialize(bad_magic), VsagException);
+        }
+
+        // 3. Wrong packed storage version.
+        {
+            auto bad_version = valid_bytes;
+            const uint32_t wrong_ver = 99;
+            std::memcpy(bad_version.data() + magic_pos + 8, &wrong_ver, sizeof(wrong_ver));
+            REQUIRE_THROWS_AS(try_deserialize(bad_version), VsagException);
+        }
+
+        // 4. Wrong FastScan block size.
+        {
+            auto bad_block_size = valid_bytes;
+            const uint64_t wrong_bs = 1;
+            std::memcpy(bad_block_size.data() + magic_pos + 12, &wrong_bs, sizeof(wrong_bs));
+            REQUIRE_THROWS_AS(try_deserialize(bad_block_size), VsagException);
+        }
+
+        // 5. Wrong bucket count in packed filter header.
+        {
+            auto bad_bcount = valid_bytes;
+            const uint64_t wrong_bc = 7;
+            std::memcpy(bad_bcount.data() + magic_pos + 20, &wrong_bc, sizeof(wrong_bc));
+            REQUIRE_THROWS_AS(try_deserialize(bad_bcount), VsagException);
+        }
+
+        // 6. Wrong block vector byte length for bucket 0.
+        {
+            auto bad_vec = valid_bytes;
+            const uint64_t zero_len = 0;
+            std::memcpy(bad_vec.data() + magic_pos + 28, &zero_len, sizeof(zero_len));
+            REQUIRE_THROWS_AS(try_deserialize(bad_vec), VsagException);
         }
     }
 }

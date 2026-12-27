@@ -97,6 +97,16 @@ public:
           build_vector_count_(build_vector_count) {
     }
 
+    // Build an upper layer on the supplied internal IDs, then publish its sparse adjacency.
+    void
+    BuildRouteGraph(const Vector<InnerIdType>& ids,
+                    GraphInterfacePtr& graph,
+                    uint64_t build_thread_count,
+                    const Vector<InnerIdType>* output_ids = nullptr);
+
+    static FlattenInterfacePtr
+    MakeSQ8BuildFlatten(const IndexCommonParam& common_param);
+
     static FlattenInterfacePtr
     CreateBuildFlatten(const FlattenInterfacePtr& flatten_interface,
                        const void* build_vectors,
@@ -115,7 +125,7 @@ public:
     SaveGraph(std::stringstream& out);
 
     void
-    SaveGraph(GraphInterfacePtr& graph_storage);
+    SaveGraph(GraphInterfacePtr& graph_storage, const InnerIdType* output_ids = nullptr);
 
     void
     SetMaxDegree(int32_t max_degree) {

@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <queue>
 #include <random>
 #include <utility>
@@ -31,6 +32,7 @@
 #include "simd/fp32_simd.h"
 #include "simd/normalize.h"
 #include "simd/pqfs_simd.h"
+#include "simd/rabitq_lane.h"
 #include "simd/rabitq_simd.h"
 #include "typing.h"
 #include "utils/float_utils.h"
@@ -81,6 +83,30 @@ fast_scan_uniform_random(uint64_t* random_state) {
     value ^= value >> 31U;
     constexpr float inverse_random_range = 1.0F / static_cast<float>(1U << 24U);
     return static_cast<float>(value >> 40U) * inverse_random_range;
+}
+
+// NormalizeWithCentroid uses 1 as a divisor for very small residuals. Split IP
+// reranking needs the actual residual length in its distance formula, including zero.
+float
+normalize_split_ip_residual(const float* data,
+                            const float* centroid,
+                            float* residual,
+                            uint64_t dim) {
+    const float norm = NormalizeWithCentroid(data, centroid, residual, dim);
+    if (norm != 1.0F) {
+        return norm;
+    }
+    const float norm_sq = FP32ComputeIP(residual, residual, dim);
+    if (norm_sq >= 1e-5F) {
+        return norm;
+    }
+    const float actual_norm = std::sqrt(norm_sq);
+    if (actual_norm > 0.0F) {
+        for (uint64_t d = 0; d < dim; ++d) {
+            residual[d] /= actual_norm;
+        }
+    }
+    return actual_norm;
 }
 
 float
@@ -306,16 +332,18 @@ RaBitQuantizer<metric>::TrainImpl(const float* data, uint64_t count) {
     for (int d = 0; d < this->dim_; d++) {
         centroid_[d] = 0;
     }
+    Vector<float> pca_data(this->allocator_);
+    if (pca_dim_ != this->original_dim_) {
+        pca_data.resize(this->original_dim_);
+    }
     for (uint64_t i = 0; i < count; ++i) {
-        Vector<float> pca_data(this->original_dim_, 0, this->allocator_);
+        const float* row = data + i * original_dim_;
         if (pca_dim_ != this->original_dim_) {
-            pca_->Transform(data + i * original_dim_, pca_data.data());
-        } else {
-            pca_data.assign(data + i * original_dim_, data + (i + 1) * original_dim_);
+            pca_->Transform(row, pca_data.data());
+            row = pca_data.data();
         }
-
         for (uint64_t d = 0; d < this->dim_; d++) {
-            centroid_[d] += pca_data[d];
+            centroid_[d] += row[d];
         }
     }
     for (uint64_t d = 0; d < this->dim_; d++) {
@@ -333,11 +361,25 @@ RaBitQuantizer<metric>::finish_training(const float* rotation_input, uint64_t co
 
     // transform centroid
     Vector<float> rp_centroids(this->dim_, 0, this->allocator_);
-    rom_->Transform(centroid_.data(), rp_centroids.data());
+    rotate_one(centroid_.data(), rp_centroids.data());
     centroid_.assign(rp_centroids.begin(), rp_centroids.end());
 
     this->is_trained_ = true;
     return true;
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::TrainFromCentroidSum(const float* sum, uint64_t count) {
+    if (this->is_trained_) {
+        return true;
+    }
+    CHECK_ARGUMENT(CanTrainFromCentroidSum() and sum != nullptr and count > 0,
+                   "invalid RaBitQ centroid sum training");
+    for (uint64_t d = 0; d < this->dim_; ++d) {
+        centroid_[d] = sum[d] / static_cast<float>(count);
+    }
+    return this->finish_training(sum, count);
 }
 
 template <MetricType metric>
@@ -443,7 +485,7 @@ RaBitQuantizer<metric>::SetCentroid(const float* centroid) {
     } else {
         std::copy(centroid, centroid + original_dim_, pca_centroid.begin());
     }
-    rom_->Transform(pca_centroid.data(), rotated_centroid.data());
+    rotate_one(pca_centroid.data(), rotated_centroid.data());
     centroid_.assign(rotated_centroid.begin(), rotated_centroid.end());
 }
 
@@ -849,7 +891,8 @@ RaBitQuantizer<metric>::FastEncodeRaBitQ(const float* o_prime, uint8_t* code, fl
 template <MetricType metric>
 bool
 RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
-    return encode_one_internal(data, codes, nullptr, nullptr);
+    RaBitQEncodeWorkspace workspace(this->allocator_);
+    return encode_one_internal(data, codes, nullptr, nullptr, workspace);
 }
 
 template <MetricType metric>
@@ -860,7 +903,8 @@ RaBitQuantizer<metric>::EncodeOneToScalarCode(const float* data,
     if (not SupportScalarCodeBuild()) {
         return false;
     }
-    return encode_one_internal(data, nullptr, scalar_code, &code_sum);
+    RaBitQEncodeWorkspace workspace(this->allocator_);
+    return encode_one_internal(data, nullptr, scalar_code, &code_sum, workspace);
 }
 
 template <MetricType metric>
@@ -868,15 +912,17 @@ bool
 RaBitQuantizer<metric>::encode_one_internal(const float* data,
                                             uint8_t* codes,
                                             uint8_t* build_scalar_code,
-                                            uint64_t* code_sum) const {
+                                            uint64_t* code_sum,
+                                            RaBitQEncodeWorkspace& workspace) const {
     // Multi-bit scalar encoding may omit the packed output, but one-bit encoding cannot.
     if (data == nullptr or (codes == nullptr and build_scalar_code == nullptr) or
         (num_bits_per_dim_base_ == 1 and codes == nullptr)) {
         return false;
     }
-    Vector<float> pca_data(this->original_dim_, 0, this->allocator_);
-    Vector<float> transformed_data(this->dim_, 0, this->allocator_);
-    Vector<float> normed_data(this->dim_, 0, this->allocator_);
+    auto& pca_data = workspace.pca;
+    auto& transformed_data = workspace.rotated;
+    pca_data.resize(this->original_dim_);
+    transformed_data.resize(this->dim_);
     if (codes != nullptr) {
         memset(codes, 0, this->code_size_);
     }
@@ -887,11 +933,54 @@ RaBitQuantizer<metric>::encode_one_internal(const float* data,
         *code_sum = 0;
     }
 
-    auto metadata_field = [&](uint64_t full_code_offset) {
-        if (build_scalar_code == nullptr) {
-            return codes + full_code_offset;
+    if (pca_dim_ != this->original_dim_) {
+        pca_->Transform(data, pca_data.data());
+        if (use_mrq_) {
+            const norm_type mrq_norm_sqr = FP32ComputeIP(pca_data.data() + this->dim_,
+                                                         pca_data.data() + this->dim_,
+                                                         this->original_dim_ - this->dim_);
+            memcpy(metadata_destination(codes, build_scalar_code, offset_mrq_norm_),
+                   &mrq_norm_sqr,
+                   sizeof(mrq_norm_sqr));
         }
-        return build_scalar_code + ScalarCodeMetaOffset() + (full_code_offset - CodeMetaOffset());
+    } else {
+        pca_data.assign(data, data + original_dim_);
+    }
+
+    rotate_one(pca_data.data(), transformed_data.data());
+    return encode_rotated(
+        data, transformed_data.data(), codes, build_scalar_code, code_sum, workspace);
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::rotate_one(const float* input, float* output) const {
+    rom_->TransformBatch(input, output, 1);
+}
+
+template <MetricType metric>
+uint8_t*
+RaBitQuantizer<metric>::metadata_destination(uint8_t* codes,
+                                             uint8_t* build_scalar_code,
+                                             uint64_t full_code_offset) const {
+    if (build_scalar_code == nullptr) {
+        return codes + full_code_offset;
+    }
+    return build_scalar_code + ScalarCodeMetaOffset() + (full_code_offset - CodeMetaOffset());
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::encode_rotated(const float* data,
+                                       const float* transformed_data,
+                                       uint8_t* codes,
+                                       uint8_t* build_scalar_code,
+                                       uint64_t* code_sum,
+                                       RaBitQEncodeWorkspace& workspace) const {
+    auto& normed_data = workspace.normalized;
+    normed_data.resize(this->dim_);
+    auto metadata_field = [&](uint64_t full_code_offset) {
+        return metadata_destination(codes, build_scalar_code, full_code_offset);
     };
 
     float raw_norm = 0;
@@ -903,28 +992,18 @@ RaBitQuantizer<metric>::encode_one_internal(const float* data,
     }
     raw_norm = std::sqrt(raw_norm);
 
-    if (pca_dim_ != this->original_dim_) {
-        pca_->Transform(data, pca_data.data());
-        if (use_mrq_) {
-            const norm_type mrq_norm_sqr = FP32ComputeIP(pca_data.data() + this->dim_,
-                                                         pca_data.data() + this->dim_,
-                                                         this->original_dim_ - this->dim_);
-            memcpy(metadata_field(offset_mrq_norm_), &mrq_norm_sqr, sizeof(mrq_norm_sqr));
-        }
-    } else {
-        pca_data.assign(data, data + original_dim_);
-    }
-
-    rom_->Transform(pca_data.data(), transformed_data.data());
-    const norm_type norm = NormalizeWithCentroid(
-        transformed_data.data(), centroid_.data(), normed_data.data(), this->dim_);
+    const norm_type norm =
+        metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage()
+            ? normalize_split_ip_residual(
+                  transformed_data, centroid_.data(), normed_data.data(), this->dim_)
+            : NormalizeWithCentroid(
+                  transformed_data, centroid_.data(), normed_data.data(), this->dim_);
 
     if (num_bits_per_dim_base_ != 1) {
-        Vector<uint8_t> local_scalar_code(this->allocator_);
         uint8_t* scalar_code = build_scalar_code;
         if (scalar_code == nullptr) {
-            local_scalar_code.resize(this->dim_, 0);
-            scalar_code = local_scalar_code.data();
+            workspace.quantized.resize(this->dim_);
+            scalar_code = workspace.quantized.data();
         }
 
         norm_type norm_code = 0;
@@ -1010,10 +1089,36 @@ RaBitQuantizer<metric>::EncodeBatchImpl(const float* data, uint8_t* codes, uint6
     if (count != 0 and (data == nullptr or codes == nullptr)) {
         return false;
     }
-    for (uint64_t i = 0; i < count; ++i) {
-        // TODO(ZXY): use batch optimize
-        if (not this->EncodeOneImpl(data + i * this->original_dim_, codes + i * this->code_size_)) {
-            return false;
+    if (pca_dim_ != this->original_dim_) {
+        for (uint64_t i = 0; i < count; ++i) {
+            if (not this->EncodeOneImpl(data + i * this->original_dim_,
+                                        codes + i * this->code_size_)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Rotate a block of vectors at once, then finish each one as encode_one_internal does. Each
+    // rotated row depends only on its own vector, and EncodeOneImpl rotates through
+    // TransformBatch as well, so the codes are the same as encoding the vectors one at a time.
+    const auto block_rows = std::min(count, ENCODE_BATCH_ROTATE_ROWS);
+    Vector<float> rotated(block_rows * this->dim_, 0.0F, this->allocator_);
+    RaBitQEncodeWorkspace workspace(this->allocator_);
+    for (uint64_t begin = 0; begin < count; begin += block_rows) {
+        const auto rows = std::min(block_rows, count - begin);
+        rom_->TransformBatch(data + begin * this->original_dim_, rotated.data(), rows);
+        for (uint64_t i = 0; i < rows; ++i) {
+            auto* code = codes + (begin + i) * this->code_size_;
+            memset(code, 0, this->code_size_);
+            if (not this->encode_rotated(data + (begin + i) * this->original_dim_,
+                                         rotated.data() + i * this->dim_,
+                                         code,
+                                         nullptr,
+                                         nullptr,
+                                         workspace)) {
+                return false;
+            }
         }
     }
     return true;
@@ -1231,7 +1336,14 @@ RaBitQuantizer<metric>::PackScalarCodeToSplitCode(const uint8_t* scalar_code,
                                   this->dim_,
                                   num_bits_per_dim_base_,
                                   FilterBits());
+    copy_split_metadata(scalar_code, one_bit_code, supplement_code);
+}
 
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::copy_split_metadata(const uint8_t* scalar_code,
+                                            uint8_t* one_bit_code,
+                                            uint8_t* supplement_code) const {
     auto scalar_metadata = [&](uint64_t full_code_offset) {
         return scalar_code + ScalarCodeMetaOffset() + (full_code_offset - CodeMetaOffset());
     };
@@ -1270,15 +1382,40 @@ RaBitQuantizer<metric>::PackScalarCodeToSplitCode(const uint8_t* scalar_code,
 template <MetricType metric>
 uint64_t
 RaBitQuantizer<metric>::unpack_scalar_code(const uint8_t* codes, uint8_t* scalar_code) const {
-    memset(scalar_code, 0, GetScalarCodeSize());
     const uint64_t plane_bytes = PlaneBytes();
     const auto* planes = codes + offset_code_;
     std::array<const uint8_t*, 8> stored_planes{};
     for (uint32_t bit = 0; bit < num_bits_per_dim_base_; ++bit) {
         stored_planes[bit] = GetStoredPlane(planes, bit, plane_bytes);
     }
+    return unpack_scalar_planes(stored_planes, codes + CodeMetaOffset(), scalar_code);
+}
+
+template <MetricType metric>
+uint64_t
+RaBitQuantizer<metric>::UnpackSplitScalarCode(const uint8_t* filter,
+                                              const uint8_t* supplement,
+                                              uint8_t* scalar_code) const {
+    std::array<const uint8_t*, 8> stored_planes{};
+    for (uint32_t bit = 0; bit < num_bits_per_dim_base_; ++bit) {
+        const auto offset = split_layout_.stored_plane_offsets[bit];
+        stored_planes[bit] =
+            bit < ReorderBits() ? supplement + (offset - FilterPlanesSize()) : filter + offset;
+    }
+    return unpack_scalar_planes(stored_planes, supplement + SupplementMetaOffset(), scalar_code);
+}
+
+template <MetricType metric>
+uint64_t
+RaBitQuantizer<metric>::unpack_scalar_planes(const std::array<const uint8_t*, 8>& stored_planes,
+                                             const uint8_t* metadata,
+                                             uint8_t* scalar_code) const {
     uint64_t code_sum = 0;
     uint64_t d = 0;
+    if (num_bits_per_dim_base_ == 8 && RaBitQUnpackEightBitPlanes != nullptr) {
+        d = this->dim_ / 64 * 64;
+        code_sum = RaBitQUnpackEightBitPlanes(stored_planes.data(), d, scalar_code);
+    }
     for (; d + 8 <= this->dim_; d += 8) {
         uint64_t packed_lanes = 0;
         for (uint32_t bit = 0; bit < num_bits_per_dim_base_; ++bit) {
@@ -1303,9 +1440,8 @@ RaBitQuantizer<metric>::unpack_scalar_code(const uint8_t* codes, uint8_t* scalar
         scalar_code[d] = value;
         code_sum += value;
     }
-    memcpy(scalar_code + ScalarCodeMetaOffset(),
-           codes + CodeMetaOffset(),
-           this->code_size_ - CodeMetaOffset());
+    memset(scalar_code + this->dim_, 0, ScalarCodeMetaOffset() - this->dim_);
+    memcpy(scalar_code + ScalarCodeMetaOffset(), metadata, this->code_size_ - CodeMetaOffset());
     return code_sum;
 }
 
@@ -1850,7 +1986,8 @@ RaBitQuantizer<metric>::compute_dists_with_fast_scan32_lookup_sums(
         }
         if constexpr (metric == MetricType::METRIC_TYPE_IP) {
             const norm_type base_raw_norm = read_metadata(OneBitRecordRawNormOffset());
-            if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+            // FastScan uses split records only (SupportFastScan32 requires split storage).
+            if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
                 result = 1.0F;
             } else {
                 result = 1.0F - (query_raw_norm * query_raw_norm + base_raw_norm * base_raw_norm -
@@ -2249,7 +2386,8 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
                                                         float* dists,
                                                         float* lower_bound,
                                                         float runtime_rabitq_error_rate,
-                                                        float* filter_inner_product) const {
+                                                        float* filter_inner_product,
+                                                        bool lane_packed) const {
     if (lower_bound != nullptr) {
         *lower_bound = std::numeric_limits<float>::max();
     }
@@ -2282,7 +2420,7 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
                 reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
             filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
         } else if (FilterBits() == 3) {
-            filter_ip_yu_q = RaBitQFloatThreeBitCenteredIP(
+            filter_ip_yu_q = (lane_packed ? RaBitQLaneIP : RaBitQFloatThreeBitCenteredIP)(
                 reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
             filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
         } else if (FilterBits() == 4) {
@@ -2330,7 +2468,8 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
         norm_type query_raw_norm = *((norm_type*)(query + query_offset_raw_norm_));
         norm_type base_raw_norm = *((norm_type*)(one_bit_code + OneBitRecordRawNormOffset()));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        // Split-only path: preserve non-zero raw norms even below the legacy cutoff.
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             result = 1;
         } else {
             result =
@@ -2392,7 +2531,8 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBoundAndFilterIP(
     float* dists,
     float* lower_bound,
     float* filter_inner_product,
-    float runtime_rabitq_error_rate) const {
+    float runtime_rabitq_error_rate,
+    bool lane_packed) const {
     if (lower_bound != nullptr) {
         *lower_bound = std::numeric_limits<float>::max();
     }
@@ -2425,7 +2565,7 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBoundAndFilterIP(
                 reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
             filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
         } else if (FilterBits() == 3) {
-            filter_ip_yu_q = RaBitQFloatThreeBitCenteredIP(
+            filter_ip_yu_q = (lane_packed ? RaBitQLaneIP : RaBitQFloatThreeBitCenteredIP)(
                 reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
             filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
         } else if (FilterBits() == 4) {
@@ -2473,7 +2613,8 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBoundAndFilterIP(
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
         norm_type query_raw_norm = *((norm_type*)(query + query_offset_raw_norm_));
         norm_type base_raw_norm = *((norm_type*)(one_bit_code + OneBitRecordRawNormOffset()));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        // Split-only path: preserve non-zero raw norms even below the legacy cutoff.
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             result = 1;
         } else {
             result =
@@ -2518,47 +2659,87 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBoundAndFilterIP(
 
 template <MetricType metric>
 void
-RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
-    Computer<RaBitQuantizer>& computer,
-    const uint8_t* one_bit_code1,
-    const uint8_t* one_bit_code2,
-    const uint8_t* one_bit_code3,
-    const uint8_t* one_bit_code4,
-    float& dist1,
-    float& dist2,
-    float& dist3,
-    float& dist4,
-    float* lower_bound1,
-    float* lower_bound2,
-    float* lower_bound3,
-    float* lower_bound4,
-    bool& computed1,
-    bool& computed2,
-    bool& computed3,
-    bool& computed4,
-    float runtime_rabitq_error_rate) const {
+RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(Computer<RaBitQuantizer>& computer,
+                                                               const uint8_t* one_bit_code1,
+                                                               const uint8_t* one_bit_code2,
+                                                               const uint8_t* one_bit_code3,
+                                                               const uint8_t* one_bit_code4,
+                                                               float& dist1,
+                                                               float& dist2,
+                                                               float& dist3,
+                                                               float& dist4,
+                                                               float* lower_bound1,
+                                                               float* lower_bound2,
+                                                               float* lower_bound3,
+                                                               float* lower_bound4,
+                                                               bool& computed1,
+                                                               bool& computed2,
+                                                               bool& computed3,
+                                                               bool& computed4,
+                                                               float runtime_rabitq_error_rate,
+                                                               bool lane_packed) const {
     if constexpr (metric != MetricType::METRIC_TYPE_L2SQR and
                   metric != MetricType::METRIC_TYPE_IP) {
-        computed1 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code1, &dist1, lower_bound1, runtime_rabitq_error_rate);
-        computed2 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code2, &dist2, lower_bound2, runtime_rabitq_error_rate);
-        computed3 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code3, &dist3, lower_bound3, runtime_rabitq_error_rate);
-        computed4 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code4, &dist4, lower_bound4, runtime_rabitq_error_rate);
+        computed1 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code1,
+                                                          &dist1,
+                                                          lower_bound1,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed2 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code2,
+                                                          &dist2,
+                                                          lower_bound2,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed3 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code3,
+                                                          &dist3,
+                                                          lower_bound3,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed4 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code4,
+                                                          &dist4,
+                                                          lower_bound4,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
         return;
     }
 
     if (FilterBits() < 1 or FilterBits() > 4) {
-        computed1 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code1, &dist1, lower_bound1, runtime_rabitq_error_rate);
-        computed2 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code2, &dist2, lower_bound2, runtime_rabitq_error_rate);
-        computed3 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code3, &dist3, lower_bound3, runtime_rabitq_error_rate);
-        computed4 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code4, &dist4, lower_bound4, runtime_rabitq_error_rate);
+        computed1 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code1,
+                                                          &dist1,
+                                                          lower_bound1,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed2 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code2,
+                                                          &dist2,
+                                                          lower_bound2,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed3 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code3,
+                                                          &dist3,
+                                                          lower_bound3,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed4 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code4,
+                                                          &dist4,
+                                                          lower_bound4,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
         return;
     }
     const auto* query = computer.buf_;
@@ -2601,13 +2782,13 @@ RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
                                           filter_ip_values);
         filter_ip_values_are_centered = true;
     } else if (FilterBits() == 3) {
-        RaBitQFloatThreeBitCenteredIPBatch4(query_data,
-                                            one_bit_code1,
-                                            one_bit_code2,
-                                            one_bit_code3,
-                                            one_bit_code4,
-                                            this->dim_,
-                                            filter_ip_values);
+        (lane_packed ? RaBitQLaneIPBatch4 : RaBitQFloatThreeBitCenteredIPBatch4)(query_data,
+                                                                                 one_bit_code1,
+                                                                                 one_bit_code2,
+                                                                                 one_bit_code3,
+                                                                                 one_bit_code4,
+                                                                                 this->dim_,
+                                                                                 filter_ip_values);
         filter_ip_values_are_centered = true;
     } else if (FilterBits() == 4) {
         RaBitQFloatFourBitCenteredIPBatch4(query_data,
@@ -2661,7 +2842,8 @@ RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
                 std::memcpy(&base_raw_norm,
                             one_bit_code + OneBitRecordRawNormOffset(),
                             sizeof(base_raw_norm));
-                if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+                // Split-only path: preserve non-zero raw norms even below the legacy cutoff.
+                if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
                     result = 1.0F;
                 } else {
                     result = 1.0F - (query_raw_norm * query_raw_norm +
@@ -2706,10 +2888,90 @@ RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
 
 template <MetricType metric>
 bool
+RaBitQuantizer<metric>::NeedsStableSplitIP(float query_raw_norm, const uint8_t* filter) const {
+    if constexpr (metric != MetricType::METRIC_TYPE_IP) {
+        return false;
+    }
+    float base_raw_norm = 0.0F;
+    std::memcpy(&base_raw_norm, filter + OneBitRecordRawNormOffset(), sizeof(float));
+    float base_residual_norm = 0.0F;
+    std::memcpy(&base_residual_norm, filter + OneBitRecordNormOffset(), sizeof(float));
+    // Squared-distance subtraction loses roughly epsilon * max(norm)^2 of absolute IP
+    // precision. The residual norm also detects a centroid much larger than both raw
+    // vectors; by the triangle inequality the query residual cannot be much larger
+    // without a large raw query norm or a large base residual norm.
+    constexpr double max_condition = 64.0;
+    const double max_norm = std::max({query_raw_norm, base_raw_norm, base_residual_norm});
+    return max_norm * max_norm > max_condition * query_raw_norm * base_raw_norm ||
+           query_raw_norm == 0.0F || base_raw_norm == 0.0F;
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::ComputeStableSplitIP(const float* transformed_query,
+                                             float query_raw_norm,
+                                             const uint8_t* filter,
+                                             const uint8_t* supplement,
+                                             float* distance) const {
+    if constexpr (metric != MetricType::METRIC_TYPE_IP) {
+        return false;
+    }
+    float base_raw_norm = 0.0F;
+    std::memcpy(&base_raw_norm, filter + OneBitRecordRawNormOffset(), sizeof(float));
+    if (query_raw_norm == 0.0F || base_raw_norm == 0.0F) {
+        *distance = 1.0F;
+        return true;
+    }
+    const double max_ip = static_cast<double>(query_raw_norm) * base_raw_norm;
+    if (supplement == nullptr) {
+        // The alternate full estimator is clamped to the raw-vector Cauchy interval.
+        // Use its conservative lower endpoint, not the usual probabilistic residual bound.
+        const double lower_bound = 1.0 - max_ip;
+        *distance = std::nextafter(static_cast<float>(lower_bound),
+                                   -std::numeric_limits<float>::infinity());
+        return IsFiniteRaBitQValue(*distance);
+    }
+    float base_norm = 0.0F;
+    float base_norm_code = 0.0F;
+    float base_error = 0.0F;
+    std::memcpy(&base_norm, supplement + split_layout_.supplement_norm_offset, sizeof(float));
+    std::memcpy(
+        &base_norm_code, supplement + split_layout_.supplement_norm_code_offset, sizeof(float));
+    std::memcpy(&base_error, supplement + split_layout_.supplement_error_offset, sizeof(float));
+    const double scale =
+        base_norm == 0.0F ? 0.0
+                          : static_cast<double>(base_norm) / (static_cast<double>(base_norm_code) *
+                                                              effective_rabitq_error(base_error));
+    const double center = 0.5 * ((1U << num_bits_per_dim_base_) - 1U);
+    double ip = 0.0;
+    // The quantized residual estimates the rotated base as c + scale * centered_code.
+    // Form the inner product directly, avoiding subtracting unrelated squared norms.
+    // This cannot recover information already lost in residual quantization when the
+    // raw base is very small relative to the learned centroid.
+    for (uint64_t d = 0; d < this->dim_; ++d) {
+        uint32_t code = 0;
+        const uint64_t byte = d / 8;
+        const uint64_t bit = d % 8;
+        for (uint32_t b = 0; b < FilterBits(); ++b) {
+            code |= ((filter[b * PlaneBytes() + byte] >> bit) & 1U)
+                    << (num_bits_per_dim_base_ - 1U - b);
+        }
+        for (uint32_t b = 0; b < ReorderBits(); ++b) {
+            code |= ((supplement[b * PlaneBytes() + byte] >> bit) & 1U) << b;
+        }
+        ip += static_cast<double>(transformed_query[d]) * (centroid_[d] + scale * (code - center));
+    }
+    *distance = static_cast<float>(1.0 - std::clamp(ip, -max_ip, max_ip));
+    return IsFiniteRaBitQValue(*distance);
+}
+
+template <MetricType metric>
+bool
 RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& computer,
                                                  const uint8_t* one_bit_code,
                                                  const uint8_t* supplement_code,
-                                                 float* dists) const {
+                                                 float* dists,
+                                                 bool lane_packed) const {
     if (not SupportSplitCodeStorage()) {
         return false;
     }
@@ -2740,8 +3002,8 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& compu
                 filter_centered_ip =
                     RaBitQFloatTwoBitCenteredIP(query_data, one_bit_code, this->dim_);
             } else if (FilterBits() == 3) {
-                filter_centered_ip =
-                    RaBitQFloatThreeBitCenteredIP(query_data, one_bit_code, this->dim_);
+                filter_centered_ip = (lane_packed ? RaBitQLaneIP : RaBitQFloatThreeBitCenteredIP)(
+                    query_data, one_bit_code, this->dim_);
             } else {
                 filter_centered_ip =
                     RaBitQFloatFourBitCenteredIP(query_data, one_bit_code, this->dim_);
@@ -2807,7 +3069,7 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& compu
         }
     }
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             result = 1;
         } else {
             result =
@@ -2904,7 +3166,7 @@ RaBitQuantizer<metric>::finalize_split_code_distance_with_filter_inner_product(
         }
     }
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             result = 1.0F;
         } else {
             result =
@@ -2943,7 +3205,10 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCodeAndFilterDist(Computer<RaBitQuan
     const norm_type base_norm = *((norm_type*)(one_bit_code + OneBitRecordNormOffset()));
     const error_type filter_error =
         std::fabs(*((error_type*)(one_bit_code + OneBitRecordOneBitErrorOffset())));
-    if (filter_error <= 1e-5F or is_approx_zero(query_norm) or is_approx_zero(base_norm)) {
+    if (filter_error <= 1e-5F or
+        (metric == MetricType::METRIC_TYPE_IP
+             ? (query_norm == 0.0F or base_norm == 0.0F)
+             : (is_approx_zero(query_norm) or is_approx_zero(base_norm)))) {
         return false;
     }
 
@@ -2954,7 +3219,7 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCodeAndFilterDist(Computer<RaBitQuan
         std::memcpy(&query_raw_norm, query + query_offset_raw_norm_, sizeof(query_raw_norm));
         std::memcpy(
             &base_raw_norm, one_bit_code + OneBitRecordRawNormOffset(), sizeof(base_raw_norm));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             *dists = 1.0F;
             return true;
         }
@@ -3058,7 +3323,7 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCodeAndFilterIP(Computer<RaBitQuanti
         std::memcpy(&query_raw_norm, query + query_offset_raw_norm_, sizeof(query_raw_norm));
         std::memcpy(
             &base_raw_norm, one_bit_code + OneBitRecordRawNormOffset(), sizeof(base_raw_norm));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             *dists = 1.0F;
             return true;
         }
@@ -3156,7 +3421,9 @@ RaBitQuantizer<metric>::RecoverQueryBaseDistance(const uint8_t* query_codes,
         }
     }
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if ((metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage())
+                ? (query_raw_norm == 0.0F or base_raw_norm == 0.0F)
+                : (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm))) {
             result = 1;
         } else {
             result =
@@ -3212,7 +3479,9 @@ RaBitQuantizer<metric>::ComputeDistWithScalarCode(Computer<RaBitQuantizer>& comp
             *reinterpret_cast<const norm_type*>(query + query_offset_raw_norm_);
         norm_type base_raw_norm = 0;
         memcpy(&base_raw_norm, metadata_field(offset_raw_norm_), sizeof(base_raw_norm));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if ((metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage())
+                ? (query_raw_norm == 0.0F or base_raw_norm == 0.0F)
+                : (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm))) {
             *dist = 1.0F;
             return;
         }
@@ -3280,7 +3549,9 @@ RaBitQuantizer<metric>::ComputeScalarCodesDistance(const uint8_t* scalar_code1,
         norm_type raw_norm2 = 0;
         memcpy(&raw_norm1, metadata_field(metadata1, offset_raw_norm_), sizeof(raw_norm1));
         memcpy(&raw_norm2, metadata_field(metadata2, offset_raw_norm_), sizeof(raw_norm2));
-        if (is_approx_zero(raw_norm1) or is_approx_zero(raw_norm2)) {
+        if ((metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage())
+                ? (raw_norm1 == 0.0F or raw_norm2 == 0.0F)
+                : (is_approx_zero(raw_norm1) or is_approx_zero(raw_norm2))) {
             return 1.0F;
         }
         const float inner_product = (raw_norm1 * raw_norm1 + raw_norm2 * raw_norm2 - result) * 0.5F;
@@ -3447,7 +3718,7 @@ RaBitQuantizer<metric>::TransformResidualQuery(const float* query, float* transf
     }
 
     std::fill(transformed_query, transformed_query + this->original_dim_, 0.0F);
-    this->rom_->Transform(pca_data.data(), transformed_query);
+    this->rotate_one(pca_data.data(), transformed_query);
     if (this->dim_ < this->original_dim_) {
         std::copy(pca_data.data() + this->dim_,
                   pca_data.data() + this->original_dim_,
@@ -3517,7 +3788,6 @@ RaBitQuantizer<metric>::TransformFusedQuery(const float* query,
                                             Vector<float>& transformed_query,
                                             float& query_raw_norm,
                                             norm_type& mrq_norm_sqr) const {
-    Vector<float> pca_data(this->original_dim_, 0, this->allocator_);
     query_raw_norm = 0.0F;
     mrq_norm_sqr = 0.0F;
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
@@ -3527,6 +3797,11 @@ RaBitQuantizer<metric>::TransformFusedQuery(const float* query,
         }
         query_raw_norm = std::sqrt(query_raw_norm);
     }
+    if (pca_dim_ == this->original_dim_ and query != transformed_query.data()) {
+        rotate_one(query, transformed_query.data());
+        return;
+    }
+    Vector<float> pca_data(this->original_dim_, 0, this->allocator_);
     if (pca_dim_ != this->original_dim_) {
         pca_->Transform(query, pca_data.data());
         if (use_mrq_) {
@@ -3537,7 +3812,7 @@ RaBitQuantizer<metric>::TransformFusedQuery(const float* query,
     } else {
         pca_data.assign(query, query + original_dim_);
     }
-    rom_->Transform(pca_data.data(), transformed_query.data());
+    rotate_one(pca_data.data(), transformed_query.data());
 }
 
 template <MetricType metric>
@@ -3598,6 +3873,13 @@ RaBitQuantizer<metric>::EncodeHnswOneBitMetadata(const float* data, uint8_t* one
     norm_type mrq_norm_sqr = 0.0F;
     TransformFusedQuery(data, transformed_data, raw_norm, mrq_norm_sqr);
 
+    write_hnsw_filter_metadata(transformed_data.data(), one_bit_code);
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::write_hnsw_filter_metadata(const float* transformed_data,
+                                                   uint8_t* one_bit_code) const {
     double residual_norm_sqr = 0.0;
     double residual_code_ip = 0.0;
     double centroid_code_ip = 0.0;
@@ -3620,7 +3902,7 @@ RaBitQuantizer<metric>::EncodeHnswOneBitMetadata(const float* data, uint8_t* one
     float f_rescale = 0.0F;
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
         const float residual_centroid_ip =
-            FP32ComputeIP(transformed_data.data(), centroid_.data(), this->dim_) -
+            FP32ComputeIP(transformed_data, centroid_.data(), this->dim_) -
             FP32ComputeIP(centroid_.data(), centroid_.data(), this->dim_);
         f_add =
             1.0F - residual_centroid_ip + l2_sqr * static_cast<float>(centroid_code_ip) / safe_ip;
@@ -3652,16 +3934,64 @@ RaBitQuantizer<metric>::EncodeHnswSupplement(const float* data, uint8_t* supplem
             return false;
         }
     }
-    constexpr uint32_t k_ex_bits = 7;
-    constexpr uint32_t k_ex_mask = (1U << k_ex_bits) - 1U;
-    constexpr float k_center = 127.5F;
-    constexpr float k_scale_960 = 1180.0F;
     Vector<float> transformed_data(this->dim_, 0.0F, this->allocator_);
-    Vector<float> residual(this->dim_, 0.0F, this->allocator_);
-    Vector<uint8_t> ex_codes(this->dim_, 0, this->allocator_);
     float raw_norm = 0.0F;
     norm_type mrq_norm_sqr = 0.0F;
     TransformFusedQuery(data, transformed_data, raw_norm, mrq_norm_sqr);
+    return encode_hnsw_supplement(transformed_data.data(), supplement_code, nullptr);
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::pack_hnsw_supplement(const uint8_t* ex_codes,
+                                             uint8_t* supplement_code) const {
+    constexpr uint32_t k_ex_bits = 7;
+    std::fill(supplement_code, supplement_code + SupplementPlanesSize(), 0);
+    if ((this->dim_ & 63U) == 0U) {
+        auto* output = supplement_code;
+        for (uint64_t block = 0; block < this->dim_; block += 64) {
+            const auto* input = ex_codes + block;
+            for (uint64_t lane = 0; lane < 16; ++lane) {
+                output[lane] = static_cast<uint8_t>((input[lane] & 0x3FU) |
+                                                    ((input[48 + lane] & 0x03U) << 6U));
+                output[16 + lane] = static_cast<uint8_t>((input[16 + lane] & 0x3FU) |
+                                                         ((input[48 + lane] & 0x0CU) << 4U));
+                output[32 + lane] = static_cast<uint8_t>((input[32 + lane] & 0x3FU) |
+                                                         ((input[48 + lane] & 0x30U) << 2U));
+            }
+            uint64_t top_bits = 0;
+            constexpr uint64_t k_top_mask = 0x0101010101010101ULL;
+            for (uint64_t lane = 0; lane < 64; lane += 8) {
+                uint64_t codes = 0;
+                std::memcpy(&codes, input + lane, sizeof(codes));
+                top_bits |= ((codes >> 6U) & k_top_mask) << (lane / 8U);
+            }
+            std::memcpy(output + 48, &top_bits, sizeof(top_bits));
+            output += 56;
+        }
+    } else {
+        const uint64_t plane_bytes = PlaneBytes();
+        for (uint64_t i = 0; i < this->dim_; ++i) {
+            for (uint32_t bit = 0; bit < k_ex_bits; ++bit) {
+                if ((ex_codes[i] & (1U << bit)) != 0U) {
+                    supplement_code[static_cast<uint64_t>(bit) * plane_bytes + i / 8] |=
+                        static_cast<uint8_t>(1U << (i & 7));
+                }
+            }
+        }
+    }
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::encode_hnsw_supplement(const float* transformed_data,
+                                               uint8_t* supplement_code,
+                                               uint8_t* scalar) const {
+    constexpr uint32_t k_ex_mask = 127;
+    constexpr float k_center = 127.5F;
+    constexpr float k_scale_960 = 1180.0F;
+    Vector<float> residual(this->dim_, 0.0F, this->allocator_);
+    Vector<uint8_t> ex_codes(this->dim_, 0, this->allocator_);
 
     double residual_norm_sqr = 0.0;
     for (uint64_t i = 0; i < this->dim_; ++i) {
@@ -3699,38 +4029,12 @@ RaBitQuantizer<metric>::EncodeHnswSupplement(const float* data, uint8_t* supplem
                   std::max<double>(residual_norm, 1e-30);
     }
 
-    std::fill(supplement_code, supplement_code + SupplementPlanesSize(), 0);
-    if ((this->dim_ & 63U) == 0U) {
-        auto* output = supplement_code;
-        for (uint64_t block = 0; block < this->dim_; block += 64) {
-            const auto* input = ex_codes.data() + block;
-            for (uint64_t lane = 0; lane < 16; ++lane) {
-                output[lane] = static_cast<uint8_t>((input[lane] & 0x3FU) |
-                                                    ((input[48 + lane] & 0x03U) << 6U));
-                output[16 + lane] = static_cast<uint8_t>((input[16 + lane] & 0x3FU) |
-                                                         ((input[48 + lane] & 0x0CU) << 4U));
-                output[32 + lane] = static_cast<uint8_t>((input[32 + lane] & 0x3FU) |
-                                                         ((input[48 + lane] & 0x30U) << 2U));
-            }
-            uint64_t top_bits = 0;
-            constexpr uint64_t k_top_mask = 0x0101010101010101ULL;
-            for (uint64_t lane = 0; lane < 64; lane += 8) {
-                uint64_t codes = 0;
-                std::memcpy(&codes, input + lane, sizeof(codes));
-                top_bits |= ((codes >> 6U) & k_top_mask) << (lane / 8U);
-            }
-            std::memcpy(output + 48, &top_bits, sizeof(top_bits));
-            output += 56;
-        }
+    if (scalar == nullptr) {
+        pack_hnsw_supplement(ex_codes.data(), supplement_code);
     } else {
-        const uint64_t plane_bytes = PlaneBytes();
-        for (uint64_t i = 0; i < this->dim_; ++i) {
-            for (uint32_t bit = 0; bit < k_ex_bits; ++bit) {
-                if ((ex_codes[i] & (1U << bit)) != 0U) {
-                    supplement_code[static_cast<uint64_t>(bit) * plane_bytes + i / 8] |=
-                        static_cast<uint8_t>(1U << (i & 7));
-                }
-            }
+        // Keep the actual sign plane, including the codec's tie handling at zero.
+        for (uint64_t d = 0; d < this->dim_; ++d) {
+            scalar[d] = (scalar[d] & 0x80U) | ex_codes[d];
         }
     }
 
@@ -3871,6 +4175,124 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
         return false;
     }
 
+    Vector<float> transformed_data(this->dim_, 0.0F, this->allocator_);
+    float raw_norm = 0.0F;
+    norm_type mrq_norm_sqr = 0.0F;
+    TransformFusedQuery(data, transformed_data, raw_norm, mrq_norm_sqr);
+    Vector<uint8_t> quantized(GetScalarCodeSize(), 0, this->allocator_);
+    UnpackSplitScalarCode(one_bit_code, supplement_code, quantized.data());
+    return write_fused_affine_metadata(
+        transformed_data.data(), quantized.data(), mrq_norm_sqr, one_bit_code, supplement_code);
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::EncodeFusedBuildRow(const float* data,
+                                            uint8_t* scalar,
+                                            uint64_t& sum,
+                                            RaBitQFusedBuildMeta& meta) const {
+    if constexpr (metric != MetricType::METRIC_TYPE_L2SQR and
+                  metric != MetricType::METRIC_TYPE_IP) {
+        return false;
+    }
+    RaBitQEncodeWorkspace workspace(this->allocator_);
+    if (!encode_one_internal(data, nullptr, scalar, &sum, workspace)) {
+        return false;
+    }
+    // Affine coefficients need the rotated input only here. Keep the planes unpacked
+    // until the graph and all routing layers have finished reading the scalar rows.
+    workspace.quantized.resize(GetOneBitCodeSize() + GetSupplementCodeSize());
+    auto* filter = workspace.quantized.data();
+    auto* supplement = filter + GetOneBitCodeSize();
+    const bool legacy = FilterBits() == 1 && ReorderBits() == 7;
+    if (legacy) {
+        write_hnsw_filter_metadata(workspace.rotated.data(), filter);
+        if (!encode_hnsw_supplement(workspace.rotated.data(), supplement, scalar)) {
+            return false;
+        }
+        sum = std::accumulate(scalar, scalar + this->dim_, uint64_t{0});
+    } else {
+        copy_split_metadata(scalar, filter, supplement);
+        if (!write_fused_affine_metadata(
+                workspace.rotated.data(), scalar, 0.F, filter, supplement, false)) {
+            return false;
+        }
+    }
+    std::memcpy(meta.filter.data(),
+                filter + (legacy ? PlaneBytes() : OneBitRecordNormOffset()),
+                sizeof(meta.filter));
+    std::memcpy(
+        meta.supplement.data(), supplement + SupplementMetaOffset(), sizeof(meta.supplement));
+    meta.scale = -meta.supplement[1] / (metric == MetricType::METRIC_TYPE_IP ? 1.F : 2.F);
+    return true;
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::PackFusedBuildRow(const uint8_t* scalar,
+                                          const RaBitQFusedBuildMeta& meta,
+                                          uint8_t* filter,
+                                          uint8_t* supplement) const {
+    const bool legacy = FilterBits() == 1 && ReorderBits() == 7;
+    if (legacy) {
+        std::memset(filter, 0, GetOneBitCodeSize());
+        std::memset(supplement, 0, GetSupplementCodeSize());
+        copy_split_metadata(scalar, filter, supplement);
+        for (uint64_t d = 0; d < this->dim_; ++d) {
+            filter[d / 8] |= (scalar[d] >> 7U) << (d & 7U);
+        }
+        pack_hnsw_supplement(scalar, supplement);
+    } else {
+        PackScalarCodeToSplitCode(scalar, filter, supplement);
+    }
+    std::memcpy(filter + (legacy ? PlaneBytes() : OneBitRecordNormOffset()),
+                meta.filter.data(),
+                sizeof(meta.filter));
+    std::memcpy(
+        supplement + SupplementMetaOffset(), meta.supplement.data(), sizeof(meta.supplement));
+    // Cached build rows retain only the affine terms. MCI bounds also depend on
+    // the bit planes, which become available here after deferred packing.
+    PrepareFusedRefinementBounds(filter, supplement);
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::EncodeFusedAffineSplit(const float* data,
+                                               uint8_t* filter,
+                                               uint8_t* supplement,
+                                               RaBitQEncodeWorkspace& workspace) const {
+    if constexpr (metric != MetricType::METRIC_TYPE_L2SQR and
+                  metric != MetricType::METRIC_TYPE_IP) {
+        return false;
+    }
+    if (data == nullptr || filter == nullptr || supplement == nullptr ||
+        !SupportSplitCodeStorage() || FilterBits() < 1 || FilterBits() > 4 || ReorderBits() == 0) {
+        return false;
+    }
+    workspace.quantized.resize(GetScalarCodeSize());
+    auto* scalar = workspace.quantized.data();
+    if (!encode_one_internal(data, nullptr, scalar, nullptr, workspace)) {
+        return false;
+    }
+    PackScalarCodeToSplitCode(scalar, filter, supplement);
+    float mrq_norm_sqr = 0.0F;
+    if (pca_dim_ != original_dim_ && use_mrq_) {
+        std::memcpy(&mrq_norm_sqr,
+                    supplement + split_layout_.supplement_mrq_norm_offset,
+                    sizeof(mrq_norm_sqr));
+    }
+    return write_fused_affine_metadata(
+        workspace.rotated.data(), scalar, mrq_norm_sqr, filter, supplement);
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::write_fused_affine_metadata(const float* transformed_data,
+                                                    const uint8_t* quantized,
+                                                    float mrq_norm_sqr,
+                                                    uint8_t* one_bit_code,
+                                                    uint8_t* supplement_code,
+                                                    bool codes_packed) const {
     const auto read_float = [](const uint8_t* address) {
         float value = 0.0F;
         std::memcpy(&value, address, sizeof(value));
@@ -3883,7 +4305,6 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
     const uint32_t filter_bits = FilterBits();
     const uint32_t supplement_bits = ReorderBits();
     const uint32_t base_bits = filter_bits + supplement_bits;
-    const uint64_t plane_bytes = PlaneBytes();
     const uint64_t filter_meta_offset = OneBitRecordNormOffset();
     const uint64_t supplement_meta_offset = SupplementMetaOffset();
     const auto* supplement_meta = supplement_code + supplement_meta_offset;
@@ -3904,11 +4325,6 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
         full_error = full_error >= 0.0F ? 1.0F : -1.0F;
     }
 
-    Vector<float> transformed_data(this->dim_, 0.0F, this->allocator_);
-    float raw_norm = 0.0F;
-    norm_type mrq_norm_sqr = 0.0F;
-    TransformFusedQuery(data, transformed_data, raw_norm, mrq_norm_sqr);
-
     const float filter_center = 0.5F * static_cast<float>((1U << filter_bits) - 1U);
     const float full_center = 0.5F * static_cast<float>((1U << base_bits) - 1U);
     double centroid_filter_ip = 0.0;
@@ -3916,26 +4332,8 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
     double centroid_residual_ip = 0.0;
     double residual_norm_sqr = 0.0;
     for (uint64_t d = 0; d < this->dim_; ++d) {
-        const uint64_t byte_idx = d >> 3U;
-        const auto bit_mask = static_cast<uint8_t>(1U << (d & 7U));
-
-        uint32_t filter_code = 0;
-        for (uint32_t bit = 0; bit < filter_bits; ++bit) {
-            const auto* plane = one_bit_code + static_cast<uint64_t>(bit) * plane_bytes;
-            if ((plane[byte_idx] & bit_mask) != 0U) {
-                filter_code |= 1U << (filter_bits - bit - 1U);
-            }
-        }
-
-        uint32_t supplement = 0;
-        for (uint32_t bit = 0; bit < supplement_bits; ++bit) {
-            const auto* plane = supplement_code + static_cast<uint64_t>(bit) * plane_bytes;
-            if ((plane[byte_idx] & bit_mask) != 0U) {
-                supplement |= 1U << bit;
-            }
-        }
-
-        const uint32_t full_code = (filter_code << supplement_bits) | supplement;
+        const uint32_t full_code = quantized[d];
+        const uint32_t filter_code = full_code >> supplement_bits;
         const auto centroid = static_cast<double>(centroid_[d]);
         const double residual =
             static_cast<double>(transformed_data[d]) - static_cast<double>(centroid_[d]);
@@ -4016,7 +4414,66 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
     write_float(one_bit_code + filter_meta_offset + 2U * sizeof(float), filter_error_unit);
     write_float(supplement_code + supplement_meta_offset, full_add);
     write_float(supplement_code + supplement_meta_offset + sizeof(float), full_rescale);
+    if (codes_packed) {
+        PrepareFusedRefinementBounds(one_bit_code, supplement_code);
+    }
     return true;
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::PrepareFusedRefinementBounds(uint8_t* one_bit_code,
+                                                     uint8_t* supplement_code) const {
+    if (FilterBits() != 3 or ReorderBits() != 5) {
+        return;
+    }
+    float full_add;
+    float full_scale;
+    std::memcpy(&full_add, supplement_code + SupplementMetaOffset(), sizeof(float));
+    std::memcpy(&full_scale, supplement_code + SupplementMetaOffset() + 4, sizeof(float));
+    const auto stride = PlaneBytes();
+    const auto codes = [&](uint64_t d, double& coarse, double& full) {
+        uint32_t x = 0;
+        uint32_t y = 0;
+        for (uint32_t b = 0; b < 3; ++b) {
+            x |= ((one_bit_code[b * stride + (d >> 3)] >> (d & 7)) & 1U) << (2 - b);
+        }
+        for (uint32_t b = 0; b < 5; ++b) {
+            y |= ((supplement_code[b * stride + (d >> 3)] >> (d & 7)) & 1U) << b;
+        }
+        coarse = x - 3.5;
+        full = (x * 32 + y) - 127.5;
+    };
+    double cross = 0.0;
+    double coarse_norm = 0.0;
+    for (uint64_t d = 0; d < this->dim_; ++d) {
+        double coarse;
+        double full;
+        codes(d, coarse, full);
+        cross += coarse * full;
+        coarse_norm += coarse * coarse;
+    }
+    const auto slope = static_cast<float>(static_cast<double>(full_scale) * cross / coarse_norm);
+    double norm_sqr = 0.0;
+    double dot = 0.0;
+    for (uint64_t d = 0; d < this->dim_; ++d) {
+        double coarse;
+        double full;
+        codes(d, coarse, full);
+        const double residual =
+            static_cast<double>(full_scale) * full - static_cast<double>(slope) * coarse;
+        norm_sqr += residual * residual;
+        dot += static_cast<double>(centroid_[d]) * residual;
+    }
+    const auto add = static_cast<float>(static_cast<double>(full_add) + dot);
+    const double guard = 16 * std::numeric_limits<double>::epsilon() * (this->dim_ + 1);
+    const float norm = std::nextafter(static_cast<float>(std::sqrt(norm_sqr) * (1 + guard)),
+                                      std::numeric_limits<float>::infinity());
+    // Full = add + g_add + slope*<q,C3> + <q-centroid, residual>.
+    // Keeping only these three scalars leaves the x/y payload and record sizes unchanged.
+    std::memcpy(one_bit_code + OneBitRecordNormOffset() + 12, &slope, sizeof(float));
+    std::memcpy(supplement_code + SupplementMetaOffset() + 8, &add, sizeof(float));
+    std::memcpy(supplement_code + SupplementMetaOffset() + 12, &norm, sizeof(float));
 }
 
 template <MetricType metric>
@@ -4337,10 +4794,10 @@ RaBitQuantizer<metric>::ComputeFusedPairL2Difference(const uint8_t* one_bit_code
 
 template <MetricType metric>
 bool
-RaBitQuantizer<metric>::compute_fused_exact_centered_filter_ip(
-    const float* transformed_query,
-    const uint8_t* one_bit_code,
-    float* centered_filter_inner_product) const {
+RaBitQuantizer<metric>::compute_fused_exact_centered_filter_ip(const float* transformed_query,
+                                                               const uint8_t* one_bit_code,
+                                                               float* centered_filter_inner_product,
+                                                               bool packed_filter) const {
     if (transformed_query == nullptr or one_bit_code == nullptr or
         centered_filter_inner_product == nullptr or FilterBits() < 1 or FilterBits() > 4) {
         return false;
@@ -4358,7 +4815,9 @@ RaBitQuantizer<metric>::compute_fused_exact_centered_filter_ip(
             RaBitQFloatTwoBitCenteredIP(transformed_query, one_bit_code, this->dim_);
     } else if (FilterBits() == 3) {
         *centered_filter_inner_product =
-            RaBitQFloatThreeBitCenteredIP(transformed_query, one_bit_code, this->dim_);
+            packed_filter
+                ? RaBitQLaneIP(transformed_query, one_bit_code, this->dim_)
+                : RaBitQFloatThreeBitCenteredIP(transformed_query, one_bit_code, this->dim_);
     } else {
         *centered_filter_inner_product =
             RaBitQFloatFourBitCenteredIP(transformed_query, one_bit_code, this->dim_);
@@ -4380,7 +4839,8 @@ RaBitQuantizer<metric>::ComputeFusedAffineFilter(const float* transformed_query,
                                                  float* distance,
                                                  float* lower_bound,
                                                  float* centered_filter_inner_product,
-                                                 RaBitQFusedIPPrecision* precision) const {
+                                                 RaBitQFusedIPPrecision* precision,
+                                                 bool packed_filter) const {
     if (distance != nullptr) {
         *distance = std::numeric_limits<float>::max();
     }
@@ -4420,7 +4880,7 @@ RaBitQuantizer<metric>::ComputeFusedAffineFilter(const float* transformed_query,
         filter_ip = uncentered_filter_ip - 0.5F * query_sum;
         filter_precision = RaBitQFusedIPPrecision::APPROXIMATE;
     } else if (not compute_fused_exact_centered_filter_ip(
-                   transformed_query, one_bit_code, &filter_ip)) {
+                   transformed_query, one_bit_code, &filter_ip, packed_filter)) {
         return false;
     }
 
@@ -4514,10 +4974,11 @@ RaBitQuantizer<metric>::ComputeFusedAffineFullDirect(const float* transformed_qu
                                                      float g_add,
                                                      const uint8_t* one_bit_code,
                                                      const uint8_t* supplement_code,
-                                                     float* distance) const {
+                                                     float* distance,
+                                                     bool packed_filter) const {
     float exact_filter_ip = 0.0F;
     if (not compute_fused_exact_centered_filter_ip(
-            transformed_query, one_bit_code, &exact_filter_ip)) {
+            transformed_query, one_bit_code, &exact_filter_ip, packed_filter)) {
         return false;
     }
     return ComputeFusedAffineFullWithFilterIP(transformed_query,
@@ -4542,7 +5003,11 @@ RaBitQuantizer<metric>::ProcessTransformedFusedQuery(const float* transformed_qu
     std::fill(computer.buf_, computer.buf_ + this->query_code_size_, 0);
     Vector<float> normed_data(this->dim_, 0, this->allocator_);
     const float query_norm =
-        NormalizeWithCentroid(transformed_query, centroid_.data(), normed_data.data(), this->dim_);
+        metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage()
+            ? normalize_split_ip_residual(
+                  transformed_query, centroid_.data(), normed_data.data(), this->dim_)
+            : NormalizeWithCentroid(
+                  transformed_query, centroid_.data(), normed_data.data(), this->dim_);
 
     if (num_bits_per_dim_query_ == 4) {
         Vector<uint8_t> quantized_data(this->dim_, 0, this->allocator_);
@@ -4672,8 +5137,30 @@ RaBitQuantizer<metric>::SerializeImpl(StreamWriter& writer) {
 
 template <MetricType metric>
 void
+RaBitQuantizer<metric>::DeserializeChecked(StreamReader& reader) {
+    uint64_t model_dim;
+    uint64_t model_code_size;
+    MetricType model_metric;
+    bool is_trained;
+    StreamReader::ReadObj(reader, model_dim);
+    StreamReader::ReadObj(reader, model_metric);
+    StreamReader::ReadObj(reader, model_code_size);
+    StreamReader::ReadObj(reader, is_trained);
+    CHECK_ARGUMENT(model_dim == this->dim_ && model_metric == this->metric_ &&
+                       model_code_size == this->code_size_,
+                   "serialized RaBitQ model does not match configured dimension or layout");
+    this->DeserializeImpl(reader);
+    this->is_trained_ = is_trained;
+}
+
+template <MetricType metric>
+void
 RaBitQuantizer<metric>::DeserializeImpl(StreamReader& reader) {
-    StreamReader::ReadVector(reader, this->centroid_);
+    uint64_t centroid_size;
+    StreamReader::ReadObj(reader, centroid_size);
+    CHECK_ARGUMENT(centroid_size == this->dim_, "serialized RaBitQ centroid dimension mismatch");
+    this->centroid_.resize(centroid_size);
+    reader.Read(reinterpret_cast<char*>(this->centroid_.data()), centroid_size * sizeof(float));
     this->rom_->Deserialize(reader);
     if (pca_dim_ != this->original_dim_) {
         this->pca_->Deserialize(reader);

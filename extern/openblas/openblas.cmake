@@ -127,13 +127,26 @@ if (NOT _openblas_policy STREQUAL "OFF")
     endif ()
 endif ()
 
+# Clang links LLVM's libomp. Some distributions (e.g. Ubuntu 24.04 libomp-20-dev) install the
+# libomp.so development link only under the LLVM prefix, which the linker does not search for a
+# bare -lomp, so prefer the copy next to the selected compiler.
+set (_vsag_clang_openmp omp)
+if (NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    get_filename_component (_vsag_cxx_path "${CMAKE_CXX_COMPILER}" REALPATH)
+    get_filename_component (_vsag_cxx_dir "${_vsag_cxx_path}" DIRECTORY)
+    find_library (VSAG_CLANG_OPENMP_LIBRARY NAMES omp HINTS "${_vsag_cxx_dir}/../lib")
+    if (VSAG_CLANG_OPENMP_LIBRARY)
+        set (_vsag_clang_openmp "${VSAG_CLANG_OPENMP_LIBRARY}")
+    endif ()
+endif ()
+
 if (OPENBLAS_FOUND)
     # Append non-Apple runtime libraries when the system path resolves to raw
     # libraries; the imported CONFIG target already pulls transitive deps in.
     if (NOT _openblas_uses_imported_target AND NOT APPLE)
         list (APPEND BLAS_LIBRARIES gfortran)
         if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            list (PREPEND BLAS_LIBRARIES omp)
+            list (PREPEND BLAS_LIBRARIES ${_vsag_clang_openmp})
         else ()
             list (PREPEND BLAS_LIBRARIES gomp)
         endif ()
@@ -146,7 +159,7 @@ if (OPENBLAS_FOUND)
 else ()
     set (BLAS_LIBRARIES ${install_dir}/lib/libopenblas.a)
     if (NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        list (PREPEND BLAS_LIBRARIES omp)
+        list (PREPEND BLAS_LIBRARIES ${_vsag_clang_openmp})
     elseif (NOT APPLE)
         list (PREPEND BLAS_LIBRARIES gomp)
     endif ()

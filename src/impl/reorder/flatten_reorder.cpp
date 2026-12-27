@@ -49,7 +49,7 @@ FlattenReorder::QueryFusedLowerBound(float* distances,
     }
     auto* query_allocator =
         select_query_allocator(ctx == nullptr ? nullptr : ctx->alloc, allocator_);
-    fused_graph_->VisitCodeViews(
+    fused_graph_->VisitScoringViews(
         ids,
         count,
         split_codes->UsesLegacyHnswFusedCodec(),
@@ -62,7 +62,8 @@ FlattenReorder::QueryFusedLowerBound(float* distances,
                                                                 distances + i,
                                                                 lower_bounds + i,
                                                                 filter_inner_products + i,
-                                                                rate_context_ptr)) {
+                                                                rate_context_ptr,
+                                                                fused_graph_->UsesLanePacking())) {
                 distances[i] = std::numeric_limits<float>::max();
                 lower_bounds[i] = std::numeric_limits<float>::max();
                 filter_inner_products[i] = std::numeric_limits<float>::quiet_NaN();
@@ -94,7 +95,7 @@ FlattenReorder::QueryFusedFullWithHint(float* distances,
         split_codes->FusedFilterBits() >= 2 and not split_codes->UsesLegacyHnswFusedCodec();
     auto* query_allocator =
         select_query_allocator(ctx == nullptr ? nullptr : ctx->alloc, allocator_);
-    fused_graph_->VisitCodeViews(
+    fused_graph_->VisitScoringViews(
         ids, count, true, query_allocator, [&](uint64_t i, const auto& code) {
             bool used_hint = false;
             if (exact_filter_ip_hint and IsFiniteRaBitQValue(filter_inner_products[i])) {
@@ -115,7 +116,8 @@ FlattenReorder::QueryFusedFullWithHint(float* distances,
                                                       code.one_bit_code,
                                                       code.supplement_code,
                                                       distances + i,
-                                                      nullptr)) {
+                                                      nullptr,
+                                                      fused_graph_->UsesLanePacking())) {
                     distances[i] = std::numeric_limits<float>::max();
                 }
             }
@@ -469,7 +471,7 @@ FlattenReorder::ReorderFused(const vsag::DistHeapPtr& input,
         add_reorder_distance_count(ctx, heap_candidate_size);
         {
             ScopedDistancePhase scoped(ctx, DistanceEvaluationPhase::RERANK);
-            fused_graph_->VisitCodeViews(
+            fused_graph_->VisitScoringViews(
                 ids.data(),
                 heap_candidate_size,
                 true,
@@ -480,7 +482,8 @@ FlattenReorder::ReorderFused(const vsag::DistHeapPtr& input,
                                                           code.one_bit_code,
                                                           code.supplement_code,
                                                           dists.data() + i,
-                                                          &ctx)) {
+                                                          &ctx,
+                                                          fused_graph_->UsesLanePacking())) {
                         dists[i] = std::numeric_limits<float>::max();
                     }
                 });

@@ -16,8 +16,22 @@
 
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace vsag {
+
+// Portable replacement for std::bit_cast, which requires libstdc++ 11 and is
+// therefore unavailable on GCC 10. Not constexpr on purpose: it is only used in
+// runtime contexts.
+template <typename To, typename From>
+inline To
+BitCast(const From& from) noexcept {
+    static_assert(sizeof(To) == sizeof(From));
+    static_assert(std::is_trivially_copyable_v<To> && std::is_trivially_copyable_v<From>);
+    To to;
+    std::memcpy(&to, &from, sizeof(To));
+    return to;
+}
 
 // Release builds on Linux compile with -Ofast, which implies -ffast-math and
 // lets the compiler assume that no NaN or infinity is ever produced. Under that

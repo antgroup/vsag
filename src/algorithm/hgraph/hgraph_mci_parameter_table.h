@@ -30,7 +30,7 @@ namespace vsag {
 
 // Why this table exists
 // ---------------------
-// HGraphMCIParameters has thirteen JSON-visible fields. Before this table the same thirteen
+// HGraphMCIParameters has JSON-visible fields. Before this table the same
 // (key, member) pairs had to be repeated by hand in five places: presence detection, FromJson,
 // ToJson, CheckCompatibility and the external-key whitelist in hgraph_param_mapping.cpp. Adding a
 // parameter therefore meant touching five lists and staying consistent across all of them, which
@@ -70,6 +70,8 @@ struct HGraphMCIField {
     bool user_facing{true};
     // STRING only: an empty value carries no information and is omitted on write.
     bool skip_when_empty{false};
+    // A zero maintenance interval is inert. It must not opt into MCI or constrain readers.
+    bool maintenance_interval{false};
 };
 
 // The single source of truth for the HGraphMCIParameters <-> JSON mapping.
@@ -107,6 +109,11 @@ inline const auto kHGraphMCIFields = std::to_array<HGraphMCIField>({
      .name = "incremental_join_ratio_threshold",
      .type = HGraphMCIFieldType::FLOAT,
      .float_member = &HGraphMCIParameters::incremental_join_ratio_threshold},
+    {.key = HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL,
+     .name = "clique_retirement_interval",
+     .type = HGraphMCIFieldType::UINT64,
+     .uint64_member = &HGraphMCIParameters::clique_retirement_interval,
+     .maintenance_interval = true},
     {.key = HGRAPH_MCI_INCREMENTAL_DEGREE_MIN_KEY,
      .name = "incremental_degree_min",
      .type = HGraphMCIFieldType::UINT64,
@@ -151,6 +158,10 @@ inline bool
 HGraphMCIFieldsPresent(const JsonType& json) {
     for (const auto& field : kHGraphMCIFields) {
         if (json.Contains(field.key)) {
+            if (field.maintenance_interval and json[field.key].IsNumberInteger() and
+                json[field.key].GetInt() == 0) {
+                continue;
+            }
             return true;
         }
     }
@@ -181,6 +192,14 @@ ReadHGraphMCIField(HGraphMCIParameters& params, const JsonType& json, const HGra
             params.*field.bool_member = json[field.key].GetBool();
             return;
         case HGraphMCIFieldType::UINT64: {
+            if (field.maintenance_interval) {
+                const auto value = json[field.key];
+                CHECK_ARGUMENT(
+                    value.IsNumberInteger() and (value.IsNumberUnsigned() or value.GetInt() >= 0),
+                    "hgraph mci_clique_retirement_interval must be a nonnegative integer");
+                params.*field.uint64_member = value.GetUint64();
+                return;
+            }
             const auto signed_value = json[field.key].GetInt();
             const char* message = field.negative_message ? field.negative_message
                                                          : "hgraph mci field must be non-negative";
@@ -207,6 +226,12 @@ WriteHGraphMCIField(const HGraphMCIParameters& params,
             json[field.key].SetBool(params.*field.bool_member);
             return;
         case HGraphMCIFieldType::UINT64:
+            if (field.maintenance_interval) {
+                if (params.*field.uint64_member != 0) {
+                    json[field.key].SetUint64(params.*field.uint64_member);
+                }
+                return;
+            }
             json[field.key].SetInt(static_cast<int64_t>(params.*field.uint64_member));
             return;
         case HGraphMCIFieldType::FLOAT:
@@ -272,7 +297,8 @@ ValidateHGraphMCIParameters(const HGraphMCIParameters& params) {
 
 // Serialized indexes must be reopened with the exact MCI configuration that produced them; a
 // partial match would reinterpret an on-disk clique layout. `enabled` is compared here as well,
-// because it decides whether the other thirteen fields are meaningful at all.
+// because it decides whether the other fields are meaningful at all. Maintenance intervals
+// are owned by the receiving index and do not change the snapshot layout.
 inline bool
 HGraphMCIParametersCompatible(const HGraphMCIParameters& lhs, const HGraphMCIParameters& rhs) {
     if (lhs.enabled != rhs.enabled) {
@@ -280,7 +306,7 @@ HGraphMCIParametersCompatible(const HGraphMCIParameters& lhs, const HGraphMCIPar
         return false;
     }
     for (const auto& field : kHGraphMCIFields) {
-        if (not HGraphMCIFieldEqual(lhs, rhs, field)) {
+        if (not field.maintenance_interval and not HGraphMCIFieldEqual(lhs, rhs, field)) {
             logger::error(fmt::format("mci_parameters.{} mismatch", field.name));
             return false;
         }

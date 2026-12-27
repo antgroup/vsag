@@ -3,16 +3,21 @@ description: Shared build_asan_x86 execution; callers own runners and dependenci
 runs:
   using: composite
   steps:
-    - name: Load Cache
-      uses: hendrikmuhs/ccache-action@v1.2.25
+    - name: Restore compiler cache
+      id: compiler-cache
+      uses: ./.github/actions/setup-hosted-compiler-cache
       with:
-        job-summary: ${{ env.VSAG_DAILY_AGGREGATE != '1' && 'CCache Statistics' || '' }}
-        max-size: "2G"
-        save: ${{ github.event_name != 'pull_request' }}
-        key: build-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+        lane: x86-asan-mkl
     - name: Make Asan
       shell: sh
       run: export VSAG_ENABLE_INTEL_MKL=ON CMAKE_GENERATOR="Ninja"; make asan COMPILE_JOBS=3 VSAG_ENABLE_EXAMPLES=ON
+    - name: Save weekly compiler cache
+      if: ${{ success() && steps.compiler-cache.outputs.hit != 'true' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
+      continue-on-error: true
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ${{ steps.compiler-cache.outputs.key }}
     - name: Clean
       shell: sh
       run: |
