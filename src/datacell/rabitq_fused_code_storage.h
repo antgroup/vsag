@@ -14,10 +14,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 
 #include "basic_types.h"
+#include "quantization/rabitq_quantization/rabitq_build_row.h"
 
 namespace vsag {
 
@@ -43,13 +45,17 @@ public:
     SupplementInMemory() const = 0;
 };
 
-inline constexpr uint32_t K_FUSED_CLUSTER_COUNT = 16;
-
 struct RaBitQFusedCodeView {
     const uint8_t* one_bit_code{nullptr};
     const uint8_t* supplement_code{nullptr};
     uint32_t cluster_id{0};
     std::shared_ptr<ByteBuffer> owned_supplement{};
+    std::shared_ptr<ByteBuffer> owned_filter{};
+
+    [[nodiscard]] bool
+    HasSupplement() const {
+        return supplement_code != nullptr;
+    }
 };
 
 /**
@@ -80,11 +86,52 @@ public:
     virtual void
     PrefetchFusedCodes(InnerIdType id, bool include_supplement) const = 0;
 
+    // Used for external storage only. Includes any retained records from failed updates.
+    virtual void
+    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const = 0;
+
+    [[nodiscard]] uint64_t
+    SupplementBatchSize(uint64_t count) const {
+        constexpr uint64_t max_batch_bytes = 256 * 1024;
+        return std::min(count, std::max<uint64_t>(1, max_batch_bytes / FusedSupplementCodeSize()));
+    }
+
     [[nodiscard]] virtual uint64_t
     FusedOneBitCodeSize() const = 0;
 
     [[nodiscard]] virtual uint64_t
     FusedSupplementCodeSize() const = 0;
+
+    // A filter view always exposes the hot code and cluster. With an external supplement
+    // it can omit the cold code. Full-distance evaluation requires a complete view.
+    [[nodiscard]] virtual bool
+    GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
+        return GetFusedCodeView(id, view);
+    }
+
+    // Only distance evaluation may consume physical filters. Codec callers use planes.
+    virtual bool
+    UsesLanePacking() const {
+        return false;
+    }
+    virtual bool
+    GetScoringFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
+        return GetFusedFilterView(id, view);
+    }
+
+    // The caller retains the storage read lock for the lifetime of these views.
+    [[nodiscard]] virtual bool
+    GetFusedCodeViews(const InnerIdType* ids,
+                      uint64_t count,
+                      RaBitQFusedCodeView* views,
+                      bool /*prefetch*/) const {
+        for (uint64_t i = 0; i < count; ++i) {
+            if (not GetFusedCodeView(ids[i], views[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
 };
 
 }  // namespace vsag

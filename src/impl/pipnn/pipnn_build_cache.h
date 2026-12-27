@@ -59,7 +59,8 @@ struct PiPNNBuildCache {
     uint64_t certificate_rows{0};
     uint64_t reused_rows{0};  // Diagnostics for the last build, not serialized.
     Vector<uint8_t> reuse_mask;
-    std::array<double, 6> phase_seconds{};
+    using PhaseTimes = std::array<double, 8>;
+    PhaseTimes phase_seconds{};
 
     [[nodiscard]] uint64_t
     GetMemoryUsage() const {
@@ -87,8 +88,14 @@ struct PiPNNBuildCache {
 
     [[nodiscard]] JsonType
     GetBuildStats() const {
-        constexpr std::array<const char*, 6> phases = {
-            "prepare", "cache_match", "partition", "leaf_and_merge", "graph", "capture"};
+        constexpr std::array<const char*, std::tuple_size_v<PhaseTimes>> phases = {"prepare",
+                                                                                   "cache_match",
+                                                                                   "partition",
+                                                                                   "leaf_and_merge",
+                                                                                   "graph",
+                                                                                   "capture",
+                                                                                   "cng_forward",
+                                                                                   "cng_reverse"};
         JsonType result;
         for (uint64_t i = 0; i < phases.size(); ++i) {
             result["phase_seconds"][phases[i]].SetFloat(static_cast<float>(phase_seconds[i]));

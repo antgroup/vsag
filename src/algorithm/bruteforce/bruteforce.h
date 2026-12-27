@@ -151,9 +151,20 @@ public:
     GetMemoryUsage() const override;
 
 private:
-    friend class LazyHGraph;
+    friend class LazyIndexStorage;
+    friend class GenericLazyIndex;
 
-    // Native typed export for LazyHGraph phase replay (not a public float API).
+    // Generic lazy search has already validated its target parameters. Reuse its typed options.
+    DatasetPtr
+    SearchWithParsedParameters(const SearchRequest& request,
+                               const BruteForceSearchParameters& parameters) const;
+
+    DatasetPtr
+    search_with_request(const SearchRequest& request,
+                        SearchMetrics* metrics,
+                        const BruteForceSearchParameters* parameters) const;
+
+    // Native typed export for lazy index replay (not a public float API).
     DatasetPtr
     GetNativeDataByIds(const int64_t* ids, int64_t count) const;
 

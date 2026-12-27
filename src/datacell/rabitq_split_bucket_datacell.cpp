@@ -20,6 +20,7 @@
 #include <future>
 #include <memory>
 
+#include "algorithm/ivf/residual_transform.h"
 #include "inner_string_params.h"
 #include "rabitq_split_datacell.h"
 #include "simd/fp32_simd.h"
@@ -258,19 +259,34 @@ RaBitQSplitBucketDataCell::rebuild_residual_centroid_transforms() {
             transformed_centroid[i] -= zero_transform[i];
         }
     };
-    if (this->common_param_.thread_pool_ == nullptr) {
+    if (this->common_param_.thread_pool_ == nullptr or
+        this->common_param_.thread_pool_->IsCurrentThread()) {
         for (BucketIdType bucket_id = 0; bucket_id < this->bucket_count_; ++bucket_id) {
             transform_centroid(bucket_id);
         }
     } else {
         std::vector<std::future<void>> futures;
         futures.reserve(this->bucket_count_);
-        for (BucketIdType bucket_id = 0; bucket_id < this->bucket_count_; ++bucket_id) {
-            futures.emplace_back(
-                this->common_param_.thread_pool_->GeneralEnqueue(transform_centroid, bucket_id));
+        std::exception_ptr first_exception = nullptr;
+        try {
+            for (BucketIdType bucket_id = 0; bucket_id < this->bucket_count_; ++bucket_id) {
+                futures.emplace_back(this->common_param_.thread_pool_->GeneralEnqueue(
+                    transform_centroid, bucket_id));
+            }
+        } catch (...) {
+            first_exception = std::current_exception();
         }
         for (auto& future : futures) {
-            future.get();
+            try {
+                future.get();
+            } catch (...) {
+                if (first_exception == nullptr) {
+                    first_exception = std::current_exception();
+                }
+            }
+        }
+        if (first_exception != nullptr) {
+            std::rethrow_exception(first_exception);
         }
     }
     this->residual_centroid_transforms_ready_.store(true, std::memory_order_release);
@@ -309,19 +325,18 @@ RaBitQSplitBucketDataCell::prepare_vector(const void* vector,
     prepared.resize(this->dim_);
     if (this->metric_ == MetricType::METRIC_TYPE_COSINE) {
         Normalize(input, prepared.data(), this->dim_);
-        for (uint64_t i = 0; i < this->dim_; ++i) {
-            prepared[i] -= centroid[i];
-        }
+        CentroidResidualTransform::Subtract(
+            prepared.data(), centroid.data(), prepared.data(), this->dim_);
     } else {
-        FP32Sub(input, centroid.data(), prepared.data(), this->dim_);
+        CentroidResidualTransform::SubtractSIMD(
+            input, centroid.data(), prepared.data(), this->dim_);
     }
 
     if (this->metric_ == MetricType::METRIC_TYPE_L2SQR) {
         // The residual code estimates ||q - (x - c)||^2.  Store
         // ||x - c||^2 - ||x||^2 so search can recover the original-vector distance without
         // decoding the multi-bit RaBitQ code.
-        residual_bias = FP32ComputeIP(prepared.data(), prepared.data(), this->dim_) -
-                        FP32ComputeIP(input, input, this->dim_);
+        residual_bias = ResidualBias::OriginalVector(input, prepared.data(), this->dim_);
     }
     return prepared.data();
 }
@@ -1323,11 +1338,8 @@ RaBitQSplitBucketDataCell::factory_computer(const void* query,
         Vector<float> centroid(this->dim_, this->allocator_);
         for (BucketIdType bucket_id = 0; bucket_id < this->bucket_count_; ++bucket_id) {
             this->strategy_->GetCentroid(bucket_id, centroid);
-            float adjustment =
-                FP32ComputeIP(computer->raw_query_.data(), centroid.data(), this->dim_);
-            if (this->metric_ == MetricType::METRIC_TYPE_L2SQR) {
-                adjustment *= 2.0F;
-            }
+            float adjustment = ResidualBias::Query(
+                computer->raw_query_.data(), centroid.data(), this->dim_, this->metric_);
             computer->query_centroid_adjustments_[bucket_id] = adjustment;
         }
     }
@@ -1360,10 +1372,10 @@ RaBitQSplitBucketDataCell::Train(const void* data, uint64_t count) {
         this->strategy_->ClassifyDatas(classify_data, static_cast<int64_t>(count), 1, nullptr);
     for (uint64_t i = 0; i < count; ++i) {
         this->strategy_->GetCentroid(buckets[i], centroid);
-        FP32Sub(classify_data + i * this->dim_,
-                centroid.data(),
-                train_data.data() + i * this->dim_,
-                this->dim_);
+        CentroidResidualTransform::SubtractSIMD(classify_data + i * this->dim_,
+                                                centroid.data(),
+                                                train_data.data() + i * this->dim_,
+                                                this->dim_);
     }
     this->codes_->Train(train_data.data(), count);
     this->rebuild_residual_centroid_transforms();

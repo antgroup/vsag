@@ -20,3 +20,7 @@ stripes, and tables keep exact byte sizes and real percentages.
 The tool currently supports the streaming format whose magic is `vsagstm0`,
 including streaming BruteForce, HGraph, IVF, SINDI, and Pyramid index files.
 Footer-based legacy index files are reported as unsupported.
+
+For the streaming serialization format and `Index::Load` workflow, see:
+- Local docs: [`docs/docs/en/src/scenarios/persistence.md`](../../docs/docs/en/src/scenarios/persistence.md#streaming-serialization) / [`docs/docs/zh/src/scenarios/persistence.md`](../../docs/docs/zh/src/scenarios/persistence.md#流式序列化)
+- Published docs: <https://vsag.io/docs/en/scenarios/persistence.html#streaming-serialization> / <https://vsag.io/docs/zh/scenarios/persistence.html#流式序列化>

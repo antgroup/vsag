@@ -57,6 +57,19 @@ TEST_CASE("IVF Partition Strategy Parameters CheckCompatibility",
     REQUIRE_FALSE(param->CheckCompatibility(other_type_param));
 }
 
+TEST_CASE("IVF partition compatibility requires matching kmedoids mode",
+          "[ut][IVFPartitionStrategyParameters][kmedoids]") {
+    auto medoids = std::make_shared<vsag::IVFPartitionStrategyParameters>();
+    medoids->FromString(R"({"partition_strategy_type":"ivf","ivf_train_type":"kmedoids"})");
+    auto same = std::make_shared<vsag::IVFPartitionStrategyParameters>();
+    same->FromJson(medoids->ToJson());
+    auto means = std::make_shared<vsag::IVFPartitionStrategyParameters>();
+    means->FromString(R"({"partition_strategy_type":"ivf","ivf_train_type":"kmeans"})");
+    REQUIRE(medoids->CheckCompatibility(same));
+    REQUIRE_FALSE(medoids->CheckCompatibility(means));
+    REQUIRE_FALSE(means->CheckCompatibility(medoids));
+}
+
 TEST_CASE("IVF Partition Strategy Routing Parameters", "[ut][IVFPartitionStrategyParameters]") {
     auto param = std::make_shared<vsag::IVFPartitionStrategyParameters>();
     param->FromString(R"(
@@ -214,7 +227,7 @@ TEST_CASE("IVF balanced trainer round trip and compatibility",
     CHECK(param->CheckCompatibility(restored));
     auto other = std::make_shared<IVFPartitionStrategyParameters>();
     CHECK(other->partition_train_type == IVFNearestPartitionTrainerType::KMeansTrainer);
-    for (const auto* name : {"random", "kmeans", "e_means"}) {
+    for (const auto* name : {"random", "kmeans", "e_means", "kmedoids"}) {
         other->FromString(
             fmt::format(R"({{"partition_strategy_type":"ivf","ivf_train_type":"{}"}})", name));
         CHECK_FALSE(param->CheckCompatibility(other));
@@ -226,5 +239,14 @@ TEST_CASE("IVF balanced trainer round trip and compatibility",
     CHECK_THROWS_AS(
         other->FromString(
             R"({"partition_strategy_type":"gno_imi","ivf_train_type":"balanced_kmeans"})"),
+        VsagException);
+    CHECK_THROWS_AS(
+        other->FromString(
+            R"({"partition_strategy_type":"ivf","ivf_train_type":"balanced_kmeans","enable_gpu_build":true})"),
+        VsagException);
+    // 2^32 + 1 would truncate to a valid int32_t.
+    CHECK_THROWS_AS(
+        other->FromString(
+            R"({"partition_strategy_type":"ivf","ivf_train_type":"balanced_kmeans","kmeans_iter_count":4294967297})"),
         VsagException);
 }

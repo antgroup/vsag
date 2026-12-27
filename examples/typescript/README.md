@@ -53,4 +53,4 @@ across languages.
   in [`../python/`](../python/README.md) cover index types and
   features not yet exposed through the Node binding.
 - For deeper conceptual material, see the user guide at
-  [https://vsag.io/docs](https://vsag.io/docs).
+  [https://vsag.io/docs/en/](https://vsag.io/docs/en/).

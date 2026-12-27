@@ -27,6 +27,7 @@
 #include <unordered_map>
 
 #include "algorithm/inner_index_interface.h"
+#include "analyzer/analyze_options.h"
 #include "analyzer/analyzer.h"
 #include "datacell/bucket_datacell_parameter.h"
 #include "datacell/flatten_datacell_parameter.h"
@@ -900,6 +901,15 @@ IVF::AnalyzeIndexBySearch(const SearchRequest& request) {
     CHECK_ARGUMENT(request.query_ != nullptr, "analysis query cannot be null");
     CHECK_ARGUMENT(request.topk_ > 0, "analysis topk must be greater than 0");
     JsonType stats;
+    // IVF cannot consume analyze input files, so report each requested option instead of
+    // silently ignoring it.
+    AnalyzeOptionSupport analyze_support{false, false, false, ""};
+    analyze_support.base_path_reason = "ivf analysis does not use base_path";
+    analyze_support.groundtruth_path_reason = "ivf analysis does not use groundtruth_path";
+    analyze_support.save_groundtruth_path_reason =
+        "ivf analysis does not use save_groundtruth_path";
+    ReportUnsupportedAnalyzeOptions(
+        stats, AnalyzeOptions::Parse(request.params_str_), analyze_support);
     auto querys = request.query_;
     CHECK_ARGUMENT(querys->GetNumElements() > 0, "analysis query must contain at least one vector");
     CHECK_ARGUMENT(querys->GetFloat32Vectors() != nullptr,

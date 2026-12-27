@@ -1,0 +1,35 @@
+{
+  "index": {
+    "index_name": "bruteforce",
+    "dim": 32,
+    "data_type": "float32",
+    "metric_type": "l2",
+    "num_elements": 200,
+    "vsag_version": "0.15.0"
+  },
+  "stats": {
+    "total_count": 200,
+    "deleted_count": 0,
+    "recall_base": 0.99,
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "bruteforce",
+      "analysis_type": "search",
+      "status": "complete",
+      "consistency": "weak_snapshot",
+      "reference": "exact",
+      "skipped": {}
+    }
+  },
+  "analysis": {
+    "_analysis": {
+      "analysis_type": "search",
+      "reference": "exact",
+      "skipped": {
+        "missed_recall": "missed-recall attribution is only implemented for HGraph"
+      }
+    },
+    "recall_query": 0.99,
+    "avg_distance_query": 2.0
+  }
+}

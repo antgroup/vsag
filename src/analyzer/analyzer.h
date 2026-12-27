@@ -18,6 +18,7 @@
 #include <memory>
 
 #include "algorithm/inner_index_interface.h"
+#include "analyze_options.h"
 #include "utils/pointer_define.h"
 #include "vsag/allocator.h"
 namespace vsag {
@@ -59,6 +60,25 @@ public:
 AnalyzerBasePtr
 CreateAnalyzer(const InnerIndexInterface* index, const AnalyzerParam& param);
 
+/// Values of `_analysis.reference`: how the recall reference was obtained.
+namespace analysis_reference {
+/// The reference was computed from original vectors or supplied by the caller.
+constexpr const char* kExact = "exact";
+/// The reference was computed from lossy (quantized) vectors stored in the index.
+constexpr const char* kApproximate = "approximate";
+/// No recall was computed, so there is no reference.
+constexpr const char* kNone = "none";
+}  // namespace analysis_reference
+
+/// Records the recall reference type under `_analysis.reference`.
+void
+SetAnalysisReference(JsonType& stats, const std::string& reference);
+
+/// True when `codes` store the index input without quantization loss: fp32 codes, native int8
+/// codes, or fp16/bf16 codes holding matching fp16/bf16 input under a non-cosine metric.
+bool
+CodesAreLossless(const FlattenInterfacePtr& codes, DataTypes data_type, MetricType metric);
+
 void
 AddAnalysisMetadata(JsonType& stats,
                     const std::string& index_type,
@@ -71,6 +91,11 @@ class BasicIndexAnalyzer : public AnalyzerBase {
 public:
     BasicIndexAnalyzer(const InnerIndexInterface* index, const AnalyzerParam& param);
 
+    /// `analyze_support` sets the `_analysis.skipped` reasons for analyze input files.
+    BasicIndexAnalyzer(const InnerIndexInterface* index,
+                       const AnalyzerParam& param,
+                       AnalyzeOptionSupport analyze_support);
+
     JsonType
     GetStats() override;
 
@@ -79,6 +104,8 @@ public:
 
 private:
     const InnerIndexInterface* index_;
+    AnalyzeOptionSupport analyze_support_{
+        false, false, false, "generic analyzer does not use analyze input files"};
 };
 
 }  // namespace vsag

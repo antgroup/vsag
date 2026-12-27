@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/index-search.schema.json",
+  "title": "VSAG Index Search Parameters",
+  "description": "Master JSON Schema (Draft 2020-12) for the runtime search JSON string passed to KnnSearch, RangeSearch, SearchWithRequest, knn_search, and range_search.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "threshold": {
+      "$ref": "common.schema.json#/$defs/search_threshold"
+    },
+    "hgraph": {
+      "$ref": "hgraph.schema.json#/$defs/search_params"
+    },
+    "ivf": {
+      "$ref": "ivf.schema.json#/$defs/search_params"
+    },
+    "sindi_v2": {
+      "$ref": "sindi_v2.schema.json#/$defs/search_params"
+    },
+    "simq": {
+      "$ref": "simq.schema.json#/$defs/search_params"
+    },
+    "pyramid": {
+      "$ref": "pyramid.schema.json#/$defs/search_params"
+    },
+    "brute_force": {
+      "$ref": "brute_force.schema.json#/$defs/search_params"
+    },
+    "sindi": {
+      "$ref": "sindi.schema.json#/$defs/search_params"
+    },
+    "parallelism": {
+      "$ref": "common.schema.json#/$defs/search_parallelism"
+    },
+    "use_extra_info_filter": {
+      "type": "boolean",
+      "default": false,
+      "description": "Root-level extra_info filter flag for 'brute_force'.",
+      "x-vsag-tier": 2
+    },
+    "enable_reorder": {
+      "$ref": "common.schema.json#/$defs/search_enable_reorder"
+    },
+    "factor": {
+      "type": "number",
+      "default": 0.0,
+      "description": "Root-level reorder pool factor accepted by the shared flat-scan search parser.",
+      "x-vsag-tier": 2
+    },
+    "timeout_ms": {
+      "$ref": "common.schema.json#/$defs/search_timeout_ms"
+    }
+  },
+  "oneOf": [
+    { "$ref": "hgraph.schema.json#/$defs/search" },
+    { "$ref": "ivf.schema.json#/$defs/search" },
+    { "$ref": "sindi_v2.schema.json#/$defs/search" },
+    { "$ref": "simq.schema.json#/$defs/search" },
+    { "$ref": "pyramid.schema.json#/$defs/search" },
+    { "$ref": "sindi.schema.json#/$defs/search" },
+    { "$ref": "brute_force.schema.json#/$defs/search" }
+  ]
+}

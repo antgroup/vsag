@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace vsag {
 
 inline constexpr float kScalarQuantizationUpperClamp = 0.999F;
@@ -27,6 +29,12 @@ ClampScalarQuantizationDelta(float delta) {
         return 1.0F;
     }
     return delta;
+}
+
+inline uint8_t
+RoundScalarQuantizationLevel(float level) {
+    // Widen before adding: in float the value just below 0.5 plus 0.5F rounds to 1.
+    return static_cast<uint8_t>(static_cast<double>(level) + 0.5);
 }
 
 }  // namespace vsag

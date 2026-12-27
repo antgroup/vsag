@@ -1,27 +1,27 @@
 # Nightly regression budget and weekly rotation
 
-Tracking: [CI layering plan #3225](https://github.com/antgroup/vsag/issues/3225).
+Design and acceptance reference: [Layered CI epic #3225](https://github.com/antgroup/vsag/issues/3225).
 Nightly CI runs the complete regression profile on upstream `main` every day at
-**21:17 Asia/Shanghai (13:17 UTC, `17 13 * * *`)**. Only that cron in the canonical
+**17:01 Asia/Shanghai (09:01 UTC, `1 9 * * *`)**. Only that cron in the canonical
 repository selects regression; the weekly build-performance cron remains separate.
 The former weekday runtime Performance cron is removed; its manual profile remains
 available. Future performance regression on dedicated Team CI resources is separate
 work, not enabled here.
 
-The workflow filename `daily_test.yml`, helper names, `VSAG_DAILY_*` variables,
-`[daily]` test tags and artifact identifiers stay unchanged for compatibility.
-The Actions entry is **Nightly CI**, with one final **Nightly Summary**.
+**Nightly CI** is defined in `.github/workflows/nightly-ci.yml` and publishes
+one final **Nightly Summary**. Helper names, `VSAG_DAILY_*` variables,
+`[daily]` test tags, and artifact identifiers retain their existing names.
 The same run updates the README coverage badge after Summary when its Coverage
 job succeeds. Publication only runs for the upstream main regression schedule.
-GitHub may delay scheduled dispatch: 21:17–07:17 is the intended operating window,
+GitHub may delay scheduled dispatch: 17:01–03:01 is the intended operating window,
 not a guaranteed local-clock finish. The enforced ten-hour allowance starts at the
-actual attempt start; a delayed dispatch can therefore finish after 07:17.
+actual attempt start; a delayed dispatch can therefore finish after 03:01.
 
 ## Budget contract
 
-The operating target is **21:17–07:17 Asia/Shanghai**, or **600 elapsed minutes**
+The operating target is **17:01–03:01 Asia/Shanghai**, or **600 elapsed minutes**
 per attempt: 570 minutes for execution, 30 for cleanup/reporting. Manual runs use
-the same ten-hour duration starting at the attempt's start, without waiting for 21:17.
+the same ten-hour duration starting at the attempt's start, without waiting for 17:01.
 The execution cutoff is frozen separately from the original source/date context,
 so retrying a failed lane gets a fresh execution window while retaining its original
 weekly selection. A local invocation without `window.json` gets a fresh process-local
@@ -55,13 +55,29 @@ all shard indices exactly once. A failed shard does not cancel its siblings.
 ARM uses one shared OpenBLAS build for tests and examples. Its former duplicate
 build/core lane and artifact-overwriting cleanup are removed. x86's bundled-OpenBLAS
 source build and MKL build remain separate because they validate different backends.
-Coverage case names and thresholds remain unchanged; six expensive HGraph functional cases use a smaller, explicitly bounded Coverage dataset as described below.
+Coverage case names and thresholds remain unchanged; eight expensive HGraph functional cases use a smaller, explicitly bounded Coverage dataset as described below.
 
-macOS ASan restores the same compiler cache in Branch CI and Nightly. Only
-Branch CI on pushes to the upstream main branch can publish, once per cache
-key. A change to the top-level `CMakeLists.txt` or
-`.circleci/fresh_ci_cache.commit` rotates the key. Existing timestamped caches
-for the same key can seed the first fixed snapshot.
+Linux AArch64 ASan reads the shared Branch CI compiler cache. Both builds
+set `LC_CTYPE=C.UTF-8` explicitly because ccache hashes the locale. This
+matches existing Branch CI entries and makes cache reuse independent of
+whether the build is launched through the Python resource monitor.
+
+Scheduled Nightly builds publish Linux ARM64 ASan, x86 source-OpenBLAS ASan
+and Nightly TSan snapshots keyed by UTC ISO week and commit SHA. A new commit
+can seed its cache from the most recently created compatible snapshot. ARM64
+ASan uses a 4G local ccache limit.
+
+Branch CI and Nightly share the macOS ASan compiler cache. Branch CI only
+restores snapshots. Only the scheduled Nightly regression on upstream `main`
+publishes a snapshot keyed by UTC ISO week and commit SHA. If the macOS build
+fails or times out before saving, subsequent builds can reuse the last
+compatible snapshot while it remains available. The next successful scheduled
+build refreshes the cache.
+
+Readers try the exact key, then the newest weekly or commit snapshot for the
+same configuration, then a matching legacy fixed or timestamped snapshot.
+Changes to the top-level `CMakeLists.txt` or `.circleci/fresh_ci_cache.commit`
+start a separate cache family.
 
 ## Python installed-wheel matrix
 
@@ -120,6 +136,24 @@ four-number Catch/C++ logical-case inventory; they do not inflate that inventory
   seven disjoint slots. SECTION branches remain intact and are recorded in XML.
   Choices in mutually exclusive branches can yield redundant paths: the declared
   product is a conservative superset, not a claim that all axes are independent.
+* The Pyramid and HGraph PiPNN half-input quantizer matrices keep five representative
+  configurations per metric in PR CI. Nightly x86 runs those cases and the disjoint
+  `[nightly_matrix]` extension as mandatory core. Coverage includes both tiers.
+  Before merging a change that affects these paths, run the full matrices from an
+  ASan build with `build/tests/unittests '[pipnn][half_input][quantizer_matrix]'`
+  and `build/tests/functests '[pipnn][half_input][quantizer_matrix]'`.
+* The Pyramid large-graph Analyzer and Native Stats tests retain representative
+  10,000-row fixtures in PR CI. Additional input types and dimensions run in
+  mandatory Nightly core. The HGraph Reverse Edges, Export Model, and Memory Usage
+  PR samples keep one NSW quantizer in PR CI, preferring a non-RaBitQ sample
+  when available. The other quantizer runs in mandatory Nightly core with the
+  original sampled workload. Coverage includes
+  both tiers, and the existing PiPNN and Daily variants retain their coverage.
+* HGraph NonstandardID keeps its 64-bit label checks on a smaller graph in PR
+  CI, and the original large graph runs in mandatory Nightly core. SINDIV2
+  partition score checks keep four representative configurations in PR CI,
+  including both release policies under contention. The other configurations
+  run in mandatory Nightly core. Coverage includes both tiers.
 * Unadapted tests are indivisible exhaustive groups. Unknown ownership or unsupported
   generator syntax fails planning instead of silently dropping a test.
 * A single SIMD mode rotates across generic/SSE/AVX, with module tests and fixed
@@ -137,16 +171,27 @@ four-number Catch/C++ logical-case inventory; they do not inflate that inventory
 * Linux MKL and macOS repeat daily core validation. Main extended functional
   coverage uses the original OpenBLAS x86 and ARM build lanes. All repeated test
   executions are charged separately.
+* The source-compiler baseline job (`full-toolchain-source-baseline`) compiles
+  the library and its unit/functional test sources with GCC 10 and Clang 13 in
+  an `ubuntu:22.04` container without running them; the release gate builds the
+  library only. Failures are reported through Nightly Summary dependencies.
 
-Capability exclusions are determined before selection, from the matching build's
-`CMakeCache.txt` beside the `tests/` binary directory. Only two exact name/source
-pairs are excluded: the Kmeans resident-budget test when CUDA is explicitly off,
-and the allocator reallocation-failure probe when ASan is explicitly on. The
-sealed plan records the build flags, cache digest, full excluded identities and
-reasons; the final summary lists these as **not validated**, not passed tests.
-Missing build metadata grants no exclusion. CUDA-enabled builds without a suitable
-device still fail on unexpected runtime skips; they are not certified by a CPU run.
-Any skip within a selected group fails, even if another case in that group passes.
+Capability exclusions are determined from the matching build's `CMakeCache.txt`
+beside the `tests/` binary directory and explicit execution-host capabilities
+(OS and CPU ISA flags). Only four exact name/source pairs are excluded: the
+Kmeans resident-budget test when CUDA is explicitly off, the allocator
+reallocation-failure probe when ASan is explicitly on, the RaBitQ eight-plane
+unpack test when AVX-512 is disabled/unsupported in the build or absent on the
+execution host CPU, and the optimistic reverse-edge subprocess test on
+non-Linux hosts without `/proc/self/exe`. Deterministic build and platform
+exclusions are sealed in the shared plan; volatile per-runner x86 host AVX-512
+checks are evaluated per shard after sharding and sealed in the lane result so
+heterogeneous x86 runners preserve an identical shared parent digest. The final
+summary lists all capability exclusions as **not validated**, not passed tests.
+Missing build or host metadata grants no exclusion. CUDA-enabled builds without
+a suitable device still fail on unexpected runtime skips; they are not certified
+by a CPU run. Any skip within a selected group fails, even if another case in
+that group passes.
 Suppression file paths must be absolute before listing or running isolated children.
 
 No Daily environment means existing local, PR, Branch and release test behavior.
@@ -365,16 +410,22 @@ streamed samples. Exit 137 alone is not proof of an OOM kill.
 ### Coverage-specific workload bound
 
 `VSAG_DAILY_COVERAGE=1` caps the original PR variants of HGraph Duplicate Build,
-Export Model, Search Over Time, Mark Remove, Reverse Edges, and Estimate Memory And Get Memory Usage at
-**256 rows after fixed-workload normalization and before cost-budget selection**.
+Export Model, Search Over Time, Reverse Edges, Estimate Memory And Get Memory Usage,
+and Multi-Query Knn Search at **256 rows**, and caps `(PR) HGraph Build & ContinueAdd Test`,
+`(PR) HGraph Mark Remove`, and `HGraph Search Empty Index` at **128 rows**
+(always preserving `HGraphMinBaseCount`, such as PQ's 256-row training floor or
+512 rows when ContinueAdd builds half the dataset first), **after fixed-workload
+normalization and before cost-budget selection**.
 Coverage's `-O0` and atomic counters amplify the repeated distance/pruning work;
 these functional contracts do not require large-data stress. The bound preserves
 the selected metrics, quantizers, raw dimensions, RaBitQ's 960-dimensional floor,
 query count, construction thread count, assertions and the coverage threshold.
+Multi-Query Knn Search still compares all ten result IDs for each of five batched
+queries against the corresponding single-query search for both sampled quantizers.
 The memory case still independently builds the estimate and serialization/load
 paths and retains both memory-accounting assertions. Its fixed 1,000-row default
 must not overwrite the Coverage cap or disagree with the recorded budget.
-256 retains the PQ training minimum. This is an explicit dataset-size reduction,
+This is an explicit dataset-size reduction,
 not a claim that the original large workloads became faster.
 
 Other Coverage cases, concurrent tests, ordinary PR/Branch/ASan/TSan and full-size

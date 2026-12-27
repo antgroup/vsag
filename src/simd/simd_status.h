@@ -27,11 +27,14 @@ public:
     bool dist_support_sse = false;
     bool dist_support_avx = false;
     bool dist_support_avx2 = false;
+    bool dist_support_avxvnni = false;
     bool dist_support_avx512f = false;
     bool dist_support_avx512dq = false;
     bool dist_support_avx512bw = false;
     bool dist_support_avx512vl = false;
+    bool dist_support_avx512vnni = false;
     bool dist_support_neon = false;
+    bool dist_support_neondotprod = false;
     bool dist_support_sve = false;
     bool dist_support_avx512vpopcntdq = false;
     bool dist_support_amx = false;
@@ -39,11 +42,14 @@ public:
     bool runtime_has_sse = false;
     bool runtime_has_avx = false;
     bool runtime_has_avx2 = false;
+    bool runtime_has_avxvnni = false;
     bool runtime_has_avx512f = false;
     bool runtime_has_avx512dq = false;
     bool runtime_has_avx512bw = false;
     bool runtime_has_avx512vl = false;
+    bool runtime_has_avx512vnni = false;
     bool runtime_has_neon = false;
+    bool runtime_has_neondotprod = false;
     bool runtime_has_sve = false;
     bool runtime_has_avx512vpopcntdq = false;
     bool runtime_has_amx = false;
@@ -60,6 +66,32 @@ public:
         return initialized;
     }
 
+    // Shared by dispatch and runtime reporting; does not depend on build flags.
+    static inline bool
+    RuntimeSupportsSSE() {
+        return Init() && cpuinfo_has_x86_sse4_1();
+    }
+
+    // Higher tiers reuse lower-tier kernels (including vector tails). The
+    // runtime feature checks must hold even if a VM masks individual CPUID bits.
+    static inline bool
+    RuntimeSupportsAVX() {
+        return RuntimeSupportsSSE() && cpuinfo_has_x86_avx();
+    }
+
+    static inline bool
+    RuntimeSupportsAVX2() {
+        return RuntimeSupportsAVX() && cpuinfo_has_x86_avx2() && cpuinfo_has_x86_fma3() &&
+               cpuinfo_has_x86_popcnt();
+    }
+
+    static inline bool
+    RuntimeSupportsAVX512() {
+        return RuntimeSupportsAVX2() && cpuinfo_has_x86_avx512f() && cpuinfo_has_x86_avx512dq() &&
+               cpuinfo_has_x86_avx512bw() && cpuinfo_has_x86_avx512vl() &&
+               cpuinfo_has_x86_avx512cd();
+    }
+
     static inline bool
     SupportAVX512() {
         if (!Init()) {
@@ -69,9 +101,13 @@ public:
 #if defined(ENABLE_AVX512)
         ret = true;
 #endif
-        ret &= cpuinfo_has_x86_avx512f() & cpuinfo_has_x86_avx512dq() & cpuinfo_has_x86_avx512bw() &
-               cpuinfo_has_x86_avx512vl();
+        ret &= RuntimeSupportsAVX512();
         return ret;
+    }
+
+    static inline bool
+    SupportAVX512VNNI() {
+        return SupportAVX512() && cpuinfo_has_x86_avx512vnni();
     }
 
     static inline bool
@@ -80,7 +116,7 @@ public:
             return false;
         }
 #if defined(ENABLE_AVX512VPOPCNTDQ)
-        return cpuinfo_has_x86_avx512vpopcntdq();
+        return SupportAVX512() && cpuinfo_has_x86_avx512vpopcntdq();
 #else
         return false;
 #endif
@@ -115,7 +151,8 @@ public:
 #if defined(ENABLE_AVX2)
         ret = true;
 #endif
-        ret &= cpuinfo_has_x86_avx2();
+        // AVX2 kernels are compiled with -mfma.
+        ret &= RuntimeSupportsAVX2();
         return ret;
     }
 
@@ -130,6 +167,21 @@ public:
     }
 
     static inline bool
+    SupportAVXF16C() {
+        return SupportAVX() && cpuinfo_has_x86_f16c();
+    }
+
+    static inline bool
+    SupportAVX512F16C() {
+        return SupportAVX512() && cpuinfo_has_x86_f16c();
+    }
+
+    static inline bool
+    SupportAVXVNNI() {
+        return SupportAVX2() && cpuinfo_has_x86_avxvnni();
+    }
+
+    static inline bool
     SupportAVX() {
         if (!Init()) {
             return false;
@@ -138,7 +190,7 @@ public:
 #if defined(ENABLE_AVX)
         ret = true;
 #endif
-        ret &= cpuinfo_has_x86_avx();
+        ret &= RuntimeSupportsAVX();
         return ret;
     }
 
@@ -151,7 +203,8 @@ public:
 #if defined(ENABLE_SSE)
         ret = true;
 #endif
-        ret &= cpuinfo_has_x86_sse();
+        // This translation unit uses SSE4.1 intrinsics, not just SSE.
+        ret &= RuntimeSupportsSSE();
         return ret;
     }
 
@@ -166,6 +219,11 @@ public:
 #endif
         ret &= cpuinfo_has_arm_neon();
         return ret;
+    }
+
+    static inline bool
+    SupportNEONDotProd() {
+        return SupportNEON() && cpuinfo_has_arm_neon_dot();
     }
 
     static inline bool
@@ -197,6 +255,11 @@ public:
     }
 
     [[nodiscard]] std::string
+    avxvnni() const {
+        return status_to_string(dist_support_avxvnni, runtime_has_avxvnni);
+    }
+
+    [[nodiscard]] std::string
     avx512f() const {
         return status_to_string(dist_support_avx512f, runtime_has_avx512f);
     }
@@ -217,8 +280,18 @@ public:
     }
 
     [[nodiscard]] std::string
+    avx512vnni() const {
+        return status_to_string(dist_support_avx512vnni, runtime_has_avx512vnni);
+    }
+
+    [[nodiscard]] std::string
     neon() const {
         return status_to_string(dist_support_neon, runtime_has_neon);
+    }
+
+    [[nodiscard]] std::string
+    neondotprod() const {
+        return status_to_string(dist_support_neondotprod, runtime_has_neondotprod);
     }
 
     [[nodiscard]] std::string

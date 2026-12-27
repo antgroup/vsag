@@ -141,3 +141,113 @@ TEST_CASE("KMedoids handles one and all-point clusters", "[ut][KMedoidsCluster]"
     REQUIRE(all_labels.size() == count);
     RequireDataPointCentroids(all, datas, dim);
 }
+
+TEST_CASE("KMedoids validates null allocator and non-positive dim", "[ut][KMedoidsCluster]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    const float data[] = {0.0F, 0.0F, 1.0F, 1.0F};
+
+    vsag::KMedoidsCluster null_alloc(2, nullptr);
+    REQUIRE_THROWS_AS(null_alloc.Run(1, data, 2), vsag::VsagException);
+
+    vsag::KMedoidsCluster zero_dim(0, allocator.get());
+    REQUIRE_THROWS_AS(zero_dim.Run(1, data, 2), vsag::VsagException);
+
+    vsag::KMedoidsCluster neg_dim(-4, allocator.get());
+    REQUIRE_THROWS_AS(neg_dim.Run(1, data, 2), vsag::VsagException);
+}
+
+TEST_CASE("KMedoids random init zero seed identical vectors and batch threshold",
+          "[ut][KMedoidsCluster]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+
+    // 1. seed == 0 + KMeansInitMethod::RANDOM + second Run() deallocating previous k_centroids_.
+    {
+        constexpr uint64_t dim = 4;
+        auto datas = GenerateBlobs(3, dim, 12, 15.0F, 0.25F);
+        vsag::KMedoidsCluster cluster(static_cast<int32_t>(dim), allocator.get());
+        double err1 = -1.0;
+        auto labels1 = cluster.Run(3,
+                                   datas.data(),
+                                   datas.size() / dim,
+                                   8,
+                                   &err1,
+                                   1e-6F,
+                                   vsag::KMeansInitMethod::RANDOM,
+                                   0);
+        REQUIRE(labels1.size() == datas.size() / dim);
+        REQUIRE(std::isfinite(err1));
+        RequireDataPointCentroids(cluster, datas, dim);
+
+        // Second Run() hits k_centroids_ != nullptr deallocation path.
+        auto labels2 = cluster.Run(3,
+                                   datas.data(),
+                                   datas.size() / dim,
+                                   8,
+                                   nullptr,
+                                   1e-6F,
+                                   vsag::KMeansInitMethod::RANDOM,
+                                   42);
+        REQUIRE(labels2.size() == datas.size() / dim);
+        RequireDataPointCentroids(cluster, datas, dim);
+    }
+
+    // 2. Identical vectors hit total_weight <= 0.0 in k-means++ and empty-cluster reassignment
+    // (both unused-index assignment and fallback to existing medoid when k == count).
+    {
+        constexpr uint64_t dim = 4;
+        constexpr uint64_t count = 8;
+        std::vector<float> identical(count * dim, 1.5F);
+        vsag::KMedoidsCluster cluster(static_cast<int32_t>(dim), allocator.get());
+
+        // k < count: unused indices exist for empty-cluster reassignment.
+        double err_sub = -1.0;
+        auto lbl_sub = cluster.Run(4,
+                                   identical.data(),
+                                   count,
+                                   5,
+                                   &err_sub,
+                                   1e-6F,
+                                   vsag::KMeansInitMethod::KMEANS_PLUS_PLUS,
+                                   17);
+        REQUIRE(lbl_sub.size() == count);
+        REQUIRE(std::fabs(err_sub) < 1e-5);
+        RequireDataPointCentroids(cluster, identical, dim);
+
+        // k == count: all indices are already medoids -> hits new_ids[c] < 0 fallback.
+        auto lbl_all = cluster.Run(count,
+                                   identical.data(),
+                                   count,
+                                   5,
+                                   nullptr,
+                                   1e-6F,
+                                   vsag::KMeansInitMethod::KMEANS_PLUS_PLUS,
+                                   17);
+        REQUIRE(lbl_all.size() == count);
+        RequireDataPointCentroids(cluster, identical, dim);
+    }
+
+    // 3. k = 70, count = 140, dim = 4 crosses CLUSTER_BATCH = 64 and triggers convergence
+    // threshold break (it > 0 && std::fabs(last_err - new_err) < threshold).
+    {
+        constexpr uint32_t k = 70;
+        constexpr uint64_t count = 140;
+        constexpr uint64_t dim = 4;
+        std::vector<float> datas(count * dim, 0.0F);
+        std::mt19937 gen(2026);
+        std::uniform_real_distribution<float> dist(-10.0F, 10.0F);
+        for (uint64_t i = 0; i < count; ++i) {
+            for (uint64_t d = 0; d < dim; ++d) {
+                datas[i * dim + d] = dist(gen);
+            }
+        }
+
+        vsag::KMedoidsCluster cluster(static_cast<int32_t>(dim), allocator.get());
+        double err = -1.0;
+        auto labels =
+            cluster.Run(k, datas.data(), count, 10, &err, 1e6F, vsag::KMeansInitMethod::RANDOM, 99);
+        REQUIRE(labels.size() == count);
+        REQUIRE(std::isfinite(err));
+        REQUIRE(err >= 0.0);
+        RequireDataPointCentroids(cluster, datas, dim);
+    }
+}

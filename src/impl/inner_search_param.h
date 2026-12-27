@@ -56,6 +56,8 @@ public:
     FilterPtr is_inner_id_allowed{nullptr};
     // Optional invocation-owned cancellation; cancellable scanners poll after admission.
     std::function<bool()> scan_cancelled;
+    bool use_pathseer{false};
+    uint64_t pathseer_valid_count{std::numeric_limits<uint64_t>::max()};
     float skip_ratio{0.2F};
     FilterSearchSkipStrategyType skip_strategy_type{
         FilterSearchSkipStrategyType::DETERMINISTIC_ACCUMULATIVE};

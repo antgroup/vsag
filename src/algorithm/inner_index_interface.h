@@ -547,6 +547,24 @@ public:
     SetIO(const std::shared_ptr<Reader> reader) {
     }
 
+    /**
+     * @brief Mark this index as created for internal bookkeeping work rather than for a
+     * user-visible build.
+     *
+     * The current internal creator is the throw-away centroid graph built by KMeans, which is
+     * recreated on every clustering iteration. Behaviour is unchanged; build-phase logs are
+     * emitted at DEBUG instead of INFO so that INFO stays a per-user-build signal.
+     */
+    void
+    SetInternalCreate(bool internal_create) {
+        internal_create_ = internal_create;
+    }
+
+    [[nodiscard]] bool
+    IsInternalCreate() const {
+        return internal_create_;
+    }
+
     virtual void
     SetImmutable() {
         throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
@@ -599,6 +617,9 @@ public:
     }
 
 protected:
+    const float*
+    fused_float_input(const void* data, uint64_t count, Vector<float>& scratch) const;
+
     void
     expand_native_half_row(const void* native_data, float* data) const;
 
@@ -773,6 +794,9 @@ protected:
 
     bool has_raw_vector_{false};
     bool has_attribute_{false};
+
+    // Set by FastCreateIndex(): the index serves internal bookkeeping, not a user build.
+    bool internal_create_{false};
 
     bool use_attribute_filter_{false};
 

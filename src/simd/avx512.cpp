@@ -14,6 +14,8 @@
 // limitations under the License.
 #include "simd/int8_simd.h"
 #include "simd/kernels/rabitq_pack.h"
+#include "simd/rabitq_lane.h"
+#include "simd/rabitq_refine_simd.h"
 #if defined(ENABLE_AVX512)
 #include <immintrin.h>
 
@@ -23,12 +25,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 
 #include "kernels/local_sq_compute.h"
+#include "pipnn_filter.h"
+#include "pipnn_ip_tile.h"
 #include "simd.h"
 #include "sq4_local_simd.h"
 #include "sq8_local_simd.h"
@@ -38,6 +43,32 @@ namespace vsag::avx512 {
 namespace {
 
 #if defined(ENABLE_AVX512)
+// Expand one bit from each plane into the three low bits of each byte.
+template <typename Mask>
+inline __m256i
+DecodeThreeBitIndices(const uint8_t* code, uint64_t plane_bytes) {
+    Mask high, middle, low;
+    std::memcpy(&high, code, sizeof(Mask));
+    std::memcpy(&middle, code + plane_bytes, sizeof(Mask));
+    std::memcpy(&low, code + 2 * plane_bytes, sizeof(Mask));
+    return _mm256_ternarylogic_epi32(_mm256_maskz_set1_epi8(high, 4),
+                                     _mm256_maskz_set1_epi8(middle, 2),
+                                     _mm256_maskz_set1_epi8(low, 1),
+                                     0xFE);  // high | middle | low
+}
+
+inline void
+AccumulatePostingBlock(float* dists, __m512i ids, __m512 values, __m512 weight, __mmask16 active) {
+    alignas(64) float deltas[16];
+    alignas(64) uint32_t indices[16];
+    _mm512_store_ps(deltas, _mm512_mul_ps(values, weight));
+    _mm512_store_si512(indices, ids);
+    const auto count = static_cast<uint32_t>(__builtin_popcount(active));
+    for (uint32_t lane = 0; lane < count; ++lane) {
+        dists[indices[lane]] += deltas[lane];
+    }
+}
+
 constexpr std::array<uint64_t, 256>
 MakeCompactSupplementBitExpandLut() {
     std::array<uint64_t, 256> result{};
@@ -195,6 +226,86 @@ Prefetch(const void* data) {
     avx2::Prefetch(data);
 }
 
+#if defined(ENABLE_AVX512)
+namespace {
+void
+ComputeFourByFour(const float* const* old_rows,
+                  const float* const* new_rows,
+                  float* out,
+                  uint64_t stride) {
+    __m512 sums[4][4]{};
+    for (uint64_t d = 0; d < PIPNN_TILE_DIM; d += 16) {
+        __m512 incoming[4];
+        for (int j = 0; j < 4; ++j) {
+            incoming[j] = _mm512_loadu_ps(new_rows[j] + d);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const auto old = _mm512_loadu_ps(old_rows[i] + d);
+            for (int j = 0; j < 4; ++j) {
+                sums[i][j] = _mm512_fmadd_ps(old, incoming[j], sums[i][j]);
+            }
+        }
+    }
+    for (int j = 0; j < 4; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            out[j * stride + i] = _mm512_reduce_add_ps(sums[i][j]);
+        }
+    }
+}
+
+// A leftover column previously used FP32ComputeIP, which sums four independent
+// accumulators in dimension order. Preserve its rounding at the top-k boundary.
+void
+ComputeFourByOne(const float* const* old_rows, const float* incoming, float* out) {
+    __m512 sums[4][4]{};
+    for (uint64_t d = 0; d < PIPNN_TILE_DIM; d += 64) {
+        for (int lane = 0; lane < 4; ++lane) {
+            const auto query = _mm512_loadu_ps(incoming + d + lane * 16);
+            for (int i = 0; i < 4; ++i) {
+                const auto old = _mm512_loadu_ps(old_rows[i] + d + lane * 16);
+                sums[i][lane] = _mm512_fmadd_ps(old, query, sums[i][lane]);
+            }
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        auto sum = sums[i][0];
+        for (int lane = 1; lane < 4; ++lane) {
+            sum = _mm512_add_ps(sum, sums[i][lane]);
+        }
+        out[i] = _mm512_reduce_add_ps(sum);
+    }
+}
+}  // namespace
+
+uint64_t
+ComputePiPNNOldRowTiles960(const float* const* rows,
+                           const uint32_t* members,
+                           uint64_t old_count,
+                           uint64_t new_count,
+                           float* dots) {
+    const auto stride = old_count + new_count;
+    uint64_t first = 0;
+    for (; first + 4 <= old_count; first += 4) {
+        const float* old_rows[4];
+        for (int i = 0; i < 4; ++i) {
+            old_rows[i] = rows[members[first + i]];
+        }
+        uint64_t j = 0;
+        for (; j + 4 <= new_count; j += 4) {
+            const float* new_rows[4];
+            for (int k = 0; k < 4; ++k) {
+                new_rows[k] = rows[members[old_count + j + k]];
+            }
+            ComputeFourByFour(old_rows, new_rows, dots + j * stride + first, stride);
+        }
+        for (; j < new_count; ++j) {
+            ComputeFourByOne(old_rows, rows[members[old_count + j]], dots + j * stride + first);
+        }
+    }
+    return first;
+}
+#endif
+
 float
 FP32ComputeIP(const float* RESTRICT query, const float* RESTRICT codes, uint64_t dim) {
 #if defined(ENABLE_AVX512)
@@ -241,32 +352,23 @@ FP32SparseAccumulate(float* RESTRICT dists,
         __m512i ids1 = _mm512_cvtepu16_epi32(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ids[j + SIMD_WIDTH])));
 
-        __m512 current_scores0 = _mm512_i32gather_ps(ids0, dists, sizeof(float));
-        __m512 new_scores0 = _mm512_fmadd_ps(vals0, q_weight_vec, current_scores0);
-        _mm512_i32scatter_ps(dists, ids0, new_scores0, sizeof(float));
+        AccumulatePostingBlock(dists, ids0, vals0, q_weight_vec, 0xffffU);
 
-        __m512 current_scores1 = _mm512_i32gather_ps(ids1, dists, sizeof(float));
-        __m512 new_scores1 = _mm512_fmadd_ps(vals1, q_weight_vec, current_scores1);
-        _mm512_i32scatter_ps(dists, ids1, new_scores1, sizeof(float));
+        AccumulatePostingBlock(dists, ids1, vals1, q_weight_vec, 0xffffU);
     }
 
     for (; j + SIMD_WIDTH <= num; j += SIMD_WIDTH) {
         __m512 vals_vec = _mm512_loadu_ps(&vals[j]);
         __m512i ids_vec =
             _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ids[j])));
-        __m512 current_scores = _mm512_i32gather_ps(ids_vec, dists, sizeof(float));
-        __m512 new_scores = _mm512_fmadd_ps(vals_vec, q_weight_vec, current_scores);
-        _mm512_i32scatter_ps(dists, ids_vec, new_scores, sizeof(float));
+        AccumulatePostingBlock(dists, ids_vec, vals_vec, q_weight_vec, 0xffffU);
     }
 
     if (j < num) {
         __mmask16 mask = (1u << (num - j)) - 1;
         __m512 vals_vec = _mm512_maskz_loadu_ps(mask, &vals[j]);
         __m512i ids_vec = _mm512_cvtepu16_epi32(_mm256_maskz_loadu_epi16(mask, &ids[j]));
-        __m512 current_scores =
-            _mm512_mask_i32gather_ps(_mm512_setzero_ps(), mask, ids_vec, dists, sizeof(float));
-        __m512 new_scores = _mm512_fmadd_ps(vals_vec, q_weight_vec, current_scores);
-        _mm512_mask_i32scatter_ps(dists, mask, ids_vec, new_scores, sizeof(float));
+        AccumulatePostingBlock(dists, ids_vec, vals_vec, q_weight_vec, mask);
     }
 #else
     return avx2::FP32SparseAccumulate(dists, ids, vals, query_val, num);
@@ -479,13 +581,9 @@ FP16SparseAccumulate(float* RESTRICT dists,
         __m512i ids1 = _mm512_cvtepu16_epi32(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ids[j + SIMD_WIDTH])));
 
-        __m512 current_scores0 = _mm512_i32gather_ps(ids0, dists, sizeof(float));
-        __m512 new_scores0 = _mm512_fmadd_ps(vals0, q_weight_vec, current_scores0);
-        _mm512_i32scatter_ps(dists, ids0, new_scores0, sizeof(float));
+        AccumulatePostingBlock(dists, ids0, vals0, q_weight_vec, 0xffffU);
 
-        __m512 current_scores1 = _mm512_i32gather_ps(ids1, dists, sizeof(float));
-        __m512 new_scores1 = _mm512_fmadd_ps(vals1, q_weight_vec, current_scores1);
-        _mm512_i32scatter_ps(dists, ids1, new_scores1, sizeof(float));
+        AccumulatePostingBlock(dists, ids1, vals1, q_weight_vec, 0xffffU);
     }
 
     for (; j + SIMD_WIDTH <= num; j += SIMD_WIDTH) {
@@ -493,19 +591,14 @@ FP16SparseAccumulate(float* RESTRICT dists,
             _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&vals[j])));
         __m512i ids_vec =
             _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ids[j])));
-        __m512 current_scores = _mm512_i32gather_ps(ids_vec, dists, sizeof(float));
-        __m512 new_scores = _mm512_fmadd_ps(vals_vec, q_weight_vec, current_scores);
-        _mm512_i32scatter_ps(dists, ids_vec, new_scores, sizeof(float));
+        AccumulatePostingBlock(dists, ids_vec, vals_vec, q_weight_vec, 0xffffU);
     }
 
     if (j < num) {
         __mmask16 mask = (1u << (num - j)) - 1;
         __m512 vals_vec = _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mask, &vals[j]));
         __m512i ids_vec = _mm512_cvtepu16_epi32(_mm256_maskz_loadu_epi16(mask, &ids[j]));
-        __m512 current_scores =
-            _mm512_mask_i32gather_ps(_mm512_setzero_ps(), mask, ids_vec, dists, sizeof(float));
-        __m512 new_scores = _mm512_fmadd_ps(vals_vec, q_weight_vec, current_scores);
-        _mm512_mask_i32scatter_ps(dists, mask, ids_vec, new_scores, sizeof(float));
+        AccumulatePostingBlock(dists, ids_vec, vals_vec, q_weight_vec, mask);
     }
 #else
     return avx2::FP16SparseAccumulate(dists, ids, vals, query_val, num);
@@ -624,6 +717,34 @@ SQ8ComputeCodesIP(const uint8_t* RESTRICT codes1,
 #endif
 }
 
+void
+SQ8ComputeCodesL2SqrBatch4(const uint8_t* source,
+                           const uint8_t* const* targets,
+                           const float* lower_bound,
+                           const float* diff,
+                           uint64_t dim,
+                           float* distances) {
+#if defined(ENABLE_AVX512)
+    simd::SQ8ComputeL2SqrBatch4Impl<simd::SQ8Traits<simd::Avx512SQ8Tag>>(
+        source,
+        targets[0],
+        targets[1],
+        targets[2],
+        targets[3],
+        lower_bound,
+        diff,
+        dim,
+        distances[0],
+        distances[1],
+        distances[2],
+        distances[3],
+        &avx2::SQ8ComputeCodesL2Sqr);
+#else
+    for (uint64_t i = 0; i < 4; ++i)
+        distances[i] = avx2::SQ8ComputeCodesL2Sqr(source, targets[i], lower_bound, diff, dim);
+#endif
+}
+
 float
 SQ8ComputeCodesL2Sqr(const uint8_t* RESTRICT codes1,
                      const uint8_t* RESTRICT codes2,
@@ -666,13 +787,9 @@ SQ8SparseAccumulate(float* RESTRICT dists,
         __m512i ids1 = _mm512_cvtepu16_epi32(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ids[j + SIMD_WIDTH])));
 
-        __m512 current_scores0 = _mm512_i32gather_ps(ids0, dists, sizeof(float));
-        __m512 new_scores0 = _mm512_fmadd_ps(vals0, q_weight_vec, current_scores0);
-        _mm512_i32scatter_ps(dists, ids0, new_scores0, sizeof(float));
+        AccumulatePostingBlock(dists, ids0, vals0, q_weight_vec, 0xffffU);
 
-        __m512 current_scores1 = _mm512_i32gather_ps(ids1, dists, sizeof(float));
-        __m512 new_scores1 = _mm512_fmadd_ps(vals1, q_weight_vec, current_scores1);
-        _mm512_i32scatter_ps(dists, ids1, new_scores1, sizeof(float));
+        AccumulatePostingBlock(dists, ids1, vals1, q_weight_vec, 0xffffU);
     }
 
     for (; j + SIMD_WIDTH <= num; j += SIMD_WIDTH) {
@@ -680,9 +797,7 @@ SQ8SparseAccumulate(float* RESTRICT dists,
             _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&vals[j]))));
         __m512i ids_vec =
             _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ids[j])));
-        __m512 current_scores = _mm512_i32gather_ps(ids_vec, dists, sizeof(float));
-        __m512 new_scores = _mm512_fmadd_ps(vals_vec, q_weight_vec, current_scores);
-        _mm512_i32scatter_ps(dists, ids_vec, new_scores, sizeof(float));
+        AccumulatePostingBlock(dists, ids_vec, vals_vec, q_weight_vec, 0xffffU);
     }
 
     if (j < num) {
@@ -690,10 +805,7 @@ SQ8SparseAccumulate(float* RESTRICT dists,
         __m512 vals_vec =
             _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_maskz_loadu_epi8(mask, &vals[j])));
         __m512i ids_vec = _mm512_cvtepu16_epi32(_mm256_maskz_loadu_epi16(mask, &ids[j]));
-        __m512 current_scores =
-            _mm512_mask_i32gather_ps(_mm512_setzero_ps(), mask, ids_vec, dists, sizeof(float));
-        __m512 new_scores = _mm512_fmadd_ps(vals_vec, q_weight_vec, current_scores);
-        _mm512_mask_i32scatter_ps(dists, mask, ids_vec, new_scores, sizeof(float));
+        AccumulatePostingBlock(dists, ids_vec, vals_vec, q_weight_vec, mask);
     }
 #else
     return avx2::SQ8SparseAccumulate(dists, ids, vals, query_val, num);
@@ -828,6 +940,25 @@ RaBitQFloatSQIP(const float* vector, const uint8_t* codes, uint64_t dim) {
     return avx2::RaBitQFloatSQIP(vector, codes, dim);
 #endif
 }
+
+#if defined(ENABLE_AVX512)
+uint64_t
+RaBitQUnpackEightBitPlanes(const uint8_t* const* planes, uint64_t dim, uint8_t* output) {
+    auto sums = _mm512_setzero_si512();
+    for (uint64_t d = 0; d < dim; d += 64) {
+        auto lanes = _mm512_setzero_si512();
+        for (uint32_t bit = 0; bit < 8; ++bit) {
+            uint64_t mask;
+            memcpy(&mask, planes[bit] + d / 8, sizeof(mask));
+            lanes =
+                _mm512_or_si512(lanes, _mm512_maskz_set1_epi8(mask, static_cast<char>(1U << bit)));
+        }
+        _mm512_storeu_si512(output + d, lanes);
+        sums = _mm512_add_epi64(sums, _mm512_sad_epu8(lanes, _mm512_setzero_si512()));
+    }
+    return static_cast<uint64_t>(_mm512_reduce_add_epi64(sums));
+}
+#endif
 
 uint64_t
 RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim) {
@@ -1001,6 +1132,138 @@ RaBitQFloatTwoBitCenteredIPBatch4(const float* vector,
 #endif
 }
 
+#if defined(ENABLE_AVX512)
+namespace {
+// Load 16 little-endian words from three byte rows (or 12 bits per lane for a tail).
+inline __m512i
+LoadLaneWords(const uint8_t* p, bool full) {
+    const auto lo = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+    if (full) {
+        const auto mid =
+            _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)));
+        const auto hi =
+            _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)));
+        return _mm512_ternarylogic_epi32(
+            lo, _mm512_slli_epi32(mid, 8), _mm512_slli_epi32(hi, 16), 0xFE);
+    } else {
+        // Lanes 0..7 share the last eight bytes with lanes 8..15.
+        const auto pairs = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + 16));
+        const auto hi = _mm512_cvtepu8_epi32(_mm_unpacklo_epi64(pairs, _mm_srli_epi16(pairs, 4)));
+        return _mm512_or_si512(lo, _mm512_slli_epi32(hi, 8));
+    }
+}
+
+// Each lane contains 8 consecutive 3-bit indices (4 for the 64-dimension tail).
+// vpermps uses only four index bits; duplicating the LUT ignores the fourth.
+template <uint32_t count, uint32_t groups>
+inline void
+AccumulateLaneBlock(const float* query,
+                    const uint8_t* const* codes,
+                    uint64_t offset,
+                    __m512* sums,
+                    __m512 weights) {
+    __m512i indices[count];
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto* p = codes[i] + offset;
+        indices[i] = LoadLaneWords(p, groups == 8);
+    }
+    // Keep the bit-plane kernel's FMA order for each accumulator.
+#pragma GCC unroll 8
+    for (uint32_t group = 0; group < groups; ++group) {
+        const auto q = _mm512_loadu_ps(query + 16 * group);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto index = _mm512_srli_epi32(indices[i], group * 3);
+            sums[i] = _mm512_fmadd_ps(_mm512_permutexvar_ps(index, weights), q, sums[i]);
+        }
+    }
+}
+
+template <uint32_t count>
+inline void
+LaneIP(const float* query, const uint8_t* const* codes, uint64_t dim, float* results) {
+    const auto weights =
+        _mm512_broadcast_f32x8(_mm256_setr_ps(-3.5F, -2.5F, -1.5F, -0.5F, 0.5F, 1.5F, 2.5F, 3.5F));
+    __m512 sums[count]{};
+    uint64_t offset = 0;
+    for (; dim >= 128; dim -= 128, query += 128, offset += 48) {
+        AccumulateLaneBlock<count, 8>(query, codes, offset, sums, weights);
+    }
+    if (dim == 64) {
+        AccumulateLaneBlock<count, 4>(query, codes, offset, sums, weights);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        results[i] = _mm512_reduce_add_ps(sums[i]);
+    }
+}
+}  // namespace
+
+// Each pair of plane bytes is a 16-lane mask. Assemble eight groups at once;
+// the last half block stores the upper four bits as paired nibbles.
+void
+PackRaBitQLane(const uint8_t* src, uint8_t* dst, uint64_t dim) {
+    const auto plane = dim / 8;
+    for (uint64_t offset = 0; offset < plane; offset += 16) {
+        const bool full = plane - offset >= 16;
+        auto words = _mm512_setzero_si512();
+        for (uint32_t g = 0; g < (full ? 8U : 4U); ++g) {
+            for (uint32_t bit = 0; bit < 3; ++bit) {
+                uint16_t mask;
+                std::memcpy(&mask, src + offset + 2 * g + (2 - bit) * plane, sizeof(mask));
+                words = _mm512_mask_or_epi32(
+                    words, mask, words, _mm512_set1_epi32(1U << (3 * g + bit)));
+            }
+        }
+        auto* block = dst + 3 * offset;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(block), _mm512_cvtepi32_epi8(words));
+        auto mid = _mm512_cvtepi32_epi8(_mm512_srli_epi32(words, 8));
+        if (full) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(block + 16), mid);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(block + 32),
+                             _mm512_cvtepi32_epi8(_mm512_srli_epi32(words, 16)));
+        } else {
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(block + 16),
+                             _mm_or_si128(mid, _mm_slli_epi16(_mm_srli_si128(mid, 8), 4)));
+        }
+    }
+}
+
+void
+UnpackRaBitQLane(const uint8_t* src, uint8_t* dst, uint64_t dim) {
+    const auto plane = dim / 8;
+    for (uint64_t offset = 0; offset < plane; offset += 16) {
+        const auto* p = src + 3 * offset;
+        const bool full = plane - offset >= 16;
+        const auto words = LoadLaneWords(p, full);
+        for (uint32_t g = 0; g < (full ? 8U : 4U); ++g) {
+            for (uint32_t bit = 0; bit < 3; ++bit) {
+                const uint16_t mask =
+                    _mm512_test_epi32_mask(words, _mm512_set1_epi32(1U << (3 * g + bit)));
+                std::memcpy(dst + offset + 2 * g + (2 - bit) * plane, &mask, sizeof(mask));
+            }
+        }
+    }
+}
+
+float
+RaBitQLaneIP(const float* query, const uint8_t* code, uint64_t dim) {
+    float result;
+    LaneIP<1>(query, &code, dim, &result);
+    return result;
+}
+
+void
+RaBitQLaneIPBatch4(const float* query,
+                   const uint8_t* a,
+                   const uint8_t* b,
+                   const uint8_t* c,
+                   const uint8_t* d,
+                   uint64_t dim,
+                   float* results) {
+    const uint8_t* codes[] = {a, b, c, d};
+    LaneIP<4>(query, codes, dim, results);
+}
+#endif
+
 float
 RaBitQFloatThreeBitCenteredIP(const float* vector, const uint8_t* bits, uint64_t dim) {
 #if defined(ENABLE_AVX512)
@@ -1051,30 +1314,32 @@ RaBitQFloatThreeBitCenteredIPBatch4(const float* vector,
     const uint8_t* codes[4] = {bits1, bits2, bits3, bits4};
     __m512 sums[4] = {
         _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
-    const auto center = _mm512_set1_ps(-3.5F);
-    const auto four = _mm512_set1_ps(4.0F);
-    const auto two = _mm512_set1_ps(2.0F);
-    const auto one = _mm512_set1_ps(1.0F);
+    const auto weights =
+        _mm512_broadcast_f32x8(_mm256_setr_ps(-3.5F, -2.5F, -1.5F, -0.5F, 0.5F, 1.5F, 2.5F, 3.5F));
+    const auto lookup_weights = [weights](__m128i indices) {
+        return _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(indices), weights);
+    };
 
     uint64_t d = 0;
-    for (; d + 16 <= dim; d += 16) {
-        const uint64_t byte_idx = d >> 3;
+    for (; d + 32 <= dim; d += 32) {
+        const auto query_low = _mm512_loadu_ps(vector + d);
+        const auto query_high = _mm512_loadu_ps(vector + d + 16);
+        for (uint64_t i = 0; i < 4; ++i) {
+            const auto indices = DecodeThreeBitIndices<uint32_t>(codes[i] + (d >> 3), plane_bytes);
+            const auto low = lookup_weights(_mm256_castsi256_si128(indices));
+            const auto high = lookup_weights(_mm256_extracti128_si256(indices, 1));
+            sums[i] = _mm512_fmadd_ps(low, query_low, sums[i]);
+            sums[i] = _mm512_fmadd_ps(high, query_high, sums[i]);
+        }
+    }
+    if (d + 16 <= dim) {
         const auto query = _mm512_loadu_ps(vector + d);
         for (uint64_t i = 0; i < 4; ++i) {
-            uint16_t high_bits;
-            uint16_t middle_bits;
-            uint16_t low_bits;
-            std::memcpy(&high_bits, codes[i] + byte_idx, sizeof(high_bits));
-            std::memcpy(&middle_bits, codes[i] + plane_bytes + byte_idx, sizeof(middle_bits));
-            std::memcpy(&low_bits, codes[i] + 2 * plane_bytes + byte_idx, sizeof(low_bits));
-
-            // q * (4*b2 + 2*b1 + b0 - 3.5): three masked adds replace three
-            // signed blends followed by two adds. All weights remain exact halves.
-            auto weight = _mm512_mask_add_ps(center, high_bits, center, four);
-            weight = _mm512_mask_add_ps(weight, middle_bits, weight, two);
-            weight = _mm512_mask_add_ps(weight, low_bits, weight, one);
-            sums[i] = _mm512_fmadd_ps(weight, query, sums[i]);
+            const auto indices = DecodeThreeBitIndices<uint16_t>(codes[i] + (d >> 3), plane_bytes);
+            sums[i] =
+                _mm512_fmadd_ps(lookup_weights(_mm256_castsi256_si128(indices)), query, sums[i]);
         }
+        d += 16;
     }
     for (uint64_t i = 0; i < 4; ++i) {
         results[i] = _mm512_reduce_add_ps(sums[i]);
@@ -1335,6 +1600,122 @@ RaBitQSQ4UBinaryIP(const uint8_t* codes, const uint8_t* bits, uint64_t dim) {
 #else
     return generic::RaBitQSQ4UBinaryIP(codes, bits, dim);
 #endif
+}
+
+#if defined(ENABLE_AVX512)
+namespace {
+template <uint32_t count>
+void
+fused_three_plus_five_batch(const float* query,
+                            const uint8_t* const* filter_codes,
+                            const uint8_t* const* supplement_codes,
+                            uint64_t dim,
+                            float query_sum,
+                            float* results) {
+    const uint64_t plane_bytes = (dim + 7) / 8;
+    const __m512i weights[8] = {_mm512_set1_epi8(static_cast<char>(128)),
+                                _mm512_set1_epi8(64),
+                                _mm512_set1_epi8(32),
+                                _mm512_set1_epi8(1),
+                                _mm512_set1_epi8(2),
+                                _mm512_set1_epi8(4),
+                                _mm512_set1_epi8(8),
+                                _mm512_set1_epi8(16)};
+    __m512 accumulators[4] = {
+        _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+    uint64_t d = 0;
+    for (; d + 64 <= dim; d += 64) {
+        const auto query0 = _mm512_loadu_ps(query + d);
+        const auto query1 = _mm512_loadu_ps(query + d + 16);
+        const auto query2 = _mm512_loadu_ps(query + d + 32);
+        const auto query3 = _mm512_loadu_ps(query + d + 48);
+#pragma GCC unroll 4
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t mask = 0;
+            std::memcpy(&mask, filter_codes[i] + (d >> 3U), sizeof(mask));
+            auto code = _mm512_maskz_mov_epi8(~mask, weights[0]);
+#pragma GCC unroll 8
+            for (uint32_t bit = 1; bit < 8; ++bit) {
+                const auto* plane = bit < 3 ? filter_codes[i] + bit * plane_bytes
+                                            : supplement_codes[i] + (bit - 3) * plane_bytes;
+                std::memcpy(&mask, plane + (d >> 3U), sizeof(mask));
+                code = _mm512_mask_add_epi8(code, mask, code, weights[bit]);
+            }
+            const auto code0 =
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(code)));
+            const auto code1 =
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(code, 1)));
+            const auto code2 =
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(code, 2)));
+            const auto code3 =
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(code, 3)));
+            auto sum = _mm512_fmadd_ps(code0, query0, accumulators[i]);
+            sum = _mm512_fmadd_ps(code1, query1, sum);
+            sum = _mm512_fmadd_ps(code2, query2, sum);
+            accumulators[i] = _mm512_fmadd_ps(code3, query3, sum);
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        results[i] = _mm512_reduce_add_ps(accumulators[i]);
+    }
+    for (; d < dim; ++d) {
+#pragma GCC unroll 4
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t code = 0;
+            for (uint32_t bit = 0; bit < 3; ++bit) {
+                code |= ((filter_codes[i][bit * plane_bytes + (d >> 3U)] >> (d & 7U)) & 1U)
+                        << (7U - bit);
+            }
+            for (uint32_t bit = 0; bit < 5; ++bit) {
+                code |= ((supplement_codes[i][bit * plane_bytes + (d >> 3U)] >> (d & 7U)) & 1U)
+                        << bit;
+            }
+            results[i] += query[d] * (static_cast<float>(code) - 128.0F);
+        }
+    }
+    // Inverting the high plane forms signed (code - 128) bytes. One correction
+    // per result restores centering at 127.5, avoiding four vector subtractions per block.
+    for (uint32_t i = 0; i < count; ++i) {
+        results[i] += 0.5F * query_sum;
+    }
+}
+}  // namespace
+#endif
+
+void
+RaBitQFloatThreePlusFiveBitIPBatch4(const float* query,
+                                    const uint8_t* const* filter_codes,
+                                    const uint8_t* const* supplement_codes,
+                                    uint64_t dim,
+                                    uint32_t count,
+                                    float query_sum,
+                                    float* results) {
+#if defined(ENABLE_AVX512)
+    switch (count) {
+        case 0:
+            return;
+        case 1:
+            fused_three_plus_five_batch<1>(
+                query, filter_codes, supplement_codes, dim, query_sum, results);
+            return;
+        case 2:
+            fused_three_plus_five_batch<2>(
+                query, filter_codes, supplement_codes, dim, query_sum, results);
+            return;
+        case 3:
+            fused_three_plus_five_batch<3>(
+                query, filter_codes, supplement_codes, dim, query_sum, results);
+            return;
+        case 4:
+            fused_three_plus_five_batch<4>(
+                query, filter_codes, supplement_codes, dim, query_sum, results);
+            return;
+        default:
+            break;
+    }
+#endif
+    generic::RaBitQFloatThreePlusFiveBitIPBatch4(
+        query, filter_codes, supplement_codes, dim, count, query_sum, results);
 }
 
 float
@@ -1857,7 +2238,7 @@ FlipSign(const uint8_t* flip, float* data, uint64_t dim) {
 #if defined(ENABLE_AVX512)
     constexpr uint64_t kFloatsPerChunk = 64;
     uint64_t i = 0;
-    for (; i + 64 < dim; i += kFloatsPerChunk) {
+    for (; i + 64 <= dim; i += kFloatsPerChunk) {
         // Load 64 bits (8 bytes) from the bit sequence
         uint64_t mask_bits;
         std::memcpy(&mask_bits, &flip[i / 8], sizeof(mask_bits));
@@ -1917,12 +2298,66 @@ RotateOp(float* data, int idx, int dim_, int step) {
 #endif
 }
 
+#if defined(ENABLE_AVX512)
+namespace {
+inline __attribute__((always_inline)) __m512
+fht_local16(__m512 value) {
+    auto other = _mm512_permute_ps(value, 0xB1);
+    value = _mm512_mask_sub_ps(_mm512_add_ps(value, other), 0xAAAA, other, value);
+    other = _mm512_permute_ps(value, 0x4E);
+    value = _mm512_mask_sub_ps(_mm512_add_ps(value, other), 0xCCCC, other, value);
+    other = _mm512_shuffle_f32x4(value, value, 0xB1);
+    value = _mm512_mask_sub_ps(_mm512_add_ps(value, other), 0xF0F0, other, value);
+    other = _mm512_shuffle_f32x4(value, value, 0x4E);
+    return _mm512_mask_sub_ps(_mm512_add_ps(value, other), 0xFF00, other, value);
+}
+
+template <uint32_t step>
+inline __attribute__((always_inline)) void
+fht_register_stage(__m512 (&values)[16]) {
+#pragma GCC unroll 16
+    for (uint32_t i = 0; i < 16; i += 2 * step) {
+#pragma GCC unroll 16
+        for (uint32_t j = 0; j < step; ++j) {
+            const auto left = values[i + j];
+            const auto right = values[i + j + step];
+            values[i + j] = _mm512_add_ps(left, right);
+            values[i + j + step] = _mm512_sub_ps(left, right);
+        }
+    }
+}
+
+void
+fht_register_block(float* data) {
+    __m512 values[16];
+#pragma GCC unroll 16
+    for (uint64_t i = 0; i < 16; ++i) {
+        values[i] = fht_local16(_mm512_loadu_ps(data + 16 * i));
+    }
+    fht_register_stage<1>(values);
+    fht_register_stage<2>(values);
+    fht_register_stage<4>(values);
+    fht_register_stage<8>(values);
+#pragma GCC unroll 16
+    for (uint64_t i = 0; i < 16; ++i) {
+        _mm512_storeu_ps(data + 16 * i, values[i]);
+    }
+}
+}  // namespace
+#endif
+
 void
 FHTRotate(float* data, uint64_t dim_) {
 #if defined(ENABLE_AVX512)
     uint64_t n = dim_;
     uint64_t step = 1;
-    if (n >= 16 and (n & 15U) == 0) {
+    if (n >= 256 and (n & 255U) == 0) {
+        // Keep eight butterfly stages in registers without changing their arithmetic order.
+        for (uint64_t i = 0; i < n; i += 256) {
+            fht_register_block(data + i);
+        }
+        step = 256;
+    } else if (n >= 16 and (n & 15U) == 0) {
         // Complete the four local butterfly stages in registers. The remaining
         // stages combine different 16-float blocks and retain the existing loop.
         for (uint64_t i = 0; i < n; i += 16) {
@@ -1975,6 +2410,135 @@ InverseNormalizeWithCentroid(
 #else
     avx2::InverseNormalizeWithCentroid(from, centroid, to, dim, norm);
 #endif
+}
+
+#if defined(ENABLE_AVX512)
+namespace {
+template <uint32_t bits, uint32_t count>
+void
+split_centered_batch4(const float* query,
+                      const uint8_t* const* codes,
+                      uint64_t dim,
+                      float query_sum,
+                      float* results) {
+    const uint64_t stride = (dim + 7) / 8;
+    __m512 sums[4][4];
+    for (uint32_t i = 0; i < count; ++i) {
+        for (auto& sum : sums[i]) {
+            sum = _mm512_setzero_ps();
+        }
+    }
+    uint64_t d = 0;
+    for (; d + 64 <= dim; d += 64) {
+        const auto q0 = _mm512_loadu_ps(query + d);
+        const auto q1 = _mm512_loadu_ps(query + d + 16);
+        const auto q2 = _mm512_loadu_ps(query + d + 32);
+        const auto q3 = _mm512_loadu_ps(query + d + 48);
+#pragma GCC unroll 4
+        for (uint32_t i = 0; i < count; ++i) {
+            auto packed = _mm512_set1_epi8(static_cast<int8_t>(-(1 << (bits - 1))));
+            for (uint32_t bit = 0; bit < bits; ++bit) {
+                uint64_t mask;
+                std::memcpy(&mask, codes[i] + bit * stride + (d >> 3), sizeof(mask));
+                const auto weight =
+                    _mm512_set1_epi8(static_cast<int8_t>(1U << (bits == 3 ? bits - 1 - bit : bit)));
+                packed = _mm512_mask_add_epi8(packed, mask, packed, weight);
+            }
+            const auto c0 =
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(packed)));
+            const auto c1 =
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(packed, 1)));
+            const auto c2 =
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(packed, 2)));
+            const auto c3 =
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(packed, 3)));
+            sums[i][0] = _mm512_fmadd_ps(c0, q0, sums[i][0]);
+            sums[i][1] = _mm512_fmadd_ps(c1, q1, sums[i][1]);
+            sums[i][2] = _mm512_fmadd_ps(c2, q2, sums[i][2]);
+            sums[i][3] = _mm512_fmadd_ps(c3, q3, sums[i][3]);
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        results[i] = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sums[i][0], sums[i][1]),
+                                                        _mm512_add_ps(sums[i][2], sums[i][3])));
+    }
+    for (; d < dim; ++d) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t code = 0;
+            for (uint32_t bit = 0; bit < bits; ++bit) {
+                code |= ((codes[i][bit * stride + (d >> 3)] >> (d & 7)) & 1U)
+                        << (bits == 3 ? bits - 1 - bit : bit);
+            }
+            results[i] +=
+                query[d] * (static_cast<float>(code) - static_cast<float>(1U << (bits - 1)));
+        }
+    }
+    // The signed bytes center at -4/-16; the shared query sum restores -3.5/-15.5.
+    for (uint32_t i = 0; i < count; ++i) {
+        results[i] += 0.5F * query_sum;
+    }
+}
+}  // namespace
+#endif
+
+void
+rabitq_three_bit_centered_batch4(const float* query,
+                                 const uint8_t* const* codes,
+                                 uint64_t dim,
+                                 uint32_t count,
+                                 float query_sum,
+                                 float* results) {
+#if defined(ENABLE_AVX512)
+    switch (count) {
+        case 0:
+            return;
+        case 1:
+            split_centered_batch4<3, 1>(query, codes, dim, query_sum, results);
+            return;
+        case 2:
+            split_centered_batch4<3, 2>(query, codes, dim, query_sum, results);
+            return;
+        case 3:
+            split_centered_batch4<3, 3>(query, codes, dim, query_sum, results);
+            return;
+        case 4:
+            split_centered_batch4<3, 4>(query, codes, dim, query_sum, results);
+            return;
+        default:
+            break;
+    }
+#endif
+    generic::rabitq_three_bit_centered_batch4(query, codes, dim, count, query_sum, results);
+}
+
+void
+rabitq_five_bit_centered_batch4(const float* query,
+                                const uint8_t* const* codes,
+                                uint64_t dim,
+                                uint32_t count,
+                                float query_sum,
+                                float* results) {
+#if defined(ENABLE_AVX512)
+    switch (count) {
+        case 0:
+            return;
+        case 1:
+            split_centered_batch4<5, 1>(query, codes, dim, query_sum, results);
+            return;
+        case 2:
+            split_centered_batch4<5, 2>(query, codes, dim, query_sum, results);
+            return;
+        case 3:
+            split_centered_batch4<5, 3>(query, codes, dim, query_sum, results);
+            return;
+        case 4:
+            split_centered_batch4<5, 4>(query, codes, dim, query_sum, results);
+            return;
+        default:
+            break;
+    }
+#endif
+    generic::rabitq_five_bit_centered_batch4(query, codes, dim, count, query_sum, results);
 }
 
 }  // namespace vsag::avx512
@@ -2056,3 +2620,38 @@ SQ4LocalComputeCodesIP(const uint8_t* a, const uint8_t* b, uint64_t dim) {
 #endif
 }
 }  // namespace vsag::avx512
+
+#if defined(ENABLE_AVX512)
+namespace vsag::pipnn_filter::avx512 {
+RelativeHashes
+Hash(const float* source, const float* target, uint64_t planes) {
+    const auto lanes = static_cast<__mmask16>((1U << planes) - 1);
+    const auto lhs = _mm512_maskz_loadu_ps(lanes, source);
+    const auto rhs = _mm512_maskz_loadu_ps(lanes, target);
+    const auto forward = _mm512_mask_cmp_ps_mask(lanes, rhs, lhs, _CMP_GE_OQ);
+    const auto reverse = _mm512_mask_cmp_ps_mask(lanes, lhs, rhs, _CMP_GE_OQ);
+    const auto flag = (forward & reverse) == lanes ? COINCIDENT_HASH_FLAG : 0;
+    return {static_cast<uint16_t>(forward | flag), static_cast<uint16_t>(reverse | flag)};
+}
+
+uint64_t
+SelectKth(const float* distances, const float* thresholds, uint64_t count, uint32_t* selected) {
+    uint64_t written = 0;
+    auto indices = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    for (uint64_t i = 0; i < count; i += 16) {
+        const auto remaining = count - i;
+        const auto lanes =
+            static_cast<__mmask16>(remaining >= 16 ? 0xffffU : (1U << remaining) - 1);
+        const auto d = _mm512_maskz_loadu_ps(lanes, distances + i);
+        const auto kth = _mm512_maskz_loadu_ps(lanes, thresholds + i);
+        const auto keep = _mm512_mask_cmp_ps_mask(lanes, d, kth, _CMP_LE_OQ);
+        if (keep != 0) {
+            _mm512_mask_compressstoreu_epi32(selected + written, keep, indices);
+            written += std::popcount(static_cast<unsigned>(keep));
+        }
+        indices = _mm512_add_epi32(indices, _mm512_set1_epi32(16));
+    }
+    return written;
+}
+}  // namespace vsag::pipnn_filter::avx512
+#endif

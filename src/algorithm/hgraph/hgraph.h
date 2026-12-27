@@ -103,6 +103,7 @@ public:
     friend class HGraphCodeWriteTestAccess;
     friend class HGraphCacheTestAccess;
     friend class HGraphFusedInputTestAccess;
+    friend struct PiPNNQuantizedAddTestAccess;
     friend struct HGraphMCITestAccess;
     friend class HGraphOptimizedBuildSession;
     friend class MciIncrementalAddExecutor;
@@ -113,7 +114,7 @@ public:
     HGraph(const ParamPtr& param, const IndexCommonParam& common_param)
         : HGraph(std::dynamic_pointer_cast<HGraphParameter>(param), common_param) {};
 
-    ~HGraph() override = default;
+    ~HGraph() override;
 
     std::vector<int64_t>
     Add(const DatasetPtr& data) override;
@@ -161,6 +162,15 @@ public:
 
     void
     GetCodeByInnerId(InnerIdType inner_id, uint8_t* data) const override;
+
+    // Check the actual source of GetCodeByInnerId as well as the graph header.
+    [[nodiscard]] bool
+    HasFP32CodeLayout(int64_t dim) const {
+        const auto& codes = raw_vector_ != nullptr ? raw_vector_ : get_precise_codes();
+        return dim_ == dim and codes != nullptr and
+               codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32 and
+               codes->GetQuantizerCodeSize() == static_cast<uint64_t>(dim) * sizeof(float);
+    }
 
     std::unordered_map<std::string, uint64_t>
     GetMemoryUsageDetail() const override;
@@ -546,6 +556,13 @@ public:
                      RaBitQSearchCandidateBuffers* rabitq_candidates = nullptr) const;
 
 private:
+    static bool
+    finalize_knn_candidates(DistHeapPtr& heap,
+                            int64_t k,
+                            const std::optional<float>& threshold,
+                            Allocator* allocator,
+                            DistanceRecordVector& records);
+
     static constexpr uint64_t cache_refine_block_size_ = 128;
 
     float
@@ -639,6 +656,8 @@ private:
         std::unique_ptr<FusedBatchCodes> fused_codes;
         DatasetPtr train_data{nullptr};
         FlattenInterfacePtr graph_read_codes{nullptr};
+        // Only a single insertion worker may write this borrowed pre-pruning heap copy.
+        Vector<DistanceHeap::DistanceRecord>* mci_candidate_scores{nullptr};
     };
 
     struct AddRow {
@@ -692,9 +711,6 @@ private:
     void
     validate_add_data(const DatasetPtr& data) const;
 
-    const float*
-    fused_float_input(const void* data, uint64_t count, Vector<float>& scratch) const;
-
     std::unique_ptr<FusedBatchCodes>
     prepare_fused_codes(const DatasetPtr& data) const;
 
@@ -705,7 +721,7 @@ private:
     prepare_add_context(const DatasetPtr& data);
 
     AddBatch
-    prepare_add_batch(const DatasetPtr& data);
+    prepare_add_batch(const DatasetPtr& data, bool defer_labels = false);
 
     void
     prepare_graph_read_codes(const DatasetPtr& data, AddContext& context);
@@ -776,7 +792,7 @@ private:
                         int level,
                         InnerIdType inner_id,
                         InnerSearchParam& param,
-                        const FlattenInterfacePtr& flatten_codes) const;
+                        const AddContext& context) const;
 
     bool
     publish_duplicate_if_found(const GraphAddProbeResult& probe,
@@ -930,7 +946,12 @@ private:
                        int64_t topk,
                        float radius,
                        QueryContext* ctx,
-                       const std::optional<float>& threshold = std::nullopt) const;
+                       const std::optional<float>& threshold = std::nullopt,
+                       const Vector<InnerIdType>* valid_ids = nullptr,
+                       Timer* time_cost = nullptr) const;
+
+    DatasetPtr
+    search_iterator_with_request(const SearchRequest& request) const;
 
     DatasetPtr
     search_range_with_request(const SearchRequest& request,
@@ -1129,6 +1150,11 @@ private:
         uint64_t hybrid_seed_budget{0};
     };
 
+    [[nodiscard]] bool
+    can_use_mci(const SearchRequest& request,
+                const HGraphSearchParameters& params,
+                const InnerSearchParam& search_param) const;
+
     [[nodiscard]] MCIHybridSearchResult
     try_mci_search(const SearchRequest& request,
                    const HGraphSearchParameters& params,
@@ -1231,10 +1257,19 @@ private:
     void
     remove_from_mci(const Vector<InnerIdType>& removed_inner_ids);
 
-    /// Account successful vector mutations and compact at 100. Caller holds mci_mutation_mutex_.
+    /// Extend each witness over the complete candidate pool at its final radius.
+    void
+    build_single_add_cliques(InnerIdType seed, const Vector<InnerIdType>& knn_ids);
+
+    /// Materialize a pending retirement stream. Caller holds mci_mutation_mutex_.
+    void
+    flush_pending_mci_single_adds() const;
+
+    /// Retire opted-in single adds at their checkpoint. Other changes compact at 100.
+    /// Caller holds mci_mutation_mutex_.
     /// MARK_REMOVE accounts the complete batch after repair; FORCE_REMOVE compacts separately.
     void
-    maybe_compact_mci(uint64_t changed_count);
+    maybe_compact_mci(uint64_t changed_count, bool single_add = false);
 
     /// Recover an existing query vector and run the same MCI update as Add, without reinserting it.
     /// Non-FP32 repair scans O(N) stored-code distances per seed with O(mcs) heap storage;
@@ -1291,12 +1326,43 @@ private:
     InnerIdType entry_point_id_{INVALID_ENTRY_POINT};  // top-level entry point
 
     ODescentParameterPtr odescent_param_{nullptr};  // ODescent build parameters
+    struct PiPNNAdd;
+    std::unique_ptr<PiPNNAdd> pipnn_add_;
+    bool use_d2graph_{false};
+    int d2_dim_{0};
+    // Serialize initialization with mutations, not with searches. Never acquire the
+    // lifecycle lock while holding the snapshot lock.
+    mutable std::mutex d2_lifecycle_mutex_;
+    mutable std::mutex d2_snapshot_mutex_;
+    bool d2_building_{false};
+    std::shared_ptr<class D2Graph> d2_;
+
+    std::unique_lock<std::mutex>
+    lock_d2_mutation() const;
+
+    std::shared_ptr<class D2Graph>
+    d2_snapshot() const;
+
+    void
+    validate_search_request(const SearchRequest& request) const;
+
+    DatasetPtr
+    search_d2(const D2Graph& d2,
+              const float* raw,
+              const HGraphSearchParameters& params,
+              int64_t k,
+              QueryContext& ctx) const;
+
+    std::vector<int64_t>
+    build_impl(const DatasetPtr& data);
     PiPNNGraphBuilderParameter pipnn_param_{};      // PiPNN build parameters
     std::string graph_type_{GRAPH_TYPE_VALUE_NSW};  // graph algorithm type
 
     CliqueDataCellPtr mci_cliques_{nullptr};  // companion MCI clique datacell
     HGraphMCIParameters mci_parameters_{};
-    uint64_t mci_pending_mutations_{0};  // runtime-only; guarded by mci_mutation_mutex_
+    // Runtime maintenance state, guarded by mci_mutation_mutex_ (including serialization).
+    mutable uint64_t mci_pending_mutations_{0};
+    mutable bool mci_pending_single_add_{false};
 
     uint64_t ef_construct_{400};  // expansion factor during graph construction
     AdaptivePruningParameter adaptive_pruning_;

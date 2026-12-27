@@ -33,6 +33,10 @@ make_instance(const ExtraInfoDataCellParamPtr& param, const IndexCommonParam& co
 ExtraInfoInterfacePtr
 ExtraInfoInterface::MakeInstance(const ExtraInfoDataCellParamPtr& param,
                                  const IndexCommonParam& common_param) {
+    if (param == nullptr or param->io_parameter == nullptr) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT,
+                            "extra info parameters are required when the index stores extra info");
+    }
     if (param->io_parameter->Kind() == IOKind::BLOCK_MEMORY) {
         return make_instance<MemoryBlockIO>(param, common_param);
     }

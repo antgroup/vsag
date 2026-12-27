@@ -89,9 +89,8 @@ IVFParameter::FromJson(const JsonType& json) {
 
     if (this->ivf_partition_strategy_parameter->partition_strategy_type ==
         IVFPartitionStrategyType::GNO_IMI) {
-        this->bucket_param->buckets_count = static_cast<BucketIdType>(
-            this->ivf_partition_strategy_parameter->gnoimi_param->first_order_buckets_count *
-            this->ivf_partition_strategy_parameter->gnoimi_param->second_order_buckets_count);
+        this->bucket_param->buckets_count =
+            this->ivf_partition_strategy_parameter->gnoimi_param->GetBucketCount();
     }
 
     if (ivf_partition_strategy_parameter->partition_train_type ==
@@ -162,8 +161,11 @@ IVFParameter::CheckCompatibility(const ParamPtr& other) const {
 
 IVFSearchParameters
 IVFSearchParameters::FromJson(const std::string& json_string) {
-    JsonType params = JsonType::Parse(json_string);
+    return FromParsedJson(JsonType::Parse(json_string));
+}
 
+IVFSearchParameters
+IVFSearchParameters::FromParsedJson(const JsonType& params) {
     IVFSearchParameters obj;
 
     CHECK_ARGUMENT(params.Contains(INDEX_TYPE_IVF),

@@ -163,6 +163,9 @@ public:
     uint32_t
     Remove(const std::vector<int64_t>& ids, RemoveMode mode = RemoveMode::MARK_REMOVE) override;
 
+    bool
+    UpdateId(int64_t old_id, int64_t new_id) override;
+
     [[nodiscard]] DatasetPtr
     SearchWithRequest(const SearchRequest& request) const override;
 
@@ -236,6 +239,13 @@ private:
                                 const InnerSearchParam& param,
                                 QueryContext& ctx,
                                 ReasoningContext* reasoning_ctx = nullptr) const;
+
+    DistHeapPtr
+    search_with_score_ordered_filter(const DatasetPtr& query,
+                                     const SearchRequest& request,
+                                     const InnerSearchParam& param,
+                                     QueryContext& ctx,
+                                     ReasoningContext* reasoning_ctx) const;
 
     /**
      * @brief Re-score the top candidates in @p input with high-precision

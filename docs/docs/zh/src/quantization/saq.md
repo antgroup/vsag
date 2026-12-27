@@ -1,99 +1,81 @@
+<!-- vsag-doc
+tier: 2
+category: quantizer
+status: specialized
+languages: cpp, python
+-->
+
 # SAQ（分段码字调整量化）
 
-`saq` 是面向高维稠密向量的训练型低比特量化器。它组合了全维 PCA 旋转、按方差进行的维度
-分段、动态比特分配和码字调整量化（CAQ）。实现依据论文
-[SAQ: Pushing the Limits of Vector Quantization through Code Adjustment and Dimension
-Segmentation](https://arxiv.org/abs/2509.12086)。
+SAQ（`"saq"`）是面向高维稠密向量的训练型低比特量化器，融合了全维 PCA 旋转、按方差排序的 64 维分段、动态规划比特分配与码字调整量化（CAQ），算法源自论文 [SAQ: Pushing the Limits of Vector Quantization through Code Adjustment and Dimension Segmentation](https://arxiv.org/abs/2509.12086)。它属于 Tier 2 专用量化器，适用于在相同低比特预算下追求比均匀位宽量化更高精度的内存受限场景。
 
-> 实现：`src/quantization/saq_quantization/saq_quantizer.cpp`；参数：
-> `saq_quantizer_parameter.cpp`。
+| 能力项 | 取值 |
+| --- | --- |
+| `base_quantization_type` | `"saq"`（或作为 `"tq"` `tq_chain` 的末端量化器） |
+| 层级 / 状态 | Tier 2 —— 专用场景 |
+| 每维比特数 | `saq_avg_bits` 取值 `[1.0, 8.0]`（默认 `4.0`）+ 固定 `12` 字节记录头开销 |
+| 是否需要训练 | 是（至少需要 `2` 条训练向量；最多均匀采样 `65536` 条拟合 PCA 与分段方案） |
+| 支持的 `dtype` | `float32`、`float16`、`bfloat16` |
+| 支持的距离度量 | `l2`、`ip`、`cosine` |
+| 支持的索引 | [HGraph](../indexes/hgraph.md)、[LazyHGraph](../indexes/lazy_hgraph.md)、[IVF](../indexes/ivf.md)、[Pyramid](../indexes/pyramid.md)、[BruteForce](../indexes/brute_force.md) |
+| 推荐重排搭配 | `use_reorder: true` 搭配 `precise_quantization_type: "fp32"` 或 `"fp16"` |
 
-## 处理流程
+## 何时选择
 
-训练阶段执行以下步骤：
+- **选择 `"saq"`**：高维嵌入向量（`dim >= 128`，常见 `256`–`1536` 维）各主成分方差高度不均，需要在 `2`–`6` bit/dim 预算内通过动态分段位宽分配取得优于固定位宽量化的召回率。
+- **选择 Tier 1 [RaBitQ](rabitq.md)（`x+y` 拆分）**：希望免去 `O(dim^2)` 全维 PCA 训练开销以加快建库速度，或需要将过滤码常驻内存、补充码卸载至磁盘（见 [RaBitQ x+y Split](rabitq_split.md)）。
+- **选择 [Uniform 标量量化（`sq4_uniform` / `sq8_uniform`）](sq_uniform.md)**：向量各轴分布已较均衡，且优先关注最低编码耗时。
 
-1. 学习全维 PCA 旋转，并按方差递减排列主成分。L2 数据使用训练均值中心化，与 SAQ 参考实现
-   的预处理一致；内积和余弦不会中心化，因为平移会改变这两种度量。投影保留全部维度。
-2. 以 64 维为边界候选进行分段。动态规划在记录预算内联合选择边界和每段 1–13 位的位宽。显式
-   指定分段数时，边界等距划分，只优化各段比特数。L2 使用中心化方差分配比特；内积和余弦
-   使用包含保留均值能量的二阶矩。
-3. 默认给每段生成独立伪随机正交旋转，以均衡段内坐标。SAQ 使用固定种子 `20260825` 并结合
-   分段起点派生矩阵，因此相同输入的重复训练会得到相同的持久化模型。
-4. 每段先做对称均匀标量量化，再用 CAQ 坐标调整改进量化向量的方向。
+## 标准配置示例
 
-检索时只投影一次查询，并为投影坐标建立逐字节查找表。标量码按位平面存储，由专用的四记录
-批量查表内核扫描（可用时走 AVX512，否则回退 AVX2 或通用实现），无需为每个候选重建 FP32
-向量。L2 阈值扫描按方差顺序处理各段；当已累计的非负分段距离超过当前阈值时可以提前停止。
-
-## 参数
-
-| 参数 | 类型 | 默认值 | 含义 |
-| --- | --- | --- | --- |
-| `saq_avg_bits` | float | `4.0` | 每个输入维度的平均 payload 目标，范围 `[1, 8]`。完整记录预留与同码长 multi-bit RaBitQ 相同的 12 字节开销；SAQ 在该记录内按每段 8 字节计入元数据。 |
-| `saq_segment_count` | integer | `0` | `0` 表示由动态规划选择段数和边界；正数表示请求对应数量、按 64 维对齐的分段。预算无法容纳时训练失败。 |
-| `saq_random_rotation` | bool | `true` | 对每个分段应用正交旋转以均衡坐标。 |
-
-相同平均位数下，完整记录长度与 multi-bit RaBitQ 相同。每段元数据为 8 字节，包含合并后的
-调整尺度和与度量相关的平方范数：L2 保存非对称查询到码距离所需的原始投影范数；cosine 保存
-重建范数，使查询到码与码到码路径都严格采用解码向量的余弦语义。因此多分段会在固定记录预算
-内减少实际 payload 位数。位平面码记录宽度在训练前已经固定，不会因训练得到的分段方案改变
-内存或磁盘布局。
-
-## HGraph 示例
+建议从 `saq_avg_bits: 4`、自动分段（`saq_segment_count: 0`）与段内随机旋转（`saq_random_rotation: true`）起步。完整的 C++ 构建与检索示例见 `examples/cpp/502_quantization_saq.cpp`：
 
 ```json
 {
-    "dim": 768,
     "dtype": "float32",
     "metric_type": "l2",
+    "dim": 768,
     "index_param": {
         "base_quantization_type": "saq",
         "saq_avg_bits": 4,
         "saq_segment_count": 0,
         "saq_random_rotation": true,
-        "max_degree": 32,
-        "ef_construction": 400,
         "use_reorder": true,
-        "precise_quantization_type": "fp32"
+        "precise_quantization_type": "fp32",
+        "max_degree": 32,
+        "ef_construction": 400
     }
 }
 ```
 
-当 `base_quantization_type` 为 `saq` 时，IVF 和 Pyramid 也接受同样三个 `saq_*` 参数。IVF
-在基础码输入上训练 SAQ（启用 `use_residual` 时输入为残差）；HGraph 和 Pyramid 通过共享的
-flatten datacell 直接使用该量化器。
+[HGraph](../indexes/hgraph.md)、[IVF](../indexes/ivf.md)（开启 `use_residual: true` 时在残差上训练 SAQ）和 [Pyramid](../indexes/pyramid.md) 均在 `index_param` 中开放上述三个 `saq_*` 参数；[BruteForce](../indexes/brute_force.md) 支持以内置默认参数启用 `"base_quantization_type": "saq"`。
 
-## 训练、持久化与限制
+## 参数说明
 
-完整的构建与查询示例见 `examples/cpp/502_quantization_saq.cpp`。SAQ 与 RaBitQ 共用 CAQ 编码器；
-SAQ 采用默认调整轮数上限，并在没有坐标发生变化时提前停止。
+| 参数 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `saq_avg_bits` | `float` | `4.0` | 每维平均目标位数，范围 `[1.0, 8.0]`。总记录长度与同位宽多比特 RaBitQ 对齐（含 `12` 字节头；每段占 `8` 字节元数据）。 |
+| `saq_segment_count` | `uint64` | `0` | `0` 由动态规划自动决定分段数与 64 维边界；正整数显式指定等距 64 维对齐的分段数量。 |
+| `saq_random_rotation` | `bool` | `true` | 在每个分段内施加确定性伪随机正交旋转，均衡段内各坐标轴幅值。 |
 
-- SAQ 至少需要两个训练向量。首次 `Train`、`Build` 或 `Add` 仅输入一个向量时会报错；
-  完成训练后，可以通过 `Add` 逐条添加向量。
-- 序列化内容包括 PCA 矩阵、L2 投影均值、分段方案、比特分配和各段旋转；加载时无需重新训练。
-  若 PCA 矩阵、投影均值或旋转矩阵包含非有限值，或旋转矩阵元素数与分段尺寸不一致，加载会
-  直接拒绝该状态。
-- 未训练的量化器也支持序列化与加载，此时 PCA 模型和分段方案必须为空。空 HGraph 和
-  Pyramid 索引在往返后保留该状态，首次添加批次时再训练 SAQ；至少两个训练向量的要求不变。
-- 全维 PCA 模型占用 O(dim²) 空间。量化器会从输入中确定性地均匀采样最多 65,536 条向量来
-  训练 PCA 和分段方案；全部输入仍用于后续编码与索引构建。
-- 段内旋转使用固定实现种子以保证构建可复现；训练所得矩阵会被序列化，加载时不会重新生成。
-- 支持全部稠密度量（`l2`、`ip`、`cosine`）；余弦输入会在 PCA 和编码前归一化，范数累加
-  与除法使用双精度，以保留有限 FP32 向量的方向，包括次正规数输入和范数超出 FP32 范围的
-  输入。不会因绝对容差把较小的非零范数视为零。任一操作数为零范数时，余弦距离定义为有限值 `1.0`，与
-  VSAG 的约定一致。
-- 渐进阈值提前终止目前仅用于 L2，因为其分段距离可以形成安全、单调的部分下界。
+每个分段会在固定记录长度预算内占用 `8` 字节元数据（包含调整后的缩放因子与度量相关的平方范数），因此分段越多，留给量化码字的净比特数越少。位平面记录总宽度在训练前即已固定，不会因训练出的分段方案改变内存或磁盘布局。
 
-## 参数选择建议
+## 工作原理
 
-建议从 `saq_avg_bits: 4`、自动分段和随机段内旋转开始。PCA 始终启用；CAQ 复用共享编码器，
-采用默认调整轮数上限并在收敛时提前停止。在相同码长下与 RaBitQ 对比；业务要求高召回时配合
-FP32 重排存储。`saq_segment_count` 可用于指定固定分段，自动分段则适应训练数据的方差分布。
+训练阶段，SAQ 先拟合全维 PCA 正交矩阵并按主成分方差递减排列维度（`l2` 使用训练均值中心化，`cosine` 先以双精度归一化，`ip` 与 `cosine` 均按未中心化二阶矩统计能量），随后通过动态规划在 64 维边界上切分维度并为每段分配 `1`–`13` 位的最优位宽。每个分段依次执行固定种子的段内正交旋转（`saq_random_rotation`）、对称标量量化以及 CAQ 坐标迭代微调，再按位平面打包为定长记录。查询阶段，VSAG 仅对查询向量做一次投影并构建字节查找表，使用四候选批量 SIMD 位平面内核（`AVX-512` / `AVX2` / 通用回退）直接扫描编码，无需还原 `float32` 向量。在 `l2` 阈值扫描中，内核按方差从高到低依次累加各段非负距离，一旦部分和超过当前搜索上界即可提前剪枝终止。
+
+## 约束与常见陷阱
+
+- **至少两条训练向量**：首次 `Train`、`Build` 或首批 `Add` 至少需要输入 `2` 条向量以计算 PCA 方差；训练完成后即可通过 `Add` 单条增量写入。
+- **全维 PCA 空间开销与采样**：持久化 PCA 矩阵占用 `O(dim^2)` 空间；训练时最多确定性均匀采样 `65536` 条向量拟合 PCA 与分段方案，但全部输入向量仍会完整编码入库。
+- **预算不足导致显式分段失败**：当显式设置较大的正整数 `saq_segment_count` 时，若 `saq_avg_bits` 总预算不足以容纳各段 `8` 字节元数据与至少 1 位码字，训练将直接报错；常规场景建议保持 `saq_segment_count: 0`。
+- **序列化与零范数约定**：快照完整保存 PCA 矩阵、`l2` 投影均值、分段位宽与段内旋转矩阵（加载不重训），未训练的空 HGraph / Pyramid 索引也可正常往返序列化。`cosine` 度量下若任一向量为零范数，距离固定定义为 `1.0`。
 
 ## 相关页面
 
-- [量化总览](./)
 - [RaBitQ](rabitq.md)
+- [量化变换（`tq`）](quantization_transform.md)
 - [HGraph](../indexes/hgraph.md)
 - [IVF](../indexes/ivf.md)
 - [Pyramid](../indexes/pyramid.md)
+- [量化总览](./)

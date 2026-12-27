@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/simq.schema.json",
+  "title": "VSAG SIMQ Index Parameters",
+  "description": "Build and search JSON Schema definitions for the Tier 1 'simq' multi-vector MaxSim index (C++).",
+  "x-vsag-tier": 1,
+  "$defs": {
+    "index_param": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "SIMQ build parameters nested under 'index_param'.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "init_cluster_ratio": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.2,
+          "description": "Fraction of base tokens sampled as initial cluster seeds, in (0.0, 1.0].",
+          "x-vsag-tier": 1
+        },
+        "max_cluster_size": {
+          "type": "integer",
+          "minimum": 2,
+          "default": 64,
+          "description": "Token-count threshold (> 1) above which an overflowing token cluster splits.",
+          "x-vsag-tier": 1
+        },
+        "split_start_idx": {
+          "type": "integer",
+          "minimum": 2,
+          "default": 32,
+          "description": "Index in (1, max_cluster_size) within the sorted overflowing cluster where the new cluster starts.",
+          "x-vsag-tier": 1
+        },
+        "split_delay_seconds": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.0,
+          "description": "Non-negative delay in seconds after first overflow before incremental Add executes cluster splits.",
+          "x-vsag-tier": 2
+        },
+        "random_seed": {
+          "type": "integer",
+          "default": 42,
+          "description": "Seed for initial token shuffling and quantizer training sampling.",
+          "x-vsag-tier": 2
+        },
+        "enable_build_centroid_updates": {
+          "type": "boolean",
+          "default": false,
+          "description": "Update cluster centroids online during parallel Build and populate the representative graph with cluster means.",
+          "x-vsag-tier": 2
+        },
+        "build_thread_count": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Worker threads used for clustering and internal HGraph construction.",
+          "x-vsag-tier": 1
+        },
+        "support_duplicate": {
+          "type": "boolean",
+          "default": false,
+          "description": "Share one representative-HGraph node across bitwise-identical representative vectors.",
+          "x-vsag-tier": 2
+        },
+        "deduplicate_storage": {
+          "type": "boolean",
+          "default": false,
+          "description": "Share storage slots for duplicate vectors inside the representative HGraph (requires support_duplicate=true).",
+          "x-vsag-tier": 2
+        },
+        "coarse_k": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 8,
+          "description": "Default nearest representative clusters probed per query token (> 0); overridable per query.",
+          "x-vsag-tier": 1
+        },
+        "rerank_k": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 100,
+          "description": "Default maximum candidate documents rescored with MaxSim (> 0); overridable per query.",
+          "x-vsag-tier": 1
+        },
+        "quantization_type": {
+          "type": "string",
+          "enum": ["fp32", "fp16", "bf16", "sq8_uniform", "int8"],
+          "default": "fp32",
+          "description": "Token and representative-graph storage codec ('fp32' required when rerank_quantization_type uses rabitq_split).",
+          "x-vsag-tier": 1
+        },
+        "rerank_quantization_type": {
+          "type": "string",
+          "enum": ["fp32", "rabitq_split", "rabitq_split_3_5"],
+          "default": "fp32",
+          "description": "Reranking codec ('fp32' uses quantization_type storage; 'rabitq_split' enables static x+y split reranking).",
+          "x-vsag-tier": 2
+        },
+        "rabitq_bits_per_dim_base": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7,
+          "description": "Resident filter bits x in [1, 7] when rerank_quantization_type is 'rabitq_split'.",
+          "x-vsag-tier": 2
+        },
+        "rabitq_bits_per_dim_precise": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7,
+          "description": "Supplement bits y in [1, 7] (with x + y <= 8) when rerank_quantization_type is 'rabitq_split'.",
+          "x-vsag-tier": 2
+        },
+        "rabitq_bits_per_dim_query": {
+          "type": "integer",
+          "const": 32,
+          "default": 32,
+          "description": "Query bit width for 'rabitq_split' (32 is the only supported value).",
+          "x-vsag-tier": 2
+        },
+        "base_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_general",
+          "default": "async_io",
+          "description": "Document-token storage IO backend (defaults to 'async_io'; set 'memory_io' or 'block_memory_io' for pure in-memory indexes).",
+          "x-vsag-tier": 1
+        },
+        "base_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "description": "Backing file path when base_io_type uses disk storage.",
+          "x-vsag-tier": 1
+        },
+        "base_enable_read_cache": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the 128 KiB-page LRU read cache on async_io, uring_io, buffer_io, or reader_io.",
+          "x-vsag-tier": 2
+        },
+        "base_cache_total_size": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 268435456,
+          "description": "Byte budget for base_enable_read_cache (default 256 MiB).",
+          "x-vsag-tier": 2
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "rerank_quantization_type": { "const": "rabitq_split" }
+            },
+            "required": ["rerank_quantization_type"]
+          },
+          "then": {
+            "required": ["rabitq_bits_per_dim_base", "rabitq_bits_per_dim_precise"],
+            "properties": {
+              "quantization_type": { "const": "fp32" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "deduplicate_storage": { "const": true }
+            },
+            "required": ["deduplicate_storage"]
+          },
+          "then": {
+            "required": ["support_duplicate"],
+            "properties": {
+              "support_duplicate": { "const": true }
+            }
+          }
+        }
+      ]
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dtype", "metric_type", "dim"],
+      "description": "CreateIndex('simq', ...) JSON configuration envelope.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "dtype": {
+          "type": "string",
+          "enum": ["float32", "float16"],
+          "description": "Token scalar type for SIMQ ('float32' required when rerank_quantization_type uses rabitq_split).",
+          "x-vsag-tier": 1
+        },
+        "metric_type": {
+          "type": "string",
+          "const": "ip",
+          "description": "Required inner-product MaxSim metric for SIMQ.",
+          "x-vsag-tier": 1
+        },
+        "dim": {
+          "$ref": "common.schema.json#/$defs/dim"
+        },
+        "repr": {
+          "type": "string",
+          "enum": ["multi_vector", "dense"],
+          "description": "Optional record layout ('multi_vector' documents multi-vector layout explicitly).",
+          "x-vsag-tier": 2
+        },
+        "extra_info_size": {
+          "$ref": "common.schema.json#/$defs/extra_info_size"
+        },
+        "use_old_serial_format": {
+          "$ref": "common.schema.json#/$defs/use_old_serial_format"
+        },
+        "index_param": {
+          "$ref": "#/$defs/index_param"
+        }
+      }
+    },
+    "search_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Runtime search parameters nested under 'simq'.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "coarse_k": {
+          "type": "integer",
+          "default": -1,
+          "description": "Positive per-query override for representative clusters probed per query token (<= 0 uses build coarse_k).",
+          "x-vsag-tier": 1
+        },
+        "rerank_k": {
+          "type": "integer",
+          "default": -1,
+          "description": "Positive per-query override for maximum candidate documents rescored with MaxSim (<= 0 uses build rerank_k).",
+          "x-vsag-tier": 1
+        },
+        "rabitq_pruning": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable probabilistic lower-bound pruning of supplement reads during rabitq_split KNN search.",
+          "x-vsag-tier": 2
+        },
+        "adaptive_rerank": {
+          "type": "boolean",
+          "default": false,
+          "description": "Bypass the rerank_k cap on rabitq_split KNN queries when rabitq_pruning is true.",
+          "x-vsag-tier": 2
+        },
+        "timeout_ms": {
+          "$ref": "common.schema.json#/$defs/search_timeout_ms"
+        },
+        "parallelism": {
+          "$ref": "common.schema.json#/$defs/search_parallelism",
+          "description": "Accepted by the shared parser and ignored on SIMQ."
+        },
+        "factor": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Accepted by the shared parser and ignored on SIMQ.",
+          "x-vsag-tier": 2
+        },
+        "enable_reorder": {
+          "type": "boolean",
+          "default": true,
+          "description": "Accepted by the shared parser and ignored on SIMQ (MaxSim reranking is always active).",
+          "x-vsag-tier": 2
+        }
+      }
+    },
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["simq"],
+      "description": "Search JSON envelope for 'simq'.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "threshold": {
+          "$ref": "common.schema.json#/$defs/search_threshold"
+        },
+        "simq": {
+          "$ref": "#/$defs/search_params"
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/build"
+}

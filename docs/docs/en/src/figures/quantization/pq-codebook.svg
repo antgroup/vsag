@@ -12,6 +12,7 @@
     .arr { stroke: #3e3a39; stroke-width: 1.2; fill: none; }
     .code { fill: #3e3a39; stroke: none; }
   </style>
+  <rect width="720" height="280" rx="8" fill="#ffffff"/>
 
   <!-- Top: original vector x of dim D -->
   <text class="lbl" x="20" y="28">x &#x2208; &#8477;&#x1D49;  (D = M &#xB7; d&#x209B;)</text>

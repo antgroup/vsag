@@ -693,4 +693,348 @@ TEST_CASE("Read leases clear moved-from views", "[ut][OptionalPageCache]") {
     REQUIRE(cached_assigned.Size() == 73);
 }
 
+namespace {
+
+class SimpleIOParameter : public IOParameter {
+public:
+    SimpleIOParameter() : IOParameter("simple_test_io") {
+    }
+
+    void
+    FromJson(const JsonType& /*json*/) override {
+    }
+
+    JsonType
+    ToJson() const override {
+        return JsonType{};
+    }
+};
+
+class ThrowingBackend {
+public:
+    struct Capabilities {
+        static constexpr bool InMemory = false;
+        static constexpr bool RequiresInitialization = false;
+        static constexpr bool CanBindSerializedRange = false;
+        static constexpr bool LegacyBatchRangeThrows = false;
+        static constexpr bool LegacyUncheckedReadable = false;
+        static constexpr bool AsyncReadable = true;
+    };
+
+    using Lease = AllocatorLease;
+    using Operation = ImmediateOperation;
+
+    explicit ThrowingBackend(Allocator* allocator) : allocator_(allocator) {
+    }
+
+    [[nodiscard]] bool
+    ReadAt(uint64_t offset, uint64_t size, uint8_t* destination) const {
+        if (throw_on_read) {
+            throw std::runtime_error("backend ReadAt failed");
+        }
+        std::memset(destination, static_cast<int>((offset + size) & 0xFF), size);
+        return true;
+    }
+
+    [[nodiscard]] bool
+    ReadMany(const ReadRequest* requests, uint64_t count) const {
+        if (throw_on_read) {
+            throw std::runtime_error("backend ReadMany failed");
+        }
+        for (uint64_t i = 0; i < count; ++i) {
+            std::memset(requests[i].destination, 0x3C, requests[i].size);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool
+    ReadManyContiguous(uint8_t* destination,
+                       const uint64_t* sizes,
+                       const uint64_t* offsets,
+                       uint64_t count) const {
+        std::vector<ReadRequest> requests;
+        requests.reserve(count);
+        for (uint64_t i = 0; i < count; ++i) {
+            requests.emplace_back(ReadRequest{destination, offsets[i], sizes[i]});
+            destination += sizes[i];
+        }
+        return ReadMany(requests.data(), requests.size());
+    }
+
+    [[nodiscard]] ImmediateOperation
+    SubmitReads(const ReadRequest* requests, uint64_t count) const {
+        return ImmediateOperation(ReadMany(requests, count));
+    }
+
+    [[nodiscard]] AllocatorLease
+    Acquire(uint64_t /*offset*/, uint64_t /*size*/) const {
+        return {};
+    }
+
+    [[nodiscard]] const uint8_t*
+    LegacyRead(uint64_t /*offset*/, uint64_t /*size*/, bool& need_release) const {
+        need_release = false;
+        return nullptr;
+    }
+
+    void
+    Release(const uint8_t* data) const {
+        allocator_->Deallocate(const_cast<uint8_t*>(data));
+    }
+
+    [[nodiscard]] Allocator*
+    AllocatorPtr() const {
+        return allocator_;
+    }
+
+    bool throw_on_read{true};
+
+private:
+    Allocator* allocator_{nullptr};
+};
+
+}  // namespace
+
+TEST_CASE("OptionalPageCache Configure and SetShared edge cases", "[ut][OptionalPageCache]") {
+    OptionalPageCache cache;
+    REQUIRE_FALSE(cache.Enabled());
+
+    // Configure(nullptr) leaves cache disabled.
+    cache.Configure(nullptr);
+    REQUIRE_FALSE(cache.Enabled());
+
+    // Enable with valid size.
+    auto param = std::make_shared<SimpleIOParameter>();
+    param->enable_read_cache_ = true;
+    param->read_cache_total_size_ = 2 * Page::DEFAULT_PAGE_SIZE;
+    cache.Configure(param);
+    REQUIRE(cache.Enabled());
+
+    // Configure with read_cache_total_size_ < DEFAULT_PAGE_SIZE disables cache (page_count == 0).
+    param->read_cache_total_size_ = Page::DEFAULT_PAGE_SIZE - 1;
+    cache.Configure(param);
+    REQUIRE_FALSE(cache.Enabled());
+
+    // Re-enable, then disable with enable_read_cache_ == false.
+    param->read_cache_total_size_ = 2 * Page::DEFAULT_PAGE_SIZE;
+    cache.Configure(param);
+    REQUIRE(cache.Enabled());
+    param->enable_read_cache_ = false;
+    cache.Configure(param);
+    REQUIRE_FALSE(cache.Enabled());
+
+    // SetShared with non-null cache then SetShared(nullptr, ...).
+    auto shared = std::make_shared<LRUPageCache>(4);
+    cache.SetShared(shared, 100);
+    REQUIRE(cache.Enabled());
+    cache.SetShared(nullptr, 999);
+    REQUIRE_FALSE(cache.Enabled());
+}
+
+TEST_CASE("OptionalPageCache multi-page ReadAt, ReadMany, ReadManyContiguous, and SubmitReads",
+          "[ut][OptionalPageCache]") {
+    CacheTestAllocator allocator;
+    const uint64_t logical_size = 3 * Page::DEFAULT_PAGE_SIZE;
+    auto state = std::make_shared<CountingBackendState>(logical_size, 7);
+    CountingBackend backend(state, &allocator);
+
+    OptionalPageCache cache;
+    auto param = std::make_shared<SimpleIOParameter>();
+    param->enable_read_cache_ = true;
+    param->read_cache_total_size_ = 8 * Page::DEFAULT_PAGE_SIZE;
+    cache.Configure(param);
+    REQUIRE(cache.Enabled());
+
+    // ReadAt spanning two pages: miss -> ReadManyCached, then hit -> ReadCachedHits.
+    std::vector<uint8_t> span(128, 0);
+    const uint64_t cross_offset = Page::DEFAULT_PAGE_SIZE - 64;
+    REQUIRE(cache.ReadAt(backend, logical_size, ReadRequest{span.data(), cross_offset, 128}));
+    REQUIRE(std::memcmp(span.data(), state->data.data() + cross_offset, 128) == 0);
+    REQUIRE(state->read_many_calls == 1);
+
+    std::fill(span.begin(), span.end(), 0);
+    REQUIRE(cache.ReadAt(backend, logical_size, ReadRequest{span.data(), cross_offset, 128}));
+    REQUIRE(std::memcmp(span.data(), state->data.data() + cross_offset, 128) == 0);
+    REQUIRE(state->read_many_calls == 1);
+
+    // ReadMany with count == 1 and size == 0 succeeds without backend calls.
+    uint8_t dummy = 0;
+    ReadRequest zero_req{&dummy, 0, 0};
+    REQUIRE(cache.ReadMany(backend, logical_size, &zero_req, 1));
+
+    // ReadMany with count == 1 single-page exercises ReadSinglePageCached.
+    uint8_t single_byte = 0;
+    ReadRequest single_req{&single_byte, 2 * Page::DEFAULT_PAGE_SIZE + 5, 1};
+    REQUIRE(cache.ReadMany(backend, logical_size, &single_req, 1));
+    REQUIRE(single_byte == state->data[2 * Page::DEFAULT_PAGE_SIZE + 5]);
+    REQUIRE(state->read_at_calls == 1);
+
+    // ReadManyContiguous with count == 1: zero size, single-page, and multi-page miss + hit.
+    uint64_t zero_size = 0;
+    uint64_t zero_off = 0;
+    REQUIRE(cache.ReadManyContiguous(backend, logical_size, &dummy, &zero_size, &zero_off, 1));
+
+    uint64_t one_size = 1;
+    uint64_t one_off = 10;
+    uint8_t one_val = 0;
+    REQUIRE(cache.ReadManyContiguous(backend, logical_size, &one_val, &one_size, &one_off, 1));
+    REQUIRE(one_val == state->data[10]);
+
+    // Multi-page ReadManyContiguous miss then hit.
+    cache.Clear(logical_size);
+    uint64_t span_size = 128;
+    uint64_t span_off = Page::DEFAULT_PAGE_SIZE - 32;
+    std::fill(span.begin(), span.end(), 0);
+    REQUIRE(cache.ReadManyContiguous(backend, logical_size, span.data(), &span_size, &span_off, 1));
+    REQUIRE(std::memcmp(span.data(), state->data.data() + span_off, 128) == 0);
+    std::fill(span.begin(), span.end(), 0);
+    REQUIRE(cache.ReadManyContiguous(backend, logical_size, span.data(), &span_size, &span_off, 1));
+    REQUIRE(std::memcmp(span.data(), state->data.data() + span_off, 128) == 0);
+
+    // SubmitReads both enabled and disabled.
+    std::array<uint8_t, 2> sub_buf{};
+    std::array<ReadRequest, 2> sub_reqs{{{sub_buf.data(), 1, 1}, {sub_buf.data() + 1, 2, 1}}};
+    auto op_cached = cache.SubmitReads(backend, logical_size, sub_reqs.data(), sub_reqs.size());
+    REQUIRE(op_cached.Wait());
+    REQUIRE(sub_buf[0] == state->data[1]);
+    REQUIRE(sub_buf[1] == state->data[2]);
+
+    OptionalPageCache disabled;
+    std::fill(sub_buf.begin(), sub_buf.end(), 0);
+    auto op_direct = disabled.SubmitReads(backend, logical_size, sub_reqs.data(), sub_reqs.size());
+    REQUIRE(op_direct.Wait());
+    REQUIRE(sub_buf[0] == state->data[1]);
+    REQUIRE(sub_buf[1] == state->data[2]);
+}
+
+TEST_CASE("OptionalPageCache overflow guards, Invalidate, Clear, and error handling",
+          "[ut][OptionalPageCache]") {
+    CacheTestAllocator allocator;
+    const uint64_t logical_size = 2 * Page::DEFAULT_PAGE_SIZE;
+    auto state = std::make_shared<CountingBackendState>(logical_size, 13);
+    CountingBackend backend(state, &allocator);
+
+    OptionalPageCache cache;
+    // Disabled Clear / Invalidate are no-ops.
+    cache.Clear(logical_size);
+    cache.Invalidate(backend, 0, Page::DEFAULT_PAGE_SIZE);
+
+    auto shared = std::make_shared<LRUPageCache>(8);
+    // Overflow guard with page_id_base_ = UINT64_MAX.
+    cache.SetShared(shared, UINT64_MAX);
+    uint8_t byte = 0;
+    // logical_page_id == 1 > UINT64_MAX - UINT64_MAX == 0.
+    REQUIRE_FALSE(
+        cache.ReadAt(backend, logical_size, ReadRequest{&byte, Page::DEFAULT_PAGE_SIZE, 1}));
+    std::vector<uint8_t> span(128, 0);
+    REQUIRE_FALSE(cache.ReadAt(
+        backend, logical_size, ReadRequest{span.data(), Page::DEFAULT_PAGE_SIZE - 16, 128}));
+    std::array<ReadRequest, 2> ov_reqs{{{&byte, 0, 1}, {&byte, Page::DEFAULT_PAGE_SIZE, 1}}};
+    REQUIRE_FALSE(cache.ReadMany(backend, logical_size, ov_reqs.data(), ov_reqs.size()));
+    std::array<uint64_t, 2> ov_sizes{1, 1};
+    std::array<uint64_t, 2> ov_offs{0, Page::DEFAULT_PAGE_SIZE};
+    std::array<uint8_t, 2> ov_dst{};
+    REQUIRE_FALSE(cache.ReadManyContiguous(
+        backend, logical_size, ov_dst.data(), ov_sizes.data(), ov_offs.data(), 2));
+
+    // Invalidate overflow guard (first_page > UINT64_MAX - page_id_base_) and Clear with
+    // page_id_base_ != 0 and logical_size == 0.
+    cache.Invalidate(backend, Page::DEFAULT_PAGE_SIZE, 16);
+    cache.Clear(0);
+    cache.Clear(logical_size);
+
+    // Invalidate with size == 0 and page_count > 64 -> RemoveRange path.
+    cache.SetShared(shared, 10);
+    REQUIRE(cache.ReadAt(backend, logical_size, ReadRequest{&byte, 0, 1}));
+    REQUIRE(shared->Size() == 1);
+    cache.Invalidate(backend, 0, 0);
+    REQUIRE(shared->Size() == 1);
+    cache.Invalidate(backend, 0, 100 * Page::DEFAULT_PAGE_SIZE);
+    REQUIRE(shared->Size() == 0);
+
+    // Acquire / LegacyRead edge cases: size == 0, alloc failure, read failure.
+    REQUIRE_FALSE(cache.Acquire(backend, logical_size, 0, 0));
+    bool need_release = true;
+    REQUIRE(cache.LegacyRead(backend, logical_size, 0, 0, need_release) == nullptr);
+    REQUIRE_FALSE(need_release);
+
+    allocator.FailNextAllocation();
+    REQUIRE_THROWS_AS(cache.Acquire(backend, logical_size, 0, 16), VsagException);
+    allocator.FailNextAllocation();
+    REQUIRE_THROWS_AS(cache.LegacyRead(backend, logical_size, 0, 16, need_release), VsagException);
+
+    // Read failure in Acquire and LegacyRead (offset beyond logical_size).
+    REQUIRE_FALSE(cache.Acquire(backend, logical_size, logical_size + 16, 16));
+    REQUIRE(cache.LegacyRead(backend, logical_size, logical_size + 16, 16, need_release) ==
+            nullptr);
+    REQUIRE_FALSE(need_release);
+
+    // ReadManyCached error paths: OOB page, backend ReadMany false, allocation failure.
+    std::array<ReadRequest, 2> oob_reqs{
+        {{&byte, 0, 1}, {&byte, logical_size + Page::DEFAULT_PAGE_SIZE, 1}}};
+    REQUIRE_FALSE(cache.ReadMany(backend, logical_size, oob_reqs.data(), oob_reqs.size()));
+
+    cache.Clear(logical_size);
+    state->fail_next_read = true;
+    std::array<uint8_t, 2> fail_buf{};
+    std::array<ReadRequest, 2> fail_reqs{
+        {{fail_buf.data(), 0, 1}, {fail_buf.data() + 1, Page::DEFAULT_PAGE_SIZE, 1}}};
+    REQUIRE_FALSE(cache.ReadMany(backend, logical_size, fail_reqs.data(), fail_reqs.size()));
+
+    allocator.FailNextAllocation();
+    REQUIRE_FALSE(cache.ReadMany(backend, logical_size, fail_reqs.data(), fail_reqs.size()));
+
+    // Clear removes cached pages when page_id_base_ != 0.
+    REQUIRE(cache.ReadAt(backend, logical_size, ReadRequest{&byte, 0, 1}));
+    REQUIRE(shared->Size() == 1);
+    cache.Clear(logical_size);
+    REQUIRE(shared->Size() == 0);
+
+    // Disabled passthrough for Acquire / LegacyRead / Release.
+    OptionalPageCache disabled;
+    {
+        auto lease = disabled.Acquire(backend, logical_size, 0, 8);
+        REQUIRE(lease);
+        REQUIRE(lease.Size() == 8);
+    }
+    const uint8_t* raw = disabled.LegacyRead(backend, logical_size, 0, 8, need_release);
+    REQUIRE(raw != nullptr);
+    REQUIRE(need_release);
+    disabled.Release(backend, raw);
+}
+
+TEST_CASE("OptionalPageCache cleans up in-flight loads when backend throws",
+          "[ut][OptionalPageCache]") {
+    CacheTestAllocator allocator;
+    ThrowingBackend backend(&allocator);
+    OptionalPageCache cache;
+    cache.SetShared(std::make_shared<LRUPageCache>(4), 0);
+    const uint64_t logical_size = 2 * Page::DEFAULT_PAGE_SIZE;
+
+    uint8_t byte = 0;
+    // Throwing in ReadSinglePageCached completes the load as failed and rethrows.
+    REQUIRE_THROWS_AS(cache.ReadAt(backend, logical_size, ReadRequest{&byte, 10, 1}),
+                      std::runtime_error);
+
+    // Throwing in ReadManyCached calls FailIncompleteLoads and rethrows.
+    std::vector<uint8_t> span(128, 0);
+    REQUIRE_THROWS_AS(
+        cache.ReadAt(
+            backend, logical_size, ReadRequest{span.data(), Page::DEFAULT_PAGE_SIZE - 32, 128}),
+        std::runtime_error);
+
+    // Throwing in LegacyRead frees allocated buffer and rethrows.
+    bool need_release = false;
+    REQUIRE_THROWS_AS(cache.LegacyRead(backend, logical_size, 0, 16, need_release),
+                      std::runtime_error);
+    REQUIRE_FALSE(need_release);
+
+    // Subsequent reads succeed once backend stops throwing (proves cache is not stuck).
+    backend.throw_on_read = false;
+    REQUIRE(cache.ReadAt(backend, logical_size, ReadRequest{&byte, 10, 1}));
+    REQUIRE(cache.ReadAt(
+        backend, logical_size, ReadRequest{span.data(), Page::DEFAULT_PAGE_SIZE - 32, 128}));
+    REQUIRE(allocator.Allocations() >= allocator.Deallocations());
+}
+
 }  // namespace vsag

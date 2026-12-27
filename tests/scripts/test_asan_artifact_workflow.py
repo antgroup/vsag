@@ -270,7 +270,7 @@ class BuildMonitorTest(unittest.TestCase):
 
 class NightlySimdBuildTest(unittest.TestCase):
     def build_job(self):
-        return job_text(ROOT / '.github/workflows/daily_test.yml', 'daily_build_simd')
+        return job_text(ROOT / '.github/workflows/nightly-ci.yml', 'daily_build_simd')
 
     def test_monitor_wraps_effective_limits_and_preserves_failures(self):
         step = self.build_job().split('      - name: Make Asan\n', 1)[1].split('      - name:', 1)[0]
@@ -330,7 +330,7 @@ class NightlySimdBuildTest(unittest.TestCase):
         self.assertIn('if-no-files-found: warn', step)
 
     def test_simd_matrix_and_functional_sentinels_remain_required(self):
-        workflow = ROOT / '.github/workflows/daily_test.yml'
+        workflow = ROOT / '.github/workflows/nightly-ci.yml'
         build = self.build_job()
         tests = job_text(workflow, 'daily_test_asan_simd')
         self.assertIn('simd_option: ${{ fromJSON(needs.daily-plan.outputs.simd_options) }}', build)

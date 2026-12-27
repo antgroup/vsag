@@ -7,11 +7,13 @@ key-facts:
   - AI agents: do NOT use `git commit -s` (it appends Signed-off-by last, with a blank line before it). Write both trailers manually in the commit body, deriving the human Signed-off-by from `git config user.name`/`user.email`
   - Trailer order: Signed-off-by first, Assisted-by immediately after, no blank line between them
   - Let vsag-bot apply PR labels; verify kind/* and version/* after automation runs
+  - Never set a milestone on a PR; milestones are for issues scheduled for upcoming unreleased versions only
   - PRs labeled kind/bug or kind/feature must link an issue with Fixes:/Closes:/Resolves: #N (or owner/repo#N / issue URL)
+  - Preserve the bot-managed <!-- vsag-pr-progress:start/end --> table block when creating or editing PR descriptions; never prefill or manually alter its cells
 related:
   - ../../CONTRIBUTING.md
   - ../../.github/pull_request_template.md
-last-reviewed: 2026-11-12
+last-reviewed: 2026-12-13
 -->
 
 # Contribution Workflow
@@ -100,6 +102,54 @@ C ABI or packaging, but run the contributor-side checks above before submitting.
 - When using skip-CI commit messages, follow the repository convention and
   place `[skip ci]` at the **beginning** of the subject line.
 
+## PR description progress table
+
+Pull requests targeting `main` include a bot-managed HTML progress table at the
+top of the PR description, delimited by `<!-- vsag-pr-progress:start -->` and
+`<!-- vsag-pr-progress:end -->` (initialized in
+[`.github/pull_request_template.md`](../../.github/pull_request_template.md)).
+
+- **Single writer:** `@vsag-bot` is the sole writer of this managed region. It
+  updates the table automatically from live review, CI (`PR CI Gate` / `Docs
+  Gate`), maintainer authorization, risk-check, and merge events. Table text
+  and emojis are display-only and never grant authorization or bypass checks.
+- **When opening a PR:** keep the initialized `<!-- vsag-pr-progress:start -->`
+  … `<!-- vsag-pr-progress:end -->` block at the top of the description
+  verbatim. Do **not** prefill runtime states (`✅`, `⏳`, `⚠️`, `❌`), model
+  names, approver handles, or `PASS`/`SKIP`/`TOTAL` test counts.
+- **When updating an existing PR description:** full-body edits such as
+  `gh pr edit --body-file ...` from a stale local draft will wipe out the
+  progress table. Before editing an open PR's description, fetch the current
+  live body (for example `gh pr view <number> --json body --jq .body`), keep
+  the entire `<!-- vsag-pr-progress:start -->` … `<!-- vsag-pr-progress:end -->`
+  region verbatim, and modify only the author-owned Markdown outside those
+  markers. Do not remove, truncate, or hand-edit the table cells.
+
+## Maintainer approval, hold controls, and automatic squash merge
+
+For pull requests targeting `main`, `@vsag-bot` tracks maintainer merge
+authorization separately from the dual-bot reviews (`@vsag-bot` and
+`@vsag-lgtm`, configured in `.github/ci-approval.json`) that admit PR CI (see
+[`CONTRIBUTING.md`](../../CONTRIBUTING.md#maintainer-approval-and-automatic-squash-merge)
+and [Epic #3352](https://github.com/antgroup/vsag/issues/3352)):
+
+- **Maintainer commands:** allowlisted maintainers authorize merging with
+  `/approve` (persisting across subsequent commits) and revoke with
+  `/approve cancel`.
+- **Implicit authorization for maintainer-authored PRs:** non-draft PRs opened
+  under an allowlisted maintainer's GitHub account are implicitly authorized
+  and are squash-merged directly by `@vsag-bot` once both designated review
+  bots, required branch checks (`DCO`, `Mergify Merge Protections`, and
+  `PR CI Gate`), and the `@vsag-bot` Risk Check stage pass.
+- **Mandatory hold rule for agents:** because a non-draft PR opened under an
+  allowlisted maintainer's account can auto-merge as soon as automated checks
+  pass, coding agents **must** open the PR as a **Draft** or apply the
+  `kind/hold` label whenever the user has not explicitly instructed the agent
+  to land the PR automatically (for example, work in progress or PRs requiring
+  human inspection before merge).
+- **Active `/ignore` findings pause auto-merge:** PRs with any active inline
+  `/ignore` finding do not auto-merge and require manual maintainer merge.
+
 ## Pull request labels
 
 Every pull request **must** have two labels before it can be merged:
@@ -124,6 +174,11 @@ The label requirement remains: `.github/mergify.yml` enforces `kind/*` and
 `version/*` on PRs targeting `main`. Its label-presence rules do not currently
 cover release branches. Mergify also adds `area/*` and `module/*` labels from
 changed paths; contributors do not need to pre-populate those labels.
+
+Do **not** assign a milestone to a pull request. Milestones are used only for
+issues scheduled for future, unreleased versions (including bugs that should be
+fixed before release) and are managed during triage or by `vsag-bot`. See
+[`.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md`](../../.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md#milestones).
 
 ## Linking an issue
 
@@ -165,5 +220,10 @@ Update relevant docs when behavior changes:
 - `CONTRIBUTING.md` for workflow or contribution policy changes.
 - Website docs under `docs/docs/{en,zh}/src/` together with any related
   in-repo READMEs (`tools/eval/README.md`, `tools/eval/README_zh.md`, etc.).
-  Keep English and Chinese versions in sync.
-- Run `node .github/scripts/check-docs.mjs` after documentation or referenced source-path changes.
+  Keep English and Chinese versions in sync, follow
+  [`docs/agents/docs-style-guide.md`](docs-style-guide.md) (plain writing rules,
+  `<!-- vsag-doc -->` metadata headers, and `book.toml` `[output.html.redirect]`
+  entries when moving or merging pages).
+- Run `node .github/scripts/check-docs.mjs` after documentation or referenced
+  source-path changes (and `node --test .github/scripts/check-docs.test.mjs`
+  when modifying `.github/scripts/check-docs.mjs`).

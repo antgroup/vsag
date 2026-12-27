@@ -1,0 +1,742 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/pyramid.schema.json",
+  "title": "VSAG Pyramid Index Parameters",
+  "description": "Build and search JSON Schema definitions for the Tier 2 'pyramid' path-partitioned hierarchical graph index (C++).",
+  "x-vsag-tier": 2,
+  "$defs": {
+    "hierarchy_item": {
+      "description": "Named path hierarchy definition (either a non-empty string name or a per-hierarchy override object).",
+      "x-vsag-tier": 2,
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique hierarchy identifier matched via Dataset::Paths(name, ...).",
+              "x-vsag-tier": 2
+            },
+            "no_build_levels": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "description": "0-indexed tree levels skipped when building sub-graphs in this hierarchy.",
+              "x-vsag-tier": 2
+            },
+            "max_degree": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 64,
+              "description": "Maximum out-degree per node in this hierarchy.",
+              "x-vsag-tier": 2
+            },
+            "ef_construction": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 400,
+              "description": "NSW build candidate beam width in this hierarchy.",
+              "x-vsag-tier": 2
+            },
+            "alpha": {
+              "type": "number",
+              "exclusiveMinimum": 0.0,
+              "default": 1.2,
+              "description": "Relative-neighborhood pruning factor in this hierarchy.",
+              "x-vsag-tier": 2
+            },
+            "index_min_size": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "default": 0,
+              "description": "Minimum partition vector count required to promote a flat node to a sub-graph.",
+              "x-vsag-tier": 2
+            },
+            "root_graph_type": {
+              "type": "string",
+              "enum": ["single_layer", "multi_layer"],
+              "default": "single_layer",
+              "description": "Level-0 root graph topology for this hierarchy.",
+              "x-vsag-tier": 2
+            }
+          }
+        }
+      ]
+    },
+    "extra_info_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "IO configuration for per-vector extra_info records when top-level extra_info_size > 0.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "io_params": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "description": "IO backend parameters for extra_info storage.",
+          "x-vsag-tier": 2,
+          "properties": {
+            "type": {
+              "$ref": "common.schema.json#/$defs/io_type_general"
+            },
+            "file_path": {
+              "type": "string",
+              "description": "Backing file path when io_params.type uses disk storage.",
+              "x-vsag-tier": 2
+            }
+          }
+        }
+      }
+    },
+    "index_param": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Pyramid build parameters nested under required 'index_param'.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "hierarchies": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/hierarchy_item"
+          },
+          "description": "Named path hierarchies; omit to use a single default unnamed hierarchy.",
+          "x-vsag-tier": 2
+        },
+        "no_build_levels": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "default": [],
+          "description": "0-indexed tree levels (0 is root) that skip sub-graph construction.",
+          "x-vsag-tier": 2
+        },
+        "index_min_size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "Minimum partition vector count required to construct a sub-graph (smaller partitions stay flat).",
+          "x-vsag-tier": 2
+        },
+        "root_graph_type": {
+          "type": "string",
+          "enum": ["single_layer", "multi_layer"],
+          "default": "single_layer",
+          "description": "Level-0 root graph layout (omit when 0 is listed in no_build_levels).",
+          "x-vsag-tier": 2
+        },
+        "graph_type": {
+          "type": "string",
+          "enum": ["nsw", "odescent", "pipnn"],
+          "default": "nsw",
+          "description": "Sub-graph construction algorithm ('nsw', 'odescent', or Tier 3 'pipnn').",
+          "x-vsag-tier": 2
+        },
+        "graph_storage_type": {
+          "type": "string",
+          "enum": ["flat", "compressed"],
+          "default": "flat",
+          "description": "Bottom-graph layout for 'multi_layer' roots.",
+          "x-vsag-tier": 2
+        },
+        "max_degree": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 64,
+          "description": "Maximum out-degree per node within each sub-graph.",
+          "x-vsag-tier": 2
+        },
+        "ef_construction": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 400,
+          "description": "Candidate beam width for 'nsw' sub-graph construction.",
+          "x-vsag-tier": 2
+        },
+        "alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "default": 1.2,
+          "description": "Relative-neighborhood pruning factor (> 0; PiPNN requires >= 1.0).",
+          "x-vsag-tier": 2
+        },
+        "build_thread_count": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Worker threads for parallel sub-graph construction (> 1 also enables search parallelism).",
+          "x-vsag-tier": 2
+        },
+        "graph_iter_turn": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 30,
+          "description": "Refinement iteration rounds when graph_type is 'odescent'.",
+          "x-vsag-tier": 2
+        },
+        "neighbor_sample_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.2,
+          "description": "Neighbor sampling fraction per refinement round when graph_type is 'odescent'.",
+          "x-vsag-tier": 2
+        },
+        "min_in_degree": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Minimum incoming degree enforced during 'odescent' refinement.",
+          "x-vsag-tier": 2
+        },
+        "build_block_size": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10000,
+          "description": "Points processed per 'odescent' construction block.",
+          "x-vsag-tier": 2
+        },
+        "base_quantization_type": {
+          "type": "string",
+          "enum": [
+            "fp32",
+            "fp16",
+            "bf16",
+            "sq8",
+            "sq4",
+            "sq8_uniform",
+            "sq4_uniform",
+            "sq8_local",
+            "sq4_local",
+            "pq",
+            "pqfs",
+            "rabitq",
+            "saq",
+            "tq"
+          ],
+          "default": "fp32",
+          "description": "Quantizer used for shared base vector storage.",
+          "x-vsag-tier": 2
+        },
+        "use_reorder": {
+          "type": "boolean",
+          "default": false,
+          "description": "Retain high-precision codes to rescore merged sub-graph candidates.",
+          "x-vsag-tier": 2
+        },
+        "precise_quantization_type": {
+          "type": "string",
+          "enum": [
+            "fp32",
+            "fp16",
+            "bf16",
+            "sq8",
+            "sq4",
+            "sq8_uniform",
+            "sq4_uniform",
+            "sq8_local",
+            "sq4_local",
+            "pq",
+            "rabitq",
+            "saq"
+          ],
+          "default": "fp32",
+          "description": "Reranking store quantizer when use_reorder is true.",
+          "x-vsag-tier": 2
+        },
+        "base_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_general",
+          "default": "block_memory_io",
+          "description": "IO backend for shared base vector codes.",
+          "x-vsag-tier": 2
+        },
+        "precise_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_general",
+          "default": "block_memory_io",
+          "description": "IO backend for shared precise reranking codes.",
+          "x-vsag-tier": 2
+        },
+        "base_supplement_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_no_uring",
+          "description": "Optional separate IO backend for RaBitQ x+y split supplement codes.",
+          "x-vsag-tier": 2
+        },
+        "base_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "description": "Backing file path when base_io_type uses disk storage.",
+          "x-vsag-tier": 2
+        },
+        "precise_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "description": "Backing file path when precise_io_type uses disk storage.",
+          "x-vsag-tier": 2
+        },
+        "base_supplement_file_path": {
+          "type": "string",
+          "description": "Backing file path when base_supplement_io_type uses disk storage.",
+          "x-vsag-tier": 2
+        },
+        "base_pq_dim": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Subspace count for 'pq' and 'pqfs' (must divide dim evenly).",
+          "x-vsag-tier": 2
+        },
+        "rabitq_bits_per_dim_base": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 1,
+          "description": "RaBitQ base bits per dimension in [1, 8], or filter bits x in RaBitQ x+y split.",
+          "x-vsag-tier": 2
+        },
+        "rabitq_bits_per_dim_precise": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Supplement bits y in [1, 8] (with x + y <= 8) activating RaBitQ x+y split storage.",
+          "x-vsag-tier": 2
+        },
+        "rabitq_bits_per_dim_query": {
+          "type": "integer",
+          "enum": [4, 32],
+          "default": 32,
+          "description": "RaBitQ query bit width (4 or 32; split storage requires 32).",
+          "x-vsag-tier": 2
+        },
+        "rabitq_pca_dim": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Optional PCA dimension before RaBitQ encoding (0 disables PCA).",
+          "x-vsag-tier": 2
+        },
+        "rabitq_use_fht": {
+          "type": "boolean",
+          "default": false,
+          "description": "Apply Fast Hadamard Transform rotation inside RaBitQ.",
+          "x-vsag-tier": 2
+        },
+        "rabitq_error_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "default": 1.9,
+          "description": "Positive lower-bound error multiplier stored in RaBitQ codes.",
+          "x-vsag-tier": 2
+        },
+        "fast_encode_rabitq": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable coordinate-refinement fast encoding for multi-bit RaBitQ.",
+          "x-vsag-tier": 2
+        },
+        "fast_encode_rabitq_rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32,
+          "default": 6,
+          "description": "Refinement rounds in [1, 32] when fast_encode_rabitq is true.",
+          "x-vsag-tier": 2
+        },
+        "saq_avg_bits": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 8.0,
+          "default": 4.0,
+          "description": "Average bits per dimension in [1.0, 8.0] for 'saq'.",
+          "x-vsag-tier": 2
+        },
+        "saq_segment_count": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Segment count for 'saq' (0 learns segment boundaries automatically).",
+          "x-vsag-tier": 2
+        },
+        "saq_random_rotation": {
+          "type": "boolean",
+          "default": true,
+          "description": "Apply an orthogonal random rotation per 'saq' segment.",
+          "x-vsag-tier": 2
+        },
+        "tq_chain": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Transform Quantizer pipeline string; requires base_quantization_type='tq'.",
+          "x-vsag-tier": 2
+        },
+        "mrle_dim": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Prefix dimension retained by MRLE in tq_chain; requires base_quantization_type='tq'.",
+          "x-vsag-tier": 2
+        },
+        "store_raw_vector": {
+          "type": "boolean",
+          "default": false,
+          "description": "Retain raw fp32 vectors for GetRawVectorByIds and exact distance lookups.",
+          "x-vsag-tier": 2
+        },
+        "store_paths": {
+          "type": "boolean",
+          "default": false,
+          "description": "Persist original input paths across all hierarchies for GetDataByIdsWithFlag(..., DATA_FLAG_PATH).",
+          "x-vsag-tier": 2
+        },
+        "support_duplicate": {
+          "type": "boolean",
+          "default": false,
+          "description": "Group identical encoded vectors under one sub-graph node while keeping distinct external IDs.",
+          "x-vsag-tier": 2
+        },
+        "persist_source_id": {
+          "type": "boolean",
+          "default": false,
+          "description": "Persist Dataset::SourceID metadata in Serialize snapshots for Build Cache warm builds.",
+          "x-vsag-tier": 2
+        },
+        "extra_info": {
+          "$ref": "#/$defs/extra_info_config"
+        },
+        "pipnn_leaf_neighbor_count": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "[Experimental] Nearest candidates contributed per point per leaf when graph_type is 'pipnn'.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_fanout": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "default": [10, 2],
+          "description": "[Experimental] Nearest leader partitions joined at successive PiPNN tree levels.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_max_leaf_size": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 2147483647,
+          "default": 1024,
+          "description": "[Experimental] Maximum points per PiPNN partition leaf before splitting.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_min_leaf_size": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 64,
+          "description": "[Experimental] Target floor when merging undersized PiPNN leaves.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_leader_sample_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.005,
+          "description": "[Experimental] Leader sampling fraction per PiPNN partition.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_hash_plane_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 15,
+          "default": 12,
+          "description": "[Experimental] Directional hash bits in [1, 15] for PiPNN candidate reservoirs.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_reservoir_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 64,
+          "description": "[Experimental] Pre-pruning candidate reservoir slots per point in PiPNN.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_build_quantization_type": {
+          "type": "string",
+          "enum": ["fp32", "sq8_local", "rabitq"],
+          "default": "fp32",
+          "description": "[Experimental] Candidate-generation precision for CPU PiPNN builds.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_incremental_add": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Persist PiPNN partition state for float32 incremental Add.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_add_use_codes": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Use stored symmetric quantized codes during incremental PiPNN Add.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_adaptive_pruning": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Enable L2-only dynamic-alpha pruning on PiPNN sub-graphs.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_adaptive_pruning_adjust_step": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.06,
+          "description": "[Experimental] Alpha step size for pipnn_adaptive_pruning.",
+          "x-vsag-tier": 3
+        },
+        "adaptive_pruning": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Enable multi-pass L2 adaptive neighbor selection on NSW bottom sub-graphs.",
+          "x-vsag-tier": 3
+        },
+        "adaptive_pruning_adjust_step": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.06,
+          "description": "[Experimental] Alpha step delta for adaptive_pruning.",
+          "x-vsag-tier": 3
+        },
+        "adaptive_pruning_apply_to_reverse": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Re-prune overflowing reverse neighbor lists around existing neighbors.",
+          "x-vsag-tier": 3
+        },
+        "adaptive_pruning_apply_to_upper": {
+          "type": "boolean",
+          "const": false,
+          "default": false,
+          "description": "[Experimental] Reserved upper-layer adaptive pruning flag (true is rejected).",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_datacell": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Fuse flat root adjacency, label, cluster ID, and RaBitQ filter bits in memory.",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_layout": {
+          "type": "string",
+          "const": "external_supplement",
+          "default": "external_supplement",
+          "description": "[Experimental] Pyramid fused supplement layout ('external_supplement' only; requires rabitq_fused_datacell=true).",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_train_type": {
+          "type": "string",
+          "enum": ["kmeans", "e_means"],
+          "default": "kmeans",
+          "description": "[Experimental] Fused 16-centroid trainer (requires rabitq_fused_datacell=true).",
+          "x-vsag-tier": 3
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              { "required": ["tq_chain"] },
+              { "required": ["mrle_dim"] }
+            ]
+          },
+          "then": {
+            "required": ["base_quantization_type"],
+            "properties": {
+              "base_quantization_type": { "const": "tq" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["rabitq_bits_per_dim_precise"]
+          },
+          "then": {
+            "required": [
+              "rabitq_bits_per_dim_base",
+              "base_quantization_type",
+              "precise_quantization_type",
+              "use_reorder"
+            ],
+            "properties": {
+              "base_quantization_type": { "enum": ["rabitq", "tq"] },
+              "precise_quantization_type": { "const": "rabitq" },
+              "use_reorder": { "const": true },
+              "rabitq_bits_per_dim_query": { "const": 32 }
+            }
+          }
+        }
+      ]
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dtype", "metric_type", "dim", "index_param"],
+      "description": "CreateIndex('pyramid', ...) JSON configuration envelope ('index_param' is mandatory).",
+      "x-vsag-tier": 2,
+      "properties": {
+        "dtype": {
+          "$ref": "common.schema.json#/$defs/dense_float_dtype"
+        },
+        "metric_type": {
+          "$ref": "common.schema.json#/$defs/metric_type"
+        },
+        "dim": {
+          "$ref": "common.schema.json#/$defs/dim"
+        },
+        "repr": {
+          "type": "string",
+          "const": "dense",
+          "description": "Optional record layout ('dense' for Pyramid).",
+          "x-vsag-tier": 2
+        },
+        "extra_info_size": {
+          "$ref": "common.schema.json#/$defs/extra_info_size"
+        },
+        "use_old_serial_format": {
+          "$ref": "common.schema.json#/$defs/use_old_serial_format"
+        },
+        "index_param": {
+          "$ref": "#/$defs/index_param"
+        }
+      }
+    },
+    "search_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ef_search"],
+      "description": "Runtime search parameters nested under 'pyramid'.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "ef_search": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Required candidate beam ceiling and level-0 root search width (1 <= ef_search <= max(100 * topk, 1000) on KnnSearch).",
+          "x-vsag-tier": 2
+        },
+        "subindex_ef_search": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 50,
+          "description": "Base beam width scaled adaptively on non-root sub-graphs, capped by max(ef_search, topk).",
+          "x-vsag-tier": 2
+        },
+        "hops_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Per-graph KNN expansion hop cap (ignored unless > ef_search).",
+          "x-vsag-tier": 2
+        },
+        "factor": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Positive KNN reorder cap multiplier.",
+          "x-vsag-tier": 2
+        },
+        "parallelism": {
+          "$ref": "common.schema.json#/$defs/search_parallelism"
+        },
+        "timeout_ms": {
+          "$ref": "common.schema.json#/$defs/search_timeout_ms"
+        },
+        "enable_reorder": {
+          "type": "boolean",
+          "default": true,
+          "description": "Accepted by the shared parser and ignored on Pyramid (build-time use_reorder controls reranking).",
+          "x-vsag-tier": 2
+        },
+        "hierarchies": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Named hierarchy selector(s) to query.",
+          "x-vsag-tier": 2
+        },
+        "hierarchy_op": {
+          "type": "string",
+          "enum": ["union", "intersection"],
+          "description": "Cross-hierarchy combiner required when hierarchies lists 2 or more names.",
+          "x-vsag-tier": 3
+        },
+        "rabitq_one_bit_search": {
+          "type": "boolean",
+          "description": "Enable RaBitQ lower-bound screening (defaults to true on RaBitQ split Pyramid indexes).",
+          "x-vsag-tier": 2
+        },
+        "rabitq_error_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "default": 1.9,
+          "description": "Positive per-query override for the RaBitQ lower-bound error multiplier.",
+          "x-vsag-tier": 2
+        }
+      },
+      "dependentRequired": {
+        "hierarchy_op": ["hierarchies"]
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "hierarchies": { "minItems": 2 }
+            },
+            "required": ["hierarchies"]
+          },
+          "then": {
+            "required": ["hierarchy_op"]
+          }
+        },
+        {
+          "if": {
+            "required": ["hierarchy_op"]
+          },
+          "then": {
+            "properties": {
+              "hierarchies": { "minItems": 2 }
+            }
+          }
+        }
+      ]
+    },
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pyramid"],
+      "description": "Search JSON envelope for 'pyramid'.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "threshold": {
+          "$ref": "common.schema.json#/$defs/search_threshold"
+        },
+        "pyramid": {
+          "$ref": "#/$defs/search_params"
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/build"
+}

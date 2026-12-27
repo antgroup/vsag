@@ -1,5 +1,5 @@
 #pragma once
-#include "impl/blas/blas_function.h"
+#include "residual_transform.h"
 #include "simd/normalize.h"
 #include "utils/training_rows.h"
 #include "utils/util_functions.h"
@@ -25,13 +25,10 @@ public:
             Normalize(output, output, self.original_.Dim());
         if (!self.labels_.empty()) {
             const auto label = self.labels_[row];
-            BlasFunction::Saxpy(
-                self.original_.Dim(),
-                -1.0,
-                self.centroids_.data() + static_cast<uint64_t>(label) * self.original_.Dim(),
-                1,
+            CentroidResidualTransform::SubtractBLAS(
                 output,
-                1);
+                self.centroids_.data() + static_cast<uint64_t>(label) * self.original_.Dim(),
+                self.original_.Dim());
         }
     }
     void

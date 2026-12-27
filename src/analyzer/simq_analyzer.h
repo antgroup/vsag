@@ -23,11 +23,12 @@ namespace vsag {
 
 class SIMQAnalyzer : public AnalyzerBase {
 public:
-    SIMQAnalyzer(SIMQ* simq, const AnalyzerParam& param)
+    SIMQAnalyzer(const SIMQ* simq, const AnalyzerParam& param)
         : AnalyzerBase(simq->allocator_, static_cast<uint32_t>(simq->GetNumElements())),
           simq_(simq),
           topk_(param.topk),
-          search_params_(param.search_params) {
+          search_params_(param.search_params),
+          search_analyzer_(simq, param, make_analyze_support()) {
     }
 
     JsonType
@@ -37,9 +38,14 @@ public:
     AnalyzeIndexBySearch(const SearchRequest& request) override;
 
 private:
-    SIMQ* simq_{nullptr};
+    static AnalyzeOptionSupport
+    make_analyze_support();
+
+    const SIMQ* simq_{nullptr};
     int64_t topk_{10};
     std::string search_params_;
+    /// SIMQ has no recall reference; queries are timed like the generic analyzer does.
+    BasicIndexAnalyzer search_analyzer_;
 };
 
 }  // namespace vsag

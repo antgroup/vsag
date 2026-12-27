@@ -18,6 +18,7 @@
 #include <cstring>
 #include <random>
 
+#include "common.h"
 #include "simd/rabitq_simd.h"
 
 namespace vsag {
@@ -141,7 +142,10 @@ FhtKacRotator::Serialize(StreamWriter& writer) const {
 
 void
 FhtKacRotator::Deserialize(StreamReader& reader) {
-    StreamReader::ReadVector(reader, this->flip_);
+    uint64_t flip_size;
+    StreamReader::ReadObj(reader, flip_size);
+    CHECK_ARGUMENT(flip_size == ROUND * flip_offset_, "serialized FHT model dimension mismatch");
+    reader.Read(reinterpret_cast<char*>(this->flip_.data()), flip_size);
 }
 
 }  // namespace vsag

@@ -15,19 +15,267 @@
 
 #include "basic_searcher.h"
 
+#include <cmath>
+#include <limits>
 #include <set>
 #include <vector>
 
+#include "attr/executor/executor.h"
+#include "basic_searcher_traversal.h"
+#include "datacell/attribute_inverted_interface.h"
 #include "datacell/dense_duplicate_tracker.h"
 #include "datacell/flatten_interface.h"
 #include "datacell/graph_datacell_parameter.h"
 #include "impl/filter/black_list_filter.h"
 #include "impl/filter/iterator_filter.h"
+#include "impl/reasoning/reasoning_context.h"
 #include "quantization/scalar_quantization/scalar_quantizer.h"
 #include "searcher_test.h"
 #include "unittest.h"
+#include "utils/lock_strategy.h"
+#include "utils/timer.h"
 #include "utils/visited_list.h"
 using namespace vsag;
+
+namespace {
+struct CountingAccess {
+    InnerIdType target;
+    mutable uint64_t preparations{0};
+    mutable uint64_t scores{0};
+    mutable uint64_t bounds{0};
+    bool expect_custom{false};
+
+    bool
+    IsValid() const {
+        return true;
+    }
+
+    struct Scorer {
+        const CountingAccess& counts;
+
+        void
+        Score(float* out, const InnerIdType* ids, uint64_t count) const {
+            counts.scores += count;
+            for (uint64_t i = 0; i < count; ++i) {
+                out[i] = std::abs(static_cast<float>(ids[i]) - counts.target);
+            }
+        }
+
+        void
+        Bounds(float* out, float* lower, const InnerIdType* ids, uint64_t count) const {
+            counts.bounds += count;
+            Score(out, ids, count);
+            if (lower != nullptr) {
+                std::copy_n(out, count, lower);
+            }
+        }
+
+        void
+        Prefetch(InnerIdType) const {
+        }
+
+        auto
+        Matcher(InnerIdType) const {
+            return [this](InnerIdType id) { return id == counts.target; };
+        }
+    };
+
+    Scorer
+    Prepare(bool custom) const {
+        REQUIRE(custom == expect_custom);
+        ++preparations;
+        return {*this};
+    }
+};
+}  // namespace
+
+TEST_CASE("BasicSearcher workspace sizes query buffers", "[ut][BasicSearcher]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    graph_search_detail::SearchWorkspace workspace(allocator.get());
+    REQUIRE(workspace.candidates.Empty());
+    auto plain = workspace.MakeBuffers(8, false, false, 16);
+    REQUIRE(plain.visit_ids.size() == 8);
+    REQUIRE(plain.neighbors.size() == 8);
+    REQUIRE(plain.second_neighbors.empty());
+    REQUIRE(plain.distances.size() == 8);
+    REQUIRE(plain.lower_bounds.size() == 8);
+    REQUIRE(plain.custom_labels.empty());
+    REQUIRE(plain.deferred_ids.empty());
+
+    auto two_hop = workspace.MakeBuffers(8, true, true, 16);
+    REQUIRE(two_hop.visit_ids.size() == 16);
+    REQUIRE(two_hop.neighbors.size() == 8);
+    REQUIRE(two_hop.second_neighbors.size() == 8);
+    REQUIRE(two_hop.distances.size() == 16);
+    REQUIRE(two_hop.lower_bounds.size() == 16);
+    REQUIRE(two_hop.custom_labels.size() == 8);
+    REQUIRE(workspace.MakeBuffers(8, false, true, 3).custom_labels.size() == 3);
+    REQUIRE(workspace.MakeBuffers(8, false, true, 0).custom_labels.size() == 1);
+}
+
+TEST_CASE("Graph expansion bounds oversized lists before marking visited", "[ut][BasicSearcher]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto graph = std::make_shared<MockGraphDataCell>(
+        std::vector<std::vector<InnerIdType>>{{1, 2, 3}, {}, {}, {}});
+    graph_search_detail::SearchWorkspace workspace(allocator.get());
+    auto visited = std::make_shared<VisitedList>(4, allocator.get());
+    FilterPtr filter;
+    SECTION("unfiltered compaction") {
+    }
+    SECTION("filtered expansion") {
+        filter = std::make_shared<BlackListFilter>([](LabelType) { return false; });
+    }
+    for (uint32_t capacity : {0U, 2U, 3U}) {
+        CAPTURE(capacity);
+        visited->Reset();
+        auto buffers = workspace.MakeBuffers(capacity, false, false, 0);
+        auto count = graph_search_detail::expand_neighbors(graph,
+                                                           nullptr,
+                                                           0,
+                                                           visited,
+                                                           filter,
+                                                           nullptr,
+                                                           1,
+                                                           buffers.visit_ids,
+                                                           buffers.neighbors,
+                                                           nullptr);
+        REQUIRE(count == capacity);
+        for (uint32_t i = 0; i < count; ++i) {
+            REQUIRE(buffers.visit_ids[i] == i + 1);
+        }
+        REQUIRE(visited->Get(3) == (capacity == 3));
+    }
+}
+
+TEST_CASE("BasicSearcher scores two hops before the next expansion",
+          "[ut][BasicSearcher][pathseer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    BasicSearcher searcher(allocator.get());
+    auto graph = std::make_shared<MockGraphDataCell>(
+        std::vector<std::vector<InnerIdType>>{{1, 2}, {3, 4}, {}, {}, {}});
+    auto visited = std::make_shared<VisitedList>(5, allocator.get());
+    visited->Reset();
+    InnerSearchParam params;
+    params.ep = 0;
+    params.ef = 5;
+    params.topk = 1;
+    params.hops_limit = 2;  // Only expand the entry point.
+    params.use_pathseer = true;
+    params.pathseer_valid_count = 5;
+    CountingAccess access{4};
+    auto labels = std::make_shared<LabelTable>(allocator.get());
+    std::vector<uint64_t> batches;
+    SECTION("two-hop batch") {
+    }
+    SECTION("custom scoring splits the expanded batch and maps labels") {
+        access.expect_custom = true;
+        for (InnerIdType i = 0; i < 5; ++i) {
+            labels->Insert(i, 100 + i);
+        }
+        params.distance_batch_size = 2;
+        params.distance_batch_func = [&](const int64_t* ids, uint64_t n, float* scores) {
+            batches.push_back(n);
+            for (uint64_t i = 0; i < n; ++i) {
+                scores[i] = static_cast<float>(104 - ids[i]);
+            }
+        };
+    }
+    auto result = BasicTraversal::Search<KNN_SEARCH>(
+        searcher, graph, visited, params, labels, nullptr, nullptr, access);
+    REQUIRE(result->Size() == 1);
+    REQUIRE(result->Top().second == 4);
+    REQUIRE(result->Top().first == 0.0F);
+    REQUIRE(access.scores == (access.expect_custom ? 0 : 5));
+    if (access.expect_custom) {
+        const std::vector<uint64_t> expected{1, 2, 2};
+        REQUIRE(batches == expected);
+    }
+}
+
+TEST_CASE("BasicSearcher page resumes discarded ids without repeating one-bit scoring",
+          "[ut][BasicSearcher][iterator]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    BasicSearcher searcher(allocator.get());
+    auto graph =
+        std::make_shared<MockGraphDataCell>(std::vector<std::vector<InnerIdType>>{{1, 2}, {}, {}});
+    auto visited = std::make_shared<VisitedList>(3, allocator.get());
+    InnerSearchParam params;
+    params.ep = 0;
+    params.ef = 2;
+    params.topk = 1;
+    params.enable_rabitq_one_bit_search = true;
+    IteratorFilterContext page;
+    page.init(3, 2, allocator.get());
+    CountingAccess access{2};
+    for (InnerIdType expected : {2U, 1U, 0U}) {
+        visited->Reset();
+        auto result = BasicTraversal::SearchPage(
+            searcher, graph, visited, params, page, nullptr, nullptr, access);
+        REQUIRE(result->Size() == 1);
+        REQUIRE(result->Top().second == expected);
+        REQUIRE(page.GetDiscardElementNum() == expected);
+        page.SetPoint(expected);
+        page.SetOFFFirstUsed();
+        params.hops_limit = 1;  // Isolate rescoring from new expansions on subsequent pages.
+    }
+    REQUIRE(access.preparations == 3);
+    REQUIRE(access.scores == 6);
+    REQUIRE(access.bounds == 3);
+}
+
+TEST_CASE("BasicSearcher traversal accepts independent scoring", "[ut][BasicSearcher]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    BasicSearcher searcher(allocator.get());
+    auto graph = std::make_shared<MockGraphDataCell>(
+        std::vector<std::vector<InnerIdType>>{{1, 2}, {2, 3}, {0, 3}, {0, 1}});
+    auto visited = std::make_shared<VisitedList>(4, allocator.get());
+    visited->Reset();
+    InnerSearchParam params;
+    params.ep = 0;
+    params.ef = 4;
+    params.topk = 4;
+    params.radius = 1.5F;
+    params.find_duplicate = true;
+    params.search_mode = KNN_SEARCH;
+    CountingAccess access{2};
+    SECTION("ordinary distances") {
+    }
+    SECTION("lower bound scoring") {
+        params.enable_rabitq_one_bit_search = true;
+    }
+    SECTION("range excludes the distant entry point") {
+        params.search_mode = RANGE_SEARCH;
+    }
+    SECTION("empty PathSeer filter avoids scorer preparation") {
+        params.use_pathseer = true;
+        params.pathseer_valid_count = 0;
+    }
+    auto result = params.search_mode == KNN_SEARCH
+                      ? BasicTraversal::Search<KNN_SEARCH>(
+                            searcher, graph, visited, params, nullptr, nullptr, nullptr, access)
+                      : BasicTraversal::Search<RANGE_SEARCH>(
+                            searcher, graph, visited, params, nullptr, nullptr, nullptr, access);
+    if (params.use_pathseer) {
+        REQUIRE(result->Empty());
+        REQUIRE(access.preparations == 0);
+        return;
+    }
+    REQUIRE(access.preparations == 1);
+    REQUIRE(access.scores == 4);
+    REQUIRE(access.bounds == (params.enable_rabitq_one_bit_search ? 4 : 0));
+    REQUIRE(params.duplicate_id == access.target);
+    std::set<InnerIdType> expected{1, 2, 3};
+    if (params.search_mode == KNN_SEARCH) {
+        expected.insert(0);
+    }
+    while (not result->Empty()) {
+        const auto [distance, id] = result->Top();
+        REQUIRE(expected.erase(id) == 1);
+        REQUIRE(distance == std::abs(static_cast<float>(id) - access.target));
+        result->Pop();
+    }
+    REQUIRE(expected.empty());
+}
 
 TEST_CASE("BasicSearcher finds duplicate codes beyond the nearest SQ cosine candidate",
           "[ut][BasicSearcher][duplicate]") {
@@ -49,7 +297,7 @@ TEST_CASE("BasicSearcher finds duplicate codes beyond the nearest SQ cosine cand
     flatten->Train(training.data(), 4);
     // IDs 0 and 2 are identical A vectors. ID 2 is stored but not yet in the graph.
     // Only IDs 0 and 1 (a different B vector) are graph candidates.
-    const std::vector<float> vectors = {0.599F, 0.801F, 0.6F, 0.8F, 0.599F, 0.801F};
+    const std::vector<float> vectors = {0.65F, 0.8F, 0.69F, 0.8F, 0.65F, 0.8F};
     flatten->BatchInsertVector(vectors.data(), 3, nullptr);
     REQUIRE(flatten->CompareVectors(2, 0));
     REQUIRE_FALSE(flatten->CompareVectors(2, 1));
@@ -737,4 +985,622 @@ TEST_CASE("BasicSearcher expands finite entrypoint aliases without graph edges",
         result->Pop();
     }
     REQUIRE(actual == expected);
+}
+
+namespace {
+
+FlattenInterfacePtr
+make_tiny_1d_flatten(const std::shared_ptr<Allocator>& allocator,
+                     const std::vector<float>& vectors) {
+    IndexCommonParam common;
+    common.dim_ = 1;
+    common.allocator_ = allocator;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto quantizer =
+        QuantizerParameter::GetQuantizerParameterByJson(JsonType::Parse(R"({"type":"fp32"})"));
+    auto io = IOParameter::GetIOParameterByJson(JsonType::Parse(R"({"type":"memory_io"})"));
+    auto flatten = std::make_shared<
+        FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, FixedLayout<MemoryIO>>>(
+        quantizer, io, common);
+    flatten->SetQuantizer(
+        std::make_shared<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>>(1, allocator.get()));
+    flatten->SetIO(std::make_unique<MemoryIO>(allocator.get()));
+    std::vector<InnerIdType> ids(vectors.size());
+    std::iota(ids.begin(), ids.end(), 0);
+    flatten->Train(vectors.data(), static_cast<int64_t>(vectors.size()));
+    flatten->BatchInsertVector(vectors.data(), static_cast<int64_t>(vectors.size()), ids.data());
+    return flatten;
+}
+
+class StubAttrExecutor final : public Executor {
+public:
+    StubAttrExecutor(Allocator* allocator,
+                     const AttrInvertedInterfacePtr& attr_index,
+                     Filter* filter)
+        : Executor(allocator, nullptr, attr_index), raw_filter_(filter) {
+    }
+
+    Filter*
+    Run(BucketIdType /*bucket_id*/) override {
+        return raw_filter_;
+    }
+
+private:
+    Filter* raw_filter_{nullptr};
+};
+
+class CustomGraphDistanceProvider final : public DistanceProviderForGraph {
+public:
+    explicit CustomGraphDistanceProvider(std::vector<float> dists, std::vector<bool> valid = {})
+        : dists_(std::move(dists)), valid_(std::move(valid)) {
+    }
+
+    [[nodiscard]] float
+    QueryDistance(InnerIdType id, QueryContext* /*ctx*/) const override {
+        return dists_[id];
+    }
+
+    [[nodiscard]] float
+    PairwiseDistance(InnerIdType /*id1*/,
+                     InnerIdType /*id2*/,
+                     const ComputerInterfacePtr& /*computer*/) const override {
+        return 0.0F;
+    }
+
+    [[nodiscard]] ComputerInterfacePtr
+    FactoryComputerById(InnerIdType /*id*/) const override {
+        return nullptr;
+    }
+
+    [[nodiscard]] bool
+    IsValid(InnerIdType id) const override {
+        return valid_.empty() ? true : valid_[id];
+    }
+
+private:
+    std::vector<float> dists_;
+    std::vector<bool> valid_;
+};
+
+}  // namespace
+
+TEST_CASE("BasicSearcher LabelTable overload covers custom distance, duplicates, and errors",
+          "[ut][BasicSearcher][custom_distance]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    IndexCommonParam common;
+    common.dim_ = 1;
+    common.allocator_ = allocator;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+
+    auto label_table = std::make_shared<LabelTable>(allocator.get());
+    for (InnerIdType i = 0; i < 8; ++i) {
+        label_table->Insert(i, static_cast<LabelType>(100 + i));
+    }
+
+    // Graph nodes 0..3 form a small graph; nodes 4..7 are duplicates of 0 and 1.
+    auto graph = std::make_shared<MockGraphDataCell>(
+        std::vector<std::vector<InnerIdType>>{{1, 2}, {0, 2, 3}, {1, 3}, {2}, {}, {}, {}, {}});
+    auto tracker = std::make_shared<DenseDuplicateTracker>(allocator.get());
+    tracker->Resize(8);
+    graph->SetDuplicateTracker(tracker);
+    graph->SetDuplicateId(0, 4);
+    graph->SetDuplicateId(0, 5);
+    graph->SetDuplicateId(1, 6);
+    graph->SetDuplicateId(1, 7);
+
+    auto pool = std::make_shared<VisitedListPool>(1, allocator.get(), 8, allocator.get());
+    BasicSearcher searcher(allocator.get());
+
+    const std::vector<float> label_scores = {5.0F, 1.0F, 3.0F, 2.0F, 0.5F, 6.0F, 0.25F, 4.0F};
+    auto make_dist_func = [&](bool inject_nan = false) -> SearchDistanceBatchFunc {
+        return [&, inject_nan](const int64_t* labels, uint64_t count, float* scores) {
+            for (uint64_t i = 0; i < count; ++i) {
+                if (inject_nan) {
+                    scores[i] = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    scores[i] = label_scores[static_cast<uint64_t>(labels[i] - 100)];
+                }
+            }
+        };
+    };
+
+    SECTION("Custom distance works with null flatten, duplicates, reasoning, and stats") {
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 3;
+        param.topk = 3;
+        param.consider_duplicate = true;
+        param.distance_batch_size = 1;
+        param.distance_batch_func = make_dist_func(false);
+
+        SearchStatistics stats;
+        ReasoningContext reasoning(allocator.get());
+        Vector<int64_t> expected_labels({100, 101, 104, 106}, allocator.get());
+        UnorderedMap<int64_t, InnerIdType> map(allocator.get());
+        for (InnerIdType i = 0; i < 8; ++i) {
+            map[100 + i] = i;
+        }
+        reasoning.InitializeExpectedTargets(expected_labels, map);
+        QueryContext ctx{.alloc = allocator.get(), .stats = &stats, .reasoning_ctx = &reasoning};
+
+        auto vl = pool->TakeOne();
+        auto res = searcher.Search(graph, nullptr, vl, nullptr, param, label_table, &ctx);
+        pool->ReturnOne(vl);
+        REQUIRE(res->Size() == 3);
+        REQUIRE(stats.dist_cmp.load() > 0);
+        std::set<InnerIdType> top_ids;
+        while (!res->Empty()) {
+            top_ids.insert(res->Top().second);
+            res->Pop();
+        }
+        REQUIRE(top_ids == std::set<InnerIdType>{1, 4, 6});
+    }
+
+    SECTION("Custom distance rejects null label_table, zero batch size, and non-finite scores") {
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 2;
+        param.topk = 2;
+        param.distance_batch_func = make_dist_func(false);
+        param.distance_batch_size = 2;
+
+        auto vl = pool->TakeOne();
+        REQUIRE_THROWS_AS(
+            searcher.Search(graph, nullptr, vl, nullptr, param, LabelTablePtr{}, nullptr),
+            VsagException);
+        pool->ReturnOne(vl);
+
+        param.distance_batch_size = 0;
+        vl = pool->TakeOne();
+        REQUIRE_THROWS_AS(searcher.Search(graph, nullptr, vl, nullptr, param, label_table, nullptr),
+                          VsagException);
+        pool->ReturnOne(vl);
+
+        param.distance_batch_size = 2;
+        param.distance_batch_func = make_dist_func(true);
+        vl = pool->TakeOne();
+        REQUIRE_THROWS_AS(searcher.Search(graph, nullptr, vl, nullptr, param, label_table, nullptr),
+                          VsagException);
+        pool->ReturnOne(vl);
+    }
+}
+
+TEST_CASE("BasicSearcher covers executors, timeout, hops_limit, range limit, rescue, and mutex",
+          "[ut][BasicSearcher][controls]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    IndexCommonParam common;
+    common.dim_ = 1;
+    common.allocator_ = allocator;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+
+    const std::vector<float> vectors = {0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, 7.0F};
+    auto flatten = make_tiny_1d_flatten(allocator, vectors);
+    auto graph = std::make_shared<MockGraphDataCell>(std::vector<std::vector<InnerIdType>>{
+        {1, 2, 3}, {2, 4}, {3, 5}, {4, 6}, {5, 7}, {6}, {7}, {}});
+    auto pool = std::make_shared<VisitedListPool>(1, allocator.get(), 8, allocator.get());
+    BasicSearcher searcher(common);
+    float query = 0.0F;
+
+    SECTION("SearchWithPresetComputer supports KNN and RANGE_SEARCH with range_search_limit_size") {
+        auto computer = flatten->FactoryComputer(&query);
+
+        InnerSearchParam knn_param;
+        knn_param.ep = 0;
+        knn_param.ef = 8;
+        knn_param.topk = 3;
+        knn_param.search_mode = KNN_SEARCH;
+        auto vl = pool->TakeOne();
+        auto knn_res = searcher.SearchWithPresetComputer(
+            graph, flatten, vl, &query, knn_param, LabelTablePtr{}, nullptr, nullptr, computer);
+        pool->ReturnOne(vl);
+        REQUIRE(knn_res->Size() == 3);
+
+        InnerSearchParam range_param;
+        range_param.ep = 0;
+        range_param.ef = 8;
+        range_param.radius = 25.0F;
+        range_param.range_search_limit_size = 2;
+        range_param.search_mode = RANGE_SEARCH;
+        vl = pool->TakeOne();
+        auto range_res = searcher.SearchWithPresetComputer(
+            graph, flatten, vl, &query, range_param, LabelTablePtr{}, nullptr, nullptr, computer);
+        pool->ReturnOne(vl);
+        REQUIRE(range_res->Size() == 2);
+    }
+
+    SECTION("Executor attribute filter rejects matching nodes and logs reasoning events") {
+        auto attr_index = AttributeInvertedInterface::MakeInstance(allocator.get(), false);
+        BlackListFilter attr_filter([](LabelType id) -> bool { return id % 2 == 1; });
+        auto exec = std::make_shared<StubAttrExecutor>(allocator.get(), attr_index, &attr_filter);
+
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 8;
+        param.topk = 8;
+        param.executors.push_back(exec);
+
+        ReasoningContext reasoning(allocator.get());
+        Vector<int64_t> expected({0, 1, 2}, allocator.get());
+        UnorderedMap<int64_t, InnerIdType> map(allocator.get());
+        map[0] = 0;
+        map[1] = 1;
+        map[2] = 2;
+        reasoning.InitializeExpectedTargets(expected, map);
+        QueryContext ctx{.alloc = allocator.get(), .reasoning_ctx = &reasoning};
+
+        auto vl = pool->TakeOne();
+        auto res = searcher.Search(graph, flatten, vl, &query, param, LabelTablePtr{}, &ctx);
+        pool->ReturnOne(vl);
+        std::set<InnerIdType> ids;
+        while (!res->Empty()) {
+            ids.insert(res->Top().second);
+            res->Pop();
+        }
+        REQUIRE(ids == std::set<InnerIdType>{0, 2, 4, 6});
+    }
+
+    SECTION("Timeout and hops_limit set stats and reasoning termination") {
+        // Timeout
+        {
+            double elapsed = 0.0;
+            auto timer = std::make_shared<Timer>(&elapsed);
+            timer->SetThreshold(-1.0);
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 8;
+            param.topk = 4;
+            param.time_cost = timer;
+            SearchStatistics stats;
+            ReasoningContext reasoning(allocator.get());
+            QueryContext ctx{
+                .alloc = allocator.get(), .stats = &stats, .reasoning_ctx = &reasoning};
+
+            auto vl = pool->TakeOne();
+            auto res = searcher.Search(graph, flatten, vl, &query, param, LabelTablePtr{}, &ctx);
+            pool->ReturnOne(vl);
+            REQUIRE(stats.is_timeout.load());
+            REQUIRE(reasoning.termination_ == ReasoningTermination::kTimeout);
+            REQUIRE(res->Size() >= 1);
+        }
+
+        // Hops limit
+        {
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 8;
+            param.topk = 4;
+            param.hops_limit = 1;
+            ReasoningContext reasoning(allocator.get());
+            QueryContext ctx{.alloc = allocator.get(), .reasoning_ctx = &reasoning};
+
+            auto vl = pool->TakeOne();
+            auto res = searcher.Search(graph, flatten, vl, &query, param, LabelTablePtr{}, &ctx);
+            pool->ReturnOne(vl);
+            REQUIRE(reasoning.termination_ == ReasoningTermination::kHopsLimitReached);
+            REQUIRE(res->Size() == 1);
+        }
+    }
+
+    SECTION("rescue_deferred expands deferred bridge nodes to reach eligible targets") {
+        // Chain: 0 -> {1, 2}, 1 -> {}, 2 -> {3}, 3 -> {}
+        // Valid only: node 3. With skip_ratio=0 and valid_ratio=0, node 1 is visited (first
+        // neighbor), node 2 is deferred, then rescued when candidate_set runs dry, reaching 3.
+        auto bridge_graph = std::make_shared<MockGraphDataCell>(
+            std::vector<std::vector<InnerIdType>>{{1, 2}, {}, {3}, {}});
+        auto bridge_flatten = make_tiny_1d_flatten(allocator, {0.0F, 1.0F, 2.0F, 3.0F});
+        auto bridge_pool =
+            std::make_shared<VisitedListPool>(1, allocator.get(), 4, allocator.get());
+
+        class ZeroRatioFilter final : public Filter {
+        public:
+            [[nodiscard]] bool
+            CheckValid(int64_t id) const override {
+                return id == 3;
+            }
+            [[nodiscard]] float
+            ValidRatio() const override {
+                return 0.0F;
+            }
+        };
+
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 4;
+        param.topk = 2;
+        param.min_results = 1;
+        param.skip_ratio = 0.0F;
+        param.skip_strategy_type = FilterSearchSkipStrategyType::DETERMINISTIC_ACCUMULATIVE;
+        param.is_inner_id_allowed = std::make_shared<ZeroRatioFilter>();
+
+        auto vl = bridge_pool->TakeOne();
+        auto res = searcher.Search(
+            bridge_graph, bridge_flatten, vl, &query, param, LabelTablePtr{}, nullptr);
+        bridge_pool->ReturnOne(vl);
+        REQUIRE(res->Size() == 1);
+        REQUIRE(res->Top().second == 3);
+    }
+
+    SECTION("SetMutexArray and SetRuntimeParameters(PREFETCH_STRIDE_VISIT) work") {
+        auto mutexes = std::make_shared<PointsMutex>(8, allocator.get());
+        searcher.SetMutexArray(mutexes);
+
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 8;
+        param.topk = 3;
+        searcher.SetMockParameters(graph, flatten, pool, param, 1, 2);
+
+        UnorderedMap<std::string, float> runtime_params(allocator.get());
+        runtime_params[PREFETCH_STRIDE_VISIT] = 2.0F;
+        REQUIRE(searcher.SetRuntimeParameters(runtime_params));
+
+        auto vl = pool->TakeOne();
+        auto res = searcher.Search(graph, flatten, vl, &query, param, LabelTablePtr{}, nullptr);
+        pool->ReturnOne(vl);
+        REQUIRE(res->Size() == 3);
+        searcher.SetMutexArray(nullptr);
+    }
+}
+
+TEST_CASE("BasicSearcher DistanceProviderForGraph overload covers filters, non-finite, and range",
+          "[ut][BasicSearcher][DistanceProvider]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    BasicSearcher searcher(allocator.get());
+    auto graph = std::make_shared<MockGraphDataCell>(
+        std::vector<std::vector<InnerIdType>>{{1, 2, 3}, {2, 4}, {3, 5}, {4, 5}, {5}, {}});
+    auto pool = std::make_shared<VisitedListPool>(1, allocator.get(), 6, allocator.get());
+
+    SECTION("Null graph or null vl returns empty heap") {
+        CustomGraphDistanceProvider provider({0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F});
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 4;
+        param.topk = 2;
+        auto vl = pool->TakeOne();
+        REQUIRE(searcher.Search(nullptr, provider, vl, param, nullptr, nullptr)->Empty());
+        REQUIRE(searcher.Search(graph, provider, nullptr, param, nullptr, nullptr)->Empty());
+        pool->ReturnOne(vl);
+    }
+
+    SECTION("KNN with attr_filter, invalid nodes, non-finite distance, hops_limit, and reasoning") {
+        const float nan_val = std::numeric_limits<float>::quiet_NaN();
+        CustomGraphDistanceProvider provider({10.0F, nan_val, 2.0F, 1.0F, 3.0F, 0.5F},
+                                             {true, true, true, false, true, true});
+        BlackListFilter attr_filter([](LabelType id) -> bool { return id == 0 || id == 4; });
+
+        ReasoningContext reasoning(allocator.get());
+        Vector<int64_t> expected({0, 1, 2, 4, 5}, allocator.get());
+        UnorderedMap<int64_t, InnerIdType> map(allocator.get());
+        for (InnerIdType i = 0; i < 6; ++i) {
+            map[i] = i;
+        }
+        reasoning.InitializeExpectedTargets(expected, map);
+        SearchStatistics stats;
+        QueryContext ctx{.alloc = allocator.get(), .stats = &stats, .reasoning_ctx = &reasoning};
+
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 2;
+        param.topk = 2;
+        param.search_mode = KNN_SEARCH;
+
+        auto vl = pool->TakeOne();
+        auto res = searcher.Search(graph, provider, vl, param, &attr_filter, &ctx);
+        pool->ReturnOne(vl);
+        REQUIRE(res->Size() <= 2);
+        REQUIRE(stats.dist_cmp.load() > 0);
+        REQUIRE(stats.hops.load() > 0);
+
+        // hops_limit stops traversal early
+        param.hops_limit = 1;
+        vl = pool->TakeOne();
+        auto limited = searcher.Search(graph, provider, vl, param, nullptr, &ctx);
+        pool->ReturnOne(vl);
+        REQUIRE(limited->Size() == 1);
+    }
+
+    SECTION("RANGE_SEARCH with ep outside radius, non-finite distance, and limit size") {
+        const float inf_val = std::numeric_limits<float>::infinity();
+        CustomGraphDistanceProvider provider({10.0F, inf_val, 1.0F, 2.0F, 3.0F, 4.0F});
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 6;
+        param.radius = 3.5F;
+        param.range_search_limit_size = 2;
+        param.search_mode = RANGE_SEARCH;
+
+        auto vl = pool->TakeOne();
+        auto res = searcher.Search(graph, provider, vl, param, nullptr, nullptr);
+        pool->ReturnOne(vl);
+        REQUIRE(res->Size() == 2);
+        while (!res->Empty()) {
+            REQUIRE(res->Top().first <= param.radius + THRESHOLD_ERROR);
+            res->Pop();
+        }
+    }
+}
+
+TEST_CASE("BasicSearcher IteratorFilterContext overload covers empty, rescue, hops, and non-finite",
+          "[ut][BasicSearcher][iterator]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    BasicSearcher searcher(allocator.get());
+    float query = 0.0F;
+
+    SECTION("Null graph/flatten and empty non-first iterator return empty heap") {
+        auto flatten = make_tiny_1d_flatten(allocator, {0.0F, 1.0F, 2.0F});
+        auto graph = std::make_shared<MockGraphDataCell>(
+            std::vector<std::vector<InnerIdType>>{{1, 2}, {2}, {}});
+        auto pool = std::make_shared<VisitedListPool>(1, allocator.get(), 3, allocator.get());
+
+        IteratorFilterContext iter_ctx;
+        iter_ctx.init(3, 2, allocator.get());
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 2;
+        param.topk = 2;
+
+        auto vl = pool->TakeOne();
+        REQUIRE(searcher.Search(nullptr, flatten, vl, &query, param, &iter_ctx, nullptr)->Empty());
+        REQUIRE(searcher.Search(graph, nullptr, vl, &query, param, &iter_ctx, nullptr)->Empty());
+
+        iter_ctx.SetOFFFirstUsed();
+        REQUIRE(iter_ctx.Empty());
+        REQUIRE(searcher.Search(graph, flatten, vl, &query, param, &iter_ctx, nullptr)->Empty());
+        pool->ReturnOne(vl);
+    }
+
+    SECTION("rescue_deferred, hops_limit, and non-finite bridge work with IteratorFilterContext") {
+        const float nan_val = std::numeric_limits<float>::quiet_NaN();
+        auto flatten = make_tiny_1d_flatten(allocator, {0.0F, nan_val, 2.0F, 3.0F, 4.0F});
+        auto graph = std::make_shared<MockGraphDataCell>(
+            std::vector<std::vector<InnerIdType>>{{1, 2}, {3}, {4}, {4}, {}});
+        auto pool = std::make_shared<VisitedListPool>(1, allocator.get(), 5, allocator.get());
+
+        // Non-finite bridge + hops_limit
+        {
+            IteratorFilterContext iter_ctx;
+            iter_ctx.init(5, 2, allocator.get());
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 2;
+            param.topk = 2;
+            param.hops_limit = 3;
+            ReasoningContext reasoning(allocator.get());
+            QueryContext ctx{.alloc = allocator.get(), .reasoning_ctx = &reasoning};
+
+            auto vl = pool->TakeOne();
+            auto res = searcher.Search(graph, flatten, vl, &query, param, &iter_ctx, &ctx);
+            pool->ReturnOne(vl);
+            REQUIRE(res->Size() <= 2);
+        }
+
+        // rescue_deferred on iterator overload
+        {
+            auto bridge_flatten = make_tiny_1d_flatten(allocator, {0.0F, 1.0F, 2.0F, 3.0F});
+            auto bridge_graph = std::make_shared<MockGraphDataCell>(
+                std::vector<std::vector<InnerIdType>>{{1, 2}, {}, {3}, {}});
+            auto bridge_pool =
+                std::make_shared<VisitedListPool>(1, allocator.get(), 4, allocator.get());
+
+            class Target3Filter final : public Filter {
+            public:
+                [[nodiscard]] bool
+                CheckValid(int64_t id) const override {
+                    return id == 3;
+                }
+                [[nodiscard]] float
+                ValidRatio() const override {
+                    return 0.0F;
+                }
+            };
+
+            IteratorFilterContext iter_ctx;
+            iter_ctx.init(4, 4, allocator.get());
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 4;
+            param.topk = 2;
+            param.min_results = 1;
+            param.skip_ratio = 0.0F;
+            param.skip_strategy_type = FilterSearchSkipStrategyType::DETERMINISTIC_ACCUMULATIVE;
+            param.is_inner_id_allowed = std::make_shared<Target3Filter>();
+
+            auto vl = bridge_pool->TakeOne();
+            auto res = searcher.Search(
+                bridge_graph, bridge_flatten, vl, &query, param, &iter_ctx, nullptr);
+            bridge_pool->ReturnOne(vl);
+            REQUIRE(res->Size() == 1);
+            REQUIRE(res->Top().second == 3);
+        }
+    }
+}
+
+TEST_CASE("BasicSearcher PathSeer filters layer-zero neighbors", "[ut][BasicSearcher][pathseer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    BasicSearcher searcher(allocator.get());
+    InnerSearchParam param;
+    param.use_pathseer = true;
+    param.ep = 0;
+    SearchStatistics stats;
+    ReasoningContext reasoning(allocator.get());
+    QueryContext ctx{.alloc = allocator.get(), .stats = &stats, .reasoning_ctx = &reasoning};
+    auto search = [&](const std::vector<float>& points,
+                      const std::vector<std::vector<InnerIdType>>& neighbors,
+                      const std::set<LabelType>& allowed) {
+        auto graph = std::make_shared<MockGraphDataCell>(neighbors);
+        auto flatten = make_tiny_1d_flatten(allocator, points);
+        auto visited = std::make_shared<VisitedList>(points.size(), allocator.get());
+        param.is_inner_id_allowed = std::make_shared<BlackListFilter>(
+            [allowed](LabelType id) { return allowed.count(id) == 0; });
+        const float query = 0.0F;
+        auto result =
+            searcher.Search(graph, flatten, visited, &query, param, LabelTablePtr{}, &ctx);
+        std::set<InnerIdType> ids;
+        while (not result->Empty()) {
+            REQUIRE(ids.insert(result->Top().second).second);
+            result->Pop();
+        }
+        return ids;
+    };
+
+    SECTION("a skipped non-member remains reachable from a matching parent") {
+        // With the result heap already full, 1 -> 3 must be skipped. Visiting 3 through
+        // 2 -> 3 on the next hop is the only way to reach the nearest matching node 4.
+        param.ef = 1;
+        param.topk = 1;
+        Vector<int64_t> labels(allocator.get());
+        labels.push_back(3);
+        UnorderedMap<int64_t, InnerIdType> mapping(allocator.get());
+        mapping[3] = 3;
+        reasoning.InitializeExpectedTargets(labels, mapping);
+        const auto ids = search({5, 3, 4, 2, 1}, {{1, 2}, {3}, {3}, {4}, {}}, {0, 2, 4});
+        REQUIRE(ids == std::set<InnerIdType>{4});
+        REQUIRE(reasoning.expected_traces_.at(3).visited_at_hop == 3);
+    }
+
+    SECTION("the second-hop budget counts inspected slots including visited IDs") {
+        // Only expand 0. The first neighbor's list exhausts the two-slot budget with
+        // the already visited entry point and member 3. Closer member 4 must wait.
+        param.ef = 2;
+        param.topk = 2;
+        param.hops_limit = 2;
+        const auto ids = search({5, 3, 4, 2, 1}, {{1, 2}, {0, 3}, {4}, {}, {}}, {3, 4});
+        REQUIRE(ids == std::set<InnerIdType>{3});
+        REQUIRE(stats.dist_cmp.load() == 4);
+    }
+
+    SECTION("second-hop candidates are filtered and scored at most once") {
+        param.ef = 3;
+        param.topk = 3;
+        param.hops_limit = 2;
+        const auto ids = search({6, 5, 4, 3, 2, 1}, {{1, 2, 3}, {4}, {4}, {5}, {}, {}}, {4});
+        REQUIRE(ids == std::set<InnerIdType>{4});
+        REQUIRE(stats.dist_cmp.load() == 5);
+    }
+
+    SECTION("one-hop traversal crosses rejected bridges when fewer than k nodes match") {
+        param.ef = 8;
+        param.min_results = 4;
+        param.topk = 4;
+        const bool known_count = GENERATE(false, true);
+        CAPTURE(known_count);
+        if (known_count) {
+            param.pathseer_valid_count = 2;
+        }
+        // At 0 and 3, the list of node 1 spends the entire two-hop budget on visited
+        // nodes. Finding the other match requires following the rejected chain 2 -> 3 -> 4.
+        const auto ids = search({0, 1, 2, 3, 4, 5}, {{1, 2}, {0, 2}, {3}, {1, 4}, {5}, {}}, {0, 5});
+        REQUIRE(ids == std::set<InnerIdType>{0, 5});
+    }
+
+    SECTION("a known eligible count below ef allows distance termination") {
+        param.ef = 8;
+        param.topk = 2;
+        param.pathseer_valid_count = 2;
+        const auto ids =
+            search({0, 1, 2, 3, 4, 5, 6, 7}, {{1}, {2}, {3}, {4}, {5}, {6}, {7}, {}}, {0, 1});
+        REQUIRE(ids == std::set<InnerIdType>{0, 1});
+        REQUIRE(reasoning.termination_ == ReasoningTermination::kLowerBoundReached);
+        REQUIRE(stats.dist_cmp.load() == 3);
+    }
 }

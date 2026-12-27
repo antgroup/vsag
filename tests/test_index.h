@@ -170,6 +170,18 @@ public:
                   const KnnHitCounter& count_knn_hits = {});
 
     static void
+    TestConcurrentKnnRangeAndFilter(const IndexPtr& index,
+                                    const TestDatasetPtr& dataset,
+                                    const std::string& search_param,
+                                    float recall,
+                                    bool support_filter_obj = false) {
+        TestConcurrentKnnSearch(index, dataset, search_param, recall, true);
+        TestRangeSearch(index, dataset, search_param, recall, 10, true);
+        TestRangeSearch(index, dataset, search_param, recall / 2.0, 5, true);
+        TestFilterSearch(index, dataset, search_param, recall, true, support_filter_obj);
+    }
+
+    static void
     TestKnnSearchCompare(const IndexPtr& index_weak,
                          const IndexPtr& index_strong,
                          const TestDatasetPtr& dataset,
@@ -276,6 +288,26 @@ public:
                            const std::string& search_param,
                            const std::string& index_name,
                            bool expected_success = true);
+
+    template <typename CreateIndex>
+    static void
+    TestPersistenceRoundTrips(const IndexPtr& index,
+                              const TestDatasetPtr& dataset,
+                              const std::string& search_param,
+                              const std::string& index_name,
+                              CreateIndex create_index,
+                              bool write_func) {
+        auto restored = create_index();
+        TestSerializeFile(index, restored, dataset, search_param, true);
+        restored = create_index();
+        TestSerializeBinarySet(index, restored, dataset, search_param, true);
+        restored = create_index();
+        TestSerializeReaderSet(index, restored, dataset, search_param, index_name, true);
+        if (write_func) {
+            restored = create_index();
+            TestSerializeWriteFunc(index, restored, dataset, search_param, true);
+        }
+    }
 
     static void
     TestConcurrentKnnSearch(const IndexPtr& index,

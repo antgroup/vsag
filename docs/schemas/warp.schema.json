@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/warp.schema.json",
+  "title": "VSAG WARP Index Parameters",
+  "description": "Build and search JSON Schema definitions for the Tier 2 'warp' exact multi-vector MaxSim index (C++).",
+  "x-vsag-tier": 2,
+  "$defs": {
+    "index_param": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional WARP build parameters nested under 'index_param' (strictly restricted to these four keys).",
+      "x-vsag-tier": 2,
+      "properties": {
+        "base_quantization_type": {
+          "type": "string",
+          "enum": ["fp32", "fp16", "bf16", "sq8_uniform", "int8"],
+          "default": "fp32",
+          "description": "Multi-vector token storage codec.",
+          "x-vsag-tier": 2
+        },
+        "base_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_general",
+          "default": "block_memory_io",
+          "description": "Token store IO backend.",
+          "x-vsag-tier": 2
+        },
+        "base_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "description": "Backing file path when base_io_type uses disk storage.",
+          "x-vsag-tier": 2
+        },
+        "resize_increase_count_bit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 31,
+          "default": 10,
+          "description": "Log2 of document-slot capacity growth batch size in [1, 31].",
+          "x-vsag-tier": 2
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dtype", "metric_type", "dim"],
+      "description": "CreateIndex('warp', ...) JSON configuration envelope ('index_param' is optional).",
+      "x-vsag-tier": 2,
+      "properties": {
+        "dtype": {
+          "type": "string",
+          "enum": ["float32", "float16"],
+          "description": "Token scalar type for WARP.",
+          "x-vsag-tier": 2
+        },
+        "metric_type": {
+          "type": "string",
+          "enum": ["ip", "l2"],
+          "description": "Per-token MaxSim metric ('ip' or 'l2'; 'cosine' is unsupported).",
+          "x-vsag-tier": 2
+        },
+        "dim": {
+          "$ref": "common.schema.json#/$defs/dim"
+        },
+        "repr": {
+          "type": "string",
+          "enum": ["multi_vector", "dense"],
+          "description": "Optional record layout ('multi_vector' documents multi-vector layout explicitly).",
+          "x-vsag-tier": 2
+        },
+        "extra_info_size": {
+          "type": "integer",
+          "const": 0,
+          "default": 0,
+          "description": "WARP does not store per-document extra_info.",
+          "x-vsag-tier": 2
+        },
+        "use_old_serial_format": {
+          "$ref": "common.schema.json#/$defs/use_old_serial_format"
+        },
+        "index_param": {
+          "$ref": "#/$defs/index_param"
+        }
+      }
+    },
+    "search": {
+      "$ref": "brute_force.schema.json#/$defs/search",
+      "description": "WARP uses root-level search parameters (such as '{\"parallelism\": 4}') or 'brute_force'; do not nest under 'warp'."
+    }
+  },
+  "$ref": "#/$defs/build"
+}

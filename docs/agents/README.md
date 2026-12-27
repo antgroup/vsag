@@ -7,7 +7,7 @@ key-facts:
   - Sub-docs are the single source of truth for their topic
 related:
   - ../../AGENTS.md
-last-reviewed: 2026-05-12
+last-reviewed: 2026-12-22
 -->
 
 # Agent Operating Docs
@@ -23,7 +23,10 @@ the full context for a given topic.
 | [`coding-standards.md`](coding-standards.md) | C++ style, layout rules, common code patterns, testing expectations. |
 | [`contribution-workflow.md`](contribution-workflow.md) | Branching, commit messages, DCO, `Assisted-by`, PR labels, docs sync. |
 | [`filing-issues.md`](filing-issues.md) | How agents draft and submit GitHub issues for VSAG. |
+| [`ci-routing.md`](ci-routing.md) | Community/team CI routing, Python wheel lanes, activation, and rollback. |
+| [`daily-regression.md`](daily-regression.md) | Nightly regression budget, weekly rotation, and Python installed-wheel matrix. |
 | [`docs-map.md`](docs-map.md) | Map of the repository's markdown documentation and how the pieces relate. |
+| [`docs-style-guide.md`](docs-style-guide.md) | Plain technical writing rules, 3+1 feature tiering, `<!-- vsag-doc -->` metadata contract, and page templates. |
 
 ## How to use these docs as an agent
 

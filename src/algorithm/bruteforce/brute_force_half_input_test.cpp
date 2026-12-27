@@ -40,6 +40,8 @@ TEST_CASE("BruteForce native half FP32 storage exposes lossless public raw expor
         REQUIRE(added.has_value());
         REQUIRE(added.value().empty());
         const int64_t labels[] = {rows.ids[3], rows.ids[0]};
+        REQUIRE_FALSE(index->CalcDistanceById(rows.fp32.data(), labels[0]).has_value());
+        REQUIRE_FALSE(index->CalcDistancesById(rows.fp32.data(), labels, 2).has_value());
         auto result = index->GetRawVectorByIds(labels, 2);
         REQUIRE(result.has_value());
         REQUIRE(result.value()->GetNumElements() == 2);

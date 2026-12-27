@@ -13,7 +13,29 @@ from pathlib import Path
 
 import daily_plan as dp
 
-PARAMETER_SOURCES = ("tests/test_pyramid.cpp", "tests/test_sindi.cpp")
+PARAMETER_SOURCES = (
+    "tests/index/pyramid/test_pyramid_analyzer.cpp",
+    "tests/index/pyramid/test_pyramid_build.cpp",
+    "tests/index/pyramid/test_pyramid_build_cache.cpp",
+    "tests/index/pyramid/test_pyramid_cache_duplicate_classes.cpp",
+    "tests/index/pyramid/test_pyramid_cache_duplicates.cpp",
+    "tests/index/pyramid/test_pyramid_cache_multi_path.cpp",
+    "tests/index/pyramid/test_pyramid_duplicates.cpp",
+    "tests/index/pyramid/test_pyramid_multi_hierarchy.cpp",
+    "tests/index/pyramid/test_pyramid_multi_path.cpp",
+    "tests/index/pyramid/test_pyramid_persistence.cpp",
+    "tests/index/pyramid/test_pyramid_quantization.cpp",
+    "tests/index/pyramid/test_pyramid_search.cpp",
+    "tests/index/sindi/test_sindi_analysis.cpp",
+    "tests/index/sindi/test_sindi_build.cpp",
+    "tests/index/sindi/test_sindi_concurrency.cpp",
+    "tests/index/sindi/test_sindi_persistence.cpp",
+    "tests/index/sindi/test_sindi_reasoning.cpp",
+    "tests/index/sindi/test_sindi_remove.cpp",
+    "tests/index/sindi/test_sindi_threshold.cpp",
+    "tests/index/sindi/test_sindi_timeout.cpp",
+    "tests/index/sindi/test_sindi_validation.cpp",
+)
 
 # Ignore comments/literals while locating punctuation, preserving line offsets.
 TOKEN = re.compile(r'R"(?P<raw_delim>[^ ()\t\r\n]{0,16})\(.*?\)(?P=raw_delim)"|//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_][A-Za-z_0-9]*|[^\s]', re.S)

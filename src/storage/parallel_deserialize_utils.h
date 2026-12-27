@@ -26,6 +26,8 @@
 #include <vector>
 
 #include "impl/logger/logger.h"
+#include "impl/thread_pool/default_thread_pool.h"
+#include "impl/thread_pool/safe_thread_pool.h"
 #include "vsag/deserialize_reader.h"
 #include "vsag/thread_pool.h"
 #include "vsag_exception.h"
@@ -221,8 +223,11 @@ public:
     /// expected_tasks must be the exact task count: the reservation keeps
     /// Submit from reallocating, which would otherwise be able to throw while
     /// tasks are already running.
-    TaskBatch(ThreadPool& pool, size_t expected_tasks) : pool_(pool) {
-        futures_.reserve(expected_tasks);
+    TaskBatch(ThreadPool& pool, size_t expected_tasks)
+        : pool_(pool), run_inline_(is_current_pool_thread(pool)) {
+        if (!run_inline_) {
+            futures_.reserve(expected_tasks);
+        }
     }
 
     ~TaskBatch() noexcept(false) {
@@ -251,6 +256,14 @@ public:
     template <class Fn>
     void
     Submit(Fn&& task) {
+        if (run_inline_) {
+            try {
+                task();
+            } catch (...) {
+                error_.Capture();
+            }
+            return;
+        }
         futures_.push_back(pool_.Enqueue([this, task = std::forward<Fn>(task)]() {
             try {
                 task();
@@ -273,6 +286,17 @@ public:
     }
 
 private:
+    static bool
+    is_current_pool_thread(const ThreadPool& pool) {
+        if (const auto* safe = dynamic_cast<const SafeThreadPool*>(&pool)) {
+            return safe->IsCurrentThread();
+        }
+        if (const auto* def = dynamic_cast<const DefaultThreadPool*>(&pool)) {
+            return def->IsCurrentThread();
+        }
+        return false;
+    }
+
     ThreadPool& pool_;
     // std::vector rather than the allocator-aware Vector on purpose, same as
     // the scratch buffers above: futures are move-only task machinery, not
@@ -280,6 +304,7 @@ private:
     // no handle to an index allocator.
     std::vector<std::future<void>> futures_;
     FirstTaskError error_;
+    bool run_inline_{false};
     bool ran_{false};
 };
 

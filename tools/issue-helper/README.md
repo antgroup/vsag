@@ -25,21 +25,21 @@ It does **not** call any LLM directly. It only:
 
 ```bash
 tools/issue-helper/new-issue.sh \
-  --url https://vsag.io/docs/en/indexes/hgraph \
+  --url https://vsag.io/docs/en/indexes/hgraph.html \
   --intent "make build_thread_count adjustable at runtime" \
   --kind feature
 ```
 
 ```bash
 tools/issue-helper/new-issue.sh \
-  --file src/algorithm/hgraph/hgraph_builder.cpp \
+  --file src/algorithm/hgraph/hgraph_build.cpp \
   --intent "segfault when build_thread_count exceeds physical cores" \
   --kind bug                # implies --include-env
 ```
 
 ```bash
 tools/issue-helper/new-issue.sh \
-  --url https://vsag.io/docs/en/indexes/ivf \
+  --url https://vsag.io/docs/en/indexes/ivf.html \
   --intent "default value of nlist in docs disagrees with code" \
   --kind docs
 ```

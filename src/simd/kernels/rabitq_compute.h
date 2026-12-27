@@ -41,8 +41,11 @@ RaBitQFloatBinaryIPImpl(const float* vector,
     }
 
     auto sum = T::zero();
-    auto pos = inv_sqrt_d > 1e-3f ? T::set1(inv_sqrt_d) : T::set1(1.0f);
-    auto neg = inv_sqrt_d > 1e-3f ? T::set1(-inv_sqrt_d) : T::zero();
+    // 1e-3F is the first float above 1e-3, so this preserves the legacy
+    // double comparison (including NaN) without converting the input.
+    const bool signed_bits = inv_sqrt_d >= 1e-3F;
+    auto pos = signed_bits ? T::set1(inv_sqrt_d) : T::set1(1.0f);
+    auto neg = signed_bits ? T::set1(-inv_sqrt_d) : T::zero();
 
     uint64_t d = 0;
     for (; d + W <= dim; d += W) {
@@ -89,8 +92,11 @@ RaBitQFloatBinaryIPBatch4Impl(const float* vector,
         return;
     }
 
-    auto pos = inv_sqrt_d > 1e-3f ? T::set1(inv_sqrt_d) : T::set1(1.0f);
-    auto neg = inv_sqrt_d > 1e-3f ? T::set1(-inv_sqrt_d) : T::zero();
+    // 1e-3F is the first float above 1e-3, so this preserves the legacy
+    // double comparison (including NaN) without converting the input.
+    const bool signed_bits = inv_sqrt_d >= 1e-3F;
+    auto pos = signed_bits ? T::set1(inv_sqrt_d) : T::set1(1.0f);
+    auto neg = signed_bits ? T::set1(-inv_sqrt_d) : T::zero();
     typename T::FloatVec sums[4] = {T::zero(), T::zero(), T::zero(), T::zero()};
     const uint8_t* all_bits[4] = {bits1, bits2, bits3, bits4};
 

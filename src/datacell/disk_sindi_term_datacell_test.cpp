@@ -28,6 +28,7 @@
 #include "index_common_param.h"
 #include "inner_string_params.h"
 #include "io/common/io_parameter.h"
+#include "io/reader_io/reader_io_parameter.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "unittest.h"
@@ -633,4 +634,479 @@ TEST_CASE("DiskSindiTermDataCell LRU eviction and query lifetime", "[ut][DiskSin
     REQUIRE(after_rebind > before_rebind);
     load(1);
     REQUIRE(reader->read_count == after_rebind + 1);
+}
+
+namespace {
+
+class FailingMultiReadReader : public StringReader {
+public:
+    using StringReader::StringReader;
+
+    bool
+    MultiRead(uint8_t* /*dest*/,
+              const uint64_t* /*lens*/,
+              const uint64_t* /*offsets*/,
+              uint64_t /*count*/) override {
+        if (fail_multiread) {
+            return false;
+        }
+        return false;
+    }
+
+    bool fail_multiread{true};
+};
+
+class EvenLimitFilter : public Filter {
+public:
+    explicit EvenLimitFilter(uint64_t* remaining = nullptr) : remaining_(remaining) {
+    }
+
+    bool
+    CheckValid(int64_t id) const override {
+        if (remaining_ != nullptr && *remaining_ > 0) {
+            --(*remaining_);
+        }
+        return (id % 2) == 0;
+    }
+
+private:
+    uint64_t* remaining_{nullptr};
+};
+
+}  // namespace
+
+TEST_CASE("DiskSindiTermDataCell covers serialize, IO rebind, search, and heap paths",
+          "[ut][DiskSindiTermDataCell]") {
+    fixtures::TempDir dir("disk_sindi_comprehensive");
+    constexpr uint32_t term_id_limit = 16;
+    constexpr uint32_t window_size = 4;
+
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto* allocator = common.allocator_.get();
+
+    // Build source with 2 windows (docs 0..3 in window 0; doc 5 in window 1).
+    MutableSindiTermDataCell source(term_id_limit,
+                                    window_size,
+                                    allocator,
+                                    SparseValueQuantizationType::FP32,
+                                    std::make_shared<QuantizationParams>());
+    for (uint32_t doc = 0; doc < 4; ++doc) {
+        uint32_t tids[] = {1, 2};
+        float tvals[] = {static_cast<float>(doc + 1), static_cast<float>(doc + 1) * 0.5F};
+        SparseVector v{2, tids, tvals};
+        source.InsertVector(v, doc);
+    }
+    {
+        uint32_t tids[] = {2};
+        float tvals[] = {2.0F};
+        SparseVector v{1, tids, tvals};
+        source.InsertVector(v, 5);
+    }
+    source.Finalize();
+
+    const uint32_t term_dict_count = source.GetTermDictCount();
+    std::stringstream serialized_stream;
+    IOStreamWriter writer(serialized_stream);
+    source.SerializeTermLayout(writer, term_dict_count);
+    const std::string serialized_bytes = serialized_stream.str();
+
+    SECTION(
+        "unbound serialize, LoadQueryTermBuffers, SetIO before deserialize, and ReaderIO rebind") {
+        auto buf_io = IOParameter::GetIOParameterByJson(JsonType::Parse(fmt::format(
+            R"({{"type":"buffer_io","file_path":"{}"}})", dir.GenerateRandomFile(true))));
+        auto unbound =
+            DiskSindiTermDataCellInterface::MakeInstance(term_id_limit,
+                                                         allocator,
+                                                         SparseValueQuantizationType::FP32,
+                                                         nullptr,
+                                                         window_size,
+                                                         buf_io,
+                                                         common);
+
+        Vector<uint32_t> qterms(allocator);
+        qterms.push_back(1);
+        REQUIRE(unbound->LoadQueryTermBuffers(qterms).empty());
+
+        std::stringstream empty_out;
+        IOStreamWriter empty_writer(empty_out);
+        REQUIRE_NOTHROW(unbound->SerializeTermLayout(empty_writer, 0));
+        REQUIRE_THROWS_AS(unbound->SerializeTermLayout(empty_writer, 1), VsagException);
+
+        // SetIO on unbound ReaderIO binds payload_layout_ from scratch.
+        auto empty_reader_io =
+            IOParameter::GetIOParameterByJson(JsonType::Parse(R"({"type":"reader_io"})"));
+        auto reader_cell =
+            DiskSindiTermDataCellInterface::MakeInstance(term_id_limit,
+                                                         allocator,
+                                                         SparseValueQuantizationType::FP32,
+                                                         nullptr,
+                                                         window_size,
+                                                         empty_reader_io,
+                                                         common);
+        auto empty_str_reader = std::make_shared<StringReader>(std::string{});
+        REQUIRE_NOTHROW(reader_cell->SetIO(empty_str_reader));
+        auto str_reader = std::make_shared<StringReader>(serialized_bytes);
+
+        // Re-deserializing a ReaderIO cell with null reader hits init_io early return.
+        auto null_reader_cell =
+            DiskSindiTermDataCellInterface::MakeInstance(term_id_limit,
+                                                         allocator,
+                                                         SparseValueQuantizationType::FP32,
+                                                         nullptr,
+                                                         window_size,
+                                                         empty_reader_io,
+                                                         common);
+        {
+            std::stringstream ss1(serialized_bytes);
+            IOStreamReader r1(ss1);
+            REQUIRE_NOTHROW(null_reader_cell->DeserializeTermLayout(r1, 2, 6));
+        }
+        {
+            std::stringstream ss2(serialized_bytes);
+            IOStreamReader r2(ss2);
+            REQUIRE_NOTHROW(null_reader_cell->DeserializeTermLayout(r2, 2, 6));
+        }
+
+        // Pre-populated ReaderIOParameter with non-null reader hits init_io InitIO on first & second deserialize.
+        auto populated_param = std::make_shared<ReaderIOParameter>();
+        populated_param->reader = str_reader;
+        auto prebound_cell =
+            DiskSindiTermDataCellInterface::MakeInstance(term_id_limit,
+                                                         allocator,
+                                                         SparseValueQuantizationType::FP32,
+                                                         nullptr,
+                                                         window_size,
+                                                         populated_param,
+                                                         common);
+        {
+            std::stringstream ss1(serialized_bytes);
+            IOStreamReader r1(ss1);
+            REQUIRE_NOTHROW(prebound_cell->DeserializeTermLayout(r1, 2, 6));
+        }
+        {
+            std::stringstream ss2(serialized_bytes);
+            IOStreamReader r2(ss2);
+            REQUIRE_NOTHROW(prebound_cell->DeserializeTermLayout(r2, 2, 6));
+        }
+
+        // MultiRead failure throws INTERNAL_ERROR in LoadQueryTermBuffers.
+        auto failing_cell =
+            DiskSindiTermDataCellInterface::MakeInstance(term_id_limit,
+                                                         allocator,
+                                                         SparseValueQuantizationType::FP32,
+                                                         nullptr,
+                                                         window_size,
+                                                         empty_reader_io,
+                                                         common);
+        {
+            std::stringstream ss(serialized_bytes);
+            IOStreamReader r(ss);
+            REQUIRE_NOTHROW(failing_cell->DeserializeTermLayout(r, 2, 6));
+        }
+        auto failing_reader = std::make_shared<FailingMultiReadReader>(serialized_bytes);
+        REQUIRE_NOTHROW(failing_cell->SetIO(failing_reader));
+        REQUIRE_THROWS_AS(failing_cell->LoadQueryTermBuffers(qterms), VsagException);
+    }
+
+    SECTION(
+        "bound serialize, QueryWindow/GetSparseVector/CalcDistance edges, and heap insertion "
+        "modes") {
+        auto buf_io = IOParameter::GetIOParameterByJson(JsonType::Parse(fmt::format(
+            R"({{"type":"buffer_io","file_path":"{}"}})", dir.GenerateRandomFile(true))));
+        auto disk = DiskSindiTermDataCellInterface::MakeInstance(term_id_limit,
+                                                                 allocator,
+                                                                 SparseValueQuantizationType::FP32,
+                                                                 nullptr,
+                                                                 window_size,
+                                                                 buf_io,
+                                                                 common);
+        {
+            std::stringstream ss(serialized_bytes);
+            IOStreamReader r(ss);
+            disk->DeserializeTermLayout(r, 2, 6);
+        }
+
+        // Bound SerializeTermLayout.
+        std::stringstream reserialized;
+        IOStreamWriter rw(reserialized);
+        REQUIRE_NOTHROW(disk->SerializeTermLayout(rw, term_dict_count));
+        REQUIRE_THROWS_AS(disk->SerializeTermLayout(rw, term_dict_count + 1), VsagException);
+
+        // Load terms {1, 2}.
+        Vector<uint32_t> loaded_terms(allocator);
+        loaded_terms.push_back(1);
+        loaded_terms.push_back(2);
+        SindiQueryContext qctx(allocator);
+        qctx.query_term_buffers = disk->LoadQueryTermBuffers(loaded_terms);
+
+        // Query containing terms {1, 2, 9} where term 9 is missing from buffers.
+        uint32_t q_ids[] = {1, 2, 9};
+        float q_vals[] = {1.0F, 1.0F, 1.0F};
+        SparseVector q_vec{3, q_ids, q_vals};
+        SINDIV2SearchParameter sp;
+        auto computer = std::make_shared<SparseTermComputer>(q_vec, sp, allocator, 2);
+
+        // QueryWindow edge cases: missing term 9, out-of-range window 5, empty window 1 for term 1.
+        std::array<float, window_size> dists{};
+        disk->QueryWindow(dists.data(), 5, computer, false, qctx);
+        disk->QueryWindow(dists.data(), 1, computer, false, qctx);
+
+        // GetSparseVector edge cases: out-of-range window & doc with no terms.
+        SparseVector empty_sv;
+        disk->GetSparseVector(20, &empty_sv, allocator);
+        REQUIRE(empty_sv.len_ == 0);
+        REQUIRE(empty_sv.ids_ == nullptr);
+        REQUIRE(empty_sv.vals_ == nullptr);
+        disk->GetSparseVector(4, &empty_sv, allocator);
+        REQUIRE(empty_sv.len_ == 0);
+
+        // CalcDistanceByInnerId edge cases: missing term 9 & out-of-range window & valid doc 0.
+        REQUIRE(disk->CalcDistanceByInnerId(computer, 20, qctx.query_term_buffers) == 1.0F);
+        REQUIRE(disk->CalcDistanceByInnerId(computer, 0, qctx.query_term_buffers) < 1.0F);
+
+        ReasoningContext reasoning_ctx(allocator);
+        auto make_heap = [&]() {
+            return MaxHeap{CompareByFirst{}, Vector<std::pair<float, InnerIdType>>(allocator)};
+        };
+
+        // 1. InsertHeapByWindow: KNN_SEARCH + PURE (with threshold reject, fill, eviction, reasoning_ctx,
+        //    already-full heap, missing term, and out-of-range window).
+        {
+            InnerSearchParam param;
+            param.ef = 2;
+            param.enable_reorder = false;
+            param.distance_threshold = 0.5F;
+            param.reasoning_ctx = &reasoning_ctx;
+
+            auto heap = make_heap();
+            std::array<float, window_size> w_dists{-0.2F, -1.0F, -2.0F, -3.0F};
+            REQUIRE_FALSE(disk->InsertHeapByWindow(w_dists.data(),
+                                                   0,
+                                                   computer,
+                                                   heap,
+                                                   param,
+                                                   0,
+                                                   InnerSearchMode::KNN_SEARCH,
+                                                   false,
+                                                   qctx));
+            REQUIRE(heap.size() == 2);
+
+            // Already-full heap + threshold reject in insert_candidate_into_heap + out-of-range window.
+            w_dists = {-0.1F, -4.0F, -0.2F, -5.0F};
+            REQUIRE_FALSE(disk->InsertHeapByWindow(w_dists.data(),
+                                                   0,
+                                                   computer,
+                                                   heap,
+                                                   param,
+                                                   0,
+                                                   InnerSearchMode::KNN_SEARCH,
+                                                   false,
+                                                   qctx));
+            REQUIRE_FALSE(disk->InsertHeapByWindow(w_dists.data(),
+                                                   5,
+                                                   computer,
+                                                   heap,
+                                                   param,
+                                                   0,
+                                                   InnerSearchMode::KNN_SEARCH,
+                                                   false,
+                                                   qctx));
+        }
+
+        // 2. InsertHeapByWindow: KNN_SEARCH + WITH_FILTER (filter reject in initial fill & second loop).
+        {
+            InnerSearchParam param;
+            param.ef = 1;
+            param.is_inner_id_allowed = std::make_shared<EvenLimitFilter>();
+            param.reasoning_ctx = &reasoning_ctx;
+
+            auto heap = make_heap();
+            std::array<float, window_size> w_dists{-0.5F, -1.0F, -4.0F, -5.0F};
+            // Swap order by testing doc 1 rejected in fill if doc 0 has dist 0.0 (not < 0).
+            w_dists = {0.0F, -1.0F, -0.5F, -5.0F};
+            REQUIRE_FALSE(disk->InsertHeapByWindow(w_dists.data(),
+                                                   0,
+                                                   computer,
+                                                   heap,
+                                                   param,
+                                                   0,
+                                                   InnerSearchMode::KNN_SEARCH,
+                                                   true,
+                                                   qctx));
+            REQUIRE(heap.size() == 1);
+            REQUIRE(heap.top().second == 2);
+        }
+
+        // 3. InsertHeapByWindow: KNN_SEARCH + WITH_FILTER_LIMIT (early return in initial fill & second loop).
+        {
+            uint64_t remaining = 1;
+            InnerSearchParam param;
+            param.ef = 2;
+            param.is_inner_id_allowed = std::make_shared<EvenLimitFilter>(&remaining);
+            param.reasoning_ctx = &reasoning_ctx;
+
+            auto heap = make_heap();
+            std::array<float, window_size> w_dists{-1.0F, -2.0F, -3.0F, -4.0F};
+            REQUIRE(disk->InsertHeapByWindow(w_dists.data(),
+                                             0,
+                                             computer,
+                                             heap,
+                                             param,
+                                             0,
+                                             InnerSearchMode::KNN_SEARCH,
+                                             true,
+                                             qctx,
+                                             &remaining));
+
+            // Full heap -> hits second-loop limit check.
+            remaining = 1;
+            param.ef = 1;
+            auto full_heap = make_heap();
+            full_heap.emplace(-0.5F, 0);
+            w_dists = {-1.0F, -2.0F, -3.0F, -4.0F};
+            REQUIRE(disk->InsertHeapByWindow(w_dists.data(),
+                                             0,
+                                             computer,
+                                             full_heap,
+                                             param,
+                                             0,
+                                             InnerSearchMode::KNN_SEARCH,
+                                             true,
+                                             qctx,
+                                             &remaining));
+        }
+
+        // 4. InsertHeapByWindow: RANGE_SEARCH (PURE, WITH_FILTER, WITH_FILTER_LIMIT; duplicate id across terms 1 & 2).
+        {
+            InnerSearchParam param;
+            param.radius = 0.5F;
+            param.reasoning_ctx = &reasoning_ctx;
+
+            auto heap_pure = make_heap();
+            std::array<float, window_size> w_dists{-1.0F, -2.0F, -0.1F, -3.0F};
+            REQUIRE_FALSE(disk->InsertHeapByWindow(w_dists.data(),
+                                                   0,
+                                                   computer,
+                                                   heap_pure,
+                                                   param,
+                                                   0,
+                                                   InnerSearchMode::RANGE_SEARCH,
+                                                   false,
+                                                   qctx));
+            REQUIRE(heap_pure.size() == 3);
+
+            param.is_inner_id_allowed = std::make_shared<EvenLimitFilter>();
+            auto heap_filt = make_heap();
+            w_dists = {-1.0F, -2.0F, -3.0F, -4.0F};
+            REQUIRE_FALSE(disk->InsertHeapByWindow(w_dists.data(),
+                                                   0,
+                                                   computer,
+                                                   heap_filt,
+                                                   param,
+                                                   0,
+                                                   InnerSearchMode::RANGE_SEARCH,
+                                                   true,
+                                                   qctx));
+            REQUIRE(heap_filt.size() == 2);
+
+            uint64_t remaining = 1;
+            param.is_inner_id_allowed = std::make_shared<EvenLimitFilter>(&remaining);
+            auto heap_lim = make_heap();
+            w_dists = {-1.0F, -2.0F, -3.0F, -4.0F};
+            REQUIRE(disk->InsertHeapByWindow(w_dists.data(),
+                                             0,
+                                             computer,
+                                             heap_lim,
+                                             param,
+                                             0,
+                                             InnerSearchMode::RANGE_SEARCH,
+                                             true,
+                                             qctx,
+                                             &remaining));
+        }
+
+        // 5. InsertHeapByDists: KNN_SEARCH (full heap, WITH_FILTER_LIMIT) & RANGE_SEARCH (PURE, WITH_FILTER, WITH_FILTER_LIMIT).
+        {
+            InnerSearchParam param;
+            param.ef = 1;
+            param.radius = 0.5F;
+            param.reasoning_ctx = &reasoning_ctx;
+
+            auto full_heap = make_heap();
+            full_heap.emplace(-0.5F, 0);
+            std::array<float, window_size> d_dists{-1.0F, -2.0F, -3.0F, -4.0F};
+            REQUIRE_FALSE(disk->InsertHeapByDists(d_dists.data(),
+                                                  window_size,
+                                                  full_heap,
+                                                  param,
+                                                  0,
+                                                  InnerSearchMode::KNN_SEARCH,
+                                                  false));
+
+            uint64_t remaining = 1;
+            param.ef = 2;
+            param.is_inner_id_allowed = std::make_shared<EvenLimitFilter>(&remaining);
+            auto lim_heap_1 = make_heap();
+            d_dists = {-1.0F, -2.0F, -3.0F, -4.0F};
+            REQUIRE(disk->InsertHeapByDists(d_dists.data(),
+                                            window_size,
+                                            lim_heap_1,
+                                            param,
+                                            0,
+                                            InnerSearchMode::KNN_SEARCH,
+                                            true,
+                                            &remaining));
+
+            remaining = 1;
+            param.ef = 1;
+            auto lim_heap_2 = make_heap();
+            lim_heap_2.emplace(-0.5F, 0);
+            d_dists = {-1.0F, -2.0F, -3.0F, -4.0F};
+            REQUIRE(disk->InsertHeapByDists(d_dists.data(),
+                                            window_size,
+                                            lim_heap_2,
+                                            param,
+                                            0,
+                                            InnerSearchMode::KNN_SEARCH,
+                                            true,
+                                            &remaining));
+
+            auto range_pure = make_heap();
+            d_dists = {-1.0F, -2.0F, -0.1F, -3.0F};
+            REQUIRE_FALSE(disk->InsertHeapByDists(d_dists.data(),
+                                                  window_size,
+                                                  range_pure,
+                                                  param,
+                                                  0,
+                                                  InnerSearchMode::RANGE_SEARCH,
+                                                  false));
+            REQUIRE(range_pure.size() == 3);
+
+            param.is_inner_id_allowed = std::make_shared<EvenLimitFilter>();
+            auto range_filt = make_heap();
+            d_dists = {-1.0F, -2.0F, -3.0F, -4.0F};
+            REQUIRE_FALSE(disk->InsertHeapByDists(d_dists.data(),
+                                                  window_size,
+                                                  range_filt,
+                                                  param,
+                                                  0,
+                                                  InnerSearchMode::RANGE_SEARCH,
+                                                  true));
+            REQUIRE(range_filt.size() == 2);
+
+            remaining = 1;
+            param.is_inner_id_allowed = std::make_shared<EvenLimitFilter>(&remaining);
+            auto range_lim = make_heap();
+            d_dists = {-1.0F, -2.0F, -3.0F, -4.0F};
+            REQUIRE(disk->InsertHeapByDists(d_dists.data(),
+                                            window_size,
+                                            range_lim,
+                                            param,
+                                            0,
+                                            InnerSearchMode::RANGE_SEARCH,
+                                            true,
+                                            &remaining));
+        }
+    }
 }

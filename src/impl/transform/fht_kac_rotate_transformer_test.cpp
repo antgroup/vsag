@@ -15,11 +15,15 @@
 
 #include "fht_kac_rotate_transformer.h"
 
+#include <cstring>
 #include <iostream>
+#include <sstream>
 
 #include "impl/allocator/safe_allocator.h"
+#include "storage/serialization.h"
 #include "storage/serialization_template_test.h"
 #include "unittest.h"
+#include "vsag_exception.h"
 using namespace vsag;
 
 void
@@ -104,5 +108,34 @@ TEST_CASE("Hadamard Matrix Serialize / Deserialize Test", "[ut][FhtKacRotator]")
         test_serializion(rom1, rom2);
 
         TestSame(rom1, rom2, dim);
+    }
+}
+
+TEST_CASE("FHT rejects an incompatible serialized model", "[ut][FhtKacRotator]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    FhtKacRotator source(allocator.get(), 128);
+    FhtKacRotator target(allocator.get(), 256);
+    source.Train();
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    source.Serialize(writer);
+    IOStreamReader reader(stream);
+    REQUIRE_THROWS_AS(target.Deserialize(reader), VsagException);
+}
+
+TEST_CASE("Hadamard TransformBatch matches Transform", "[ut][FhtKacRotator]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    for (uint64_t dim : {17UL, 128UL}) {
+        FhtKacRotator rom(allocator.get(), static_cast<int64_t>(dim));
+        rom.Train();
+        constexpr uint64_t count = 5;
+        auto vectors = fixtures::generate_vectors(count, dim, false, 11);
+        std::vector<float> batch(count * dim);
+        rom.TransformBatch(vectors.data(), batch.data(), count);
+        std::vector<float> single(dim);
+        for (uint64_t i = 0; i < count; ++i) {
+            rom.Transform(vectors.data() + i * dim, single.data());
+            REQUIRE(std::memcmp(single.data(), batch.data() + i * dim, dim * sizeof(float)) == 0);
+        }
     }
 }

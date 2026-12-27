@@ -309,6 +309,58 @@ public:
 };
 }  // namespace
 
+TEST_CASE("Immutable SINDI full heap matches cancellable insertion across overlapping terms",
+          "[ut][SINDI][ImmutableSindiTermDataCell]") {
+    const bool prefilled = GENERATE(false, true);
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto quantization = std::make_shared<QuantizationParams>();
+    MutableSindiTermDataCell staging(
+        4, 4, allocator.get(), SparseValueQuantizationType::FP32, quantization);
+    uint32_t terms[] = {1, 2};
+    float values[][2] = {{4, 1}, {3, 2}, {2, 6}, {1, 1}};
+    for (uint32_t id = 0; id < 4; ++id) {
+        SparseVector doc{2, terms, values[id]};
+        staging.InsertVector(doc, id);
+    }
+    ImmutableSindiTermDataCell cell(
+        4, 4, false, SparseValueQuantizationType::FP32, quantization, allocator.get());
+    cell.AppendWindow(staging.GetWindow(0));
+    float weights[] = {1, 1};
+    SparseVector query{2, terms, weights};
+    SINDISearchParameter search;
+    search.query_prune_ratio = 0;
+    auto computer = std::make_shared<SparseTermComputer>(query, search, allocator.get());
+    SindiQueryContext context(allocator.get());
+    std::array<float, 4> scores{};
+    cell.QueryWindow(scores.data(), 0, computer, true, context);
+    auto insert = [&](bool cancellable) {
+        auto dists = scores;
+        MaxHeap heap(allocator.get());
+        if (prefilled) {
+            heap.push({-1.0F, 0});
+            heap.push({-2.0F, 1});
+        }
+        InnerSearchParam param;
+        param.ef = param.topk = 2;
+        if (cancellable) {
+            param.scan_cancelled = [] { return false; };
+        }
+        REQUIRE_FALSE(cell.InsertHeapByWindow(
+            dists.data(), 0, computer, heap, param, 4, KNN_SEARCH, false, context));
+        for (float dist : dists) {
+            REQUIRE(dist == 0.0F);
+        }
+        REQUIRE(heap.size() == 2);
+        auto second = heap.top();
+        heap.pop();
+        REQUIRE(heap.top().second == 6);
+        REQUIRE(heap.top().first == -8.0F);
+        REQUIRE(second.first == -5.0F);
+        return second.second;
+    };
+    REQUIRE(insert(false) == insert(true));
+}
+
 TEST_CASE("Immutable SINDI insertion cancels candidate loops and keeps the last accepted result",
           "[ut][SINDI][ImmutableSindiTermDataCell][SINDIScanCancellation]") {
     const bool terms = GENERATE(false, true);
@@ -378,5 +430,99 @@ TEST_CASE("Immutable SINDI insertion cancels candidate loops and keeps the last 
                   : cell.InsertHeapByDists(dists.data(), 32, heap, param, 0, KNN_SEARCH, false);
         REQUIRE(stopped);
         REQUIRE(heap.empty());
+    }
+}
+
+TEST_CASE("SINDI scratch cleanup bounds writes and resets signed residuals",
+          "[ut][SINDI][SINDIV2][SindiScratchClear]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    SindiQueryContext context(allocator.get());
+    std::array<float, 64> dists;
+    dists.fill(7.0F);
+    const std::array<uint16_t, 4> ids{2, 5, 2, 9};
+    context.BeginScratchWindow();
+    context.scratch_ranges_available = true;
+    context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
+    dists[2] = -4.0F;
+    dists[5] = 3.0F;
+    dists[9] = -0.0F;
+    context.ClearWindowScratch(dists.data(), dists.size());
+    for (uint32_t i = 0; i < dists.size(); ++i) {
+        REQUIRE(dists[i] == (i == 2 or i == 5 or i == 9 ? 0.0F : 7.0F));
+    }
+    SECTION("known empty windows write no scratch positions") {
+        context.BeginScratchWindow();
+        context.scratch_ranges_available = true;
+        context.ClearWindowScratch(dists.data(), dists.size());
+        REQUIRE(dists[63] == 7.0F);
+    }
+    SECTION("untracked DataCells retain a full-clear fallback") {
+        context.BeginScratchWindow();
+        context.ClearWindowScratch(dists.data(), dists.size());
+        REQUIRE(std::all_of(dists.begin(), dists.end(), [](float v) { return v == 0.0F; }));
+    }
+    SECTION("dense or duplicate-heavy ranges use bounded contiguous clearing") {
+        context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
+        context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
+        context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
+        context.ClearWindowScratch(dists.data(), dists.size());
+        REQUIRE(std::all_of(dists.begin(), dists.end(), [](float v) { return v == 0.0F; }));
+    }
+}
+
+TEST_CASE("Immutable SINDI scratch tracking follows actual pruned postings",
+          "[ut][SINDI][SINDIV2][SindiScratchClear]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto quantization = std::make_shared<QuantizationParams>();
+    MutableSindiTermDataCell staging(
+        4, 64, allocator.get(), SparseValueQuantizationType::FP32, quantization);
+    uint32_t term = 1;
+    const std::array<uint32_t, 4> ids{2, 5, 9, 11};
+    std::array<float, 4> weights{4, -3, 2, -1};
+    for (uint32_t i = 0; i < ids.size(); ++i) {
+        SparseVector value{1, &term, weights.data() + i};
+        staging.InsertVector(value, ids[i]);
+    }
+    ImmutableSindiTermDataCell cell(
+        4, 64, false, SparseValueQuantizationType::FP32, quantization, allocator.get());
+    cell.AppendWindow(staging.GetWindow(0));
+    const uint32_t retained = GENERATE(0U, 2U);
+    SINDISearchParameter search;
+    search.query_prune_ratio = 0;
+    search.term_retain_threshold = retained;
+    float weight = 1;
+    SparseVector query{1, &term, &weight};
+    auto computer = std::make_shared<SparseTermComputer>(query, search, allocator.get(), 1);
+    SindiQueryContext context(allocator.get());
+    std::array<float, 64> dists{};
+    dists[63] = 7;
+    context.BeginScratchWindow();
+    cell.QueryWindow(dists.data(), 0, computer, true, context);
+    REQUIRE(context.scratch_ranges_available);
+    REQUIRE(context.scratch_ranges.size() == 1);
+    REQUIRE(context.scratch_ranges.front().count == (retained == 0 ? 4 : retained));
+    context.ClearWindowScratch(dists.data(), dists.size());
+    for (uint32_t i = 0; i < 63; ++i) {
+        REQUIRE(dists[i] == 0);
+    }
+    REQUIRE(dists[63] == 7);
+    SECTION("a following window with no matching terms has no ranges") {
+        uint32_t absent = 3;
+        SparseVector empty{1, &absent, &weight};
+        auto empty_computer =
+            std::make_shared<SparseTermComputer>(empty, search, allocator.get(), 1);
+        context.BeginScratchWindow();
+        cell.QueryWindow(dists.data(), 0, empty_computer, true, context);
+        REQUIRE(context.scratch_ranges_available);
+        REQUIRE(context.scratch_ranges.empty());
+        context.ClearWindowScratch(dists.data(), dists.size());
+        REQUIRE(dists[63] == 7);
+    }
+    SECTION("tracking remains disabled on the existing serial path") {
+        SindiQueryContext serial_context(allocator.get());
+        cell.QueryWindow(dists.data(), 0, computer, true, serial_context);
+        REQUIRE_FALSE(serial_context.record_scratch_ranges);
+        REQUIRE_FALSE(serial_context.scratch_ranges_available);
+        REQUIRE(serial_context.scratch_ranges.empty());
     }
 }

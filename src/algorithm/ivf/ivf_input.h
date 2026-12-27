@@ -79,10 +79,11 @@ public:
 
     TrainingRows
     AsTrainingRows() const {
-        CHECK_ARGUMENT(dim_ <= INT32_MAX, "IVF training dimension exceeds int32_t");
+        CHECK_ARGUMENT(dim_ <= INT32_MAX, "IVF training dimension exceeds INT32_MAX");
         return TrainingRows(
             data_, count_, static_cast<int32_t>(dim_), type_, stride_, count_ * stride_);
     }
+
     const void*
     Data() const {
         return data_;

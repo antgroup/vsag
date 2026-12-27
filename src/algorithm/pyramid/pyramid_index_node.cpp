@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 
 #include "datacell/graph_datacell_parameter.h"
+#include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/sparse_graph_datacell.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "storage/serialization.h"
@@ -35,6 +36,53 @@ get_suitable_max_degree(int64_t data_num) {
         return 32;
     }
     return 64;
+}
+
+std::optional<uint64_t>
+IndexNode::DuplicateAdmission::CodeLess::Hash(InnerIdType id) const {
+    uint64_t hash = 14695981039346656037ULL;
+    const auto append = [&](const uint8_t* data, uint64_t size) {
+        for (uint64_t byte = 0; byte < size; ++byte) {
+            hash = (hash ^ data[byte]) * 1099511628211ULL;
+        }
+    };
+    if (fused != nullptr) {
+        const auto view = fused->GetFullCodeView(id);
+        append(reinterpret_cast<const uint8_t*>(&view.cluster_id), sizeof(view.cluster_id));
+        append(view.one_bit_code, fused->OneBitCodeSize());
+        append(view.supplement_code, fused->FusedSupplementCodeSize());
+    } else {
+        const auto lease = codes->AcquireCodesById(id);
+        if (!lease) {
+            return std::nullopt;
+        }
+        append(lease.Data(), codes->code_size_);
+    }
+    return hash;
+}
+
+bool
+IndexNode::DuplicateAdmission::CodeLess::operator()(const Key& lhs, const Key& rhs) const {
+    if (lhs.first != rhs.first) {
+        return lhs.first < rhs.first;
+    }
+    if (fused != nullptr) {
+        const auto left = fused->GetFullCodeView(lhs.second);
+        const auto right = fused->GetFullCodeView(rhs.second);
+        if (left.cluster_id != right.cluster_id) {
+            return left.cluster_id < right.cluster_id;
+        }
+        const auto cmp =
+            std::memcmp(left.one_bit_code, right.one_bit_code, fused->OneBitCodeSize());
+        return cmp == 0 ? std::memcmp(left.supplement_code,
+                                      right.supplement_code,
+                                      fused->FusedSupplementCodeSize()) < 0
+                        : cmp < 0;
+    }
+    auto left = codes->AcquireCodesById(lhs.second);
+    auto right = codes->AcquireCodesById(rhs.second);
+    CHECK_ARGUMENT(left && right, "Pyramid duplicate admission requires codes");
+    return std::memcmp(left.Data(), right.Data(), codes->code_size_) < 0;
 }
 
 IndexNode::IndexNode(Allocator* allocator,
@@ -136,15 +184,18 @@ IndexNode::Deserialize(StreamReader& reader) {
     StreamReader::ReadObj(reader, level_);
     // deserialize `status_`
     StreamReader::ReadObj(reader, status_);
-    if (status_ == Status::GRAPH) {
-        graph_ = GraphInterface::MakeInstance(graph_param_, common_param_);
+    if (status_ == Status::GRAPH || owns_shared_codes_) {
+        if (!owns_shared_codes_) {
+            graph_ = GraphInterface::MakeInstance(graph_param_, common_param_);
+        }
         graph_->Deserialize(reader);
         if (graph_param_->graph_storage_type_ == GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT ||
             graph_param_->graph_storage_type_ ==
                 GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_COMPRESSED) {
             graph_capacity_ = graph_->MaxCapacity();
         }
-    } else if (status_ == Status::FLAT) {
+    }
+    if (status_ == Status::FLAT) {
         StreamReader::ReadVector(reader, ids_);
     }
     // deserialize `children`
@@ -167,9 +218,10 @@ IndexNode::Serialize(StreamWriter& writer) const {
     StreamWriter::WriteObj(writer, level_);
     // serialize `status_`
     StreamWriter::WriteObj(writer, status_);
-    if (status_ == Status::GRAPH) {
+    if (status_ == Status::GRAPH || owns_shared_codes_) {
         graph_->Serialize(writer);
-    } else if (status_ == Status::FLAT) {
+    }
+    if (status_ == Status::FLAT) {
         StreamWriter::WriteVector(writer, ids_);
     }
     // serialize `children`
@@ -326,7 +378,7 @@ IndexNode::resize_graph(InnerIdType new_capacity) {
 void
 IndexNode::Init() {
     if (status_ == Status::NO_INDEX) {
-        if (has_routing() || ids_.size() >= index_min_size_) {
+        if (owns_shared_codes_ || has_routing() || ids_.size() >= index_min_size_) {
             if (not ids_.empty() and level_ != 0) {
                 auto new_max_degree = get_suitable_max_degree(static_cast<int64_t>(ids_.size()));
                 if (new_max_degree < graph_param_->max_degree_) {
@@ -337,7 +389,9 @@ IndexNode::Init() {
                     graph_param_ = new_graph_param;
                 }
             }
-            graph_ = GraphInterface::MakeInstance(graph_param_, common_param_);
+            if (graph_ == nullptr) {
+                graph_ = GraphInterface::MakeInstance(graph_param_, common_param_);
+            }
             if (graph_capacity_ == 0 && graph_param_->graph_storage_type_ ==
                                             GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT) {
                 const auto flat_param =

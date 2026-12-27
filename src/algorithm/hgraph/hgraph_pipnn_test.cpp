@@ -456,6 +456,18 @@ TEST_CASE("HGraph validates PiPNN graph type and data boundary", "[ut][pipnn][hg
         parameter["deduplicate_storage"].SetBool(true);
         REQUIRE_NOTHROW(MakePiPNNIndex(parameter, common_param));
     }
+    SECTION("incremental L2 duplicate detection requires exact rows") {
+        auto parameter = MakePiPNNHGraphParam();
+        parameter["pipnn_incremental_add"].SetBool(true);
+        parameter["support_duplicate"].SetBool(true);
+        REQUIRE_NOTHROW(MakePiPNNIndex(parameter, common_param));
+
+        parameter["duplicate_distance_threshold"].SetFloat(0.25F);
+        REQUIRE_THROWS_AS(MakePiPNNIndex(parameter, common_param), vsag::VsagException);
+
+        parameter["pipnn_incremental_add"].SetBool(false);
+        REQUIRE_NOTHROW(MakePiPNNIndex(parameter, common_param));
+    }
     SECTION("non-fp32 base codes") {
         auto parameter = MakePiPNNHGraphParam();
         parameter["base_quantization_type"].SetString("sq8");
@@ -635,7 +647,14 @@ CheckHalfPiPNNQuantizer(bool bf16, vsag::MetricType metric, const std::string& c
     parameter["use_reorder"].SetBool(true);
     parameter["precise_quantization_type"].SetString("fp32");
     const bool split = configuration.find("split3+5") != std::string::npos;
-    const bool fused = configuration == "fused split3+5";
+    const bool fused = configuration.find("fused") != std::string::npos;
+    if (configuration == "build fused split3+5") {
+        parameter["rabitq_fused_train_type"].SetString("e_means");
+    }
+    if (configuration == "build split3+5" || configuration == "build fused split3+5") {
+        parameter["pipnn_build_quantization_type"].SetString("rabitq");
+        parameter["fast_encode_rabitq"].SetBool(true);
+    }
     const bool transform = configuration.find(',') != std::string::npos;
     parameter["base_quantization_type"].SetString(transform ? "tq"
                                                             : (split ? "rabitq" : configuration));
@@ -700,24 +719,43 @@ CheckHalfPiPNNQuantizer(bool bf16, vsag::MetricType metric, const std::string& c
     }
 }
 
+void
+CheckHalfPiPNNRepresentative(vsag::MetricType metric) {
+    const bool bf16 = GENERATE(false, true);
+    const std::string configuration = GENERATE("fp32", "sq8", "pq", "rom, sq8_uniform", "split3+5");
+    CheckHalfPiPNNQuantizer(bf16, metric, configuration);
+}
+
 }  // namespace
 
-TEST_CASE("HGraph PiPNN sampled half input covers FP32 quantizers and split3+5",
+TEST_CASE("HGraph PiPNN sampled half input representative quantizers l2",
           "[ut][pipnn][hgraph][half_input][quantizer_matrix]") {
+    CheckHalfPiPNNRepresentative(vsag::MetricType::METRIC_TYPE_L2SQR);
+}
+
+TEST_CASE("HGraph PiPNN sampled half input representative quantizers ip",
+          "[ut][pipnn][hgraph][half_input][quantizer_matrix]") {
+    CheckHalfPiPNNRepresentative(vsag::MetricType::METRIC_TYPE_IP);
+}
+
+TEST_CASE("HGraph PiPNN sampled half input representative quantizers cosine",
+          "[ut][pipnn][hgraph][half_input][quantizer_matrix]") {
+    CheckHalfPiPNNRepresentative(vsag::MetricType::METRIC_TYPE_COSINE);
+}
+
+TEST_CASE("HGraph PiPNN sampled half input extended quantizer matrix",
+          "[ut][pipnn][hgraph][half_input][quantizer_matrix][nightly_matrix]") {
     const bool bf16 = GENERATE(false, true);
     const auto metric = GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR,
                                  vsag::MetricType::METRIC_TYPE_IP,
                                  vsag::MetricType::METRIC_TYPE_COSINE);
-    const std::string configuration = GENERATE("fp32",
-                                               "fp16",
+    const std::string configuration = GENERATE("fp16",
                                                "bf16",
-                                               "sq8",
                                                "sq4",
                                                "sq8_uniform",
                                                "sq4_uniform",
                                                "sq8_local",
                                                "sq4_local",
-                                               "pq",
                                                "pqfs",
                                                "rabitq",
                                                "rom, fp32",
@@ -725,7 +763,6 @@ TEST_CASE("HGraph PiPNN sampled half input covers FP32 quantizers and split3+5",
                                                "rom, bf16",
                                                "rom, sq8",
                                                "rom, sq4",
-                                               "rom, sq8_uniform",
                                                "rom, sq4_uniform",
                                                "rom, pq",
                                                "rom, pqfs",
@@ -733,9 +770,17 @@ TEST_CASE("HGraph PiPNN sampled half input covers FP32 quantizers and split3+5",
                                                "pca, rom, sq8_uniform",
                                                "fht, sq8_uniform",
                                                "mrle, fp32",
-                                               "split3+5",
                                                "mrle, split3+5");
     CheckHalfPiPNNQuantizer(bf16, metric, configuration);
+}
+
+TEST_CASE("HGraph PiPNN RaBitQ scalar construction accepts native half inputs",
+          "[ut][pipnn][hgraph][half_input][pipnn_rabitq]") {
+    const bool bf16 = GENERATE(false, true);
+    const bool fused = GENERATE(false, true);
+    CheckHalfPiPNNQuantizer(bf16,
+                            vsag::MetricType::METRIC_TYPE_L2SQR,
+                            fused ? "build fused split3+5" : "build split3+5");
 }
 
 TEST_CASE("HGraph PiPNN fused split3+5 half input build search and reload",
@@ -1516,4 +1561,226 @@ TEST_CASE("HGraph Tune trains transforms on packed native rows",
     auto restored = MakePiPNNIndex(tuned_parameter, common);
     REQUIRE(restored->Deserialize(binary.value()).has_value());
     check(restored);
+}
+
+TEST_CASE("HGraph exposes and validates PiPNN build_quantization_type",
+          "[ut][pipnn][hgraph][parameter]") {
+    const auto common = MakePiPNNCommonParam(16);
+    auto parameter = MakePiPNNHGraphParam();
+    parameter[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("sq8_local");
+
+    auto mapped = std::dynamic_pointer_cast<vsag::HGraphParameter>(
+        vsag::HGraph::CheckAndMappingExternalParam(parameter, common));
+    REQUIRE(mapped != nullptr);
+    REQUIRE(mapped->pipnn_param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL);
+    REQUIRE(mapped->ToJson()[vsag::GRAPH_KEY][vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE]
+                .GetString() == "sq8_local");
+
+    // Legacy JSON without the key defaults to fp32.
+    auto legacy = mapped->ToJson();
+    legacy[vsag::GRAPH_KEY].GetInnerJson()->erase(vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE);
+    auto restored = std::make_shared<vsag::HGraphParameter>();
+    restored->FromJson(legacy);
+    REQUIRE(restored->pipnn_param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_FP32);
+
+    // Invalid values and non-PiPNN graph types are rejected.
+    parameter[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("invalid_q");
+    REQUIRE_THROWS(vsag::HGraph::CheckAndMappingExternalParam(parameter, common));
+
+    parameter[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetInt(8);
+    REQUIRE_THROWS(vsag::HGraph::CheckAndMappingExternalParam(parameter, common));
+
+    parameter[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("sq8_local");
+    for (const auto* graph_type : {"nsw", "odescent"}) {
+        auto wrong_graph = vsag::JsonType::Parse(parameter.Dump());
+        wrong_graph["graph_type"].SetString(graph_type);
+        REQUIRE_THROWS(vsag::HGraph::CheckAndMappingExternalParam(wrong_graph, common));
+    }
+
+    // Dimensions > 65535 fail fast at index creation for sq8_local.
+    REQUIRE_THROWS(MakePiPNNIndex(parameter, MakePiPNNCommonParam(65536)));
+}
+
+TEST_CASE("HGraph PiPNN builds from RaBitQ scalar rows before split",
+          "[ut][pipnn][hgraph][pipnn_rabitq]") {
+    const auto metric = GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR,
+                                 vsag::MetricType::METRIC_TYPE_IP,
+                                 vsag::MetricType::METRIC_TYPE_COSINE);
+    const int bits = GENERATE(1, 3);
+    const bool fused = GENERATE(false, true);
+    if (fused && metric == vsag::MetricType::METRIC_TYPE_COSINE) {
+        return;
+    }
+    CAPTURE(metric, bits, fused);
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 257;
+    auto common = MakePiPNNCommonParam(dim, metric);
+    auto p = MakePiPNNHGraphParam();
+    p["pipnn_build_quantization_type"].SetString("rabitq");
+    REQUIRE_THROWS(MakePiPNNIndex(p, common));
+    p["use_reorder"].SetBool(true);
+    p["base_quantization_type"].SetString("rabitq");
+    p["precise_quantization_type"].SetString("rabitq");
+    p["rabitq_bits_per_dim_query"].SetInt(32);
+    p["rabitq_bits_per_dim_base"].SetInt(bits);
+    p["rabitq_bits_per_dim_precise"].SetInt(7 - bits);
+    REQUIRE_THROWS(MakePiPNNIndex(p, common));
+    p["rabitq_bits_per_dim_precise"].SetInt(8 - bits);
+    p["fast_encode_rabitq"].SetBool(false);
+    REQUIRE_THROWS(MakePiPNNIndex(p, common));
+    p["fast_encode_rabitq"].SetBool(true);
+    p["pipnn_incremental_add"].SetBool(true);
+    REQUIRE_THROWS(MakePiPNNIndex(p, common));
+    p["pipnn_incremental_add"].SetBool(false);
+    if (fused) {
+        p["rabitq_fused_train_type"].SetString("e_means");
+        REQUIRE_THROWS(MakePiPNNIndex(p, common));
+        p["rabitq_fused_datacell"].SetBool(true);
+        p["use_mci"].SetBool(false);
+        p["base_io_type"].SetString("memory_io");
+        p["base_supplement_io_type"].SetString("memory_io");
+        p["graph_io_type"].SetString("memory_io");
+        p["reorder_source"].SetString("base");
+        p["rabitq_use_fht"].SetBool(true);
+        p["store_raw_vector"].SetBool(false);
+        p["rabitq_fused_train_type"].SetString("unknown");
+        REQUIRE_THROWS(MakePiPNNIndex(p, common));
+        p["rabitq_fused_train_type"].SetString("e_means");
+    }
+    if (fused && bits == 3 && metric == vsag::MetricType::METRIC_TYPE_L2SQR) {
+        // An explicit RaBitQ build must override the Alpha-CNG preset's SQ8 default.
+        const bool cng = GENERATE(false, true);
+        CAPTURE(cng);
+        p[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetBool(cng);
+        auto mapped = std::dynamic_pointer_cast<vsag::HGraphParameter>(
+            vsag::HGraph::CheckAndMappingExternalParam(p, common));
+        REQUIRE(mapped->pipnn_param.UsesRaBitQ());
+        REQUIRE(mapped->pipnn_param.cng_reverse == cng);
+    }
+    p["pipnn_max_leaf_size"].SetUint64(48);
+    p["pipnn_min_leaf_size"].SetUint64(8);
+    p["pipnn_leader_sample_rate"].SetFloat(0.1F);
+    p["build_thread_count"].SetInt(4);
+    auto index = MakePiPNNIndex(p, common);
+    std::vector<int64_t> labels(count);
+    std::vector<float> data(count * dim);
+    std::mt19937 rng(3479);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = i + 200;
+        for (int64_t j = 0; j < dim; ++j) data[i * dim + j] = (rng() & 1U) ? 1.F : -1.F;
+    }
+    // A repeated label selects the non-batched writer and compacts subsequent rows.
+    std::vector<int64_t> failed;
+    if (fused && bits == 1) {
+        labels[2] = labels[1];
+        failed.push_back(labels[1]);
+    }
+    REQUIRE(index->Build(MakeDataset(data, labels, dim, count)).value() == failed);
+    auto snapshot = index->Serialize();
+    REQUIRE(snapshot.has_value());
+    auto restored = MakePiPNNIndex(p, common);
+    REQUIRE(restored->Deserialize(snapshot.value()).has_value());
+    auto query = MakeDataset(data, labels, dim, 1);
+    for (const auto& target : {index, restored}) {
+        auto result = target->KnnSearch(query, 5, R"({"hgraph":{"ef_search":128}})");
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 5);
+        REQUIRE(result.value()->GetIds()[0] == labels.front());
+    }
+}
+
+TEST_CASE("HGraph Alpha-CNG config selects the SQ8 PiPNN pipeline", "[ut][pipnn][hgraph]") {
+    auto parameter = MakePiPNNHGraphParam();
+    const auto common = MakePiPNNCommonParam(32);
+    const auto map = [&]() {
+        return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+            vsag::HGraph::CheckAndMappingExternalParam(parameter, common));
+    };
+    const auto original = map();
+    REQUIRE_FALSE(original->pipnn_param.cng_reverse);
+    parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetBool(true);
+    const auto mapped = map();
+    REQUIRE(mapped->pipnn_param.cng_reverse);
+    REQUIRE(mapped->pipnn_param.fanout == std::vector<uint64_t>{10, 3});
+    REQUIRE(mapped->pipnn_param.leaf_neighbor_count == 5);
+    REQUIRE(mapped->pipnn_param.hash_plane_count == 12);
+    REQUIRE(mapped->pipnn_param.build_quantization_type == "sq8_local");
+    auto restored = std::make_shared<vsag::HGraphParameter>();
+    restored->FromJson(mapped->ToJson());
+    REQUIRE(restored->pipnn_param.cng_reverse);
+    CHECK(mapped->CheckCompatibility(restored));
+    CHECK_FALSE(original->CheckCompatibility(restored));
+    REQUIRE_THROWS(
+        MakePiPNNIndex(parameter, MakePiPNNCommonParam(32, vsag::MetricType::METRIC_TYPE_IP)));
+
+    SECTION("explicit partition and scoring options override the preset") {
+        *parameter[vsag::PIPNN_PARAMETER_FANOUT].GetInnerJson() = {5, 2};
+        parameter[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("fp32");
+        const auto custom = map();
+        REQUIRE(custom->pipnn_param.fanout == std::vector<uint64_t>{5, 2});
+        REQUIRE(custom->pipnn_param.build_quantization_type == "fp32");
+    }
+    SECTION("reject competing build policies") {
+        parameter[vsag::PIPNN_PARAMETER_ADAPTIVE_PRUNING].SetBool(true);
+        REQUIRE_THROWS(map());
+        parameter[vsag::PIPNN_PARAMETER_ADAPTIVE_PRUNING].SetBool(false);
+        parameter["pipnn_incremental_add"].SetBool(true);
+        REQUIRE_THROWS(map());
+    }
+    SECTION("reject wrong flag type or graph type") {
+        parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetInt(1);
+        REQUIRE_THROWS(map());
+        parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetBool(true);
+        parameter["graph_type"].SetString("nsw");
+        REQUIRE_THROWS(map());
+    }
+}
+
+TEST_CASE("HGraph PiPNN sq8_local builds searches and round-trips", "[ut][pipnn][hgraph]") {
+    const auto metric =
+        GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR, vsag::MetricType::METRIC_TYPE_COSINE);
+    constexpr int64_t count = 160;
+    constexpr int64_t dim = 32;
+    const auto common = MakePiPNNCommonParam(dim, metric);
+    auto parameter = MakePiPNNHGraphParam();
+    parameter["max_degree"].SetInt(16);
+    parameter["build_thread_count"].SetInt(4);
+    parameter["alpha"].SetFloat(1.2F);
+    parameter[vsag::PIPNN_PARAMETER_MAX_LEAF_SIZE].SetUint64(32);
+    parameter[vsag::PIPNN_PARAMETER_MIN_LEAF_SIZE].SetUint64(8);
+    parameter[vsag::PIPNN_PARAMETER_LEADER_SAMPLE_RATE].SetFloat(0.1F);
+    *parameter[vsag::PIPNN_PARAMETER_FANOUT].GetInnerJson() = {4, 2};
+    parameter[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("sq8_local");
+
+    if (metric == vsag::MetricType::METRIC_TYPE_L2SQR) {
+        parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetBool(GENERATE(false, true));
+    }
+    auto index = MakePiPNNIndex(parameter, common);
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = 2000 + i;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] =
+                std::sin(static_cast<float>(i * 11 + d * 7)) + static_cast<float>(i) * 0.002F;
+        }
+    }
+    REQUIRE(index->Build(MakeDataset(vectors, labels, dim, count)).has_value());
+
+    auto query = MakeDataset(vectors, labels, dim, 1);
+    auto res = index->KnnSearch(query, 5, R"({"hgraph":{"ef_search":64}})");
+    REQUIRE(res.has_value());
+    REQUIRE(res.value()->GetDim() == 5);
+    REQUIRE(res.value()->GetIds()[0] == labels[0]);
+
+    auto binary = index->Serialize();
+    REQUIRE(binary.has_value());
+    auto restored = MakePiPNNIndex(parameter, common);
+    REQUIRE(restored->Deserialize(binary.value()).has_value());
+    auto res2 = restored->KnnSearch(query, 5, R"({"hgraph":{"ef_search":64}})");
+    REQUIRE(res2.has_value());
+    for (int64_t i = 0; i < 5; ++i) {
+        REQUIRE(res2.value()->GetIds()[i] == res.value()->GetIds()[i]);
+        REQUIRE(res2.value()->GetDistances()[i] == res.value()->GetDistances()[i]);
+    }
 }

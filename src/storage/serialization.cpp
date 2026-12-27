@@ -17,6 +17,8 @@
 
 #include <cstring>
 
+#include "inner_string_params.h"
+#include "version.h"
 #include "vsag_exception.h"
 
 namespace vsag {
@@ -194,6 +196,15 @@ Footer::Parse(StreamReader& reader) {
 /* [magic (8B)] [length_of_metadata (8B)] [metadata (*B)] [checksum (4B)] [length_of_footer (8B)] [cigam (8B)] */
 void
 Footer::Write(StreamWriter& writer) {
+    // Record the library version that produced this file so a serialized index can be traced back
+    // to a release. Files written before this field existed simply do not carry it.
+    if (metadata_ != nullptr) {
+        auto version = metadata_->Get(FOOTER_VERSION_KEY);
+        if (not version.IsString() or version.GetString().empty()) {
+            metadata_->SetVersion(VSAG_VERSION);
+        }
+    }
+
     uint64_t length = 0;
 
     std::string magic = SERIAL_MAGIC_BEGIN;

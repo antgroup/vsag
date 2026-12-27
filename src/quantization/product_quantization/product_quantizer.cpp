@@ -175,6 +175,10 @@ ProductQuantizer<metric>::ComputeImpl(const uint8_t* codes1, const uint8_t* code
             dist += FP32ComputeIP(vec1, vec2, subspace_dim_);
         }
     }
+    if constexpr (metric == MetricType::METRIC_TYPE_IP or
+                  metric == MetricType::METRIC_TYPE_COSINE) {
+        return 1.0F - dist;
+    }
     return dist;
 }
 

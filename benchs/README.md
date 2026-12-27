@@ -1,6 +1,8 @@
 # VSAG Benchmarks
 
-
+For the standard evaluation workflow, HDF5 dataset schemas, and benchmark reproduction guide, see:
+- Local docs: [`docs/docs/en/src/tuning/autotune_and_eval.md`](../docs/docs/en/src/tuning/autotune_and_eval.md#benchmarks) / [`docs/docs/zh/src/tuning/autotune_and_eval.md`](../docs/docs/zh/src/tuning/autotune_and_eval.md#标准环境性能参考)
+- Published docs: <https://vsag.io/docs/en/tuning/autotune_and_eval.html#benchmarks> / <https://vsag.io/docs/zh/tuning/autotune_and_eval.html#标准环境性能参考>
 
 ## Recall 90%
 

@@ -30,11 +30,7 @@ namespace vsag {
 inline constexpr const char* SEARCH_THRESHOLD = "threshold";
 
 inline std::optional<float>
-ParseSearchThreshold(const std::string& parameters) {
-    if (parameters.empty()) {
-        return std::nullopt;
-    }
-    const auto json = JsonType::Parse(parameters);
+ParseSearchThresholdFromJson(const JsonType& json) {
     if (not json.Contains(SEARCH_THRESHOLD)) {
         return std::nullopt;
     }
@@ -42,6 +38,14 @@ ParseSearchThreshold(const std::string& parameters) {
     const auto threshold = json[SEARCH_THRESHOLD].GetFloat();
     CHECK_ARGUMENT(std::isfinite(threshold), "search threshold must be finite");
     return threshold;
+}
+
+inline std::optional<float>
+ParseSearchThreshold(const std::string& parameters) {
+    if (parameters.empty()) {
+        return std::nullopt;
+    }
+    return ParseSearchThresholdFromJson(JsonType::Parse(parameters));
 }
 
 inline void

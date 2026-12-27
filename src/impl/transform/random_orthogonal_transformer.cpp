@@ -23,6 +23,7 @@
 #include "common.h"
 #include "impl/blas/blas_function.h"
 #include "impl/logger/logger.h"
+#include "simd/fp32_simd.h"
 #include "vsag_exception.h"
 
 namespace vsag {
@@ -84,6 +85,50 @@ RandomOrthogonalMatrix::Transform(const float* original_vec,
                         0.0F,
                         transformed_vec,
                         1);
+}
+
+void
+RandomOrthogonalMatrix::TransformBatch(const float* original_vecs,
+                                       float* transformed_vecs,
+                                       uint64_t count) const {
+    // y = Q * x for each vector. Each FP32ComputeIPBatch4 call takes one vector and four matrix
+    // rows, so the vector is loaded once per four outputs; rows left over when dim is not a
+    // multiple of four take one FP32ComputeIP each. Every output depends only on its own vector
+    // and row, so a vector rotates to the same bits alone or in a batch of any size; the bits
+    // can differ from Transform(), which uses BLAS. FP32ComputeIPBatch4 adds to its results, so
+    // they start from zero rather than from whatever the output buffer holds.
+    const auto dim = static_cast<uint64_t>(this->input_dim_);
+    const float* matrix = orthogonal_matrix_.data();
+    const uint64_t batch4_rows = dim - dim % 4;
+    for (uint64_t begin = 0; begin < count; begin += TRANSFORM_GROUP_SIZE) {
+        const auto group = std::min(TRANSFORM_GROUP_SIZE, count - begin);
+        const float* input = original_vecs + begin * dim;
+        float* output = transformed_vecs + begin * dim;
+        for (uint64_t row = 0; row < batch4_rows; row += 4) {
+            const float* row0 = matrix + row * dim;
+            const float* row1 = row0 + dim;
+            const float* row2 = row1 + dim;
+            const float* row3 = row2 + dim;
+            for (uint64_t i = 0; i < group; ++i) {
+                float y0 = 0.0F;
+                float y1 = 0.0F;
+                float y2 = 0.0F;
+                float y3 = 0.0F;
+                FP32ComputeIPBatch4(input + i * dim, dim, row0, row1, row2, row3, y0, y1, y2, y3);
+                float* out = output + i * dim + row;
+                out[0] = y0;
+                out[1] = y1;
+                out[2] = y2;
+                out[3] = y3;
+            }
+        }
+        for (uint64_t row = batch4_rows; row < dim; ++row) {
+            const float* matrix_row = matrix + row * dim;
+            for (uint64_t i = 0; i < group; ++i) {
+                output[i * dim + row] = FP32ComputeIP(matrix_row, input + i * dim, dim);
+            }
+        }
+    }
 }
 
 void

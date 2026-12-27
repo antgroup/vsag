@@ -62,8 +62,11 @@ TEST_CASE("Analyzer native half and existing FLOAT INT8 sample contracts",
         }
         REQUIRE(analyzer.SetQuery(query));
         const auto before = analyzer.GetQueryAvgDistance();
-        REQUIRE(std::isfinite(before));
-        REQUIRE(std::isfinite(analyzer.GetQuerySearchRecall(ap.search_params)));
+        REQUIRE(before.has_value());
+        REQUIRE(std::isfinite(*before));
+        const auto recall = analyzer.GetQuerySearchRecall(ap.search_params);
+        REQUIRE(recall.has_value());
+        REQUIRE(std::isfinite(*recall));
         auto invalid = vsag::Dataset::Make()
                            ->Dim(common.dim_ + 1)
                            ->NumElements(2)
@@ -80,7 +83,7 @@ TEST_CASE("Analyzer native half and existing FLOAT INT8 sample contracts",
             REQUIRE_FALSE(analyzer.SetQuery(rows.Data(false, 0, 2)));
             REQUIRE(analyzer.GetQueryAvgDistance() == before);
             REQUIRE(analyzer.SetQuery(rows.Data(true, 1, 2)));
-            REQUIRE(std::isfinite(analyzer.GetQueryAvgDistance()));
+            REQUIRE(analyzer.GetQueryAvgDistance().has_value());
             auto lazy_params = vsag::JsonType::Parse(R"({"transition_threshold":4})");
             lazy_params["hgraph"].SetJson(params);
             auto lp = vsag::LazyHGraph::CheckAndMappingExternalParam(lazy_params, common);

@@ -26,6 +26,7 @@
 
 #include "metric_type.h"
 #include "search_metrics_names.h"
+#include "sparse_query_profile.h"
 #include "typing.h"
 #include "vsag/allocator.h"
 #include "vsag/search_metrics.h"
@@ -35,6 +36,7 @@ namespace vsag {
 class SearchStatistics;
 class ReasoningContext;
 class QueryComputerPool;
+struct SparseReadExecution;
 template <typename QuantTmpl, MetricType metric>
 class TransformQuantizer;
 
@@ -50,6 +52,8 @@ struct QueryContext {
     // Above 0, the KNN traversals of BasicSearcher and ParallelSearcher run the distance early
     // stop with this alpha.
     float distance_early_stop_alpha = 0.0F;
+    SparseQueryProfile* sparse_profile = nullptr;
+    SparseReadExecution* sparse_read_execution = nullptr;
 };
 
 class ScopedDistancePhase {

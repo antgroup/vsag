@@ -19,7 +19,9 @@
 #include <cstring>
 #include <limits>
 
+#include "common.h"
 #include "simd/fp32_simd.h"
+#include "simd/pipnn_half_simd.h"
 #include "vsag_exception.h"
 
 namespace vsag {
@@ -29,20 +31,33 @@ MultiVectorComputer::MultiVectorComputer(uint32_t dim, MetricType metric, Alloca
 }
 
 void
-MultiVectorComputer::SetQuery(const float* query_tokens, uint32_t query_token_count) {
-    query_token_count_ = query_token_count;
-    if (query_token_count == 0) {
-        query_tokens_.clear();
-        return;
-    }
-    const uint64_t total_floats = static_cast<uint64_t>(query_token_count) * dim_;
+MultiVectorComputer::resize_query(uint32_t token_count) {
+    const uint64_t values = static_cast<uint64_t>(token_count) * dim_;
+    CHECK_ARGUMENT(values <= static_cast<uint64_t>(PTRDIFF_MAX) / sizeof(float),
+                   "multi-vector query size overflow");
     try {
-        query_tokens_.resize(total_floats);
+        query_tokens_.resize(values);
     } catch (const std::bad_alloc&) {
         throw VsagException(ErrorType::NO_ENOUGH_MEMORY,
                             "bad alloc when resizing multi-vector query buffer");
     }
-    std::memcpy(query_tokens_.data(), query_tokens, total_floats * sizeof(float));
+    query_token_count_ = token_count;
+}
+
+void
+MultiVectorComputer::SetQuery(const float* tokens, uint32_t token_count) {
+    resize_query(token_count);
+    if (token_count != 0) {
+        std::memcpy(query_tokens_.data(), tokens, query_tokens_.size() * sizeof(float));
+    }
+}
+
+void
+MultiVectorComputer::SetFloat16Query(const uint16_t* tokens, uint32_t token_count) {
+    resize_query(token_count);
+    if (token_count != 0) {
+        pipnn_half::GetDispatch().decode_fp16(tokens, query_tokens_.data(), query_tokens_.size());
+    }
 }
 
 void

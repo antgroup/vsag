@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -35,6 +36,7 @@
 
 namespace vsag {
 
+class HGraphRaBitQFusedDataCell;
 class IndexNode;
 class ReasoningContext;
 using SearchFunc = std::function<DistHeapPtr(const IndexNode* node, const VisitedListPtr& vl)>;
@@ -126,31 +128,27 @@ private:
         using Key = std::pair<uint64_t, InnerIdType>;
         struct CodeLess {
             FlattenInterfacePtr codes;
+            std::shared_ptr<HGraphRaBitQFusedDataCell> fused;
+            std::optional<uint64_t>
+            Hash(InnerIdType id) const;
+
             bool
-            operator()(const Key& lhs, const Key& rhs) const {
-                if (lhs.first != rhs.first) {
-                    return lhs.first < rhs.first;
-                }
-                auto left = codes->AcquireCodesById(lhs.second);
-                auto right = codes->AcquireCodesById(rhs.second);
-                CHECK_ARGUMENT(left && right, "Pyramid duplicate admission requires codes");
-                return std::memcmp(left.Data(), right.Data(), codes->code_size_) < 0;
-            }
+            operator()(const Key& lhs, const Key& rhs) const;
         };
         struct Stripe {
             static constexpr uint64_t kStripeCount = 64;
             std::mutex mutex;
             using Entry = std::pair<const Key, InnerIdType>;
             std::map<Key, InnerIdType, CodeLess, AllocatorWrapper<Entry>> representatives;
-            Stripe(const FlattenInterfacePtr& codes, Allocator* allocator)
-                : representatives(CodeLess{codes}, AllocatorWrapper<Entry>(allocator)) {
+            Stripe(const CodeLess& cmp, Allocator* allocator)
+                : representatives(cmp, AllocatorWrapper<Entry>(allocator)) {
             }
         };
         // Existing encoded IDs are immutable: Add trains only an empty index,
         // and Pyramid removal marks labels without moving or rewriting codes.
-        DuplicateAdmission(const FlattenInterfacePtr& codes, Allocator* allocator) {
+        DuplicateAdmission(const CodeLess& cmp, Allocator* allocator) {
             for (auto& stripe : stripes) {
-                stripe = std::make_unique<Stripe>(codes, allocator);
+                stripe = std::make_unique<Stripe>(cmp, allocator);
             }
         }
         std::array<std::unique_ptr<Stripe>, Stripe::kStripeCount> stripes;
@@ -203,6 +201,7 @@ private:
     GraphInterfaceParamPtr graph_param_{nullptr};
     GraphInterfaceParamPtr child_graph_param_{nullptr};
     InnerIdType graph_capacity_{0};
+    bool owns_shared_codes_{false};
     std::unique_ptr<RoutingOverlay> routing_{nullptr};
 };
 

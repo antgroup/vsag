@@ -161,7 +161,26 @@ function (vsag_resolve_thirdparty_override dependency pin urls_variable)
     set (resolved_urls "${${urls_variable}}")
 
     if (DEFINED ENV{${pinned_variable}})
-        list (PREPEND resolved_urls "$ENV{${pinned_variable}}")
+        set (pinned_value "$ENV{${pinned_variable}}")
+        if (pinned_value MATCHES "^file://")
+            # A file:// pin replaces the whole default URL list: cmake up to 3.31
+            # rejects multi-element URL lists where one entry is file://, and the
+            # default URLs need a working network anyway. Check the file exists now
+            # so a broken pin fails in this message, not deep inside the download
+            # step; untouched builds keep the default URLs as their only source.
+            string (REGEX REPLACE "^file://" "" pinned_path "${pinned_value}")
+            if (NOT EXISTS "${pinned_path}")
+                message (FATAL_ERROR
+                         "Third-party override: dependency=${dependency}, pin=${pin}: "
+                         "pinned file '${pinned_path}' does not exist. Fix or unset "
+                         "${pinned_variable} to fall back to the default download URLs.")
+            endif ()
+            set (resolved_urls "${pinned_value}")
+            set (url_behavior "the pinned file is the only download source")
+        else ()
+            list (PREPEND resolved_urls "${pinned_value}")
+            set (url_behavior "default URLs remain download fallbacks")
+        endif ()
         if (DEFINED ENV{${legacy_variable}})
             set (legacy_behavior "legacy fallback ${legacy_variable} is ignored")
         else ()
@@ -169,14 +188,27 @@ function (vsag_resolve_thirdparty_override dependency pin urls_variable)
         endif ()
         message (STATUS
                  "Third-party override: dependency=${dependency}, pin=${pin}, source=pinned, "
-                 "variable=${pinned_variable}; ${legacy_behavior}; default URLs remain download "
-                 "fallbacks")
+                 "variable=${pinned_variable}; ${legacy_behavior}; ${url_behavior}")
     elseif (DEFINED ENV{${legacy_variable}})
-        list (PREPEND resolved_urls "$ENV{${legacy_variable}}")
+        set (legacy_value "$ENV{${legacy_variable}}")
+        if (legacy_value MATCHES "^file://")
+            string (REGEX REPLACE "^file://" "" legacy_path "${legacy_value}")
+            if (NOT EXISTS "${legacy_path}")
+                message (FATAL_ERROR
+                         "Third-party override (legacy): dependency=${dependency}, pin=${pin}: "
+                         "legacy file '${legacy_path}' does not exist. Fix or unset "
+                         "${legacy_variable} to fall back to the default download URLs.")
+            endif ()
+            set (resolved_urls "${legacy_value}")
+            set (url_behavior "the legacy file is the only download source")
+        else ()
+            list (PREPEND resolved_urls "${legacy_value}")
+            set (url_behavior "default URLs remain download fallbacks")
+        endif ()
         message (DEPRECATION
                  "Third-party override: dependency=${dependency}, pin=${pin}, source=legacy, "
-                 "variable=${legacy_variable}; use pinned variable ${pinned_variable}; default "
-                 "URLs remain download fallbacks")
+                 "variable=${legacy_variable}; use pinned variable ${pinned_variable}; "
+                 "${url_behavior}")
     else ()
         message (STATUS
                  "Third-party override: dependency=${dependency}, pin=${pin}, source=default, "

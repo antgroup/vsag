@@ -42,7 +42,7 @@ runs:
         retention-days: 3
         overwrite: 'true'
     - name: Save macOS ASan compiler cache
-      if: ${{ inputs.save-cache == 'true' && steps.cache.outputs.cache-hit != 'true' }}
+      if: ${{ inputs.save-cache == 'true' }}
       uses: actions/cache/save@v5
       with:
         path: ${{ github.workspace }}/.ccache

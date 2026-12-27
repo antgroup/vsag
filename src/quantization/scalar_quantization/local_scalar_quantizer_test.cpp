@@ -13,12 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_template_test_macros.hpp>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 
 #include "impl/allocator/safe_allocator.h"
@@ -190,6 +192,23 @@ TEMPLATE_TEST_CASE("Local SQ HGraph and metric validation",
     REQUIRE(QuantizerParameter::IsValidQuantizationType(param->GetTypeName()));
     REQUIRE(QuantizerParameter::GetQuantizerParameterByJson(param->ToJson())->GetTypeName() ==
             TestType::NameImpl());
+}
+
+TEMPLATE_TEST_CASE("Local SQ preserves double precision just below a midpoint",
+                   "[ut][LocalSQ]",
+                   SQ8LocalQuantizer,
+                   SQ4LocalQuantizer) {
+    constexpr float max_code = std::is_same_v<TestType, SQ8LocalQuantizer> ? 255 : 15;
+    // These endpoints give a unit step. The second coordinate scales to 0.5 - 2^-54.
+    const float values[] = {-0.5F, -0x1p-54F, 0.0F, 0.25F, max_code - 0.5F};
+    const std::array<float, 5> expected = {-0.5F, -0.5F, 0.5F, 0.5F, max_code - 0.5F};
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    TestType quantizer(expected.size(), allocator.get());
+    std::vector<uint8_t> codes(quantizer.GetCodeSize());
+    std::array<float, 5> decoded{};
+    REQUIRE(quantizer.EncodeOne(values, codes.data()));
+    REQUIRE(quantizer.DecodeOne(codes.data(), decoded.data()));
+    REQUIRE(decoded == expected);
 }
 
 TEMPLATE_TEST_CASE("Local SQ finite boundaries and training",

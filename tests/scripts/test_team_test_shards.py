@@ -22,7 +22,7 @@ SHARDS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SHARDS)
 
 MOCK = r'''
-import json, os, signal, subprocess, sys, time
+import json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 import xml.etree.ElementTree as ET
 args = sys.argv[1:]
@@ -34,7 +34,9 @@ for index, case in enumerate(cases):
     case.setdefault('source_line', index + 1)
 report = Path(args[args.index('--out') + 1])
 selected = []
-if args[0] == '~[daily]':
+if args[0] == '':
+    selected = cases.copy()
+elif args[0] == '~[daily]':
     selected = [case for case in cases if '[daily]' not in case.get('tags', '')]
 else:
     names, token, escaped, quoted = [], '', False, False
@@ -45,6 +47,8 @@ else:
         elif char == '\\':
             escaped = True
         elif char == '"':
+            if quoted:
+                token += '\x00'
             quoted = not quoted
         elif char == ',' and not quoted:
             names.append(token)
@@ -54,6 +58,11 @@ else:
     names.append(token)
     for case in cases:
         for name in names:
+            name, _, filters = name.partition('\x00')
+            tags = case.get('tags', '').lower()
+            if any((f'[{tag}]' in tags) == bool(negate)
+                   for negate, tag in re.findall(r'(~?)\[([^\]]+)\]', filters)):
+                continue
             fold = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
             pattern, actual = name.translate(fold).strip(), case['name'].translate(fold).strip()
             matches = actual == pattern
@@ -108,6 +117,9 @@ for case in selected:
                              line=str(case.get('report_line', case['source_line'])))
         ET.SubElement(node, 'OverallResult', success='false' if case.get('fail') else 'true',
                       durationInSeconds=str(case.get('duration', 0.01)), skips='1' if case.get('skip') else '0')
+        for name, successes, skipped_section in case.get('sections', []):
+            section = ET.SubElement(node, 'Section', name=name)
+            ET.SubElement(section, 'OverallResults', successes=str(successes), skipped=str(skipped_section).lower())
         if case.get('duplicate'):
             root.append(ET.fromstring(ET.tostring(node)))
     failures += bool(case.get('fail'))
@@ -213,9 +225,9 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(sorted(test_id for shard in plan["shards"] for test_id in shard["test_ids"]),
                          sorted(test["id"] for test in tests))
         batches = SHARDS.make_batches(tests, 32, plan["duration_history"], 25)
-        self.assertEqual(len(batches), 3)  # Unmatched groups stay standalone.
+        self.assertEqual(len(batches), 1)
 
-    def test_duration_batches_pack_short_cases_and_leave_slow_or_unknown_alone(self):
+    def test_duration_batches_pack_short_and_unknown_cases_but_isolate_slow_cases(self):
         tests = fixture_inventory(["slow", "eight", "seven", "six", "four", "unknown"])["tests"]
         history = {test["id"]: weight for test, weight in zip(tests, [30, 8, 7, 6, 4])}
         batches = SHARDS.make_batches(tests, 32, history, 25)
@@ -243,7 +255,17 @@ class ManifestTest(unittest.TestCase):
             self.assertTrue(all(len(batch) <= limit for batch in batches))
             self.assertTrue(all(sum(history[test["id"]] for test in batch) <= target for batch in batches))
             self.assertEqual(sum(map(len, batches)), len(tests))
-        self.assertEqual(len(SHARDS.make_batches(tests, 32, {}, 25)), 10)
+        self.assertEqual(len(SHARDS.make_batches(tests, 32, {}, 25)), 1)
+
+    def test_initial_weight_applies_only_until_exact_history_is_available(self):
+        tests = fixture_inventory(["ProductQuantizer Serialize and Deserialize", "unknown"])["tests"]
+        heavy, other = [{**test, "binary": "tests/unittests"} for test in tests]
+        self.assertGreater(SHARDS.case_seconds(heavy, {}), 25)
+        self.assertEqual(SHARDS.case_seconds(other, {}), 1)
+        history = {heavy["id"]: 8}
+        self.assertEqual(SHARDS.case_seconds(heavy, history), 8)
+        self.assertEqual(SHARDS.make_batches([heavy, other], 32, {}, 25), [[heavy], [other]])
+        self.assertEqual(SHARDS.make_batches([heavy, other], 32, history, 25), [[heavy, other]])
 
     def test_duration_batch_invalid_parameters_and_resealed_history_fail(self):
         tests = fixture_inventory(["a", "b"])["tests"]
@@ -315,12 +337,19 @@ class ManifestTest(unittest.TestCase):
         history = {tests[0]["id"]: 40, SHARDS.example_duration_id(names[0]): 2,
                    SHARDS.example_duration_id(names[1]): 80}
         tasks = SHARDS.mixed_tasks([[tests[0]], [tests[1]]], inventory["examples"],
-                                  history, 25)
+                                  history)
         self.assertEqual([(task[2], task[0]) for task in tasks],
                          [("example", 300), ("example", 80), ("catch2", 40),
-                          ("catch2", 25), ("example", 2)])
+                          ("example", 2), ("catch2", 1)])
         self.assertEqual(tasks[0][3], names[2])
-        self.assertEqual(tasks[-1][3], names[0])
+        self.assertEqual(tasks[-2][3], names[0])
+
+    def test_initial_example_weight_keeps_unknown_examples_conservative(self):
+        example = "examples/cpp/301_feature_filter"
+        self.assertGreater(SHARDS.example_seconds(example, {}), 25)
+        self.assertLess(SHARDS.example_seconds(example, {}), 300)
+        self.assertEqual(SHARDS.example_seconds(example, {SHARDS.example_duration_id(example): 4}), 4)
+        self.assertEqual(SHARDS.example_seconds("examples/cpp/999_missing", {}), 300)
 
     def test_manifest_tampering_and_empty_or_duplicate_shards_fail(self):
         inventory = fixture_inventory(["a", "b"])
@@ -399,6 +428,225 @@ class ProcessTest(unittest.TestCase):
                           "--shard", index, "--output-dir", output, *extra)
         path = output / "result.json"
         return result, json.loads(path.read_text()) if path.is_file() else None
+
+    def run_case(self, name, *extra, output=None):
+        output = output or self.root / "case"
+        return self.cli("run-case", name, "--build-root", self.build, "--binary", "tests/mock",
+                        "--output-dir", output, *extra)
+
+    def test_discovery_does_not_change_registration_or_replay(self):
+        mock = self.binary.read_text()
+        self.binary = self.build / "tests" / "functests"
+        self.binary.write_text(mock)
+        self.binary.chmod(0o755)
+        self.config["cases"] = [{"name": "gh#369", "tags": "[ft][github]"}]
+        self.write_config()
+        args = ("--build-root", self.build)
+        result = self.cli("find-cases", "filters", "--capability", "allocator", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        case, = json.loads(result.stdout)["matches"]
+        self.assertIn("HGraph", case["title"])
+        self.assertEqual(case["tags"], "[ft][github]")
+        self.assertEqual(case["run_argv"][-1], "gh#369")
+        self.assertNotIn("--with-tag", case["run_argv"])
+        by_tag = self.cli("find-cases", "--tag", "allocator", *args)
+        self.assertEqual(json.loads(by_tag.stdout)["matches"], [])
+
+    def test_discovery_aliases_never_guess_between_siblings(self):
+        first = {"name": "Add", "tags": "[pipnn]"}
+        second = {"name": "Add", "tags": "[pyramid]"}
+        aliases = {("Add", None): {"title": "Ambiguous"},
+                   ("Add", "[pipnn]"): {"title": "PiPNN Add", "add": ["insert"]}}
+        pair = [first, second]
+        self.assertEqual(SHARDS.describe_case(first, pair, aliases),
+                         ("PiPNN Add", {"pipnn", "insert"}))
+        self.assertEqual(SHARDS.describe_case(second, pair, aliases), ("Add", {"pyramid"}))
+
+    def test_discovery_capabilities_match_legacy_variants_in_both_directions(self):
+        self.config["cases"] = [{"name": "Old", "tags": "[serialization]"},
+                                {"name": "New", "tags": "[serialize]"}]
+        self.write_config()
+        args = ("--build-root", self.build, "--binary", "tests/mock")
+        for term in ("serialization", "serialize"):
+            result = self.cli("find-cases", "--capability", term, *args)
+            self.assertEqual({x["name"] for x in json.loads(result.stdout)["matches"]},
+                             {"Old", "New"})
+            result = self.cli("find-cases", "--tag", term, *args)
+            case, = json.loads(result.stdout)["matches"]
+            self.assertEqual(case["tags"], f"[{term}]")
+
+    def test_discovery_vocabulary(self):
+        self.assertEqual(SHARDS.behavior_terms("parallel filters serialization archives"),
+                         SHARDS.behavior_terms("parallelism filter serialize archive"))
+        self.assertNotEqual(SHARDS.behavior_terms("concurrent"), SHARDS.behavior_terms("parallel"))
+        for (name, _), row in SHARDS.discovery_aliases().items():
+            self.assertTrue(name.strip())
+            added = row.get("add", [])
+            self.assertTrue(added or row.get("title"))
+            self.assertEqual(added, sorted(set(added)))
+            self.assertFalse(set(added) & {"pr", "daily", "ft", "ut", "concurrent", "nightly_matrix"})
+            for tag in added:
+                self.assertRegex(tag, r"^[a-z0-9_]+$")
+
+    def test_find_cases_matches_terms_and_emits_exact_run(self):
+        self.config["cases"] = [
+            {"name": "External IO, lifecycle", "tags": "[hgraph][user_defined_io]"},
+            {"name": "External IO", "tags": "[ivf]"},
+        ]
+        self.write_config()
+        result = self.cli("find-cases", "defined-IO", "--tag", "HGraph",
+                          "--build-root", self.build, "--binary", "tests/mock")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        match, = json.loads(result.stdout)["matches"]
+        self.assertEqual(match["name"], "External IO, lifecycle")
+        self.assertEqual(match["source_file"], "fixture.cpp")
+        self.assertIsNone(match["daily_owner"])
+        argv = match["run_argv"]
+        self.assertNotIn("--output-dir", argv)
+        env = dict(os.environ, TMPDIR=str(self.root))
+        replay = subprocess.run(argv, capture_output=True, text=True, timeout=20, env=env)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        output, = self.root.glob("vsag-run-case-*")
+        self.assertTrue((output / "result.json").is_file())
+        self.assertIn(str(output / "batch-0000" / "report.xml"), replay.stdout)
+
+    def test_find_cases_reports_empty_and_ambiguous(self):
+        self.config["cases"] = [{"name": "Duplicate", "tags": "[hgraph]"},
+                                {"name": "duplicate", "tags": "[hgraph]"}]
+        self.write_config()
+        args = ("--build-root", self.build, "--binary", "tests/mock")
+        result = self.cli("find-cases", "--tag", "hgraph", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        matches = json.loads(result.stdout)["matches"]
+        self.assertEqual(len(matches), 2)
+        for match in matches:
+            self.assertIsNone(match["run_argv"])
+            self.assertIn("ambiguous", match["run_unavailable"])
+        result = self.cli("find-cases", "missing", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"matches": []})
+
+    def test_find_cases_replays_both_distinct_same_name_identities(self):
+        self.config["cases"] = [
+            {"name": "Add, after build", "tags": "[pyramid][pipnn]"},
+            {"name": "Add, after build", "tags": "[pyramid]"},
+        ]
+        self.write_config()
+        args = ("--build-root", self.build, "--binary", "tests/mock")
+        result = self.cli("find-cases", "after", "--tag", "pyramid", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        matches = json.loads(result.stdout)["matches"]
+        self.assertEqual(len(matches), 2)
+        for match, flag in zip(matches, ("--with-tag", "--without-tag")):
+            argv = match["run_argv"]
+            self.assertEqual(argv[argv.index(flag) + 1], "pipnn")
+            out = self.root / f"replay-{match['source_line']}"
+            argv[3:3] = ["--output-dir", str(out)]
+            replay = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            observed, = json.loads((out / "result.json").read_text())["tests"]
+            self.assertEqual(observed["tags"], match["tags"])
+            self.assertEqual(observed["source_line"], match["source_line"])
+
+    def test_run_case_rejects_invalid_tag_selector(self):
+        result = self.run_case("one", "--with-tag", "a],[b")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tag selectors", result.stderr)
+
+    def test_run_case_reports_identity_and_execution(self):
+        result = self.run_case("one", "--show-assertions")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Selected: one", result.stdout)
+        self.assertIn("fixture.cpp:1", result.stdout)
+        self.assertIn("exactly one case passed", result.stdout)
+        output = self.root / "case"
+        self.assertEqual(json.loads((output / "result.json").read_text())["tests"][0]["name"], "one")
+        self.assertIn('"--success"', (output / "batch-0000/output.log").read_text())
+        original = (output / "result.json").read_bytes()
+        repeated = self.run_case("one")
+        self.assertNotEqual(repeated.returncode, 0)
+        self.assertIn("Cannot create output directory", repeated.stderr)
+        self.assertNotIn("Traceback", repeated.stderr)
+        self.assertEqual((output / "result.json").read_bytes(), original)
+
+    def test_run_case_creates_nested_output_and_reports_invalid_parent(self):
+        output = self.root / "nested" / "parent" / "case"
+        result = self.run_case("one", output=output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((output / "result.json").is_file())
+        parent = self.root / "regular-file"
+        parent.write_text("preserve me")
+        result = self.run_case("one", output=parent / "case")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot create output directory", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(parent.read_text(), "preserve me")
+
+    def test_run_case_requires_assertion_bearing_sections(self):
+        self.config["cases"][0]["sections"] = [
+            ("first path", 2, False), ("second path", 1, False),
+            ("no assertions", 0, False), ("skipped path", 1, True),
+        ]
+        self.write_config()
+        result = self.run_case("one", "--require-section", "first path",
+                               "--require-section", "second path")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Verified required SECTION(s): first path, second path", result.stdout)
+        for index, section in enumerate(("First path", "no assertions", "skipped path", "missing")):
+            with self.subTest(section=section):
+                output = self.root / f"section-{index}"
+                result = self.run_case("one", "--require-section", "first path",
+                                       "--require-section", section, output=output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(repr(section), result.stderr)
+                reason = ("also reported skips" if section == "skipped path"
+                          else "did not record successful assertions")
+                self.assertIn(reason, result.stderr)
+                self.assertTrue((output / "batch-0000" / "report.xml").is_file())
+
+    def test_run_case_rejects_missing_casefold_and_ambiguous_selection(self):
+        self.config["cases"].append({"name": "two", "source_line": 99})
+        self.write_config()
+        for name in ("typo", "ONE", "two", "*"):
+            with self.subTest(name=name):
+                output = self.root / ("reject-" + name)
+                result = self.run_case(name, output=output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Catch2 wildcard" if name == "*" else "Expected one exact case",
+                              result.stderr)
+                self.assertFalse((output / "batch-0000").exists())
+
+    def test_run_case_rejects_skip_and_unreconciled_execution(self):
+        for key in ("skip", "omit", "fail", "report_line"):
+            with self.subTest(key=key):
+                self.config["cases"][0] = {"name": "one", key: 99 if key == "report_line" else True}
+                self.write_config()
+                output = self.root / ("reject-" + key)
+                result = self.run_case("one", output=output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Case did not pass without skips", result.stderr)
+                self.assertTrue((output / "result.json").is_file())
+
+    def test_run_case_sigterm_reaps_listing_process(self):
+        started = self.root / "listing.pid"
+        self.config.update(listing_started=str(started), listing_sleep=30)
+        self.write_config()
+        with subprocess.Popen([sys.executable, str(SCRIPT), "run-case", "one",
+                               "--build-root", str(self.build), "--binary", "tests/mock",
+                               "--output-dir", str(self.root / "case")],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 5
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                self.assertTrue(started.exists())
+                process.send_signal(signal.SIGTERM)
+                process.communicate(timeout=5)
+                self.assertEqual(process.returncode, 143)
+                self.assert_process_stopped(int(started.read_text()))
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
     def test_four_shards_inventory_exclusion_run_and_merge(self):
         self.prepare(shards=4)

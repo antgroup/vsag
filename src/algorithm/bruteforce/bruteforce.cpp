@@ -14,11 +14,14 @@
 
 #include "bruteforce.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -26,6 +29,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 #include "attr/argparse.h"
 #include "attr/executor/executor.h"
@@ -34,8 +38,10 @@
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/flatten_interface.h"
 #include "datacell/multi_vector_datacell_parameter.h"
+#include "datacell/token_code_interface.h"
 #include "fmt/chrono.h"
 #include "impl/heap/standard_heap.h"
+#include "impl/logger/logger.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "index_common_param.h"
 #include "index_feature_list.h"
@@ -46,8 +52,10 @@
 #include "storage/serialization_tags.h"
 #include "storage/tlv_section.h"
 #include "typing.h"
+#include "utils/multi_vector_input.h"
 #include "utils/search_threshold.h"
 #include "utils/slow_task_timer.h"
+#include "utils/training_rows.h"
 #include "utils/util_functions.h"
 namespace vsag {
 
@@ -98,28 +106,90 @@ BruteForce::EstimateMemory(uint64_t num_elements) const {
 
 std::vector<int64_t>
 BruteForce::Build(const vsag::DatasetPtr& data) {
+    const auto nodes = data->GetNumElements();
+    const auto build_begin = std::chrono::steady_clock::now();
+    logger::info("[bruteforce_build] build starting nodes={}", nodes);
     this->Train(data);
-    return this->Add(data);
+    auto result = this->Add(data);
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - build_begin)
+                              .count();
+    logger::info("[bruteforce_build] build completed nodes={} failed={} duration={}ms",
+                 nodes,
+                 result.size(),
+                 total_ms);
+    return result;
 }
 
 void
 BruteForce::train_multi_vector(const DatasetPtr& data) {
-    const MultiVector* multi_vectors = data->GetMultiVectors();
-    CHECK_ARGUMENT(multi_vectors != nullptr, "data.multi_vectors is nullptr");
-    int64_t mv_dim = data->GetMultiVectorDim();
-    CHECK_ARGUMENT(
-        mv_dim == dim_,
-        fmt::format("data.multi_vector_dim({}) must be equal to index.dim({})", mv_dim, dim_));
-    int64_t num_elements = data->GetNumElements();
+    const MultiVectorInput input(*data, data_type_ == DataTypes::DATA_TYPE_FP16, dim_);
+    const int64_t num_elements = data->GetNumElements();
+    if (num_elements == 0) {
+        return;
+    }
+    CHECK_ARGUMENT(num_elements > 0, "invalid WARP document count");
+    if (input.fp16 != nullptr) {
+        auto& cell = dynamic_cast<TokenCodeInterface&>(*inner_codes_);
+        if (!cell.SupportsTokenTrainingRows()) {
+            // The other WARP storage codecs do not calibrate on the input.
+            // Pass one valid token to initialize them without materializing the dataset.
+            input.validate(0);
+            Vector<float> scratch(dim_, allocator_);
+            inner_codes_->Train(input.token(0, 0, scratch.data()), 1);
+            return;
+        }
+        struct TokenRows {
+            const MultiVectorInput& input;
+            Vector<uint64_t> starts;
+
+            [[nodiscard]] const uint16_t*
+            Find(uint64_t row) const {
+                const auto doc =
+                    std::upper_bound(starts.begin(), starts.end(), row) - starts.begin() - 1;
+                return input.fp16[doc].vectors_ + (row - starts[doc]) * input.dim;
+            }
+        } provider{input, Vector<uint64_t>(static_cast<uint64_t>(num_elements) + 1, allocator_)};
+        for (int64_t i = 0; i < num_elements; ++i) {
+            input.validate(i);
+            CHECK_ARGUMENT(input.length(i) <= UINT64_MAX - provider.starts[i],
+                           "WARP token count overflow");
+            provider.starts[i + 1] = provider.starts[i] + input.length(i);
+        }
+        const auto read = +[](const void* context, uint64_t row, float* output) {
+            const auto& provider = *static_cast<const TokenRows*>(context);
+            pipnn_half::GetDispatch().decode_fp16(provider.Find(row), output, provider.input.dim);
+        };
+        const auto columns =
+            +[](const void* context, uint64_t row, uint64_t first, uint64_t count, float* output) {
+                const auto& provider = *static_cast<const TokenRows*>(context);
+                pipnn_half::GetDispatch().decode_fp16(provider.Find(row) + first, output, count);
+            };
+        CHECK_ARGUMENT(dim_ <= std::numeric_limits<int32_t>::max(), "WARP dimension overflow");
+        cell.TrainTokenRows(TrainingRows(
+            provider.starts.back(), static_cast<int32_t>(dim_), read, &provider, columns));
+        return;
+    }
+    const auto* multi_vectors = input.fp32;
+    const auto mv_dim = input.dim;
     uint64_t total_vectors = 0;
     for (int64_t i = 0; i < num_elements; ++i) {
-        total_vectors += multi_vectors[i].len_;
+        if (input.length(i) != 0) {
+            input.validate(i);
+        }
+        CHECK_ARGUMENT(input.length(i) <= UINT64_MAX - total_vectors, "WARP token count overflow");
+        total_vectors += input.length(i);
     }
+    CHECK_ARGUMENT(total_vectors <= static_cast<uint64_t>(PTRDIFF_MAX) / sizeof(float) / mv_dim,
+                   "WARP training size overflow");
     Vector<float> buffer(total_vectors * mv_dim, allocator_);
     uint64_t offset = 0;
     for (int64_t i = 0; i < num_elements; ++i) {
         uint64_t num_floats = static_cast<uint64_t>(multi_vectors[i].len_) * mv_dim;
-        std::memcpy(buffer.data() + offset, multi_vectors[i].vectors_, num_floats * sizeof(float));
+        if (num_floats != 0) {
+            std::memcpy(
+                buffer.data() + offset, multi_vectors[i].vectors_, num_floats * sizeof(float));
+        }
         offset += num_floats;
     }
     this->inner_codes_->Train(buffer.data(), total_vectors);
@@ -160,12 +230,19 @@ BruteForce::claim_slot(int64_t label, const AttributeSet* attr) {
 std::vector<int64_t>
 BruteForce::add_multi_vector(const DatasetPtr& data) {
     std::vector<int64_t> failed_ids;
-    const MultiVector* multi_vectors = data->GetMultiVectors();
-    CHECK_ARGUMENT(multi_vectors != nullptr, "data.multi_vectors is nullptr");
-    int64_t mv_dim = data->GetMultiVectorDim();
-    CHECK_ARGUMENT(
-        mv_dim == dim_,
-        fmt::format("data.multi_vector_dim({}) must be equal to index.dim({})", mv_dim, dim_));
+    const MultiVectorInput input(*data, data_type_ == DataTypes::DATA_TYPE_FP16, dim_);
+    const int64_t num_elements = data->GetNumElements();
+    CHECK_ARGUMENT(num_elements >= 0, "invalid WARP document count");
+    const int64_t* labels = data->GetIds();
+    if (num_elements > 0) {
+        CHECK_ARGUMENT(labels != nullptr, "WARP document IDs are null");
+    }
+    // Keep the FP32 duplicate check ahead of document validation, as before.
+    if (input.fp16 != nullptr) {
+        for (int64_t i = 0; i < num_elements; ++i) {
+            input.validate(i);
+        }
+    }
 
     {
         std::lock_guard lock(this->add_mutex_);
@@ -174,49 +251,67 @@ BruteForce::add_multi_vector(const DatasetPtr& data) {
         }
     }
 
-    const int64_t num_elements = data->GetNumElements();
-    const int64_t* labels = data->GetIds();
     const AttributeSet* attrs = data->GetAttributeSets();
-
-    auto add_func = [&](const MultiVector* mv,
-                        const int64_t label,
-                        const AttributeSet* attr) -> std::optional<int64_t> {
+    auto* token_cell =
+        input.fp16 == nullptr ? nullptr : &dynamic_cast<TokenCodeInterface&>(*inner_codes_);
+    const bool use_parallel =
+        this->thread_pool_ != nullptr and not this->thread_pool_->IsCurrentThread();
+    Vector<float> serial_scratch(allocator_);
+    if (token_cell != nullptr && not use_parallel) {
+        serial_scratch.resize(dim_);
+    }
+    auto add_func =
+        [&](int64_t i, const int64_t label, const AttributeSet* attr) -> std::optional<int64_t> {
         auto slot = this->claim_slot(label, attr);
         if (not slot.has_value()) {
             return label;
         }
-        this->inner_codes_->InsertVector(mv, slot.value());
+        if (token_cell == nullptr) {
+            this->inner_codes_->InsertVector(input.fp32 + i, slot.value());
+        } else if (not use_parallel) {
+            token_cell->InsertFloat16Document(input.fp16[i], slot.value(), serial_scratch.data());
+        } else {
+            thread_local std::vector<float> scratch;
+            scratch.resize(dim_);
+            token_cell->InsertFloat16Document(input.fp16[i], slot.value(), scratch.data());
+        }
         return std::nullopt;
     };
 
     std::vector<std::future<std::optional<int64_t>>> futures;
-    for (int64_t i = 0; i < num_elements; ++i) {
-        const int64_t label = labels[i];
-        {
-            std::lock_guard label_lock(this->label_lookup_mutex_);
-            if (this->label_table_->CheckLabel(label)) {
-                failed_ids.emplace_back(label);
-                continue;
+    try {
+        for (int64_t i = 0; i < num_elements; ++i) {
+            const int64_t label = labels[i];
+            {
+                std::lock_guard label_lock(this->label_lookup_mutex_);
+                if (this->label_table_->CheckLabel(label)) {
+                    failed_ids.emplace_back(label);
+                    continue;
+                }
+            }
+            const auto* attr = attrs == nullptr ? nullptr : attrs + i;
+            if (use_parallel) {
+                // Allocate the slot before submitting: once queued, the future must be tracked.
+                auto& future = futures.emplace_back();
+                future = this->thread_pool_->GeneralEnqueue(add_func, i, label, attr);
+            } else if (auto reply = add_func(i, label, attr); reply.has_value()) {
+                failed_ids.emplace_back(reply.value());
             }
         }
-        if (this->thread_pool_ != nullptr) {
-            auto future = this->thread_pool_->GeneralEnqueue(
-                add_func, &multi_vectors[i], label, attrs == nullptr ? nullptr : attrs + i);
-            futures.emplace_back(std::move(future));
-        } else {
-            if (auto add_res =
-                    add_func(&multi_vectors[i], label, attrs == nullptr ? nullptr : attrs + i);
-                add_res.has_value()) {
-                failed_ids.emplace_back(add_res.value());
-            }
-        }
-    }
-    if (this->thread_pool_ != nullptr) {
         for (auto& future : futures) {
             if (auto reply = future.get(); reply.has_value()) {
                 failed_ids.emplace_back(reply.value());
             }
         }
+    } catch (...) {
+        // A packaged-task future does not join when destroyed. Keep inputs and captures
+        // alive until every accepted task exits, then propagate the original exception.
+        for (auto& future : futures) {
+            if (future.valid()) {
+                future.wait();
+            }
+        }
+        throw;
     }
     return failed_ids;
 }
@@ -277,6 +372,8 @@ BruteForce::Add(const DatasetPtr& data) {
         CHECK_ARGUMENT(extra_info_size == static_cast<int64_t>(this->extra_info_size_),
                        "extra_infos size mismatch");
     }
+    const bool use_parallel =
+        this->thread_pool_ != nullptr and not this->thread_pool_->IsCurrentThread();
     std::exception_ptr first_exception;
     try {
         for (int64_t j = 0; j < total; ++j) {
@@ -291,7 +388,7 @@ BruteForce::Add(const DatasetPtr& data) {
             const auto* row = first_row + static_cast<uint64_t>(j) * row_bytes;
             const auto* attr = attrs == nullptr ? nullptr : attrs + j;
             const auto* ei_ptr = extra_info == nullptr ? nullptr : extra_info + j * extra_info_size;
-            if (this->thread_pool_ != nullptr) {
+            if (use_parallel) {
                 // Allocate the slot before enqueueing so vector growth cannot lose a future.
                 futures.emplace_back();
                 futures.back() =
@@ -416,6 +513,23 @@ BruteForce::SearchWithRequest(const SearchRequest& request) const {
 
 DatasetPtr
 BruteForce::SearchWithRequest(const SearchRequest& request, SearchMetrics* metrics) const {
+    return search_with_request(request, metrics, nullptr);
+}
+
+DatasetPtr
+BruteForce::SearchWithParsedParameters(const SearchRequest& request,
+                                       const BruteForceSearchParameters& parameters) const {
+    SearchMetrics metrics;
+    auto result = search_with_request(request, &metrics, &parameters);
+    CHECK_ARGUMENT(AttachSearchMetrics(result, std::move(metrics).Snapshot()),
+                   "search result does not support typed metrics");
+    return result;
+}
+
+DatasetPtr
+BruteForce::search_with_request(const SearchRequest& request,
+                                SearchMetrics* metrics,
+                                const BruteForceSearchParameters* parameters) const {
     ValidateSearchThreshold(request.threshold_);
     std::shared_lock read_lock(this->global_mutex_);
     auto* statistics = metrics == nullptr ? nullptr : &metrics->base;
@@ -464,7 +578,9 @@ BruteForce::SearchWithRequest(const SearchRequest& request, SearchMetrics* metri
     ExecutorPtr executor = nullptr;
     Filter* attr_filter = nullptr;
 
-    auto brute_force_params = BruteForceSearchParameters::FromJson(request.params_str_);
+    const auto brute_force_params = parameters != nullptr
+                                        ? *parameters
+                                        : BruteForceSearchParameters::FromJson(request.params_str_);
     FilterPtr ft =
         this->create_search_filter(request.filter_, brute_force_params.use_extra_info_filter);
 
@@ -529,12 +645,14 @@ BruteForce::SearchWithRequest(const SearchRequest& request, SearchMetrics* metri
 
     std::atomic<uint32_t> dist_cmp{0};
 
-    auto parallel_count = brute_force_params.parallel_search_thread_count;
+    auto* reasoning = reasoning_ctx ? reasoning_ctx.get() : nullptr;
+    const bool run_inline = (this->thread_pool_ == nullptr ||
+                             this->thread_pool_->IsCurrentThread() || reasoning != nullptr);
+    auto parallel_count = run_inline ? int64_t{1} : brute_force_params.parallel_search_thread_count;
     std::vector<DistHeapPtr> heaps(parallel_count);
     for (auto& cur_heap : heaps) {
         cur_heap = DistanceHeap::MakeInstanceBySize<true, true>(this->allocator_, heap_size);
     }
-    auto* reasoning = reasoning_ctx ? reasoning_ctx.get() : nullptr;
 
     auto search_func = [&](InnerIdType start, InnerIdType end, const DistHeapPtr& cur_heap) {
         uint32_t dist_cmp_local = 0;
@@ -626,23 +744,32 @@ BruteForce::SearchWithRequest(const SearchRequest& request, SearchMetrics* metri
     // reasoning is enabled so that RecordVisit / RecordFilterReject calls are
     // serialized.  Reasoning is a diagnostic tool and does not need maximum
     // throughput.
-    if (parallel_count == 1 || this->thread_pool_ == nullptr || reasoning != nullptr) {
+    if (parallel_count == 1 || this->thread_pool_ == nullptr ||
+        this->thread_pool_->IsCurrentThread() || reasoning != nullptr) {
         search_func(0, count, heaps[0]);
         heap = heaps[0];
     } else {
         std::vector<std::future<void>> futures;
+        futures.reserve(parallel_count);
         auto chunk_size = (count + parallel_count - 1) / parallel_count;
-        for (auto i = 0; i < parallel_count; ++i) {
-            auto start = i * chunk_size;
-            auto end = std::min(start + chunk_size, count);
-            if (start >= end) {
+        std::exception_ptr first_error = nullptr;
+        try {
+            for (auto i = 0; i < parallel_count; ++i) {
+                auto start = i * chunk_size;
+                auto end = std::min(start + chunk_size, count);
+                if (start >= end) {
+                    continue;
+                }
+                auto future = this->thread_pool_->GeneralEnqueue(search_func, start, end, heaps[i]);
+                futures.emplace_back(std::move(future));
+            }
+        } catch (...) {
+            first_error = std::current_exception();
+        }
+        for (auto& future : futures) {
+            if (not future.valid()) {
                 continue;
             }
-            auto future = this->thread_pool_->GeneralEnqueue(search_func, start, end, heaps[i]);
-            futures.emplace_back(std::move(future));
-        }
-        std::exception_ptr first_error = nullptr;
-        for (auto& future : futures) {
             try {
                 future.get();
             } catch (...) {
@@ -722,9 +849,14 @@ ComputerInterfacePtr
 BruteForce::make_search_computer(const DatasetPtr& query) const {
     CHECK_ARGUMENT(query != nullptr, "query is nullptr");
     if (is_multi_vector_) {
-        const MultiVector* query_multi_vectors = query->GetMultiVectors();
-        CHECK_ARGUMENT(query_multi_vectors != nullptr, "query.multi_vectors is nullptr");
-        return this->inner_codes_->FactoryComputer(&query_multi_vectors[0]);
+        CHECK_ARGUMENT(query->GetNumElements() == 1, "WARP expects one query document");
+        const MultiVectorInput input(*query, data_type_ == DataTypes::DATA_TYPE_FP16, dim_);
+        input.validate(0);
+        if (input.fp16 != nullptr) {
+            auto& cell = dynamic_cast<TokenCodeInterface&>(*inner_codes_);
+            return cell.MakeFloat16QueryComputer(input.fp16[0]);
+        }
+        return this->inner_codes_->FactoryComputer(input.fp32);
     }
     const auto* vectors = this->get_data(query);
     CHECK_ARGUMENT(vectors != nullptr, "query.float_vector is nullptr");
@@ -735,16 +867,17 @@ float
 BruteForce::CalcDistanceById(const DatasetPtr& query,
                              int64_t id,
                              bool calculate_precise_distance) const {
-    if (not is_multi_vector_) {
+    const bool half =
+        data_type_ == DataTypes::DATA_TYPE_FP16 || data_type_ == DataTypes::DATA_TYPE_BF16;
+    if (!is_multi_vector_ && !half) {
         return InnerIndexInterface::CalcDistanceById(query, id, calculate_precise_distance);
     }
     CHECK_ARGUMENT(query != nullptr, "distance query must not be null");
     CHECK_ARGUMENT(query->GetNumElements() == 1, "single-ID distance requires one query");
-    CHECK_ARGUMENT(query->GetMultiVectorDim() == dim_, "query multi-vector dimension mismatch");
-    const auto* vectors = query->GetMultiVectors();
-    CHECK_ARGUMENT(vectors != nullptr, "query must contain multi-vectors");
-    const bool valid_vector = vectors[0].len_ > 0 && vectors[0].vectors_ != nullptr;
-    CHECK_ARGUMENT(valid_vector, "query multi-vector must contain token vectors");
+    if (!is_multi_vector_) {
+        CHECK_ARGUMENT(query->GetDim() == dim_, "distance query dimension mismatch");
+    }
+    auto computer = this->make_search_computer(query);
     std::shared_lock global_lock(global_mutex_, std::defer_lock);
     std::shared_lock label_lock(label_lookup_mutex_, std::defer_lock);
     std::lock(global_lock, label_lock);
@@ -752,7 +885,6 @@ BruteForce::CalcDistanceById(const DatasetPtr& query,
     if (not valid) {
         ThrowLabelNotFound(id);
     }
-    auto computer = inner_codes_->FactoryComputer(vectors);
     float distance = 0.0F;
     inner_codes_->Query(&distance, computer, &inner_id, 1);
     return distance;
@@ -763,6 +895,8 @@ BruteForce::CalcDistanceById(const float* vector,
                              int64_t id,
                              bool calculate_precise_distance) const {
     CHECK_ARGUMENT(not is_multi_vector_, "multi-vector distance requires a Dataset query");
+    CHECK_ARGUMENT(data_type_ == DataTypes::DATA_TYPE_FLOAT,
+                   "non-float32 distance requires a native Dataset query");
     CHECK_ARGUMENT(vector != nullptr, "distance query must not be null");
     // ForceRemove can move the last vector into this slot. Keep label mapping and code
     // storage stable through Query, using deadlock-safe acquisition as in the native path.
@@ -793,6 +927,10 @@ BruteForce::Serialize(StreamWriter& writer) const {
     // serialize footer (introduced since v0.15)
     JsonType basic_info;
     basic_info["dim"].SetInt(dim_);
+    // Persist the user-facing common fields so the index can be rebuilt from the footer alone
+    // (older files do not contain them and still require the original build parameters).
+    basic_info["metric"].SetInt(static_cast<int64_t>(metric_));
+    basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
     basic_info["total_count"].SetUint64(total_count_.load());
     basic_info["is_multi_vector"].SetBool(is_multi_vector_);
     basic_info["extra_info_size"].SetUint64(this->extra_info_size_);

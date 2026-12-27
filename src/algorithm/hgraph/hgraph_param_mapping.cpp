@@ -270,13 +270,16 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
             inner_json[GRAPH_KEY][ODESCENT_PARAMETER_MIN_IN_DEGREE].SetJson(value);
         } else if (key == ODESCENT_PARAMETER_BUILD_BLOCK_SIZE) {
             inner_json[GRAPH_KEY][ODESCENT_PARAMETER_BUILD_BLOCK_SIZE].SetJson(value);
-        } else if (key == PIPNN_PARAMETER_MAX_LEAF_SIZE or key == PIPNN_PARAMETER_MIN_LEAF_SIZE or
+        } else if (key == "d2_dim" or key == "use_d2graph" or key == "pipnn_incremental_add" or
+                   key == "pipnn_add_use_codes" or key == PIPNN_PARAMETER_MAX_LEAF_SIZE or
+                   key == PIPNN_PARAMETER_MIN_LEAF_SIZE or
                    key == PIPNN_PARAMETER_LEADER_SAMPLE_RATE or key == PIPNN_PARAMETER_FANOUT or
                    key == PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT or
                    key == PIPNN_PARAMETER_HASH_PLANE_COUNT or
-                   key == PIPNN_PARAMETER_RESERVOIR_SIZE or
+                   key == PIPNN_PARAMETER_RESERVOIR_SIZE or key == PIPNN_PARAMETER_CNG_REVERSE or
                    key == PIPNN_PARAMETER_ADAPTIVE_PRUNING or
-                   key == PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP) {
+                   key == PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP or
+                   key == PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE) {
             inner_json[GRAPH_KEY][key].SetJson(value);
         } else if (key == HGRAPH_BUILD_THREAD_COUNT) {
             inner_json[BUILD_THREAD_COUNT_KEY].SetJson(value);
@@ -349,8 +352,9 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
             inner_json[PARAMETER_USE_CONJUGATE_GRAPH].SetJson(value);
         } else if (key == HGRAPH_LABEL_REMAP_TYPE) {
             inner_json[LABEL_REMAP_TYPE_KEY].SetJson(value);
-        } else if (key == "merge_strategy" || key == "fgim_refinement_iterations" ||
-                   key == HGRAPH_ADAPTIVE_PRUNING || key == "adaptive_pruning_adjust_step" ||
+        } else if (key == HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY || key == "merge_strategy" ||
+                   key == "fgim_refinement_iterations" || key == HGRAPH_ADAPTIVE_PRUNING ||
+                   key == "adaptive_pruning_adjust_step" ||
                    key == "adaptive_pruning_apply_to_reverse" ||
                    key == "adaptive_pruning_apply_to_upper" ||
                    key == "adaptive_pruning_fill_rejected" || key == "fill_rejected" ||
@@ -404,10 +408,6 @@ HGraph::CheckAndMappingExternalParam(const JsonType& external_param,
         const auto graph_param =
             std::dynamic_pointer_cast<GraphDataCellParameter>(hgraph_parameter->bottom_graph_param);
         CHECK_ARGUMENT(graph_param != nullptr, "rabitq_fused_datacell requires flat graph storage");
-        if (hgraph_parameter->external_fused_supplement) {
-            CHECK_ARGUMENT(graph_param->max_degree_ == 64,
-                           "external_supplement requires max_degree=64");
-        }
         const auto graph_io_type = graph_param->io_parameter_->GetTypeName();
         CHECK_ARGUMENT(graph_io_type == IO_TYPE_VALUE_BLOCK_MEMORY_IO or
                            graph_io_type == IO_TYPE_VALUE_MEMORY_IO,

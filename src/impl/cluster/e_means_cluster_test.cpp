@@ -15,12 +15,18 @@
 #include "e_means_cluster.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <limits>
 #include <random>
+#include <vector>
 
 #include "impl/allocator/safe_allocator.h"
 #include "kmeans_cluster.h"
+#include "simd/bf16_simd.h"
+#include "simd/fp16_simd.h"
 #include "unittest.h"
+#include "vsag_exception.h"
 
 namespace {
 
@@ -209,4 +215,68 @@ TEST_CASE("EMeans Covers Tail Batch", "[ut][EMeansCluster]") {
         REQUIRE(l >= 0);
         REQUIRE(l < static_cast<int>(k));
     }
+}
+
+TEST_CASE("EMeans TrainingRows FP16 BF16 and dim-mismatch validation", "[ut][EMeansCluster]") {
+    constexpr uint32_t k = 4;
+    constexpr int32_t dim = 8;
+    constexpr uint64_t count = 64;
+
+    std::vector<int> truth;
+    auto fp32 = generate_blobs(k, static_cast<uint32_t>(dim), count, truth);
+    std::vector<uint16_t> fp16_data(fp32.size());
+    std::vector<uint16_t> bf16_data(fp32.size());
+    for (uint64_t i = 0; i < fp32.size(); ++i) {
+        fp16_data[i] = vsag::generic::FloatToFP16(fp32[i]);
+        bf16_data[i] = vsag::generic::FloatToBF16(fp32[i]);
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(dim) * sizeof(uint16_t);
+    const vsag::TrainingRows fp16_rows(fp16_data.data(),
+                                       count,
+                                       dim,
+                                       vsag::DataTypes::DATA_TYPE_FP16,
+                                       row_bytes,
+                                       fp16_data.size() * sizeof(uint16_t));
+    const vsag::TrainingRows bf16_rows(bf16_data.data(),
+                                       count,
+                                       dim,
+                                       vsag::DataTypes::DATA_TYPE_BF16,
+                                       row_bytes,
+                                       bf16_data.size() * sizeof(uint16_t));
+
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    vsag::EMeansCluster cluster(dim, allocator.get());
+
+    // FP16 TrainingRows run
+    double fp16_err = -1.0;
+    auto fp16_labels = cluster.Run(k, fp16_rows, 4, &fp16_err, 17U, 16);
+    REQUIRE(fp16_labels.size() == count);
+    REQUIRE(std::isfinite(fp16_err));
+    for (auto l : fp16_labels) {
+        REQUIRE(l >= 0);
+        REQUIRE(l < static_cast<int>(k));
+    }
+
+    // BF16 TrainingRows run on the same cluster instance (reuses and deallocates k_centroids_)
+    double bf16_err = -1.0;
+    auto bf16_labels = cluster.Run(k, bf16_rows, 4, &bf16_err, 17U, 16);
+    REQUIRE(bf16_labels.size() == count);
+    REQUIRE(std::isfinite(bf16_err));
+    for (auto l : bf16_labels) {
+        REQUIRE(l >= 0);
+        REQUIRE(l < static_cast<int>(k));
+    }
+
+    // Dim mismatch throw
+    const vsag::TrainingRows wrong_dim_rows(fp16_data.data(),
+                                            count,
+                                            dim / 2,
+                                            vsag::DataTypes::DATA_TYPE_FP16,
+                                            static_cast<uint64_t>(dim / 2) * sizeof(uint16_t),
+                                            fp16_data.size() * sizeof(uint16_t));
+    REQUIRE_THROWS_AS(cluster.Run(k, wrong_dim_rows, 3, nullptr, 1U), vsag::VsagException);
+
+    // Non-positive cluster dim throw
+    vsag::EMeansCluster bad_dim_cluster(0, allocator.get());
+    REQUIRE_THROWS_AS(bad_dim_cluster.Run(k, fp16_rows, 3, nullptr, 1U), vsag::VsagException);
 }

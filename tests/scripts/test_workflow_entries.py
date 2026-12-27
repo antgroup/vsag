@@ -55,17 +55,25 @@ def expression(text, values):
 class EntryTests(unittest.TestCase):
     def test_community_cancels_with_superseded_run_but_keeps_manual_checks(self):
         for cancelled in (False, True):
-            for route in ('success', 'skipped', 'failure', 'cancelled'):
-                for selected in ('success', 'skipped', 'failure', 'cancelled'):
-                    values = {'cancelled()': cancelled, 'needs.route.result': route,
-                              'needs.select-checks.result': selected}
-                    with self.subTest(cancelled=cancelled, route=route, selected=selected):
-                        self.assertEqual(condition('pr-ci.yml', 'community', values),
-                                         not cancelled and selected == 'success'
-                                         and route in ('success', 'skipped'))
-                        # Final reporting must still expose incomplete/cancelled results.
-                        self.assertTrue(condition('pr-ci.yml', 'gate', values))
-        self.assertIn('cancel-in-progress: true', (ROOT / '.github/workflows/pr-ci.yml').read_text())
+            for admit_result in ('success', 'failure'):
+                for admitted in ('true', 'false'):
+                    for route in ('success', 'skipped', 'failure', 'cancelled'):
+                        for selected in ('success', 'skipped', 'failure', 'cancelled'):
+                            values = {'cancelled()': cancelled,
+                                      'needs.admit.result': admit_result,
+                                      'needs.admit.outputs.admitted': admitted,
+                                      'needs.route.result': route,
+                                      'needs.select-checks.result': selected}
+                            with self.subTest(cancelled=cancelled, admit=admit_result, admitted=admitted,
+                                              route=route, selected=selected):
+                                self.assertEqual(condition('pr-ci.yml', 'community', values),
+                                                 not cancelled and admit_result == 'success'
+                                                 and admitted == 'true'
+                                                 and selected == 'success'
+                                                 and route in ('success', 'skipped'))
+                                # Final reporting must still expose incomplete/cancelled results.
+                                self.assertTrue(condition('pr-ci.yml', 'gate', values))
+        self.assertIn('cancel-in-progress:', (ROOT / '.github/workflows/pr-ci.yml').read_text())
 
     def test_python_pr_paths_select_build_inputs_not_unrelated_ci_helpers(self):
         changes = job('pr-ci-community.yml', 'changes')
@@ -101,7 +109,7 @@ class EntryTests(unittest.TestCase):
             'scripts/linters/prepare_lint_base.py', 'src/algorithm/hgraph.cpp',
             'src/algorithm/hgraph_test.cpp', 'tests/test_hgraph.cpp', 'examples/cpp/101_index.cpp',
             '.github/workflows/pr-ci.yml',
-            '.github/workflows/main-ci.yml', '.github/workflows/daily_test.yml',
+            '.github/workflows/main-ci.yml', '.github/workflows/nightly-ci.yml',
             '.github/workflows/pyvsag-testpypi.yml', '.github/workflows/pr-ci-team.yml',
             '.github/workflows/release.yml', '.github/workflows/pr-issue-link.yml',
             '.github/actions/python-macos-wheel-build/action.yml',
@@ -170,7 +178,8 @@ class EntryTests(unittest.TestCase):
             self.assertIn('tests/scripts/' + module + '.py', body)
         self.assertNotIn('download-artifact', body)
         self.assertNotIn('python-wheel-build', body)
-        self.assertNotIn('needs:', body)
+        self.assertIn('needs: admit', body)
+        self.assertNotIn('needs: [', body)
         team = job('pr-ci-team.yml', 'checks')
         self.assertIn('python3 -m unittest tests/scripts/test_daily_workflow.py', team)
 
@@ -204,8 +213,9 @@ class EntryTests(unittest.TestCase):
             self.assertTrue(any(matches(path, pat) for path in paths for pat in patterns))
 
     def test_exact_workflow_files_and_local_workflow_targets_exist(self):
-        expected = {'pr-ci.yml', 'pr-ci-team.yml', 'pr-ci-community.yml', 'pr-issue-link.yml',
-                    'main-ci.yml', 'daily_test.yml', 'nightly-performance.yml', 'manual-checks.yml', 'release.yml',
+        expected = {'pr-ci.yml', 'pr-ci-team.yml', 'pr-ci-community.yml', 'pr-ci-emergency.yml',
+                    'pr-ci-review-intake.yml', 'pr-ci-review-dispatch.yml', 'pr-issue-link.yml',
+                    'main-ci.yml', 'nightly-ci.yml', 'nightly-performance.yml', 'manual-checks.yml', 'release.yml',
                     'maintenance.yml', 'update-ci-image.yml', 'pyvsag-testpypi.yml'}
         files = list((ROOT / '.github/workflows').glob('*.y*ml'))
         self.assertEqual({p.name for p in files}, expected)
@@ -334,25 +344,28 @@ class EntryTests(unittest.TestCase):
         action = './.github/actions/asan-build-and-test-build-asan-macos-arm64'
         branch = job('main-ci.yml', 'platforms-build-asan-macos-arm64')
         self.assertIn('uses: ' + action, branch)
-        writer = re.search(r'(?m)^          save-cache: (.+)$', branch)[1]
-        workflow_ref = 'antgroup/vsag/.github/workflows/main-ci.yml@refs/heads/main'
-        for event, ref, allowed in (
-            ('push', workflow_ref, True),
-            ('push', workflow_ref.replace('@refs/heads/main', '@refs/heads/0.18'), False),
-            ('push', workflow_ref.replace('antgroup/', 'fork/'), False),
-            ('push', workflow_ref.replace('main-ci.yml', 'another-ci.yml'), False),
-            ('schedule', workflow_ref, False),
-            ('workflow_dispatch', workflow_ref, False),
-            ('pull_request', workflow_ref, False),
+        self.assertNotIn('save-cache:', branch)
+        nightly = job('nightly-ci.yml', 'full-platform-build-asan-macos-arm64')
+        self.assertIn('uses: ' + action, nightly)
+        writer = re.search(r'(?m)^          save-cache: (.+)$', nightly)[1]
+        workflow_ref = 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main'
+        daily = '1 9 * * *'
+        for event, schedule, ref, allowed in (
+            ('schedule', daily, workflow_ref, True),
+            ('schedule', '23 3 * * 1', workflow_ref, False),
+            ('schedule', daily, workflow_ref.replace('@refs/heads/main', '@refs/heads/0.18'), False),
+            ('schedule', daily, workflow_ref.replace('antgroup/', 'fork/'), False),
+            ('schedule', daily, workflow_ref.replace('nightly-ci.yml', 'another-ci.yml'), False),
+            ('push', daily, workflow_ref, False),
+            ('workflow_dispatch', daily, workflow_ref, False),
+            ('pull_request', daily, workflow_ref, False),
         ):
-            with self.subTest(event=event, ref=ref):
+            with self.subTest(event=event, schedule=schedule, ref=ref):
                 self.assertEqual(expression(writer, {
-                    'github.event_name': event, 'github.workflow_ref': ref,
+                    'github.event_name': event, 'github.event.schedule': schedule,
+                    'github.workflow_ref': ref,
                 }), allowed)
 
-        nightly = job('daily_test.yml', 'full-platform-build-asan-macos-arm64')
-        self.assertIn('uses: ' + action, nightly)
-        self.assertNotIn('save-cache:', nightly)
         build = (ROOT / action / 'action.yml').read_text()
         self.assertIn("  save-cache:\n", build)
         self.assertIn("    default: 'false'\n", build)
@@ -364,9 +377,9 @@ class EntryTests(unittest.TestCase):
                 with self.subTest(allowed=allowed, hit=hit):
                     self.assertEqual(expression(save, {
                         'inputs.save-cache': allowed, 'steps.cache.outputs.cache-hit': hit,
-                    }), allowed == 'true' and hit != 'true')
+                    }), allowed == 'true')
 
-    def test_macos_asan_restores_one_rotatable_generation_for_all_callers(self):
+    def test_macos_asan_restores_weekly_then_legacy_cache_for_all_callers(self):
         setup = './.github/actions/setup-macos-asan-cache'
         build = (ROOT / '.github/actions/asan-build-and-test-build-asan-macos-arm64/action.yml').read_text()
         pr = job('pr-ci-community.yml', 'build-asan-macos-arm64')
@@ -375,11 +388,23 @@ class EntryTests(unittest.TestCase):
             self.assertNotIn('uses: hendrikmuhs/ccache-action', reader)
         self.assertNotIn('actions/cache/save', pr)
         restore = (ROOT / setup / 'action.yml').read_text()
-        key = re.search(r'(?m)^        key: (.+)$', restore)[1]
-        self.assertTrue(key.startswith('ccache-build-macos-'))
-        for rotation_input in ('./CMakeLists.txt', './.circleci/fresh_ci_cache.commit'):
-            self.assertIn("hashFiles('" + rotation_input + "')", key)
-        self.assertIn('restore-keys: ' + key + '-\n', restore)
+        base = re.search(r'(?m)^        BASE_KEY: (.+)$', restore)[1]
+        self.assertEqual(base, "ccache-build-macos-${{ hashFiles('./CMakeLists.txt') }}-"
+                               "${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}")
+        self.assertIn('key: ${{ steps.generation.outputs.key }}-${{ github.sha }}', restore)
+        prefixes = re.search(r'(?m)^        restore-keys: \|\n((?:          .+\n)+)', restore)[1]
+        self.assertEqual(textwrap.dedent(prefixes).splitlines(), [
+            '${{ steps.generation.outputs.base }}-week-',
+            '${{ steps.generation.outputs.base }}',
+        ])
+        script = re.search(r'(?m)^      run: \|\n((?:        .+\n)+)', restore)[1]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'outputs'
+            subprocess.run(['bash', '-e', '-c', textwrap.dedent(script)], check=True,
+                           env={**os.environ, 'BASE_KEY': 'family', 'GITHUB_OUTPUT': str(output)})
+            lines = output.read_text().splitlines()
+            self.assertRegex(lines[0], r'^key=family-week-\d{4}-W\d{2}$')
+            self.assertEqual(lines[1], 'base=family')
         self.assertIn('uses: actions/cache/restore@v5', restore)
         self.assertIn('save: false', restore)
         self.assertNotIn('actions/cache/save', restore)
@@ -424,56 +449,111 @@ class EntryTests(unittest.TestCase):
         self.assertTrue(condition('main-ci.yml', 'platforms-test-asan-aarch64', values))
 
     def test_nightly_schedule_selects_complete_regression_only(self):
-        text = (ROOT / '.github/workflows/daily_test.yml').read_text()
+        text = (ROOT / '.github/workflows/nightly-ci.yml').read_text()
         self.assertEqual(re.findall(r"(?m)^    - cron: ['\"]([^'\"]+)", text),
-                         ['17 13 * * *', '23 3 * * 1'])
+                         ['1 9 * * *', '23 3 * * 1'])
         names = re.findall(r'(?m)^  ([\w-]+):$', text.split('jobs:\n', 1)[1])
         benchmarks = {'performance-benchmarks'}
         regression = set(names) - benchmarks
         aggregate = re.search(r'(?m)^  VSAG_DAILY_AGGREGATE: (.+)$', text)[1]
         for cron, repo, ref, selected in (
-            ('17 13 * * *', 'antgroup/vsag', 'refs/heads/main', regression),
+            ('1 9 * * *', 'antgroup/vsag', 'refs/heads/main', regression),
             ('23 3 * * 1', 'antgroup/vsag', 'refs/heads/main', benchmarks),
             ('01 08 * * 1-5', 'antgroup/vsag', 'refs/heads/main', set()),
             ('0 15 * * *', 'antgroup/vsag', 'refs/heads/main', set()),
             ('0 14 * * *', 'antgroup/vsag', 'refs/heads/main', set()),
-            ('17 13 * * *', 'contributor/vsag', 'refs/heads/main', set()),
-            ('17 13 * * *', 'antgroup/vsag', 'refs/heads/1.1', set()),
+            ('17 13 * * *', 'antgroup/vsag', 'refs/heads/main', set()),
+            ('17 11 * * *', 'antgroup/vsag', 'refs/heads/main', set()),
+            ('1 9 * * *', 'contributor/vsag', 'refs/heads/main', set()),
+            ('1 9 * * *', 'antgroup/vsag', 'refs/heads/1.1', set()),
             ('23 3 * * 1', 'contributor/vsag', 'refs/heads/main', set()),
         ):
             with self.subTest(cron=cron, repo=repo, ref=ref):
                 values = {'github.event_name': 'schedule', 'github.event.schedule': cron,
-                          'github.ref': ref, 'github.repository': repo}
+                          'github.ref': ref, 'github.repository': repo,
+                          'github.workflow_ref': f'{repo}/.github/workflows/nightly-ci.yml@{ref}'}
                 # Evaluate routing with successful dependencies; dependency failures
                 # are separately checked below and by the final result reconciler.
                 values.update({f'needs.{name}.result': 'success' for name in names})
                 for name in names:
-                    self.assertEqual(condition('daily_test.yml', name, values), name in selected, name)
+                    self.assertEqual(condition('nightly-ci.yml', name, values), name in selected, name)
                 self.assertEqual(expression(aggregate, values), '1' if selected == regression else '0')
 
-    def test_nightly_openblas_uses_its_own_cache_and_only_canonical_schedule_can_save(self):
-        body = job('daily_test.yml', 'daily_build_asan_x86')
-        cache = body.split('- name: Load Cache\n', 1)[1].split('- name:', 1)[0]
-        key = re.search(r'(?m)^          key: (.+)$', cache)[1]
-        self.assertTrue(key.startswith('build-x86-asan-openblas-source-'), key)
-        self.assertIn("hashFiles('./CMakeLists.txt')", key)
-        self.assertIn("hashFiles('./.circleci/fresh_ci_cache.commit')", key)
-        self.assertNotIn('restore-keys:', cache)
-        save = re.search(r'(?m)^          save: (.+)$', cache)[1]
-        for event, repository, ref, expected in (
-                ('schedule', 'antgroup/vsag', 'refs/heads/main', True),
-                ('workflow_dispatch', 'antgroup/vsag', 'refs/heads/main', False),
-                ('pull_request', 'antgroup/vsag', 'refs/heads/main', False),
-                ('push', 'antgroup/vsag', 'refs/heads/main', False),
-                ('schedule', 'contributor/vsag', 'refs/heads/main', False),
-                ('schedule', 'antgroup/vsag', 'refs/heads/1.2', False),
-                ('schedule', 'antgroup/vsag', 'refs/tags/main', False)):
-            with self.subTest(event=event, repository=repository, ref=ref):
-                values = {'github.event_name': event, 'github.repository': repository, 'github.ref': ref}
-                self.assertIs(expression(save, values), expected)
+    def test_only_designated_hosted_compiler_cache_publishers_write(self):
+        prefix = '.github/actions/'
+        arm = (ROOT / prefix / 'asan-build-and-test-build-asan-aarch64/action.yml').read_text()
+        self.assertIn('lane: arm64-asan', arm)
+        self.assertNotIn('actions/cache/save', arm)
+        for source, lane in (
+            (job('nightly-ci.yml', 'daily_build_asan_aarch64'), 'arm64-asan'),
+            (job('nightly-ci.yml', 'daily_build_tsan'), 'x86-tsan-nightly'),
+            (job('nightly-ci.yml', 'daily_build_asan_x86'), 'x86-asan-openblas-source'),
+            ((ROOT / prefix / 'asan-build-and-test-build-asan-x86/action.yml').read_text(), 'x86-asan-mkl'),
+            ((ROOT / prefix / 'tsan-build-and-test-build-tsan/action.yml').read_text(), 'x86-tsan-system'),
+            ((ROOT / prefix / 'asan-with-simd-option-build-asan-simd/action.yml').read_text(), 'x86-asan-simd-'),
+        ):
+            self.assertIn('lane: ' + lane, source)
+            self.assertEqual(source.count('uses: actions/cache/save@v5'), 1)
+            save = re.search(r'- name: Save weekly compiler cache\n +if: (.+)', source)[1]
+            save = save.replace('success()', "steps.build.outcome == 'success'")
+            nightly = lane in ('arm64-asan', 'x86-tsan-nightly', 'x86-asan-mkl', 'x86-asan-openblas-source')
+            workflow = 'nightly-ci.yml' if nightly else 'main-ci.yml'
+            trusted = {'github.event_name': 'schedule' if nightly else 'push',
+                       'github.event.schedule': '1 9 * * *',
+                       'github.workflow_ref': f'antgroup/vsag/.github/workflows/{workflow}@refs/heads/main',
+                       'steps.build.outcome': 'success', 'steps.compiler-cache.outputs.hit': 'false'}
+            self.assertTrue(expression(save, trusted), lane)
+            for key, value in (
+                ('github.event_name', 'workflow_dispatch'),
+                ('github.event_name', 'pull_request'),
+                ('github.event_name', 'push' if nightly else 'schedule'),
+                ('github.workflow_ref', trusted['github.workflow_ref'].replace('refs/heads/main', 'refs/heads/1.1')),
+                ('github.workflow_ref', trusted['github.workflow_ref'].replace('antgroup/', 'fork/')),
+                ('steps.build.outcome', 'failure'),
+            ):
+                self.assertFalse(expression(save, {**trusted, key: value}), (lane, key, value))
+            per_commit = lane in ('arm64-asan', 'x86-asan-openblas-source', 'x86-tsan-nightly')
+            self.assertEqual(expression(save, {**trusted, 'steps.compiler-cache.outputs.hit': 'true'}),
+                             per_commit, lane)
+            if nightly:
+                self.assertFalse(expression(save, {**trusted, 'github.event.schedule': '23 3 * * 1'}))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'hosted Linux cache identity')
+    def test_hosted_cache_key_and_size_by_lane(self):
+        action = (ROOT / '.github/actions/setup-hosted-compiler-cache/action.yml').read_text()
+        script = re.search(r'(?m)^      run: \|\n((?:        .+\n)+)', action)[1]
+        for lane, size, per_commit in (
+            ('arm64-asan', '4G', True), ('x86-asan-openblas-source', '2G', True),
+            ('x86-tsan-nightly', '2G', True), ('x86-asan-mkl', '2G', False),
+            ('x86-tsan-system', '2G', False), ('x86-asan-simd-generic', '512M', False),
+        ):
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / 'outputs'
+                sha = 'b' * 40
+                env = {**os.environ, 'CONFIG_HASH': 'a' * 64, 'LANE': lane, 'GITHUB_SHA': sha,
+                       'LEGACY_ARM_KEY': 'legacy-', 'GITHUB_OUTPUT': str(output)}
+                subprocess.run(['bash', '-e', '-c', textwrap.dedent(script)], env=env, check=True)
+                lines = output.read_text().splitlines()
+                prefix = lines[lines.index('restore-keys<<VSAG_CACHE_PREFIXES') + 1]
+                suffix = '-' + sha if per_commit else ''
+                self.assertRegex(lines[0], '^key=' + re.escape(prefix) + r'\d{4}-W\d{2}' + suffix + '$')
+                self.assertIn('max-size=' + size, lines)
+
+    def test_x86_asan_weekly_caches_are_retained_after_both_publishers(self):
+        nightly_mkl = job('nightly-ci.yml', 'full-platform-build-asan-x86')
+        branch_mkl = job('main-ci.yml', 'platforms-build-asan-x86')
+        for caller in (nightly_mkl, branch_mkl):
+            self.assertIn('uses: ./.github/actions/asan-build-and-test-build-asan-x86', caller)
+        maintenance = (ROOT / '.github/workflows/maintenance.yml').read_text()
+        self.assertIn("workflows: ['Branch CI']", maintenance)
+        self.assertIn("types: [completed]", maintenance)
+        pruner = job('maintenance.yml', 'prune-compiler-caches')
+        for event in ('push', 'workflow_run'):
+            self.assertIn(f"github.event_name == '{event}'", pruner)
+        self.assertIn('continue-on-error: true', pruner)
 
     def test_nightly_manual_and_reusable_profiles_keep_their_scope(self):
-        text = (ROOT / '.github/workflows/daily_test.yml').read_text()
+        text = (ROOT / '.github/workflows/nightly-ci.yml').read_text()
         names = re.findall(r'(?m)^  ([\w-]+):$', text.split('jobs:\n', 1)[1])
         benchmarks = {'performance-benchmarks'}
         for event in ('workflow_dispatch', 'push'):
@@ -486,15 +566,15 @@ class EntryTests(unittest.TestCase):
                               'needs.full-coverage-changes.outputs.non_markdown': 'true'}
                     values.update({f'needs.{name}.result': 'success' for name in names})
                     for name in names:
-                        self.assertEqual(condition('daily_test.yml', name, values), name in selected, name)
+                        self.assertEqual(condition('nightly-ci.yml', name, values), name in selected, name)
         # Manual regression replay of a PR/validation branch remains available.
         values.update({'github.event_name': 'workflow_dispatch', 'inputs.profile': 'regression',
                        'github.ref': 'refs/heads/validation'})
         for name in names:
-            self.assertEqual(condition('daily_test.yml', name, values), name not in benchmarks | {'publish-coverage-badge'}, name)
+            self.assertEqual(condition('nightly-ci.yml', name, values), name not in benchmarks | {'publish-coverage-badge'}, name)
 
     def test_weekly_nightly_passes_the_build_benchmark_profile(self):
-        body = job('daily_test.yml', 'performance-benchmarks')
+        body = job('nightly-ci.yml', 'performance-benchmarks')
         profile = re.search(r'(?m)^      profile: (.+)$', body)[1]
         self.assertEqual(expression(profile, {}), 'build-performance')
         for manual in ('performance', 'build-performance'):
@@ -502,7 +582,7 @@ class EntryTests(unittest.TestCase):
 
     def test_inline_badge_requires_successful_coverage_and_trusted_schedule(self):
         name = 'publish-coverage-badge'
-        body = job('daily_test.yml', name)
+        body = job('nightly-ci.yml', name)
         self.assertIn('needs: [daily-summary, full-coverage-coverage]', body)
         self.assertIn('continue-on-error: true', body)
         self.assertIn('        run: |\n          set -euo pipefail\n', body)
@@ -510,14 +590,14 @@ class EntryTests(unittest.TestCase):
         self.assertIn('name: daily-job-full-coverage-coverage-0-${{ github.run_id }}', body)
         self.assertNotIn('workflow_run', body)
         trusted = {
-            'github.event_name': 'schedule', 'github.event.schedule': '17 13 * * *',
+            'github.event_name': 'schedule', 'github.event.schedule': '1 9 * * *',
             'github.repository': 'antgroup/vsag', 'github.ref': 'refs/heads/main',
         }
         for summary in ('success', 'failure'):
             for coverage in ('success', 'failure', 'cancelled', 'skipped'):
                 values = {**trusted, 'needs.daily-summary.result': summary,
                           'needs.full-coverage-coverage.result': coverage}
-                self.assertEqual(condition('daily_test.yml', name, values), coverage == 'success')
+                self.assertEqual(condition('nightly-ci.yml', name, values), coverage == 'success')
         trusted['needs.full-coverage-coverage.result'] = 'success'
         for key, value in (
             ('github.event_name', 'workflow_dispatch'),
@@ -526,18 +606,18 @@ class EntryTests(unittest.TestCase):
             ('github.ref', 'refs/heads/feature'),
             ('cancelled()', True),
         ):
-            self.assertFalse(condition('daily_test.yml', name, {**trusted, key: value}), key)
+            self.assertFalse(condition('nightly-ci.yml', name, {**trusted, key: value}), key)
 
     def test_nightly_summary_is_selected_even_after_upstream_failure(self):
-        values = {'github.event_name': 'schedule', 'github.event.schedule': '17 13 * * *',
+        values = {'github.event_name': 'schedule', 'github.event.schedule': '1 9 * * *',
                   'github.repository': 'antgroup/vsag', 'github.ref': 'refs/heads/main'}
         for result in ('failure', 'cancelled', 'skipped'):
             values['needs.daily-plan.result'] = result
             values['needs.daily-extra-x86.result'] = result
-            self.assertTrue(condition('daily_test.yml', 'daily-summary', values))
-        self.assertIn('always()', job('daily_test.yml', 'daily-summary'))
-        self.assertIn('NEEDS_JSON: ${{ toJSON(needs) }}', job('daily_test.yml', 'daily-summary'))
-        self.assertIn('--expected-file', job('daily_test.yml', 'daily-summary'))
+            self.assertTrue(condition('nightly-ci.yml', 'daily-summary', values))
+        self.assertIn('always()', job('nightly-ci.yml', 'daily-summary'))
+        self.assertIn('NEEDS_JSON: ${{ toJSON(needs) }}', job('nightly-ci.yml', 'daily-summary'))
+        self.assertIn('--expected-file', job('nightly-ci.yml', 'daily-summary'))
 
     def test_gate_rejects_missing_failed_cancelled_and_unexpected_skip(self):
         good = {'build': {'result': 'success'}, 'tests': {'result': 'success'}, 'unused': {'result': 'skipped'}}
@@ -588,7 +668,7 @@ class EntryTests(unittest.TestCase):
         for locale in ('en', 'zh'):
             docs = (ROOT / f'docs/docs/{locale}/src/development/building.md').read_text()
             self.assertNotIn('build_performance.yml', docs)
-            self.assertIn('gh workflow run daily_test.yml --ref main -f profile=build-performance -f ref=', docs)
+            self.assertIn('gh workflow run nightly-ci.yml --ref main -f profile=build-performance -f ref=', docs)
 
     def test_runtime_benchmark_requires_trusted_main_context(self):
         for event in ('workflow_dispatch', 'push', 'pull_request', 'schedule'):
@@ -631,6 +711,103 @@ class EntryTests(unittest.TestCase):
         self.assertNotRegex(text, r'(?m)^  pull_request')
         self.assertIn("needs.scope.outputs.docs == 'true'", job('maintenance.yml', 'sync'))
         self.assertIn("github.event_name == 'push'", job('maintenance.yml', 'contributors'))
+
+    def test_release_candidate_pins_downstream_jobs(self):
+        import yaml
+        text = (ROOT / '.github/workflows/release.yml').read_text()
+        workflow = yaml.safe_load(text)
+        dispatch = workflow[True]['workflow_dispatch']['inputs']
+        self.assertIn('release_version', dispatch)
+        self.assertIn('source_sha', dispatch)
+        for removed in ('branch', 'tag_name', 'prerelease'):
+            self.assertNotIn(removed, dispatch)
+
+        pins = workflow['jobs']['candidate']
+        self.assertEqual(pins['permissions'], {'contents': 'read'})
+        self.assertEqual(pins['outputs'], {key: '${{ steps.candidate.outputs.%s }}' % key
+                                           for key in ('version', 'tag', 'sha', 'index',
+                                                       'operation', 'publish')})
+        role = pins['steps'][0]
+        validate = next(step for step in pins['steps'] if step.get('id') == 'candidate')
+        self.assertIn('collaborators/', role['run'])
+        self.assertIn('/permission', role['run'])
+        self.assertIn('github.actor', role['env']['ACTOR'])
+        self.assertIn('github.triggering_actor', role['env']['TRIGGERING_ACTOR'])
+        self.assertIn('scripts/release/release_candidate.py', validate['run'])
+        self.assertEqual(validate['env']['RELEASE_VERSION'], '${{ inputs.release_version }}')
+        self.assertEqual(validate['env']['SOURCE_SHA'], '${{ inputs.source_sha }}')
+        self.assertEqual(validate['env']['ACTOR_ROLE'], '${{ steps.role.outputs.actor_role }}')
+        self.assertEqual(validate['env']['TRIGGERING_ACTOR_ROLE'],
+                         '${{ steps.role.outputs.triggering_actor_role }}')
+        self.assertEqual(re.findall(r'--(role|version|sha)\b', validate['run']),
+                         ['role', 'role', 'version', 'sha'])
+
+        for name in ('release-manifest', 'cxx-archives', 'cxx-archive-verify',
+                     'toolchain-installed-client', 'toolchain-source-baseline'):
+            body = job('release.yml', name)
+            self.assertIn('candidate', re.findall(r'^      - (\S+)$', body, re.M), name)
+            self.assertIn('needs.candidate.outputs.sha', body, name)
+            self.assertNotIn('github.sha', body, name)
+            job_if = re.search(r'(?m)^    if: (.+)$', body)[0]
+            for forbidden in ('always()', 'failure()', 'cancelled()'):
+                self.assertNotIn(forbidden, job_if, name)
+
+        # publish keeps the pinned candidate for its tag fallback, but it evaluates the sealed
+        # bundle of either the release or the recovery path, so it uses always() explicitly.
+        publish = job('release.yml', 'publish')
+        self.assertIn('candidate', re.findall(r'^      - (\S+)$', publish, re.M))
+        self.assertIn('needs.candidate.outputs.sha', publish)
+        self.assertNotIn('github.sha', publish)
+        self.assertIn("needs.release-manifest.result == 'success'", publish)
+        self.assertIn("needs.recover-locate.result == 'success'", publish)
+
+        release = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'release',
+                   'needs.release-manifest.result': 'success',
+                   'needs.recover-locate.result': 'skipped'}
+        recover = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'recover',
+                   'needs.release-manifest.result': 'skipped',
+                   'needs.recover-locate.result': 'success'}
+        self.assertTrue(condition('release.yml', 'candidate', release))
+        self.assertTrue(condition('release.yml', 'publish', release))
+        self.assertTrue(condition('release.yml', 'publish', recover))
+        self.assertFalse(condition('release.yml', 'publish',
+                                   dict(release, **{'inputs.operation': 'index'})))
+        self.assertFalse(condition('release.yml', 'publish',
+                                   dict(release, **{'needs.release-manifest.result': 'failure'})))
+        self.assertFalse(condition('release.yml', 'publish',
+                                   dict(recover, **{'needs.recover-locate.result': 'failure'})))
+        for removed in ('inputs.tag_name', 'inputs.branch', 'inputs.prerelease', 'resolve-source'):
+            self.assertNotIn(removed, text)
+
+    def test_release_candidate_gate_requires_the_marker_and_entry_points(self):
+        import yaml
+        text = (ROOT / '.github/workflows/release.yml').read_text()
+        workflow = yaml.safe_load(text)
+        pins = workflow['jobs']['candidate']
+        names = [step.get('name') for step in pins['steps']]
+        validate_index = next(index for index, step in enumerate(pins['steps'])
+                              if step.get('id') == 'candidate')
+        gate_index = names.index('Require release entry points in the candidate')
+        self.assertGreater(gate_index, validate_index)
+
+        checkout = next(step for step in pins['steps']
+                        if str(step.get('uses', '')).startswith('actions/checkout'))
+        self.assertEqual(checkout['with']['ref'], '${{ github.workflow_sha }}')
+        self.assertIn('git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main',
+                      [step.get('run', '') for step in pins['steps']])
+
+        gate = pins['steps'][gate_index]
+        self.assertEqual(gate['env'], {'SOURCE_SHA': '${{ steps.candidate.outputs.sha }}'})
+        self.assertIn('K_VERSION_MARKER[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;', gate['run'])
+        self.assertIn('kVersionMarker[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;', gate['run'])
+        self.assertIn('git show "$SOURCE_SHA:src/vsag.cpp" | '
+                      'grep -qxF -e "$marker" -e "$legacy_marker"', gate['run'])
+        self.assertIn('git cat-file -e "$SOURCE_SHA:$path"', gate['run'])
+        self.assertIn('::error::', gate['run'])
+        self.assertIn('exit 1', gate['run'])
+        # The candidate no longer has to mirror scripts/release: verifiers run from the workflow
+        # commit, so the old whole-directory diff gate must be gone.
+        self.assertNotIn('git diff --name-status', gate['run'])
 
 
 if __name__ == '__main__':

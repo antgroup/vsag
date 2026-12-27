@@ -24,6 +24,7 @@
 #include "common.h"
 #include "container_types.h"
 #include "datacell/code_slot_map.h"
+#include "datacell/duplicate_group_resolver.h"
 #include "datacell/graph_interface.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 
@@ -49,9 +50,10 @@ materialize_pipnn_storage(const Vector<InnerIdType>& inner_ids,
         int64_t row;
     };
     Vector<Representative> representatives(allocator);
+    DuplicateGroupResolver resolver(graph.get(), allocator);
     for (uint64_t i = 0; i < inner_ids.size(); ++i) {
         const auto id = inner_ids[i];
-        if (graph->GetGroupId(id) == id) {
+        if (resolver.Resolve(id) == id) {
             representatives.push_back({id, 0, valid_indices[i]});
         }
     }
@@ -68,8 +70,11 @@ materialize_pipnn_storage(const Vector<InnerIdType>& inner_ids,
 
     // Capacity is fixed before workers write. Wait for every scheduled task before publishing
     // mappings or letting representative rows go out of scope, even if scheduling/encoding fails.
-    const uint64_t workers = std::min<uint64_t>(
-        representatives.size(), thread_pool != nullptr ? std::max<uint64_t>(1, thread_count) : 1);
+    const uint64_t workers =
+        std::min<uint64_t>(representatives.size(),
+                           (thread_pool != nullptr and not thread_pool->IsCurrentThread())
+                               ? std::max<uint64_t>(1, thread_count)
+                               : 1);
     std::vector<std::future<void>> futures;
     futures.reserve(workers);
     std::exception_ptr failure;
@@ -108,7 +113,7 @@ materialize_pipnn_storage(const Vector<InnerIdType>& inner_ids,
         slot_map.PublishSlot(representative.inner_id, slot_map.AllocateSlot());
     }
     for (auto id : inner_ids) {
-        const auto group = graph->GetGroupId(id);
+        const auto group = resolver.Resolve(id);
         if (group != id) {
             slot_map.PublishSlot(id, slot_map.Resolve(group));
         }
