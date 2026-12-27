@@ -28,6 +28,7 @@
 #include "impl/graph_build_helper.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/inner_search_param.h"
+#include "impl/partition/balanced_kmeans_partition.h"
 #include "impl/pruning_strategy.h"
 #include "impl/searcher/basic_searcher.h"
 #include "index_feature_list.h"
@@ -188,17 +189,8 @@ IVF::Train(const DatasetPtr& data) {
         CHECK_ARGUMENT(sampled->GetNumElements() >= required_samples,
                        "TrainingRows pilot requires at least one sample per centroid");
         const IVFInput sampled_input(sampled, common_param_.data_type_);
-        auto rows_of = [&](const DatasetPtr& owner, const IVFInput& input) {
-            const auto stride = static_cast<uint64_t>(owner->GetDim()) * sizeof(uint16_t);
-            return TrainingRows(input.Data(),
-                                owner->GetNumElements(),
-                                static_cast<int32_t>(owner->GetDim()),
-                                common_param_.data_type_,
-                                stride,
-                                stride * owner->GetNumElements());
-        };
-        const auto sample_rows = rows_of(sampled, sampled_input);
-        const auto all_rows = rows_of(data, original);
+        const auto sample_rows = sampled_input.AsTrainingRows();
+        const auto all_rows = original.AsTrainingRows();
         // All capabilities, shapes and descriptors are validated before model mutation.
         partition_strategy_->Train(sampled);
         bucket_->TrainRows(sample_rows);
@@ -283,6 +275,28 @@ IVF::add(const DatasetPtr& base, bool try_optimized_build) {
     {
         std::lock_guard lock(label_lookup_mutex_);
         current_num = this->total_elements_;
+        // Classification uses the routing metric on the actual insertion batch.
+        // Train may have seen only a sample, so its labels cannot be reused.
+        if (current_num == 0 && num_element > 0) {
+            auto* nearest = dynamic_cast<IVFNearestPartition*>(partition_strategy_.get());
+            if (nearest != nullptr &&
+                nearest->ivf_partition_strategy_param_->partition_train_type ==
+                    IVFNearestPartitionTrainerType::BalancedKMeansTrainer) {
+                const auto k = nearest->bucket_count_;
+                Vector<float> centers(static_cast<uint64_t>(k) * dim_, allocator_);
+                Vector<float> center(dim_, allocator_);
+                for (BucketIdType b = 0; b < k; ++b) {
+                    nearest->GetCentroid(b, center);
+                    std::copy(center.begin(), center.end(), centers.data() + b * dim_);
+                }
+                balanced_kmeans::rebalance(input.AsTrainingRows(),
+                                           centers.data(),
+                                           k,
+                                           allocator_,
+                                           buckets,
+                                           nearest->metric_type_);
+            }
+        }
         if (precise_bucket_ != nullptr) {
             if (num_element < 0 or current_num < 0) {
                 throw VsagException(ErrorType::INVALID_ARGUMENT,

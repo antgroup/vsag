@@ -94,6 +94,10 @@ IVFParameter::FromJson(const JsonType& json) {
             this->ivf_partition_strategy_parameter->gnoimi_param->second_order_buckets_count);
     }
 
+    if (ivf_partition_strategy_parameter->partition_train_type ==
+        IVFNearestPartitionTrainerType::BalancedKMeansTrainer) {
+        CHECK_ARGUMENT(buckets_per_data == 1, "balanced_kmeans requires buckets_per_data=1");
+    }
     // Automatically scale train_sample_count based on buckets_count if not explicitly set
     if (not json.Contains(TRAIN_SAMPLE_COUNT_KEY)) {
         constexpr int64_t samples_per_bucket = 64;

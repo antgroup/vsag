@@ -19,7 +19,7 @@ tight, or when queries are naturally parallelizable.
 
 1. **Clustering.** A sample of the dataset is clustered with k-means (or sampled
    randomly, `ivf_train_type: "random"`) to produce `buckets_count` centroids.
-2. **Assignment.** Every vector is written to the inverted list of its nearest
+2. **Assignment.** By default, each vector is written to the inverted list of its nearest
    centroid, stored in the configured coarse quantization (`base_quantization_type`).
    Optionally, a second high-precision copy is kept (`use_reorder: true`) for
    post-filter reordering.
@@ -68,6 +68,14 @@ auto result = index->KnnSearch(
 
 The public `Build`, `Add`, and search paths currently accept FP32 vectors supplied with `Dataset::Float32Vectors`; set `dtype` to `"float32"`. `base_quantization_type` selects internal encoding and storage and does not enable FP16/BF16 input. `dtype: "int8"` is not supported when creating an IVF index.
 
+## Balanced initial buckets
+
+Set `ivf_train_type` to `"balanced_kmeans"` in `index_param` with `partition_strategy_type: "ivf"`, `buckets_per_data: 1` and CPU training. The default remains `"kmeans"`. The usual `train_sample_count` applies. Provide at least one training row per bucket. To train on all rows, set the sample count to the dataset size.
+
+Below 10,000 buckets the trainer uses mini-batch E-Means with a capacity penalty. Larger configurations use Lloyd with graph-based centroid assignment. Both paths repair overfull clusters and recompute their means. Cosine indexes normalize the centroids as usual.
+
+For a fresh build of 1,027 vectors into 8 buckets, three buckets hold 129 vectors and five hold 128. After a separate `Train`, the guarantee applies to the first nonempty `Add`. The insertion step moves vectors in order of increasing routing cost until each bucket holds either `floor(n/k)` or `ceil(n/k)` vectors. Later additions and searches use ordinary routing. More predictable list sizes can reduce the work of scanning oversized lists on skewed data. Repair increases build time and may increase clustering loss or lower recall at a fixed probe count. Measure recall and latency on your own data.
+
 ## Build parameters
 
 Build-time parameters live under `index_param`. See
@@ -79,9 +87,9 @@ Build-time parameters live under `index_param`. See
 | `buckets_count` | int | `10` | Number of inverted lists (effective for `ivf`) |
 | `first_order_buckets_count` | int | `10` | First-level count (effective for `gno_imi`) |
 | `second_order_buckets_count` | int | `10` | Second-level count (effective for `gno_imi`) |
-| `ivf_train_type` | string | `"kmeans"` | Centroid training: `kmeans`, `e_means` (mini-batch EMA clustering, [arXiv:2611.09501](https://arxiv.org/abs/2611.09501); `partition_strategy_type: "ivf"` only) or `random` |
-| `e_means_epochs` | int | `3` | Passes over the training sample (effective with `ivf_train_type: "e_means"`). |
-| `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | KMeans training iterations for centroid training (effective with `ivf_train_type: "kmeans"`). Higher → better bucket quality, longer build. |
+| `ivf_train_type` | string | `"kmeans"` | Centroid training: `kmeans`, `balanced_kmeans`, `e_means` (mini-batch EMA clustering, [arXiv:2611.09501](https://arxiv.org/abs/2611.09501); `partition_strategy_type: "ivf"` only) or `random` |
+| `e_means_epochs` | int | `3` | Passes over the training sample (for `e_means` and the E-Means phase of `balanced_kmeans`). |
+| `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | KMeans training iterations for centroid training (for `kmeans` and the Lloyd phase of `balanced_kmeans`). Higher → better bucket quality, longer build. |
 | `enable_gpu_build` | bool | `false` | Use the CUDA backend while building (effective for `ivf`); see [GPU-accelerated build](#gpu-accelerated-build) |
 | `gpu_device_id` | int | `0` | CUDA device ordinal (effective for `ivf`); an ordinal the machine does not have keeps the build on the CPU |
 | `gpu_memory_budget` | int | `0` | Ceiling in bytes on the device working set (effective for `ivf`); `0` derives it from what the device has free |

@@ -17,7 +17,7 @@ IVF 通常是一个更合适的默认选择。
 
 1. **聚类。** 在数据集的采样上运行 k-means（或随机采样，`ivf_train_type: "random"`）
    得到 `buckets_count` 个中心（centroid）。
-2. **分配。** 每条向量被写入距离最近的中心对应的倒排列表，以配置的粗量化
+2. **分配。** 默认情况下，每条向量被写入距离最近的中心对应的倒排列表，以配置的粗量化
    （`base_quantization_type`）存储；可选地再保留一份高精度副本（`use_reorder: true`）
    用于精排。
 3. **检索。** 查询时先计算查询向量与所有中心的距离，选出最近的 `scan_buckets_count`
@@ -63,6 +63,14 @@ auto result = index->KnnSearch(
 
 当前公开的 `Build`、`Add` 和检索路径接收通过 `Dataset::Float32Vectors` 提供的 FP32 向量，`dtype` 应设为 `"float32"`。`base_quantization_type` 选择的是内部编码和存储，不会使 API 接受 FP16/BF16 输入。创建 IVF 索引时不支持 `dtype: "int8"`。
 
+## 初始分桶均衡
+
+在 `index_param` 中设置 `ivf_train_type: "balanced_kmeans"`，配合 `partition_strategy_type: "ivf"`、`buckets_per_data: 1` 和 CPU 训练使用。默认训练方式仍为 `kmeans`。训练沿用 `train_sample_count`，样本数须至少等于桶数。将采样数量设为底库大小即可全量训练。
+
+桶数小于 10,000 时，训练器采用带容量惩罚的分批 E-Means。桶数达到 10,000 时，采用基于图搜索分配质心的 Lloyd 迭代。两条路径都会修复超额桶，并根据修复后的分组重新计算均值。余弦索引沿用原有质心归一化流程。
+
+例如，首次构建时将 1,027 条向量分到 8 个桶，最终有 3 个桶各含 129 条，其余 5 个桶各含 128 条。若先单独调用 `Train`，均衡保证适用于首次非空 `Add`。写桶时按路由代价增量从小到大迁移向量，直到每桶包含 `floor(n/k)` 或 `ceil(n/k)` 条向量。后续追加和查询沿用普通路由。均衡分桶可以减少偏斜数据中过大桶带来的扫描开销。配额修复会增加构建耗时，也可能增大聚类损失，降低固定探测桶数下的召回率。建议结合实际数据评估召回率和查询延迟。
+
 ## 构建参数
 
 构建参数放在 `index_param` 下。完整列表请见 [索引参数](../resources/index_parameters.md)。
@@ -73,9 +81,9 @@ auto result = index->KnnSearch(
 | `buckets_count` | int | `10` | 倒排列表数量（`ivf` 策略下生效） |
 | `first_order_buckets_count` | int | `10` | 第一级桶数（`gno_imi` 策略下生效） |
 | `second_order_buckets_count` | int | `10` | 第二级桶数（`gno_imi` 策略下生效） |
-| `ivf_train_type` | string | `"kmeans"` | 中心训练方式：`kmeans`、`e_means`（mini-batch EMA 聚类，[arXiv:2611.09501](https://arxiv.org/abs/2611.09501)，仅 `partition_strategy_type: "ivf"` 支持）或 `random` |
-| `e_means_epochs` | int | `3` | 训练采样的遍历轮数（`ivf_train_type: "e_means"` 时生效）。 |
-| `kmeans_iter_count` | int | `25`（`ivf`）、`30`（`gno_imi`） | KMeans 质心训练的迭代次数（`ivf_train_type: "kmeans"` 时生效）。越大桶划分质量越好，构建越慢。 |
+| `ivf_train_type` | string | `"kmeans"` | 中心训练方式包括 `kmeans`、`balanced_kmeans`、`e_means`（mini-batch EMA 聚类，[arXiv:2611.09501](https://arxiv.org/abs/2611.09501)，仅 `partition_strategy_type: "ivf"` 支持）或 `random` |
+| `e_means_epochs` | int | `3` | 训练采样的遍历轮数（适用于 `e_means` 和 `balanced_kmeans` 的 E-Means 训练）。 |
+| `kmeans_iter_count` | int | `25`（`ivf`）、`30`（`gno_imi`） | KMeans 质心训练的迭代次数（适用于 `kmeans` 和 `balanced_kmeans` 的 Lloyd 训练）。越大桶划分质量越好，构建越慢。 |
 | `enable_gpu_build` | bool | `false` | 构建时使用 CUDA 后端（`ivf` 策略下生效），参见 [GPU 加速构建](#gpu-加速构建) |
 | `gpu_device_id` | int | `0` | CUDA 设备序号（`ivf` 策略下生效）；机器上不存在该序号时构建留在 CPU |
 | `gpu_memory_budget` | int | `0` | 设备工作集的字节上限（`ivf` 策略下生效）；`0` 表示按设备空闲显存推导 |

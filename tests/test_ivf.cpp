@@ -4730,3 +4730,64 @@ TEST_CASE("IVF custom distance profiling isolates concurrent requests",
     request.distance_batch_func_ = nullptr;
     REQUIRE_FALSE(index->SearchWithRequest(request).has_value());
 }
+
+TEST_CASE("Balanced IVF repairs actual postings once", "[ft][ivf][BalancedKMeans][pr]") {
+    constexpr int64_t n = 1027, dim = 8;
+    std::vector<float> vectors(n * dim, 1.0F);
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 0);
+    auto base = vsag::Dataset::Make();
+    base->NumElements(n)->Dim(dim)->Float32Vectors(vectors.data())->Ids(ids.data())->Owner(false);
+    for (const auto* metric : {"l2", "ip", "cosine"}) {
+        for (bool separate : {true, false}) {
+            CAPTURE(metric, separate);
+            auto param =
+                fmt::format(R"({{"dtype":"float32","metric_type":"{}","dim":8,"index_param":{{
+ "buckets_count":8,"base_quantization_type":"fp32","partition_strategy_type":"ivf",
+ "ivf_train_type":"balanced_kmeans","train_sample_count":512,"use_route_graph":{}
+ }}}})",
+                            metric,
+                            separate);
+            auto make_index = [&] {
+                return fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, param, true);
+            };
+            auto index = make_index();
+            if (separate) {
+                auto training = vsag::Dataset::Make();
+                training->NumElements(512)
+                    ->Dim(dim)
+                    ->Float32Vectors(vectors.data())
+                    ->Ids(ids.data())
+                    ->Owner(false);
+                REQUIRE(index->Train(training).has_value());
+                REQUIRE(index->Add(base).has_value());
+            } else {
+                REQUIRE(index->Build(base).has_value());
+            }
+            auto check = [&](const auto& current) {
+                auto stats = nlohmann::json::parse(current->GetStats()).at("bucket_num");
+                CHECK(stats.at("min") == 128);
+                CHECK(stats.at("max") == 129);
+            };
+            check(index);
+            auto serialized = index->Serialize();
+            REQUIRE(serialized.has_value());
+            auto restored = make_index();
+            REQUIRE(restored->Deserialize(serialized.value()).has_value());
+            check(restored);
+            std::vector<int64_t> more_ids(16);
+            std::iota(more_ids.begin(), more_ids.end(), n);
+            auto more = vsag::Dataset::Make();
+            more->NumElements(16)
+                ->Dim(dim)
+                ->Float32Vectors(vectors.data())
+                ->Ids(more_ids.data())
+                ->Owner(false);
+            REQUIRE(restored->Add(more).has_value());
+            CHECK(nlohmann::json::parse(restored->GetStats())
+                      .at("bucket_num")
+                      .at("max")
+                      .get<float>() >= 144);
+        }
+    }
+}
