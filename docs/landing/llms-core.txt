@@ -4735,7 +4735,11 @@ Pass `{"sindi_v2": {}}` for defaults. For KNN, place the optional maximum distan
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `n_candidate` | uint32 | `0` | KNN candidate capacity. Zero uses `500 * k`. Positive values below `k` use `k`. Values above `500 * k` fail. |
+| `must_terms` | array | omitted | Hard AND of required terms or OR groups. |
+| `rank` | object | omitted | Optional bonus on the candidates retrieved with `must_terms`. |
+| `boolean_query` | object | omitted | Expanded Hard AND with explicit slots for rescoring. |
+| `andor_query` | object | omitted | Fused retrieval, forward entity ranking and missing-slot penalties. |
+| `n_candidate` | uint32 | `0` | Ordinary KNN candidate capacity. Zero uses `500 * k`. Positive values below `k` use `k`. Values above `500 * k` fail. |
 | `query_prune_ratio` | float | `0.0` | Drop low-weight query terms by count, keeping at least one available term. Range `[0, 1)`. |
 | `term_prune_ratio` | float | `0.0` | Skip a fraction of the lowest-weight postings per term per window for this query. Range `[0, 1)`. |
 | `term_retain_threshold` | uint64 | `0` | Per-term scan budget divided across windows. Zero disables the budget. |
@@ -4786,6 +4790,48 @@ auto index = engine.CreateIndex("sindi_v2", config).value();
 Request up to four slots with `{"sindi_v2":{"window_parallelism":4}}`. Actual concurrency depends on the window count and available resources. Partition-local candidate limits can change results near the cutoff.
 
 Mutable postings, disk postings, range searches, recall attribution and indexes without search resources use serial execution. For partitioned KNN, a custom filter must implement `vsag::ConcurrentFilterProvider`. Use `window_parallelism: 1` with a regular filter.
+
+### Choose a search path
+
+**Ordinary search** uses the native sparse inner product and the index's existing optional reranking. Omit all structured options. This path performs no slot evaluation or additional forward reads.
+
+**Hard AND with optional RANK** intersects the required postings before selecting candidates by the supplied inner product. For `A RANK B`, include only A in the retrieval vector. Documents matching A alone remain eligible. Documents matching only B cannot enter the pool. Use external term IDs. Write `[[1, 2], 3]` for `(1 OR 2) AND 3`.
+
+```json
+{
+  "sindi_v2": {
+    "must_terms": [1, 3],
+    "n_candidate": 200,
+    "rank": {"entities": [[[6, 1]], [[7, 1]]], "weight": 2}
+  }
+}
+```
+
+Without `rank`, return the best k matches directly. No forward store is needed. With `rank`, read the forward vector of each selected candidate once and add `weight * max(entity dot product)` to its first-pass score. The default weight is 1. A missing preference contributes zero. In the example, document weights 2 and 3 for terms 6 and 7 earn a bonus of 6. RANK cannot rescue a document outside the top N.
+
+For the same Hard AND path, `boolean_query` is an expanded alternative to `must_terms` and top-level `rank`. Use it to recompute the main score from explicit `slots`. At least one slot needs `match_terms`. Each such group requires one matching posting before selection. In the forward pass, sum the maximum complete entity dot product per slot, add signed `aux` once and optionally apply the nested `rank` bonus. Slots marked `soft` also apply the logarithmic adjustment below with default `mu=1`. See the [hotel example](https://github.com/antgroup/vsag/blob/main/examples/python/116_index_sindi_v2_boolean.py) for the complete request.
+
+**Soft AND, OR and NOT** uses `andor_query` alone. For the following example, supply the fused vector `{1:1, 2:1, 3:1, 4:0.25, 5:-1}`. The caller takes the maximum per term over positive entities and adds signed AUX once. Prepare SHOULD weights and differential NOT terms upstream.
+
+```json
+{
+  "sindi_v2": {
+    "andor_query": {
+      "slots": [
+        {"entities": [[[1, 1]], [[2, 1]]]},
+        {"entities": [[[3, 1]]]}
+      ],
+      "aux": [[4, 0.25], [5, -1]]
+    }
+  }
+}
+```
+
+1. Use one native signed inner product for the entire filtered corpus. A missing slot leaves the document eligible. Zero overlap outranks a negative score.
+2. Read each candidate's forward vector once. In each slot take the maximum complete entity inner product `s`. Sum `s + mu * weight * ln(epsilon + clamp(s / c, 0, 1))` over slots and add the signed AUX dot product once. Defaults are `mu=15`, `epsilon=0.01`, `c=3` and per-slot `weight=1`. Only the logarithm uses the cap.
+3. For multiple branches, replace top-level `slots` and `aux` with `branches`, an array of objects containing `slots` and optional `aux`. Return the maximum complete branch score on the shared candidate pool.
+
+Both structured paths require unpruned builds and serial unpruned KNN without reasoning, timeouts or callback budgets. Entity weights must be nonnegative. Negative document contributions retain their sign in the linear score and receive zero credit inside the logarithm. Each entity is an array of unique `[term_id, weight]` pairs. Build with `use_reorder=true` for any forward pass. The candidate depth defaults to `max(k, 200)`, increasing to `max(k, 1000)` for soft ANDOR with at least three alternatives in any slot. The default is capped at `500 * k`. To override it, set `k <= n_candidate <= 500 * k`. The `complete` flag describes distance counter coverage. Structured scoring bypasses these counters, so a finished scan can report `false`. Read the score as `1 - distance`. Enable `trace` inside `andor_query` or `boolean_query` to inspect `boolean_stage1`.
 
 ## How it works
 

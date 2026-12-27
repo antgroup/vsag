@@ -206,6 +206,11 @@ public:
     }
 
     [[nodiscard]] SindiTermPostingView
+    GetQueryPosting(uint32_t term, uint32_t window, const QueryTermBuffers&) const override {
+        return GetTermPostingView(term, window);
+    }
+
+    [[nodiscard]] SindiTermPostingView
     GetTermPostingView(uint32_t term_id, uint32_t window_id) const;
 
     [[nodiscard]] uint32_t

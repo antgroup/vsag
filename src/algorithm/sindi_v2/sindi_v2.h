@@ -178,6 +178,14 @@ private:
                Allocator* allocator,
                SindiV2SearchProfile::Clock::time_point entry_time) const;
 
+    DatasetPtr
+    structured_search(const DatasetPtr& query,
+                      int64_t k,
+                      const SINDIV2SearchParameter& param,
+                      const FilterPtr& filter,
+                      Allocator* allocator,
+                      const std::optional<float>& threshold) const;
+
     bool
     UseTermListsHeapInsert(const SINDIV2SearchParameter& search_param) const;
 

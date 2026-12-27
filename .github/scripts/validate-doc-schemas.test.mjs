@@ -10,6 +10,7 @@ import {
     SCHEMA_BASE_URI,
     classifyDocJsonBlock,
     loadSchemas,
+    validateAgainstSchema,
     validateBuildConfig,
     validateDocJsonBlocks,
     validateDocSchemas,
@@ -76,7 +77,7 @@ describe('docs/schemas/*.schema.json meta-validation', () => {
                                 type: 'array',
                                 description: 'Uses unimplemented Draft 2020-12 array keywords.',
                                 'x-vsag-tier': 2,
-                                prefixItems: [{ type: 'string' }],
+                                prefixItems: [],
                                 contains: { type: 'string' }
                             }
                         }
@@ -95,9 +96,87 @@ describe('docs/schemas/*.schema.json meta-validation', () => {
             assert.ok(errors.some(err => err.includes('missing a valid "x-vsag-tier"')));
             assert.ok(errors.some(err => err.includes('"x-vsag-tier" must be 1, 2, or 3')));
             assert.ok(errors.some(err => err.includes('unresolved "$ref" target')));
-            assert.ok(errors.some(err => err.includes('keyword "prefixItems"')));
+            assert.ok(errors.some(err => err.includes('"prefixItems" must be a non-empty array')));
             assert.ok(errors.some(err => err.includes('keyword "contains"')));
         });
+    });
+});
+
+describe('Boolean sparse query tuples', () => {
+    const registry = loadSchemas();
+
+    it('checks positional entries before applying items to the tail', () => {
+        const schema = { prefixItems: [{ type: 'integer' }], items: { type: 'string' } };
+        assert.deepEqual(validateAgainstSchema([1, 'ok'], schema, registry), []);
+        assert.equal(validateAgainstSchema(['bad', 1], schema, registry).length, 2);
+    });
+
+    it('limits Boolean ranking to sindi_v2', () => {
+        const params = {
+            n_candidate: 3,
+            boolean_query: { slots: [{ match_terms: [1], entities: [[[1, 1]]] }] }
+        };
+        assert.deepEqual(validateSearchConfig({ sindi_v2: params }, { registry }), []);
+        const errors = validateSearchConfig({ sindi: params }, { registry });
+        assert.ok(errors.some(err => err.includes('boolean_query')));
+        assert.deepEqual(validateSearchConfig({ sindi: { n_candidate: 3 } }, { registry }), []);
+    });
+
+    it('accepts optional RANK only after Hard AND', () => {
+        const validate = sindi_v2 => validateSearchConfig({ sindi_v2 }, { registry });
+        const rank = { entities: [[[4, 1]], [[5, 1]]], weight: 2 };
+        const slots = [{ entities: [[[1, 1]]] }];
+        assert.deepEqual(validate({ must_terms: [1, 2, 3], rank }), []);
+        assert.deepEqual(validate({ must_terms: [[1, 2], 3], rank, n_candidate: 10 }), []);
+        for (const invalid of [
+            { rank },
+            { must_terms: [1, []] },
+            { must_terms: [1, [2, -1]] },
+            { must_terms: [1], rank: { ...rank, weight: -2 } },
+            { must_terms: [1], rank: { entities: [] } },
+            { must_terms: [1], rank, n_candidate: 0 },
+            { andor_query: { slots }, rank },
+            { boolean_query: { slots, rank } },
+            { boolean_query: { slots: [{ ...slots[0], match_terms: [1] }] }, rank }
+        ]) {
+            assert.ok(validate(invalid).length > 0, JSON.stringify(invalid));
+        }
+    });
+
+    it('separates hard membership from ANDOR ranking', () => {
+        const validate = sindi_v2 => validateSearchConfig({ sindi_v2 }, { registry });
+        const slots = [{ entities: [[[1, 1]]], weight: 2 }];
+        const branch = { slots, aux: [[2, -1]] };
+        assert.deepEqual(validate({ must_terms: [1, 2] }), []);
+        assert.deepEqual(validate({ andor_query: branch }), []);
+        assert.deepEqual(validate({ andor_query: { branches: [branch, { slots }] } }), []);
+        for (const invalid of [
+            { must_terms: [] },
+            { must_terms: [1], andor_query: branch },
+            { andor_query: { branches: [branch], slots } },
+            { andor_query: { branches: [branch], ...branch } },
+            { andor_query: { branches: [branch], aux: [[2, -1]] } },
+            { andor_query: { slots: [{ ...slots[0], match_terms: [1] }] } },
+            { andor_query: branch, n_candidate: 0 },
+            { andor_query: branch, window_parallelism: 2 }
+        ]) {
+            assert.ok(validate(invalid).length > 0, JSON.stringify(invalid));
+        }
+    });
+
+    it('validates sindi_v2 entity IDs, signed AUX and candidate depth', () => {
+        const slot = { match_terms: [1, 2], entities: [[[1, 1]], [[2, 1]]] };
+        const query = { slots: [slot], aux: [[3, -0.5]] };
+        const params = { n_candidate: 200, boolean_query: query };
+        const validate = () => validateSearchConfig({ sindi_v2: params }, { registry });
+        assert.deepEqual(validate(), []);
+        params.n_candidate = 0;
+        assert.ok(validate().length > 0);
+        params.n_candidate = 200;
+        for (const pair of [[-1, 1], [1.5, 1], [1, -1], [1], [1, 2, 3]]) {
+            slot.entities = [[pair]];
+            assert.ok(validate().length > 0);
+        }
     });
 });
 

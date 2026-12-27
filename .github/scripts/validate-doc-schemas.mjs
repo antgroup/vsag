@@ -64,6 +64,7 @@ const ALLOWED_SCHEMA_KEYWORDS = new Set([
     'maxLength',
     'pattern',
     'items',
+    'prefixItems',
     'minItems',
     'maxItems',
     'uniqueItems',
@@ -483,10 +484,12 @@ export function validateAgainstSchema(
                 }
             }
         }
-        if (schema.items !== undefined) {
-            for (let idx = 0; idx < value.length; idx += 1) {
+        const prefix = Array.isArray(schema.prefixItems) ? schema.prefixItems : [];
+        for (let idx = 0; idx < value.length; idx += 1) {
+            const item = idx < prefix.length ? prefix[idx] : schema.items;
+            if (item !== undefined) {
                 errors.push(
-                    ...validateAgainstSchema(value[idx], schema.items, registry, {
+                    ...validateAgainstSchema(value[idx], item, registry, {
                         baseId: activeBaseId,
                         instancePath: `${instancePath}[${idx}]`,
                         refStack
@@ -898,7 +901,7 @@ function inspectSchemaNode(
         );
     }
 
-    for (const arrayKey of ['allOf', 'anyOf', 'oneOf']) {
+    for (const arrayKey of ['allOf', 'anyOf', 'oneOf', 'prefixItems']) {
         if (node[arrayKey] !== undefined) {
             if (!Array.isArray(node[arrayKey]) || node[arrayKey].length === 0) {
                 errors.push(`${nodeLabel}: "${arrayKey}" must be a non-empty array`);

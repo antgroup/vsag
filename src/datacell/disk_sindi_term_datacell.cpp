@@ -614,6 +614,20 @@ DiskSindiTermDataCell<IOTmpl>::GetMemoryUsage() const {
 }
 
 template <typename IOTmpl>
+SindiTermPostingView
+DiskSindiTermDataCell<IOTmpl>::GetQueryPosting(uint32_t term,
+                                               uint32_t window,
+                                               const QueryTermBuffers& buffers) const {
+    const auto* buffer = get_term_buffer_no_lock(term, buffers);
+    if (buffer == nullptr || window >= window_count_) {
+        return {};
+    }
+    const auto [start, count] = buffer->GetPostingRange(window);
+    const auto stride = sindi_datacell_utils::GetValueCodeSize(sparse_value_quant_type_);
+    return {buffer->IdsData() + start, buffer->ValuesData() + uint64_t{start} * stride, count};
+}
+
+template <typename IOTmpl>
 void
 DiskSindiTermDataCell<IOTmpl>::QueryWindow(float* dists,
                                            uint32_t window_id,

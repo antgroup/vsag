@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include "algorithm/index_search_parameter.h"
@@ -89,6 +90,9 @@ public:
 
 public:
     // search
+    enum class Mode { PLAIN, HARD_AND, SOFT_AND };
+    Mode mode{Mode::PLAIN};
+    std::optional<JsonType> expression;
     uint32_t n_candidate{0};
     uint64_t filter_callback_limit{0};
     uint32_t window_parallelism{1};
