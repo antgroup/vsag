@@ -577,3 +577,24 @@ TEST_CASE("SINDI rejects removed execution controls for every slot count", "[ut]
         }
     }
 }
+
+TEST_CASE("SINDI MaxScore is a per-query option", "[ut][SINDIParameter][MaxScore]") {
+    SINDISearchParameter param;
+    param.FromString(R"({"sindi":{"algorithm":"maxscore"}})");
+    REQUIRE(param.use_maxscore);
+    SINDISearchParameter restored;
+    restored.FromJson(param.ToJson());
+    REQUIRE(restored.use_maxscore);
+    param.FromString(R"({"sindi":{}})");
+    REQUIRE_FALSE(param.use_maxscore);
+    for (const auto* invalid :
+         {R"({"sindi":{"algorithm":"unknown"}})",
+          R"({"sindi":{"algorithm":1}})",
+          R"({"sindi":{"algorithm":"maxscore","window_parallelism":2}})",
+          R"({"sindi":{"algorithm":"maxscore","query_prune_ratio":0.1}})",
+          R"({"sindi":{"algorithm":"maxscore","term_prune_ratio":0.1}})",
+          R"({"sindi":{"algorithm":"maxscore","term_retain_threshold":2}})"}) {
+        CAPTURE(invalid);
+        REQUIRE_THROWS(param.FromString(invalid));
+    }
+}

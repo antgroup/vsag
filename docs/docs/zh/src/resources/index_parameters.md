@@ -91,7 +91,7 @@ VSAG 在 C++、Python（`pyvsag`）、C 与 TypeScript（`vsag`）各语言绑�
 | `"simq"` | `{"simq": {...}}` | 无（默认继承构建期 `coarse_k` / `rerank_k`） | 传入正整数可按查询覆盖构建期默认值。 |
 | `"pyramid"` | `{"pyramid": {...}}` | `ef_search` | `KnnSearch` 校验 `1 <= ef_search <= max(100 * topk, 1000)`。 |
 | `"brute_force"`、`"warp"` | 根级 `{"parallelism": 4}` 或 `{"brute_force": {...}}` | 无（`{}` 使用默认值） | **切勿**将 WARP 搜索参数嵌套在 `"warp"` 子对象内。 |
-| `"sindi"`（`[Legacy]`） | `{"sindi": {...}}` | 无（`n_candidate` 默认 `0`） | 旧版快照兼容格式；新建稀疏索引请用 `"sindi_v2"`。 |
+| `"sindi"`（`[Legacy]`） | `{"sindi": {...}}` | 无（`n_candidate` 默认 `0`） | 已有快照存储预计算的 BM25 分数时，可为串行 KNN 指定 `"algorithm": "maxscore"`。默认算法为 `"sindi"`。 |
 
 ### 跨索引公共运行期搜索参数
 

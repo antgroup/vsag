@@ -211,18 +211,48 @@ Pass search options under `"sindi"`. An optional root-level `"threshold"` float 
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| `algorithm` | string | `"sindi"` | `"sindi"` uses the default sparse inner-product search. `"maxscore"` uses window-level MaxScore for weak AND retrieval. |
 | `n_candidate` | int | `0` | Coarse candidate pool budget; effective size is `N = max(n_candidate, topk)` (`0` uses `topk`). |
-| `query_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-weight query terms skipped before scanning postings. |
-| `term_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-value postings skipped from the tail of each scanned term list. |
-| `term_retain_threshold` | uint64 | `0` | Total posting scan cap per term across windows (`0` disables; scans `>= 1` per non-empty window). |
+| `query_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-weight query terms skipped before scanning postings. MaxScore requires `0`. |
+| `term_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-value postings skipped from the tail of each scanned term list. MaxScore requires `0`. |
+| `term_retain_threshold` | uint64 | `0` | Total posting scan cap per term across windows (`0` disables; scans `>= 1` per non-empty window). MaxScore requires `0`. |
 | `filter_callback_limit` | uint64 | `0` | Maximum user `Filter::CheckValid` calls per filtered query (`0` disables; returns partial hits when reached). |
-| `window_parallelism` | int | `1` | Execution slots including the caller (`[1, 16]`); `> 1` enables approximate parallel KNN on `immutable: true` indexes. |
+| `window_parallelism` | int | `1` | Execution slots including the caller (`[1, 16]`); `> 1` enables approximate parallel KNN on `immutable: true` indexes. MaxScore requires `1`. |
 | `parallel_n_candidate_ratio` | double | `2.0` | Multiplier (`>= 1.0`) sizing total parallel partition heap capacity to `ceil(ratio * max(n_candidate, topk))`. |
 | `profile_cpu` | bool | `false` | Record caller and background worker CPU microseconds (`sindi_search_cpu_us`, `sindi_worker_cpu_us`) in search statistics. |
-| `timeout_ms` | int | unlimited | Soft elapsed-time budget in milliseconds across window scans. |
+| `timeout_ms` | int | unlimited | Soft elapsed-time budget in milliseconds across window scans. MaxScore checks the budget after each window and may return partial results. |
 
 - **Parallel immutable KNN**: `window_parallelism > 1` requires an `immutable: true` in-memory index and a `vsag::Engine` initialized with `vsag::SearchResource` (from `include/vsag/search_resource.h`; otherwise queries fall back to serial `window_parallelism = 1`). Filtered parallel queries require a `Filter` implementing `vsag::ConcurrentFilterProvider` (`include/vsag/concurrent_filter.h`); see [Runtime Integration](../tuning/runtime_integration.md).
 - **Inherited and legacy keys**: `parallelism`, `factor`, `enable_reorder`, and `use_term_lists_heap_insert` are accepted but ignored (`use_reorder` is fixed at build time); `worker_n_candidate`, `filter_callback_limit_weight`, and `window_scheduler` are rejected.
+
+### MaxScore for precomputed BM25 scores
+
+For weak AND retrieval on an existing SINDI index, pass the following search parameters to `KnnSearch`. Store each term ID once per document in
+`SparseVector::ids_` and its BM25 contribution in `vals_`. Use finite, nonnegative document values and query weights.
+Supply FP32 query weights (`dtype` set to `sparse` or `float32`). MaxScore rejects packed FP16 and BF16 queries even with `remap_term_ids` enabled.
+Posting storage is independent of the query format. MaxScore supports both FP16 and SQ8 posting quantization.
+If the stored scores include IDF and length normalization, use unit query weights. You can also supply
+IDF on the query side, counting it only once.
+
+```json
+{
+    "sindi": {
+        "algorithm": "maxscore"
+    }
+}
+```
+
+A document may match a subset of terms. MaxScore returns positive scores computed as
+`sum(query_weight * document_value)`, with distance `1 - score`. VSAG does not compute TF, document lengths or IDF
+at query time. Both algorithms read the same values, so a single field cannot hold two independent sets of weights.
+
+MaxScore derives each window's term bounds from the first entries of the value-ordered posting lists.
+Terms whose combined upper bound falls below the heap cutoff only contribute to existing candidates.
+Candidates and bounds are query-local. Existing indexes need no new fields or rebuild. Because lists are
+ordered by value, refining candidates can still require scanning a whole list of document IDs.
+
+- Both mutable and immutable SINDI support serial KNN. Keep `window_parallelism = 1` and set search-time `query_prune_ratio`, `term_prune_ratio` and `term_retain_threshold` to zero. Range search and `expected_labels` diagnostics are unsupported.
+- To retain the original BM25 scores, use FP32 with build-time pruning and reranking disabled. Build-time pruning permanently drops postings. FP16 uses rounded values and SQ8 scores stored codes as in the default path. Existing reranking applies to the candidate set when enabled. Timeouts and filter callback limits can cause partial results.
 
 ## How it works
 
