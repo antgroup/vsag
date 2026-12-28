@@ -175,6 +175,18 @@ private:
     void
     validate_directory(uint64_t payload_size) const;
 
+    void
+    validate_bound_payloads() const;
+
+    [[nodiscard]] uint32_t
+    window_doc_count(uint32_t window_id) const {
+        const uint64_t start = static_cast<uint64_t>(window_id) * window_size_;
+        if (start >= total_count_) {
+            return 0;
+        }
+        return static_cast<uint32_t>(std::min<uint64_t>(window_size_, total_count_ - start));
+    }
+
     [[nodiscard]] float
     decode_sq8(uint8_t qval) const {
         return static_cast<float>(qval) / 255.0F * quantization_params_->diff +
@@ -210,6 +222,7 @@ private:
     uint64_t total_count_{0};
     uint32_t tail_group_cap_bytes_{32768};
     uint64_t payload_size_{0};
+    bool payloads_validated_{false};
 
     // In-RAM Window-First 5% Skeleton (flat CSR: cell = w * term_dict_count_ + t)
     std::vector<uint32_t> skel_head_;

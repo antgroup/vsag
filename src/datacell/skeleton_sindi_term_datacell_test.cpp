@@ -299,3 +299,143 @@ TEST_CASE("SINDIV2 skeleton-anchored end-to-end build, serialize, deserialize, a
         REQUIRE(res_reloaded->GetIds()[i] == res_c4->GetIds()[i]);
     }
 }
+
+TEST_CASE("SINDIV2 skeleton-anchored immutable build with and without term remapping",
+          "[ut][SkeletonDiskSindiTermDataCell]") {
+    fixtures::TempDir dir("skeleton_sindi_v2_immutable");
+    auto remap = GENERATE(false, true);
+    auto terms_path = dir.GenerateRandomFile(true);
+
+    constexpr uint32_t kNumDocs = 300;
+    constexpr uint32_t kVocab = 32;
+    auto corpus = SyntheticCorpus::Make(kNumDocs, kVocab, 777);
+
+    const std::string params = fmt::format(
+        R"({{
+            "dtype": "sparse",
+            "metric_type": "ip",
+            "index_param": {{
+                "term_id_limit": {},
+                "window_size": 10000,
+                "use_quantization": true,
+                "use_reorder": true,
+                "rerank_type": "fp16",
+                "immutable": true,
+                "remap_term_ids": {},
+                "skeleton_ratio": 0.05,
+                "tail_group_cap_bytes": 4096,
+                "term_io": {{"type": "buffer_io", "file_path": "{}"}}
+            }}
+        }})",
+        kVocab,
+        remap ? "true" : "false",
+        terms_path);
+
+    auto idx = Factory::CreateIndex("sindi_v2", params).value();
+    auto ds = Dataset::Make();
+    ds->NumElements(kNumDocs)->Ids(corpus.ids.data())->SparseVectors(corpus.vecs.data())->Owner(false);
+    REQUIRE(idx->Build(ds).has_value());
+
+    std::stringstream ss;
+    REQUIRE(idx->Serialize(ss).has_value());
+
+    auto loaded = Factory::CreateIndex("sindi_v2", params).value();
+    ss.seekg(0, std::ios::beg);
+    REQUIRE(loaded->Deserialize(ss).has_value());
+
+    std::vector<uint32_t> q_ids = {2, 7, 13, 19, 25};
+    std::vector<float> q_vals = {2.0F, 1.5F, 1.0F, 0.8F, 0.5F};
+    SparseVector qvec{static_cast<uint32_t>(q_ids.size()), q_ids.data(), q_vals.data()};
+    auto qds = Dataset::Make()->NumElements(1)->SparseVectors(&qvec)->Owner(false);
+
+    const auto exact_top10 = corpus.ExactTopK(qvec, 10);
+    const auto res =
+        loaded->KnnSearch(qds, 10, R"({"sindi_v2":{"n_candidate":100,"skeleton_anchor_lambda":0.0}})")
+            .value();
+    REQUIRE(res->GetDim() == 10);
+    int hits = 0;
+    for (int64_t i = 0; i < res->GetDim(); ++i) {
+        if (std::find(exact_top10.begin(), exact_top10.end(), res->GetIds()[i]) !=
+            exact_top10.end()) {
+            ++hits;
+        }
+    }
+    REQUIRE(hits == 10);
+}
+
+TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting local_id",
+          "[ut][SkeletonDiskSindiTermDataCell]") {
+    fixtures::TempDir dir("skeleton_sindi_v2_corrupt");
+    auto terms_path = dir.GenerateRandomFile(true);
+    IndexCommonParam common_param;
+    common_param.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto io_param = IOParameter::GetIOParameterByJson(
+        JsonType::Parse(fmt::format(R"({{"type":"buffer_io","file_path":"{}"}})", terms_path)));
+
+    auto qparams = std::make_shared<QuantizationParams>();
+    qparams->min_val = 0.0F;
+    qparams->max_val = 10.0F;
+    qparams->diff = 10.0F;
+
+    // Craft a serialized skeleton stream with an out-of-range skeleton local_id (>= total_count)
+    std::stringstream ss;
+    IOStreamWriter writer(ss);
+    StreamWriter::WriteObj(writer, sindi_skeleton_utils::kSkeletonTailFormatVersion);
+    StreamWriter::WriteObj(writer, uint32_t{2});     // term_dict_count
+    StreamWriter::WriteObj(writer, uint32_t{4096});  // tail_group_cap_bytes
+    std::vector<uint32_t> skel_head = {0, 1, 1};
+    std::vector<uint16_t> skel_ids = {999};          // out of range for total_count = 10
+    std::vector<uint8_t> skel_values = {200};
+    std::vector<uint32_t> first_group = {0, 0, 0};
+    std::vector<TailPageGroup> groups;
+    StreamWriter::WriteVector(writer, skel_head);
+    StreamWriter::WriteVector(writer, skel_ids);
+    StreamWriter::WriteVector(writer, skel_values);
+    StreamWriter::WriteVector(writer, first_group);
+    StreamWriter::WriteVector(writer, groups);
+    StreamWriter::WriteObj(writer, uint64_t{0});
+
+    ss.seekg(0, std::ios::beg);
+    IOStreamReader reader(ss);
+    auto dc = SkeletonDiskSindiTermDataCellInterface::MakeInstance(
+        2, common_param.allocator_.get(), qparams, 10000, io_param, common_param);
+    REQUIRE_THROWS_WITH(dc->DeserializeTermLayout(reader, 1, 10),
+                        Catch::Matchers::ContainsSubstring("out of range"));
+
+    // Craft a serialized stream with a valid skeleton but an out-of-range tail local_id (>= total_count)
+    auto terms_path2 = dir.GenerateRandomFile(true);
+    auto io_param2 = IOParameter::GetIOParameterByJson(
+        JsonType::Parse(fmt::format(R"({{"type":"buffer_io","file_path":"{}"}})", terms_path2)));
+    std::stringstream ss_tail;
+    IOStreamWriter writer2(ss_tail);
+    StreamWriter::WriteObj(writer2, sindi_skeleton_utils::kSkeletonTailFormatVersion);
+    StreamWriter::WriteObj(writer2, uint32_t{2});
+    StreamWriter::WriteObj(writer2, uint32_t{4096});
+    std::vector<uint32_t> skel_head2 = {0, 1, 1};
+    std::vector<uint16_t> skel_ids2 = {1};  // valid (< 10)
+    std::vector<uint8_t> skel_vals2 = {200};
+    std::vector<uint32_t> first_group2 = {0, 1, 1};
+    std::vector<TailPageGroup> groups2 = {{0, 9, 150, 1}};  // 6B header + 1 posting (3B) = 9B
+    std::vector<uint8_t> tail_page(4096, 0);
+    const uint32_t win0 = 0;
+    const uint16_t cnt1 = 1;
+    const uint16_t bad_lid = 777;  // out of range for total_count = 10
+    std::memcpy(tail_page.data(), &win0, 4);
+    std::memcpy(tail_page.data() + 4, &cnt1, 2);
+    std::memcpy(tail_page.data() + 6, &bad_lid, 2);
+    tail_page[8] = 150;
+    StreamWriter::WriteVector(writer2, skel_head2);
+    StreamWriter::WriteVector(writer2, skel_ids2);
+    StreamWriter::WriteVector(writer2, skel_vals2);
+    StreamWriter::WriteVector(writer2, first_group2);
+    StreamWriter::WriteVector(writer2, groups2);
+    StreamWriter::WriteObj(writer2, uint64_t{4096});
+    writer2.Write(reinterpret_cast<const char*>(tail_page.data()), 4096);
+
+    ss_tail.seekg(0, std::ios::beg);
+    IOStreamReader reader2(ss_tail);
+    auto dc2 = SkeletonDiskSindiTermDataCellInterface::MakeInstance(
+        2, common_param.allocator_.get(), qparams, 10000, io_param2, common_param);
+    REQUIRE_THROWS_WITH(dc2->DeserializeTermLayout(reader2, 1, 10),
+                        Catch::Matchers::ContainsSubstring("out of range"));
+}

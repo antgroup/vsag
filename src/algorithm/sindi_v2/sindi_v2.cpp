@@ -1833,13 +1833,19 @@ SINDIV2::serialize_term_layout(StreamWriter& writer) const {
             const auto& windows = imm_dc->GetWindows();
             for (uint32_t w = 0; w < windows.size(); ++w) {
                 const auto& win = windows[w];
-                for (size_t i = 0; i < win.sorted_global_terms.size(); ++i) {
-                    const uint32_t t = win.sorted_global_terms[i];
+                const size_t term_count = win.offsets.empty() ? 0 : win.offsets.size() - 1;
+                if (remap_term_ids_) {
+                    CHECK_ARGUMENT(win.sorted_global_terms.size() == term_count,
+                                   "SINDI_V2 immutable window remapped terms mismatch");
+                }
+                for (size_t i = 0; i < term_count; ++i) {
                     const uint32_t beg = win.offsets[i];
                     const uint32_t cnt = win.offsets[i + 1] - beg;
                     if (cnt == 0) {
                         continue;
                     }
+                    const uint32_t t =
+                        remap_term_ids_ ? win.sorted_global_terms[i] : static_cast<uint32_t>(i);
                     postings.push_back(
                         {t, w, {win.id_payloads.data() + beg, win.value_payloads.data() + beg, cnt}});
                 }

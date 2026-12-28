@@ -387,6 +387,34 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::validate_directory(uint64_t payload_size)
     CHECK_ARGUMENT(skel_head_.front() == 0 && skel_head_.back() == skel_ids_.size() &&
                        skel_ids_.size() == skel_values_.size(),
                    "inconsistent skeleton arrays");
+    for (size_t i = 1; i < skel_head_.size(); ++i) {
+        CHECK_ARGUMENT(skel_head_[i] >= skel_head_[i - 1], "skeleton head offsets must be monotonic");
+    }
+    // Validate skeleton posting local IDs are within each window's valid document range and unique per (w, t)
+    std::vector<uint32_t> seen_gen(window_size_, 0);
+    uint32_t cur_gen = 0;
+    for (uint32_t w = 0; w < window_count_; ++w) {
+        const uint32_t w_docs = this->window_doc_count(w);
+        const uint64_t win_base = static_cast<uint64_t>(w) * term_dict_count_;
+        for (uint32_t t = 0; t < term_dict_count_; ++t) {
+            const uint32_t kb = skel_head_[win_base + t];
+            const uint32_t ke = skel_head_[win_base + t + 1];
+            if (kb == ke) {
+                continue;
+            }
+            if (++cur_gen == 0) {
+                std::fill(seen_gen.begin(), seen_gen.end(), 0);
+                cur_gen = 1;
+            }
+            for (uint32_t k = kb; k < ke; ++k) {
+                const uint16_t lid = skel_ids_[k];
+                CHECK_ARGUMENT(lid < w_docs, "SINDI_V2 skeleton posting local_id out of range");
+                CHECK_ARGUMENT(seen_gen[lid] != cur_gen,
+                               "SINDI_V2 duplicate posting local_id in skeleton cell");
+                seen_gen[lid] = cur_gen;
+            }
+        }
+    }
     CHECK_ARGUMENT(term_first_group_.size() == static_cast<size_t>(term_dict_count_) + 1 &&
                        term_first_group_.front() == 0 &&
                        term_first_group_.back() == groups_.size(),
@@ -483,6 +511,87 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::DeserializeTermLayout(StreamReader& reade
             group_cum_pages_[g] = cum;
         }
     }
+    payloads_validated_ = false;
+    if constexpr (not std::is_same_v<IOTmpl, ReaderIO>) {
+        this->validate_bound_payloads();
+        payloads_validated_ = true;
+    }
+}
+
+template <typename IOTmpl>
+void
+SkeletonDiskSindiTermDataCell<IOTmpl>::validate_bound_payloads() const {
+    CHECK_ARGUMENT(payload_layout_.IsBound(), "SINDI_V2 skeleton tail payload IO is not bound");
+    if (groups_.empty()) {
+        return;
+    }
+    // Validate every tail group's window runs, local_id bounds, and per-(term, window) uniqueness across skeleton + tail
+    std::vector<uint8_t> term_buf;
+    std::vector<uint64_t> term_seen;
+    for (uint32_t t = 0; t < term_dict_count_; ++t) {
+        const uint32_t gb = term_first_group_[t];
+        const uint32_t ge = term_first_group_[t + 1];
+        if (gb >= ge) {
+            continue;
+        }
+        term_seen.clear();
+        // Collect skeleton (window, local_id) keys for term t
+        for (uint32_t w = 0; w < window_count_; ++w) {
+            const uint64_t cell = static_cast<uint64_t>(w) * term_dict_count_ + t;
+            const uint64_t w_key = static_cast<uint64_t>(w) << 16U;
+            for (uint32_t k = skel_head_[cell]; k < skel_head_[cell + 1]; ++k) {
+                term_seen.push_back(w_key | skel_ids_[k]);
+            }
+        }
+        const uint64_t offset =
+            static_cast<uint64_t>(groups_[gb].page) * sindi_skeleton_utils::kSkeletonPageSize;
+        const uint64_t len = static_cast<uint64_t>(group_cum_pages_[ge - 1]) *
+                             sindi_skeleton_utils::kSkeletonPageSize;
+        const uint8_t* data_ptr = nullptr;
+        typename IOTmpl::Lease lease{};
+        if constexpr (std::is_same_v<IOTmpl, MMapIO>) {
+            lease = payload_layout_.Acquire(offset, len);
+            CHECK_ARGUMENT(static_cast<bool>(lease),
+                           "failed to acquire mmap SINDI_V2 skeleton tail payload during validation");
+            data_ptr = lease.Data();
+        } else {
+            term_buf.resize(len);
+            const bool ok = payload_layout_.Read(offset, len, term_buf.data());
+            CHECK_ARGUMENT(ok, "failed to read SINDI_V2 skeleton tail payload during validation");
+            data_ptr = term_buf.data();
+        }
+
+        uint64_t off_in_term = 0;
+        for (uint32_t g = gb; g < ge; ++g) {
+            const auto& grp = groups_[g];
+            const uint8_t* ptr = data_ptr + off_in_term;
+            const uint8_t* end = ptr + grp.bytes;
+            while (ptr < end) {
+                CHECK_ARGUMENT(end - ptr >= 6, "truncated SINDI_V2 tail group window header");
+                const uint32_t w = decode_le<uint32_t>(ptr);
+                const uint16_t cnt = decode_le<uint16_t>(ptr + 4);
+                ptr += 6;
+                const uint64_t run_bytes = static_cast<uint64_t>(cnt) * 3ULL;
+                CHECK_ARGUMENT(w < window_count_ && static_cast<uint64_t>(end - ptr) >= run_bytes,
+                               "corrupted SINDI_V2 tail group window run");
+                const uint32_t w_docs = this->window_doc_count(w);
+                const uint64_t w_key = static_cast<uint64_t>(w) << 16U;
+                const auto* ids_ptr = reinterpret_cast<const uint16_t*>(ptr);
+                for (uint16_t j = 0; j < cnt; ++j) {
+                    const uint16_t lid = ids_ptr[j];
+                    CHECK_ARGUMENT(lid < w_docs, "SINDI_V2 tail posting local_id out of range");
+                    term_seen.push_back(w_key | lid);
+                }
+                ptr += run_bytes;
+            }
+            CHECK_ARGUMENT(ptr == end, "SINDI_V2 tail group trailing bytes mismatch");
+            off_in_term += static_cast<uint64_t>(grp.pages_4k) *
+                           sindi_skeleton_utils::kSkeletonPageSize;
+        }
+        std::sort(term_seen.begin(), term_seen.end());
+        CHECK_ARGUMENT(std::adjacent_find(term_seen.begin(), term_seen.end()) == term_seen.end(),
+                       "SINDI_V2 duplicate posting local_id across skeleton/tail");
+    }
 }
 
 template <typename IOTmpl>
@@ -502,6 +611,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::SetIO(const std::shared_ptr<Reader>& read
         }
         payload_size_ = payload_layout_.GetByteSize();
         this->validate_directory(payload_size_);
+        this->validate_bound_payloads();
+        payloads_validated_ = true;
     }
 }
 
@@ -608,6 +719,7 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
     if (not payload_layout_.IsBound() || groups_.empty() || computer->sorted_query_.empty()) {
         return;
     }
+    CHECK_ARGUMENT(payloads_validated_, "SINDI_V2 skeleton tail payloads have not been validated");
 
     // 1. Scale-invariant Skeleton Anchor A_skel(q) (epsilon = 0)
     const double lambda = static_cast<double>(search_param.skeleton_anchor_lambda);
