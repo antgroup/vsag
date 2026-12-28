@@ -81,10 +81,13 @@ the supplied HGraph search parameters such as `ef_search`.
 
 ## Lifecycle notes
 
-- `Build` requires zero live vectors. It builds a flat index below
-  `transition_threshold` and an HGraph at or above the threshold.
+- With zero input rows, `Build` returns an empty list of failed IDs and
+  leaves the index unchanged, even if it already contains vectors. It skips
+  validation of the dimension, vector buffers and extra info.
+- With nonempty input, `Build` requires zero live vectors. It builds a flat
+  index below `transition_threshold` and an HGraph at or above the threshold.
 - Restoring a graph snapshot preserves deletion marks even when no live
-  vectors remain. Passing an empty dataset to `Build` leaves the index unchanged.
+  vectors remain.
 - When rebuilding with new data, check the result of `Build`. If it returns
   an error (`!result.has_value()`), the original graph keeps its deletion marks.
   If it returns a list of failed IDs, even a nonempty one, the accepted rows

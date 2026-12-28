@@ -273,9 +273,13 @@ TEST_CASE("LazyHGraph migrates extra info filter data to graph phase", "[ut][laz
     REQUIRE(fetched[0] == 'B');
 }
 
-TEST_CASE("LazyHGraph keeps flat extra info filter after serialization", "[ut][lazy_hgraph]") {
+TEST_CASE("LazyHGraph zero-row builds preserve flat data and extra info", "[ut][lazy_hgraph]") {
     constexpr uint64_t extra_info_size = 4;
     auto index = MakeLazyIndex(10, "fp32", false, extra_info_size);
+    auto empty = vsag::Dataset::Make()->NumElements(0);
+    REQUIRE(index->Build(empty).empty());
+    REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
+    REQUIRE(index->GetNumElements() == 0);
 
     std::vector<float> vectors;
     std::vector<int64_t> ids;
@@ -288,7 +292,10 @@ TEST_CASE("LazyHGraph keeps flat extra info filter after serialization", "[ut][l
     auto binary = static_cast<vsag::InnerIndexInterface*>(index.get())->Serialize();
     auto restored = MakeLazyIndex(10, "fp32", false, extra_info_size);
     static_cast<vsag::InnerIndexInterface*>(restored.get())->Deserialize(binary);
+    REQUIRE(restored->Build(empty).empty());
+    REQUIRE(restored->GetNumElements() == 3);
     REQUIRE(restored->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
+    REQUIRE_THROWS_AS(restored->Build(data), vsag::VsagException);
 
     auto filter = std::make_shared<TagExtraInfoFilter>('B');
     auto result = restored->KnnSearch(MakeQuery(vectors, 0),
@@ -506,12 +513,12 @@ TEST_CASE("LazyHGraph serializes empty flat and graph phases", "[ut][lazy_hgraph
     auto empty = MakeLazyIndex(4);
     auto empty_binary = static_cast<vsag::InnerIndexInterface*>(empty.get())->Serialize();
 
-    auto restored_empty = MakeLazyIndex(4);
-    static_cast<vsag::InnerIndexInterface*>(restored_empty.get())->Deserialize(empty_binary);
-    REQUIRE(restored_empty->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
-    REQUIRE(restored_empty->GetNumElements() == 0);
-
     auto flat = MakeLazyIndex(4);
+    static_cast<vsag::InnerIndexInterface*>(flat.get())->Deserialize(empty_binary);
+    REQUIRE(flat->Build(vsag::Dataset::Make()->NumElements(0)).empty());
+    REQUIRE(flat->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
+    REQUIRE(flat->GetNumElements() == 0);
+
     std::vector<float> flat_vectors;
     std::vector<int64_t> flat_ids;
     auto flat_data = MakeDataset(3, 950, flat_vectors, flat_ids);
