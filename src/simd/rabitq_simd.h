@@ -108,6 +108,9 @@ RaBitQFloatMultiBitIPBatch4ByLookup(const float* lookup,
                                     uint32_t filter_bits,
                                     float* results);
 
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim);
+
 float
 RaBitQFloatSplitCodeIP(const float* vector,
                        const uint8_t* one_bit_code,
@@ -222,6 +225,9 @@ RaBitQFloatMultiBitIPBatch4ByLookup(const float* lookup,
                                     uint32_t filter_bits,
                                     float* results);
 
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim);
+
 float
 RaBitQFloatSplitCodeIP(const float* vector,
                        const uint8_t* one_bit_code,
@@ -271,6 +277,9 @@ RaBitQFloatThreeBitIPBatch4(const float* vector,
                             uint64_t dim,
                             uint32_t reorder_bits,
                             float* results);
+
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim);
 
 float
 RaBitQFloatSplitCodeIP(const float* vector,
@@ -324,6 +333,9 @@ RaBitQFloatThreeBitIPBatch4(const float* vector,
                             uint64_t dim,
                             uint32_t reorder_bits,
                             float* results);
+
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim);
 
 float
 RaBitQFloatSplitCodeIP(const float* vector,
@@ -436,6 +448,9 @@ RaBitQFloatMultiBitIPBatch4ByLookup(const float* lookup,
                                     uint32_t filter_bits,
                                     float* results);
 
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim);
+
 float
 RaBitQFloatSplitCodeIP(const float* vector,
                        const uint8_t* one_bit_code,
@@ -495,6 +510,9 @@ RaBitQFloatThreeBitIPBatch4(const float* vector,
                             uint32_t reorder_bits,
                             float* results);
 
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim);
+
 float
 RaBitQFloatSplitCodeIP(const float* vector,
                        const uint8_t* one_bit_code,
@@ -550,6 +568,9 @@ RaBitQFloatThreeBitIPBatch4(const float* vector,
                             uint64_t dim,
                             uint32_t reorder_bits,
                             float* results);
+
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim);
 
 float
 RaBitQFloatSplitCodeIP(const float* vector,
@@ -660,6 +681,7 @@ using RaBitQFloatMultiBitBatch4ByLookupType = void (*)(const float* lookup,
                                                        uint32_t filter_bits,
                                                        float* results);
 
+using RaBitQCodeCodeType = uint64_t (*)(const uint8_t*, const uint8_t*, uint64_t);
 using RaBitQFloatSplitCodeType = float (*)(const float* vector,
                                            const uint8_t* one_bit_code,
                                            const uint8_t* supplement_code,
@@ -695,6 +717,7 @@ extern RaBitQFloatThreeBitByLookupType RaBitQFloatThreeBitIPByLookup;
 extern RaBitQFloatThreeBitBatch4ByLookupType RaBitQFloatThreeBitIPBatch4ByLookup;
 extern RaBitQFloatMultiBitByLookupType RaBitQFloatMultiBitIPByLookup;
 extern RaBitQFloatMultiBitBatch4ByLookupType RaBitQFloatMultiBitIPBatch4ByLookup;
+extern RaBitQCodeCodeType RaBitQCodeCodeIP;
 extern RaBitQFloatSplitCodeType RaBitQFloatSplitCodeIP;
 extern RaBitQFloatSupplementCodeType RaBitQFloatSupplementCodeIP;
 extern RaBitQFloatSQType RaBitQFloatSQIP;

@@ -30,6 +30,7 @@
 #include "datacell/duplicate_group_resolver.h"
 #include "datacell/flatten_build_utils.h"
 #include "datacell/flatten_datacell_parameter.h"
+#include "datacell/rabitq_split_datacell.h"
 #include "dataset_impl.h"
 #include "hgraph.h"
 #include "hgraph_storage_state.h"  // IWYU pragma: keep
@@ -151,6 +152,7 @@ private:
         bool use_dedup_storage{false};
         bool need_temporary_sq8_build_data{false};
         bool use_parallel_add{false};
+        bool skip_route_descent{false};
         DatasetPtr train_data{nullptr};
         FlattenInterfacePtr graph_read_codes{nullptr};
         Vector<DistanceHeap::DistanceRecord>* mci_candidate_scores{nullptr};
@@ -699,12 +701,13 @@ std::vector<int64_t>
 HGraph::AddImpl::Run(const DatasetPtr& data) {
     // The first PiPNN Add delegates to Build before reaching incremental insertion.
     auto mci_mutation_lock = StorageState::LockMutableMCI(index_);
-    // Initial Add owns private temporary codes. Later dedup batches can overlap, but
-    // UpdateVector must exclude all probes/publications while checking and changing a slot.
+    // Pin dedup slots and no-raw split records across probe, pruning and MCI construction.
+    // Workers need persistent_codes_mutex_ exclusively to insert new records, so guard
+    // against UpdateVector at the batch boundary instead. Later Add calls can overlap.
+    const bool pin_storage = index_.needs_add_storage_lock();
     std::shared_lock<std::shared_mutex> storage_read;
     std::unique_lock<std::shared_mutex> storage_write;
-    if (index_.storage_state_->deduplicate_storage_ or
-        index_.graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+    if (pin_storage or index_.graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
         storage_read =
             std::shared_lock<std::shared_mutex>(index_.storage_state_->storage_mutation_mutex_);
         if (index_.total_count_.load() == 0) {
@@ -744,7 +747,7 @@ HGraph::AddImpl::Run(const DatasetPtr& data) {
                 throw;
             }
         }
-        if (not index_.storage_state_->deduplicate_storage_) {
+        if (not pin_storage) {
             if (storage_read.owns_lock()) {
                 storage_read.unlock();
             }
@@ -768,17 +771,27 @@ HGraph::AddImpl::Run(const DatasetPtr& data) {
     const bool single_add = data->GetNumElements() == 1;
     Vector<DistanceHeap::DistanceRecord> scores(index_.allocator_);
     Vector<InnerIdType> candidate_ids(index_.allocator_);
+    const auto can_share_scores = [&]() {
+        const auto& codes = context.graph_read_codes;
+        if (codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32) {
+            return true;
+        }
+        return codes == index_.get_precise_codes() and
+               dynamic_cast<const RaBitQSplitDataCellBase*>(codes.get()) != nullptr;
+    };
     if (single_add and had_mci_clique_index and not context.use_dedup_storage and
         not index_.support_duplicate_ and not index_.has_precise_reorder() and
         index_.data_type_ == DataTypes::DATA_TYPE_FLOAT and
         index_.metric_ == MetricType::METRIC_TYPE_L2SQR and context.graph_read_codes->InMemory() and
-        context.graph_read_codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32 and
-        index_.ef_construct_ >= index_.mci_parameters_.mcs) {
+        index_.ef_construct_ >= index_.mci_parameters_.mcs and can_share_scores()) {
         // Allocate before insertion. The worker borrows the buffers until insert_add_batch joins.
         try {
             scores.reserve(index_.ef_construct_);
             candidate_ids.reserve(std::min<uint64_t>(mci_start_total, index_.mci_parameters_.mcs));
             context.mci_candidate_scores = &scores;
+            // Preserve Split's ordinary construction beam, including its entry point.
+            context.skip_route_descent =
+                context.graph_read_codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32;
         } catch (const std::bad_alloc&) {
             // Candidate reuse is optional. The ordinary MCI search can still serve this Add.
         }
@@ -811,7 +824,10 @@ HGraph::AddImpl::Run(const DatasetPtr& data) {
                             [&](InnerIdType id) { return index_.label_table_->IsRemoved(id); },
                             candidate_ids);
                     }
-                    if (not reuse) {
+                    if (reuse) {
+                        index_.storage_state_->mci_add_candidate_reuse_count_.fetch_add(
+                            1, std::memory_order_relaxed);
+                    } else {
                         candidate_ids =
                             index_.search_mci_knn(row.inner_id,
                                                   index_.get_data(data, row.input_idx),
@@ -867,6 +883,25 @@ HGraph::AddImpl::build_single_add_cliques(InnerIdType seed, const Vector<InnerId
         return codes->ComputePairVectors(lhs, rhs);
     };
 
+    // Slot zero holds the seed. Slots 1..N follow ids, so a filtered or invalid
+    // candidate never shifts the operands used in subsequent clique rounds.
+    constexpr uint64_t max_cached_candidates = 1024;
+    constexpr uint64_t max_scalar_bytes = 16ULL * 1024 * 1024;
+    const auto* split = dynamic_cast<const RaBitQSplitDataCellBase*>(codes.get());
+    const auto width = split != nullptr ? split->GetScalarCodeSize() : 0;
+    std::optional<ByteBuffer> scalar;
+    Vector<uint64_t> sums(index_.allocator_);
+    if (width != 0 and not knn_ids.empty() and knn_ids.size() <= max_cached_candidates and
+        width <= max_scalar_bytes / (knn_ids.size() + 1)) {
+        scalar.emplace((knn_ids.size() + 1) * width, index_.allocator_);
+        sums.resize(knn_ids.size() + 1);
+        sums[0] = split->ReadScalarCode(seed, scalar->data);
+    }
+    auto scalar_distance = [&](uint64_t a, uint64_t b) {
+        return split->ComputeScalarCodesDistance(
+            scalar->data + a * width, sums[a], scalar->data + b * width, sums[b]);
+    };
+
     Vector<InnerIdType> ids(index_.allocator_);
     UnorderedSet<InnerIdType> seen(index_.allocator_);
     Vector<float> seed_distances(index_.allocator_);
@@ -879,7 +914,11 @@ HGraph::AddImpl::build_single_add_cliques(InnerIdType seed, const Vector<InnerId
         if (id >= seed or index_.label_table_->IsRemoved(id) or not seen.insert(id).second) {
             continue;
         }
-        const auto dist = stored_distance(seed, id);
+        const auto slot = ids.size() + 1;
+        if (scalar) {
+            sums[slot] = split->ReadScalarCode(id, scalar->data + slot * width);
+        }
+        const auto dist = scalar ? scalar_distance(0, slot) : stored_distance(seed, id);
         if (not IsFiniteFloatBits(dist)) {
             continue;
         }
@@ -892,7 +931,6 @@ HGraph::AddImpl::build_single_add_cliques(InnerIdType seed, const Vector<InnerId
 
     // Reuse pair distances across radius retries, witness extension and successive
     // cliques for this seed. Large user-supplied pools use the same uncached metric.
-    constexpr size_t max_cached_candidates = 1024;
     std::optional<ByteBuffer> cache;
     Vector<bool> known(index_.allocator_);
     if (ids.size() > 1 and ids.size() <= max_cached_candidates) {
@@ -910,7 +948,8 @@ HGraph::AddImpl::build_single_add_cliques(InnerIdType seed, const Vector<InnerId
         }
         const size_t offset = a * (a + 1) / 2 + b;
         if (not known[offset]) {
-            distances[offset] = stored_distance(ids[a], ids[b]);
+            distances[offset] =
+                scalar ? scalar_distance(a + 1, b + 1) : stored_distance(ids[a], ids[b]);
             known[offset] = true;
         }
         return distances[offset];
@@ -1034,10 +1073,13 @@ HGraph::AddImpl::prepare_add_context(const DatasetPtr& data) {
 
     if (context.need_temporary_sq8_build_data and index_.total_count_ != 0 and
         index_.raw_vector_ == nullptr) {
-        throw VsagException(
-            ErrorType::INVALID_ARGUMENT,
-            "adding to a non-empty HGraph that needs temporary SQ8 build data requires raw "
-            "vectors");
+        // The initial batch can use temporary SQ8. Later inserts can compare stored
+        // split codes directly, including when the supplement lives on disk.
+        const auto physical = GetCodeSlotPhysicalFlatten(index_.basic_flatten_codes_);
+        CHECK_ARGUMENT(dynamic_cast<const RaBitQSplitDataCellBase*>(physical.get()) != nullptr,
+                       "adding to a non-empty HGraph that needs temporary SQ8 build data "
+                       "requires raw vectors");
+        context.need_temporary_sq8_build_data = false;
     }
 
     {
@@ -1231,10 +1273,25 @@ HGraph::StorageState::InsertCodes(HGraph& index, const void* data, CodeSlotIdTyp
 bool
 HGraph::AddImpl::insert_one_logical_point(const void* data,
                                           const add_row& row,
-                                          const add_context& context) {
+                                          const add_context& batch_context) {
     const auto inner_id = row.inner_id;
     const auto level = row.level;
-    this->prepare_codes_before_probe_if_needed(data, inner_id, context);
+    this->prepare_codes_before_probe_if_needed(data, inner_id, batch_context);
+
+    // Only the insertion worker sees this query-ID-bound view. Normal KNN still uses
+    // the packed codes, and a snapshot never needs to contain the transient cache.
+    std::optional<add_context> scalar_context;
+    if (index_.mci_parameters_.rabitq_scalar_cache and
+        batch_context.mci_candidate_scores != nullptr) {
+        auto* split = dynamic_cast<RaBitQSplitDataCellBase*>(batch_context.graph_read_codes.get());
+        if (split != nullptr) {
+            if (auto view = split->MakeScalarBuildView(inner_id)) {
+                scalar_context.emplace(batch_context);
+                scalar_context->graph_read_codes = std::move(view);
+            }
+        }
+    }
+    const auto& context = scalar_context ? *scalar_context : batch_context;
 
     auto make_search_param = [&]() {
         InnerSearchParam param;
@@ -1404,10 +1461,9 @@ HGraph::AddImpl::probe_graph_for_add(const void* data,
     const auto& flatten_codes = context.graph_read_codes;
     DistHeapPtr result = nullptr;
 
-    // For a bottom-layer-only insertion that supplies the MCI pool, run the construction
-    // beam from the HGraph entry point. Its pre-prune result supplies both graph edges and
-    // clique candidates. Insertions into upper layers keep the usual greedy descent.
-    const auto top = context.mci_candidate_scores != nullptr and level < 0
+    // The FP32 single-Add shortcut starts the bottom beam directly at the HGraph entry point.
+    // Split only borrows the pre-prune result and keeps the normal greedy descent.
+    const auto top = context.skip_route_descent and level < 0
                          ? level
                          : static_cast<int64_t>(index_.route_graphs_.size()) - 1;
     for (auto j = top; j > level; --j) {

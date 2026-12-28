@@ -885,6 +885,31 @@ RaBitQFloatThreeBitIPBatch4(const float* vector,
         vector, bits1, bits2, bits3, bits4, dim, reorder_bits, results);
 }
 
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim) {
+#if defined(ENABLE_NEON)
+    constexpr uint64_t kBytesPerIteration = 16;
+    constexpr uint64_t kIterationsPerBlock = 128;
+    uint64_t result = 0;
+    uint64_t i = 0;
+    while (i + kBytesPerIteration <= dim) {
+        uint32x4_t sum = vdupq_n_u32(0);
+        uint64_t iterations = 0;
+        for (; iterations < kIterationsPerBlock and i + kBytesPerIteration <= dim;
+             ++iterations, i += kBytesPerIteration) {
+            const uint8x16_t code1 = vld1q_u8(codes1 + i);
+            const uint8x16_t code2 = vld1q_u8(codes2 + i);
+            sum = vpadalq_u16(sum, vmull_u8(vget_low_u8(code1), vget_low_u8(code2)));
+            sum = vpadalq_u16(sum, vmull_high_u8(code1, code2));
+        }
+        result += static_cast<uint64_t>(vaddvq_u32(sum));
+    }
+    return result + generic::RaBitQCodeCodeIP(codes1 + i, codes2 + i, dim - i);
+#else
+    return generic::RaBitQCodeCodeIP(codes1, codes2, dim);
+#endif
+}
+
 float
 RaBitQFloatSplitCodeIP(const float* vector,
                        const uint8_t* one_bit_code,

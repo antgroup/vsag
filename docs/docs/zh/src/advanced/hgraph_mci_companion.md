@@ -87,6 +87,7 @@ MCS 除数默认 `2`，是为了在应用度数下限之前，将自适应项限
 | 参数 | 默认值与取值范围 | 含义 |
 | --- | --- | --- |
 | `mci_single_add_degree` | 默认 `98`。 | 单条 Add 的不同邻居数目标。正整数指定固定目标，`0` 使用自适应公式。 |
+| `mci_rabitq_scalar_cache` | 默认 `false`。 | 为符合复用条件的内存 Split RaBitQ 单条写入缓存解包后的整数码。开启后插图评分方式会变化，可写阶段会增加内存占用。 |
 | `mci_clique_retirement_interval` | 非负整数，默认 `0`（关闭）。 | 单条 Add 成功后，物理行数达到该间隔的整数倍时，检查并淘汰冗余整团。 |
 | `mci_incremental_join_ratio_threshold` | 默认 `0.6`；范围 `[0, 1]`。 | 多行 Add 和删除修复加入已有团时使用的重叠比例阈值，比例为当前点的 KNN 候选与团有效成员的交集数量，除以该团有效成员数量。例如团有 10 个有效成员，其中 6 个在 KNN 候选中，比例为 `0.6`：阈值 `0.6` 时满足条件，`0.7` 时不满足。还需满足团未满、加入后能增加新邻居等条件；该比例不是与每个成员逐一验证距离约束。降低阈值会放宽加入条件，提高阈值则更严格，可能使更多度数缺口依赖新建团补足。可比较 `0.5 / 0.6 / 0.7`，同时观察 recall、ADD 耗时和成员关系总量。 |
 | `mci_incremental_degree_min` | 默认 `50`；正整数。 | 度数目标公式中的下限，最终仍受 `N-1` 限制。例如 `N=10000、mcs=200` 时，自适应目标为 `50`；将本参数改为 `70`，目标变为 `70`。但 `N≈3m、mcs=200` 时，下限为 `50` 或 `70`，目标都是 `100`。低度数点较多时可尝试提高下限，验证 recall 是否改善；降低下限可减少达到目标所需的维护工作，但可能减少搜索连接。调参前应先确认本参数是否实际决定目标。 |
@@ -221,6 +222,11 @@ MCI 挂件依赖过滤器提供合理的 `ValidRatio()`。bitset 和函数过滤
    平方 L2、普通向量存储、关闭重复向量处理和重排，且 `ef_construction >= mci_mcs` 时，
    仅分配到底层的新点直接从 HGraph 入口点开始底层搜索；分配到上层的新点仍先沿上层下降。
    HGraph 也用这次底层搜索的结果为新点选边，因此启用候选复用可能改变底层图的边。
+   Split RaBitQ 在 FP32 输入、平方 L2、两段码均驻内存、无独立重排库、无原始向量、
+   无去重或重复向量处理、插图和 MCI 共用同一套完整码，且 `ef_construction >= mci_mcs`
+   时也支持复用。Split 保留原有上层下降路径。可选的 `mci_rabitq_scalar_cache`
+   让插图搜索以两端的整数码评分，详见 [Split RaBitQ](../quantization/rabitq_split.md)。
+   `GetStats()` 的 `mci_add_candidate_reuse_count` 统计当前实例成功复用的次数，重载后从零计数。
    MCI 复用底层插入时裁边前的候选，按距离选取最近的有效点，同距时按 ID 选择。
    候选堆不可用或去重后的有效点不足时，调用常规 HGraph 搜索（`use_mci=false`）。
 3. 单条 Add 先用新点与尚未覆盖的
@@ -376,6 +382,12 @@ Remove 使用外部标签，不接受把内部槽位当成标签；物理删除�
 
 初始数据已经齐备时，建议先用 `Build()` 批量构建。流式写入可创建空 HGraph，
 每次向 `Add()` 传入只含一条向量的 Dataset。
+
+使用 [split RaBitQ](../quantization/rabitq_split.md) 从空索引逐条写入时，
+建议先用有代表性的样本调用 `Train(sample)`，再逐条调用 `Add()`。
+设置 `store_raw_vector: false` 后，MCI 局部构团使用两个点的完整 `x+y`
+量化码计算点对距离，因此写入时可能读取磁盘上的补充码。设置
+`store_raw_vector: true` 时，MCI 仍用原始向量计算点对距离。
 
 单条 Add 创建新团时，先从度数缺口、未覆盖候选数和 `mci_incremental_clique_max - 1` 三者中
 取最小值，作为初始需要补充的近邻数。找到初始团后再扩展为局部极大团，因此最终人数可以超过初始门槛，
@@ -588,10 +600,8 @@ MCI 用完整位宽评分时，RaBitQ base 必须全部驻留内存。若 split 
 种子评分、完整种子扫描和团扩展将调用 HGraph 使用的
 `QueryWithDistanceLowerBound()`。split RaBitQ 后端使用内存中的 x-bit 过滤码评分；
 普通 RaBitQ 与 HGraph 一样回退到完整 base 评分。打开查询参数不会自动给已有的
-普通 RaBitQ 索引增加 split 码或新的 one-bit 表示。1.0 的纯 split RaBitQ MCI
-建库可通过 `store_raw_vector: true` 提供构团所需的两点距离；新查询路径仍使用
-内存中的过滤码评分。补充码在磁盘时，遍历对退化记录也只使用过滤码；
-最终重排才读取 y-bit 补充码，得到 x+y 位宽的距离。
+普通 RaBitQ 索引增加 split 码或新的 one-bit 表示。补充码在磁盘时，MCI 低位遍历
+对退化记录也只使用内存中的过滤码。最终重排才读取 y-bit 补充码，得到 x+y 位宽的距离。
 
 当精排使用同一 RaBitQ base 时，通过 HGraph 现有精排接口恢复符合下界条件的
 候选，因此可能精算超过 `ef_search` 条记录。独立 SQ8 精排只接收保留的
