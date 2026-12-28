@@ -169,6 +169,19 @@ public:
         }
     }
 
+    // Count logical rows, as in the split MultiRead path. Preserve sub-millisecond time
+    // across batches and publish only newly completed milliseconds, even for parallel reads.
+    void
+    AddFusedSupplementRead(uint64_t rows, uint64_t elapsed_ns) {
+        constexpr uint64_t ns_per_ms = 1000000;
+        io_cnt.fetch_add(static_cast<uint32_t>(rows), std::memory_order_relaxed);
+        const auto before = fused_io_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+        const auto ms = (before + elapsed_ns) / ns_per_ms - before / ns_per_ms;
+        if (ms != 0) {
+            io_time_ms.fetch_add(static_cast<uint32_t>(ms), std::memory_order_relaxed);
+        }
+    }
+
     void
     AddDistance(DistancePhase phase, const char* backend, uint64_t count = 1) {
         AddDistance(phase, BackendFromName(backend), count);
@@ -258,6 +271,9 @@ public:
     // the rule ran and never fired.
     std::atomic<bool> early_stop_armed{false};
     std::atomic<uint32_t> early_stop_count{0};
+
+private:
+    std::atomic<uint64_t> fused_io_ns_{0};
 };
 
 class SearchMetrics {

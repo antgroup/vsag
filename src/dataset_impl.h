@@ -70,6 +70,8 @@ public:
         this->Statistics_ = std::move(other.Statistics_);
         this->StatisticsCacheValid_ = other.StatisticsCacheValid_;
         this->SearchMetrics_ = std::move(other.SearchMetrics_);
+        this->DeferredStatistics_ = std::move(other.DeferredStatistics_);
+        other.DeferredStatistics_ = nullptr;
         this->Reasoning_ = std::move(other.Reasoning_);
 
         other.data_.clear();
@@ -351,16 +353,28 @@ public:
     DatasetPtr
     Statistics(const std::string& statistics) override {
         std::unique_lock lock(this->StatisticsMutex_);
-        this->SearchMetrics_.reset();
         this->Statistics_ = statistics;
+        this->SearchMetrics_.reset();
+        this->DeferredStatistics_ = nullptr;
         this->StatisticsCacheValid_ = true;
         return shared_from_this();
+    }
+
+    // For JSON-only producers. The renderer owns its snapshot and runs under the
+    // statistics lock at most once on success. It must never refer back to this dataset.
+    void
+    SetDeferredStatistics(std::function<std::string()> render) {
+        std::unique_lock lock(this->StatisticsMutex_);
+        this->SearchMetrics_.reset();
+        this->DeferredStatistics_ = std::move(render);
+        this->StatisticsCacheValid_ = false;
     }
 
     void
     SetSearchMetricsInternal(SearchResultMetrics metrics) override {
         std::unique_lock lock(this->StatisticsMutex_);
         this->SearchMetrics_ = std::move(metrics);
+        this->DeferredStatistics_ = nullptr;
         this->StatisticsCacheValid_ = false;
     }
 
@@ -382,8 +396,13 @@ public:
             }
         }
         std::unique_lock lock(this->StatisticsMutex_);
-        if (not this->StatisticsCacheValid_ && this->SearchMetrics_.has_value()) {
-            this->Statistics_ = this->SearchMetrics_->Dump();
+        if (not this->StatisticsCacheValid_) {
+            if (this->SearchMetrics_.has_value()) {
+                this->Statistics_ = this->SearchMetrics_->Dump();
+            } else {
+                this->Statistics_ = this->DeferredStatistics_();
+                this->DeferredStatistics_ = nullptr;
+            }
             this->StatisticsCacheValid_ = true;
         }
         return this->Statistics_;
@@ -590,6 +609,7 @@ private:
     mutable std::string Statistics_{"{}"};
     mutable bool StatisticsCacheValid_{true};
     std::optional<SearchResultMetrics> SearchMetrics_;
+    mutable std::function<std::string()> DeferredStatistics_;
     std::string Reasoning_{"{}"};
 };
 

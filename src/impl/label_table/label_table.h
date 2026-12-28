@@ -239,6 +239,7 @@ public:
     UpdateLabelStorageLocked(LabelType old_label,
                              LabelType new_label,
                              const std::function<void(InnerIdType)>& on_relabel) {
+        label_remap_.PrepareRelabel(old_label, new_label);
         InvalidateIdentityMapping();
         // 2. update label_table_
         // Important: there may be multiple occurrences of old_label, so we need to update every one
@@ -297,19 +298,31 @@ public:
         return this->label_table_[inner_id];
     }
 
-    // Copy the live labels into `out` while holding the storage lock in shared mode,
-    // so the copy cannot race with a concurrent reallocation of label_table_.
-    // `out` must have room for at least `count` entries. A stale logical count
-    // must fail rather than leaving uninitialized ids in ExportIDs() output.
-    void
-    CopyAllLabels(LabelType* out, int64_t count) const {
+    // Preserve physical row order. A reused label may appear in both a deleted slot
+    // and a live slot, even when the reverse map has been dropped on freeze.
+    // The caller provides space for count physical rows and receives the live count.
+    [[nodiscard]] int64_t
+    CopyActiveLabels(LabelType* out, int64_t count) const {
+        // All deletion writers hold storage_mutex_ exclusively. A search callback
+        // may already hold a deletion read view, so do not take its lock again.
         std::shared_lock slock(storage_mutex_);
         CHECK_ARGUMENT(count >= 0, "requested label count is negative");
         CHECK_ARGUMENT(static_cast<uint64_t>(count) <= label_table_.size(),
                        "requested label count exceeds label storage");
-        if (count > 0) {
-            std::memcpy(out, label_table_.data(), static_cast<size_t>(count) * sizeof(LabelType));
+        if (deleted_ids_.empty()) {
+            if (count > 0) {
+                std::memcpy(
+                    out, label_table_.data(), static_cast<size_t>(count) * sizeof(LabelType));
+            }
+            return count;
         }
+        int64_t live = 0;
+        for (int64_t id = 0; id < count; ++id) {
+            if (deleted_ids_.count(static_cast<InnerIdType>(id)) == 0) {
+                out[live++] = label_table_[id];
+            }
+        }
+        return live;
     }
 
     void
@@ -417,6 +430,14 @@ public:
         if (size > 0) {
             label_remap_.Reserve(size);
         }
+    }
+
+    // As with ResetRemap, the caller supplies the live pairs separately via InsertRemap.
+    void
+    ResetCompactRemap(uint64_t size) {
+        std::scoped_lock slock(storage_mutex_);
+        InvalidateIdentityMapping();
+        label_remap_.ResetCompact(size);
     }
 
     void

@@ -115,7 +115,7 @@ VSAG 在 C++、Python（`pyvsag`）、C 与 TypeScript（`vsag`）各语言绑�
 | `use_reorder` | bool | `false` | `hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`sindi_v2`、`sindi` | 保留第二份高精度编码，在返回前对粗排候选精排。 |
 | `precise_quantization_type` | string | `"fp32"` | `hgraph`、`ivf`、`lazy_hgraph`、`pyramid` | `use_reorder: true` 时的精排量化器（`"fp32"`、`"fp16"`、`"bf16"`，或 `"rabitq"` 用于 `x+y` 拆分编码）。 |
 | `store_raw_vector` | bool | `false` | `hgraph`、`pyramid`、`brute_force` | 保留未量化原始向量（BruteForce 下保留余弦模长），支持 `GetRawVectorByIds`。 |
-| `train_sample_count` | int | `65536` | `hgraph`、`ivf` | 量化器与质心训练的最大采样向量数（显式设置时须 `>= 512`）。 |
+| `train_sample_count` | int | `65536` | `hgraph`、`ivf` | 量化器与质心训练的最大采样向量数（显式设置时须 `>= 512`）。[Ginger PCA](../quantization/rabitq_split.md#pca-navigation) 使用传给 HGraph 训练的全部向量。 |
 | `use_attribute_filter` | bool | `false` | `hgraph`、`ivf`、`brute_force` | 构建属性倒排索引以支持结构化条件过滤；见[过滤与混合检索](../advanced/filtered_search.md)。 |
 
 ### 量化器专项调优键
@@ -424,6 +424,7 @@ Tier 3 参数在 `docs/schemas/index-build.schema.json` 与 `docs/schemas/index-
 | 旧版 SINDI（`"sindi"`） | `[Legacy]` | `docs/schemas/sindi.schema.json`（`"deprecated": true`） | [SINDI（旧版）](../indexes/sindi.md) —— 新建稀疏索引请统一使用 [SINDI_V2](../indexes/sindi_v2.md)。 |
 | PiPNN 批量构图器 | `[Experimental]` | `graph_type: "pipnn"`、`pipnn_*`（`hgraph`、`pyramid`） | [HGraph Tier 3](../indexes/hgraph.md#pipnn-批量构图)、[Pyramid Tier 3](../indexes/pyramid.md#pipnn-批量与增量构图)。 |
 | 自适应 L2 邻居剪枝 | `[Experimental]` | `adaptive_pruning*`（`hgraph`、`pyramid`） | [自适应邻居剪枝](../indexes/adaptive_pruning.md)。 |
+| HGraph Ginger 预设 | `[Experimental]` | `rabitq_fused_datacell`、`use_ginger` | [在融合拆分上启用 TQ4 PCA、内存 4+4 与压缩 CSR](../quantization/rabitq_split.md#pca-navigation)。 |
 | Fused RaBitQ 与 MCI 路由 | `[Experimental]` | `rabitq_fused_*`、`use_mci`、`mci_*`、`use_hybrid_traversal`、`use_pathseer` | [HGraph MCI 伴生索引](../indexes/hgraph_mci_companion.md)、[RaBitQ x+y 拆分 Tier 3](../quantization/rabitq_split.md#实验性与旧版变体tier-3)。 |
 | 共轭图增强 | `[Experimental]` | `use_conjugate_graph`、`use_conjugate_graph_search`（`hgraph`） | [图增强（Graph Enhancement）](../indexes/enhance_graph.md)。 |
 | 局部标量量化与 SQ4 | `[Experimental]` | `sq8_local`、`sq4_local`、`sq4` | [标量量化 Tier 3](../quantization/sq.md#实验性与旧版变体tier-3)。 |

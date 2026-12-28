@@ -200,6 +200,49 @@ describe('valid Build JSON configurations across all VSAG indexes', () => {
         assert.deepEqual(validateBuildConfig(simqConfig, { indexName: 'simq', registry }), []);
     });
 
+    it('applies Ginger defaults and constraints only to explicitly fused HGraph indexes', () => {
+        const validate = (index_param, overrides = {}) =>
+            validateBuildConfig(
+                {
+                    dtype: 'float32',
+                    metric_type: 'l2',
+                    dim: 1024,
+                    index_param,
+                    ...overrides
+                },
+                { indexName: 'hgraph', registry }
+            );
+        const active = { rabitq_fused_datacell: true, use_ginger: true };
+        assert.deepEqual(validate(active), []);
+        assert.deepEqual(validate({ ...active, max_degree: 32, build_thread_count: 8 }), []);
+        assert.deepEqual(validate({ ...active, rabitq_bits_per_dim_precise: 4 }), []);
+        assert.ok(validate({ ...active, rabitq_bits_per_dim_base: 3 }).length > 0);
+        assert.ok(validate({ ...active, graph_type: 'pipnn', d2_dim: 128 }).length > 0);
+        assert.ok(validate(active, { metric_type: 'ip' }).length > 0);
+        assert.ok(validate(active, { extra_info_size: 8 }).length > 0);
+        assert.ok(validate({ use_ginger: 1 }).length > 0);
+        assert.ok(validate({ ...active, rabitq_fused_datacell: 'true' }).length > 0);
+
+        // Inactive presets must neither add Ginger constraints nor bypass normal split checks.
+        for (const flags of [
+            { use_ginger: true },
+            { use_ginger: true, rabitq_fused_datacell: false },
+            { rabitq_fused_datacell: true },
+            { rabitq_fused_datacell: true, use_ginger: false }
+        ]) {
+            const split = {
+                ...flags,
+                base_quantization_type: 'rabitq',
+                precise_quantization_type: 'rabitq',
+                rabitq_bits_per_dim_base: 3,
+                rabitq_bits_per_dim_precise: 5,
+                use_reorder: true
+            };
+            assert.deepEqual(validate(split, { metric_type: 'ip' }), []);
+            assert.ok(validate({ ...flags, rabitq_bits_per_dim_precise: 4 }).length > 0);
+        }
+    });
+
     it('accepts Tier 2 & Tier 3 Build configs (lazy_hgraph, pyramid, brute_force, warp, sindi)', () => {
         const lazyTopLevel = {
             dtype: 'float32',
@@ -302,6 +345,29 @@ describe('valid Build JSON configurations across all VSAG indexes', () => {
 
 describe('rejection of invalid or hallucinated Build JSON configurations', () => {
     const registry = loadSchemas();
+
+    it('rejects internal PCA and CSR fields in every HGraph build configuration', () => {
+        const internal = {
+            rabitq_fused_pca_type: 'ginger',
+            rabitq_fused_pca_dim: 240,
+            rabitq_fused_graph_storage: 'ginger_csr',
+            rabitq_fused_graph_reorder: true,
+            rabitq_fused_csr_buffer_size: 4096
+        };
+        for (const flags of [
+            {},
+            { use_ginger: false },
+            { use_ginger: true },
+            { rabitq_fused_datacell: true, use_ginger: true }
+        ]) {
+            for (const [key, value] of Object.entries(internal)) {
+                const index_param = { ...flags, [key]: value };
+                const config = { dtype: 'float32', metric_type: 'l2', dim: 1024, index_param };
+                const errors = validateBuildConfig(config, { indexName: 'hgraph', registry });
+                assert.ok(errors.some(err => err.includes(`unknown property "${key}"`)));
+            }
+        }
+    });
 
     it('rejects misplaced index parameters at root and search-style index keys at build time', () => {
         const misplacedRootKnob = {

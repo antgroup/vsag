@@ -25,6 +25,9 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
     auto d2_guard = lock_d2_mutation();
     uint32_t delete_count = 0;
     if (mode == RemoveMode::MARK_REMOVE) {
+        if (rabitq_fused_datacell_ != nullptr) {
+            check_mutation_outside_search();
+        }
         std::unique_lock<std::mutex> mci_mutation_lock(this->mci_mutation_mutex_, std::defer_lock);
         if (this->mci_parameters_.enabled) {
             mci_mutation_lock.lock();
@@ -32,6 +35,15 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
 
         Vector<InnerIdType> removed_inner_ids(this->allocator_);
         {
+            // A fused search may already have reranked exactly k rows when it
+            // rechecks deletions. Publish tombstones between searches, never
+            // between reranking and that final check. Lock the graph before labels.
+            std::unique_lock<std::shared_mutex> fused_write_lock;
+            if (rabitq_fused_datacell_ != nullptr) {
+                fused_write_lock = acquire_global_write_lock();
+                CHECK_ARGUMENT(not immutable_.load(std::memory_order_acquire),
+                               "immutable fused index");
+            }
             std::scoped_lock label_lock(this->label_lookup_mutex_);
             if (this->mci_parameters_.enabled) {
                 removed_inner_ids.reserve(ids.size());
@@ -50,8 +62,11 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
                 this->mci_cliques_->MarkUnavailable();
             }
             delete_count = this->label_table_->MarkRemove(ids);
+            if (delete_count != 0) {
+                delete_count_ += delete_count;
+                mark_memory_usage_dirty();
+            }
         }
-        delete_count_ += delete_count;
         if (not removed_inner_ids.empty()) {
             this->remove_from_mci(removed_inner_ids);
             this->maybe_compact_mci(delete_count);

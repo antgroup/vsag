@@ -37,12 +37,11 @@ class AlignedBlockLayout {
 public:
     explicit AlignedBlockLayout(uint64_t record_size,
                                 Allocator* allocator,
-                                uint64_t block_size_limit = std::min<uint64_t>(
-                                    2 * 1024 * 1024, Options::Instance().block_size_limit()),
+                                uint64_t block_size_limit = default_block_size_limit(),
                                 uint64_t record_alignment = K_ALIGNMENT)
         : record_size_(record_size),
           block_size_(ChooseBlockSize(record_size, block_size_limit, record_alignment)),
-          records_per_block_((block_size_ - (K_ALIGNMENT - 1)) / record_size),
+          records_per_block_(block_capacity(block_size_, record_size)),
           io_(block_size_, allocator),
           blocks_(allocator),
           reciprocal32_(records_per_block_ == 1
@@ -50,11 +49,19 @@ public:
                             : std::numeric_limits<uint64_t>::max() / records_per_block_ + 1) {
     }
 
+    // Include alignment slack and the unused suffix of each physical block.
+    [[nodiscard]] static uint64_t
+    EstimateBlockBytes(uint64_t record_size,
+                       uint64_t count,
+                       uint64_t block_size_limit = default_block_size_limit(),
+                       uint64_t record_alignment = K_ALIGNMENT) {
+        const auto bytes = ChooseBlockSize(record_size, block_size_limit, record_alignment);
+        return required_blocks(count, block_capacity(bytes, record_size), bytes) * bytes;
+    }
+
     void
     Reserve(uint64_t count) {
-        const uint64_t required = count == 0 ? 0 : (count - 1) / records_per_block_ + 1;
-        CHECK_ARGUMENT(required <= std::numeric_limits<uint64_t>::max() / block_size_,
-                       "aligned block layout capacity overflow");
+        const auto required = required_blocks(count, records_per_block_, block_size_);
         if (required <= blocks_.size()) {
             return;
         }
@@ -134,6 +141,25 @@ public:
 
 private:
     static constexpr uint64_t K_ALIGNMENT = 64;
+
+    static uint64_t
+    default_block_size_limit() {
+        return std::min<uint64_t>(uint64_t{2} * 1024 * 1024,
+                                  Options::Instance().block_size_limit());
+    }
+
+    static constexpr uint64_t
+    block_capacity(uint64_t bytes, uint64_t record_size) {
+        return (bytes - (K_ALIGNMENT - 1)) / record_size;
+    }
+
+    static uint64_t
+    required_blocks(uint64_t count, uint64_t capacity, uint64_t bytes) {
+        const auto required = count == 0 ? 0 : (count - 1) / capacity + 1;
+        CHECK_ARGUMENT(required <= std::numeric_limits<uint64_t>::max() / bytes,
+                       "aligned block layout capacity overflow");
+        return required;
+    }
 
     static uint64_t
     ChooseBlockSize(uint64_t record_size, uint64_t limit, uint64_t alignment) {

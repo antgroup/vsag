@@ -24,6 +24,7 @@
 namespace vsag {
 
 class ByteBuffer;
+struct QueryContext;
 class StreamReader;
 class StreamWriter;
 
@@ -43,6 +44,13 @@ public:
     DeserializeSupplement(StreamReader& reader, uint64_t expected_size) = 0;
     virtual bool
     SupplementInMemory() const = 0;
+
+    // Exclusive maintenance only. File-backed and borrowed stores cannot be
+    // permuted in place.
+    virtual uint8_t*
+    MutableMemorySupplement(InnerIdType) {
+        return nullptr;
+    }
 };
 
 struct RaBitQFusedCodeView {
@@ -75,7 +83,9 @@ public:
     }
 
     [[nodiscard]] virtual bool
-    GetFusedCodeView(InnerIdType id, RaBitQFusedCodeView& view) const = 0;
+    GetFusedCodeView(InnerIdType id,
+                     RaBitQFusedCodeView& view,
+                     const QueryContext* ctx = nullptr) const = 0;
 
     virtual void
     SetFusedCodes(InnerIdType id,
@@ -88,7 +98,10 @@ public:
 
     // Used for external storage only. Includes any retained records from failed updates.
     virtual void
-    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const = 0;
+    ReadSupplements(const InnerIdType* ids,
+                    uint64_t count,
+                    uint8_t* codes,
+                    const QueryContext* ctx = nullptr) const = 0;
 
     [[nodiscard]] uint64_t
     SupplementBatchSize(uint64_t count) const {

@@ -154,12 +154,14 @@ HGraph::UpdateId(int64_t old_id, int64_t new_id) {
     if (this->rabitq_fused_datacell_ == nullptr) {
         updated = InnerIndexInterface::UpdateId(old_id, new_id);
     } else {
-        std::scoped_lock fused_write_lock(this->global_mutex_);
+        auto fused_write_lock = acquire_global_write_lock();
+        CHECK_ARGUMENT(not immutable_.load(std::memory_order_acquire), "immutable fused index");
         std::scoped_lock label_lock(this->label_lookup_mutex_);
         const auto [found, inner_id] = this->label_table_->TryGetIdByLabel(old_id, true);
         CHECK_ARGUMENT(found, "old label does not exist");
         this->label_table_->UpdateLabel(old_id, new_id);
         this->rabitq_fused_datacell_->SetLabel(inner_id, new_id);
+        mark_memory_usage_dirty();
         updated = true;
     }
     if (updated and this->use_conjugate_graph_) {

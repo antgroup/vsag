@@ -28,7 +28,26 @@ target_link_libraries (
   rabitq_split_datacell_factory
   PRIVATE transform quantizer io attr coverage_config vsag_src_common)
 
+set (VSAG_GINGER_RGP_LIBRARY "" CACHE FILEPATH "Optional Ginger graph partitioning adapter")
+if (VSAG_GINGER_RGP_LIBRARY)
+    if (NOT EXISTS "${VSAG_GINGER_RGP_LIBRARY}")
+        message (FATAL_ERROR "Missing VSAG_GINGER_RGP_LIBRARY: ${VSAG_GINGER_RGP_LIBRARY}")
+    endif ()
+    set_property (SOURCE hgraph_rabitq_fused_datacell.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                  VSAG_USE_GINGER_RGP)
+    set_property (SOURCE hgraph_rabitq_fused_datacell.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+                  "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/ginger_reorder")
+endif ()
+
 add_library (datacell OBJECT ${DATACELL_SRCS})
+if (DIST_CONTAINS_AVX512)
+    set_property (SOURCE ginger_pca_codec.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                  VSAG_GINGER_PCA_AVX512=1)
+    if (PIPNN_COMPILER_AVX512_VNNI_SUPPORTED)
+        set_property (SOURCE ginger_pca_codec.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                      VSAG_GINGER_PCA_AVX512_VNNI=1)
+    endif ()
+endif ()
 target_link_libraries (datacell PRIVATE transform quantizer io attr coverage_config vsag_src_common)
 if (NOT VSAG_DATACELL_COMPILE_JOBS STREQUAL "0")
     # Both object libraries share one budget on memory-limited builders.

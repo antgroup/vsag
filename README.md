@@ -257,6 +257,8 @@ Runnable C++, Python, and TypeScript examples live under [examples/](./examples/
 - **Python**: [103_index_hgraph.py](./examples/python/103_index_hgraph.py) and [106_index_ivf.py](./examples/python/106_index_ivf.py)
 - **TypeScript**: [103_index_hgraph.ts](./examples/typescript/103_index_hgraph.ts)
 
+For float32 L2 KNN, enable HGraph's experimental [Ginger preset](./docs/docs/en/src/quantization/rabitq_split.md#pca-navigation) with `"index_param": {"rabitq_fused_datacell": true, "use_ginger": true}`. It combines PiPNN Alpha-CNG, TQ4 PCA navigation, reordered compressed CSR and in-memory 4+4 RaBitQ reranking.
+
 The [Pyramid fused split example](./examples/cpp/115_index_pyramid_fused_split.cpp) configures a PiPNN root graph and compares KNN results with memory-backed and disk-backed 5-bit supplements.
 
 ## Building from Source

@@ -26,6 +26,23 @@
         }
       }
     },
+    "ginger_enabled": {
+      "description": "The Ginger preset applies only when both fused RaBitQ and Ginger are enabled.",
+      "x-vsag-tier": 3,
+      "required": ["rabitq_fused_datacell", "use_ginger"],
+      "properties": {
+        "rabitq_fused_datacell": {
+          "const": true,
+          "description": "Enable fused RaBitQ storage.",
+          "x-vsag-tier": 3
+        },
+        "use_ginger": {
+          "const": true,
+          "description": "Enable the Ginger preset.",
+          "x-vsag-tier": 3
+        }
+      }
+    },
     "index_param": {
       "type": "object",
       "additionalProperties": false,
@@ -203,7 +220,7 @@
           "type": "integer",
           "minimum": 512,
           "default": 65536,
-          "description": "Maximum vectors sampled for quantizer training (>= 512 when specified).",
+          "description": "Maximum vectors sampled for quantizer training (>= 512 when specified). Ginger PCA uses the entire HGraph training input.",
           "x-vsag-tier": 2
         },
         "base_io_type": {
@@ -667,6 +684,12 @@
           "description": "[Experimental] Reserved upper-layer adaptive pruning flag (true is rejected).",
           "x-vsag-tier": 3
         },
+        "use_ginger": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Ignored unless rabitq_fused_datacell=true. For float32 L2 fused indexes, enable PiPNN Alpha-CNG, automatic Ginger TQ4 PCA, in-memory 4+4 RaBitQ, reordered compressed CSR and adaptive early stopping for eligible immutable queries.",
+          "x-vsag-tier": 3
+        },
         "rabitq_fused_datacell": {
           "type": "boolean",
           "default": false,
@@ -787,6 +810,41 @@
       },
       "allOf": [
         {
+          "if": { "$ref": "#/$defs/ginger_enabled" },
+          "then": {
+            "not": { "required": ["d2_dim"] },
+            "properties": {
+              "graph_type": { "const": "pipnn" },
+              "graph_storage_type": { "const": "flat" },
+              "pipnn_cng_reverse": { "const": true },
+              "pipnn_build_quantization_type": { "enum": ["fp32", "sq8_local"] },
+              "pipnn_incremental_add": { "const": false },
+              "pipnn_adaptive_pruning": { "const": false },
+              "base_quantization_type": { "const": "rabitq" },
+              "precise_quantization_type": { "const": "rabitq" },
+              "rabitq_bits_per_dim_base": { "const": 4 },
+              "rabitq_bits_per_dim_precise": { "const": 4 },
+              "rabitq_bits_per_dim_query": { "const": 32 },
+              "rabitq_pca_dim": { "const": 0 },
+              "rabitq_fused_layout": { "const": "external_supplement" },
+              "use_reorder": { "const": true },
+              "ignore_reorder": { "const": false },
+              "reorder_source": { "const": "base" },
+              "base_io_type": { "enum": ["memory_io", "block_memory_io"] },
+              "graph_io_type": { "enum": ["memory_io", "block_memory_io"] },
+              "base_supplement_io_type": { "const": "memory_io" },
+              "use_conjugate_graph": { "const": false },
+              "use_attribute_filter": { "const": false },
+              "use_reverse_edges": { "const": false },
+              "use_d2graph": { "const": false },
+              "use_mci": { "const": false },
+              "store_raw_vector": { "const": false },
+              "support_duplicate": { "const": false },
+              "support_force_remove": { "const": false }
+            }
+          }
+        },
+        {
           "if": {
             "anyOf": [
               { "required": ["d2_dim"] },
@@ -822,6 +880,7 @@
         },
         {
           "if": {
+            "not": { "$ref": "#/$defs/ginger_enabled" },
             "required": ["rabitq_bits_per_dim_precise"]
           },
           "then": {
@@ -905,6 +964,20 @@
         },
         "index_param": {
           "$ref": "#/$defs/index_param"
+        }
+      },
+      "if": {
+        "required": ["index_param"],
+        "properties": {
+          "index_param": { "$ref": "#/$defs/ginger_enabled" }
+        }
+      },
+      "then": {
+        "properties": {
+          "dtype": { "const": "float32" },
+          "metric_type": { "const": "l2" },
+          "dim": { "minimum": 2 },
+          "extra_info_size": { "const": 0 }
         }
       }
     },

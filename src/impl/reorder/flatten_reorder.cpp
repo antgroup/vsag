@@ -49,12 +49,9 @@ FlattenReorder::QueryFusedLowerBound(float* distances,
     }
     auto* query_allocator =
         select_query_allocator(ctx == nullptr ? nullptr : ctx->alloc, allocator_);
+    // Both affine and legacy 1+7 bounds use only the filter. Fetch supplements at rerank.
     fused_graph_->VisitScoringViews(
-        ids,
-        count,
-        split_codes->UsesLegacyHnswFusedCodec(),
-        query_allocator,
-        [&](uint64_t i, const auto& code) {
+        ids, count, false, query_allocator, [&](uint64_t i, const auto& code) {
             if (not split_codes->ComputeFusedOneBitWithFilterIP(computer,
                                                                 code.cluster_id,
                                                                 code.one_bit_code,
@@ -96,7 +93,11 @@ FlattenReorder::QueryFusedFullWithHint(float* distances,
     auto* query_allocator =
         select_query_allocator(ctx == nullptr ? nullptr : ctx->alloc, allocator_);
     fused_graph_->VisitScoringViews(
-        ids, count, true, query_allocator, [&](uint64_t i, const auto& code) {
+        ids,
+        count,
+        true,
+        query_allocator,
+        [&](uint64_t i, const auto& code) {
             bool used_hint = false;
             if (exact_filter_ip_hint and IsFiniteRaBitQValue(filter_inner_products[i])) {
                 used_hint = split_codes->ComputeFusedFullWithFilterIP(computer,
@@ -121,7 +122,8 @@ FlattenReorder::QueryFusedFullWithHint(float* distances,
                     distances[i] = std::numeric_limits<float>::max();
                 }
             }
-        });
+        },
+        ctx);
     if (ctx != nullptr and ctx->stats != nullptr) {
         if (ctx->track_distance_evaluations and count > 0) {
             ctx->stats->AddDistance(ctx->distance_phase, DistanceEvaluationBackend::RABITQ, count);
@@ -486,7 +488,8 @@ FlattenReorder::ReorderFused(const vsag::DistHeapPtr& input,
                                                           fused_graph_->UsesLanePacking())) {
                         dists[i] = std::numeric_limits<float>::max();
                     }
-                });
+                },
+                &ctx);
         }
         for (uint64_t i = 0; i < heap_candidate_size; ++i) {
             if (not has_valid_distance(dists[i])) {

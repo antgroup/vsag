@@ -511,6 +511,10 @@ public:
     GraphInterfacePtr
     generate_one_route_graph();
 
+    // Exclusive Build/Deserialize only. Never renumber an index visible to readers.
+    void
+    reorder_fused_csr();
+
     // Keep legacy RaBitQ candidates compact while allowing fused direct search to preserve hints.
     // Only the buffer selected by search_one_graph allocates element storage.
     struct RaBitQSearchCandidateBuffers {
@@ -593,17 +597,54 @@ private:
     std::vector<int64_t>
     add_impl(const DatasetPtr& data);
 
+    // A filter can call back into this index, even through another index. A nested
+    // read must borrow the outer lock instead of waiting for a writer that needs it.
+    class GlobalSearchLock {
+    public:
+        explicit GlobalSearchLock(const HGraph& graph)
+            : graph_(&graph), lock_(graph.acquire_global_read_lock()), previous_(current_) {
+            current_ = this;
+        }
+        ~GlobalSearchLock() {
+            current_ = previous_;
+        }
+
+        static bool
+        Holds(const HGraph* graph) {
+            for (auto* frame = current_; frame != nullptr; frame = frame->previous_) {
+                if (frame->graph_ == graph and frame->lock_.owns_lock()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+    private:
+        const HGraph* graph_;
+        std::shared_lock<std::shared_mutex> lock_;
+        const GlobalSearchLock* previous_;
+        inline static thread_local const GlobalSearchLock* current_{nullptr};
+    };
+
     [[nodiscard]] std::shared_lock<std::shared_mutex>
     acquire_global_read_lock() const {
-        if (SearchLockScope::IsNoLock()) {
+        if (SearchLockScope::IsNoLock() or GlobalSearchLock::Holds(this)) {
             return {};
         }
-        if (not this->physical_code_resize_pending_.load(std::memory_order_acquire)) {
-            return std::shared_lock<std::shared_mutex>(this->global_mutex_);
+        if (not global_writer_pending_.load(std::memory_order_acquire)) {
+            return std::shared_lock<std::shared_mutex>(global_mutex_);
         }
-        std::scoped_lock resize_lock(this->physical_code_resize_mutex_);
-        return std::shared_lock<std::shared_mutex>(this->global_mutex_);
+        std::scoped_lock gate(global_writer_gate_);
+        return std::shared_lock<std::shared_mutex>(global_mutex_);
     }
+
+    // Check before taking any outer mutation mutex: another writer holding it
+    // may already be waiting for this thread's search to finish.
+    void
+    check_mutation_outside_search() const;
+
+    [[nodiscard]] std::unique_lock<std::shared_mutex>
+    acquire_global_write_lock();
 
     MetadataPtr
     collect_streaming_header() const override;
@@ -625,13 +666,13 @@ private:
                         const LoadParameters* load_parameters = nullptr);
 
     void
-    deserialize_label_info_streaming(StreamReader& reader) const;
+    deserialize_label_info_streaming(StreamReader& reader);
 
     DatasetPtr
     sample_train_dataset(const DatasetPtr& base) const;
 
     void
-    train_codes_with_dataset(const DatasetPtr& train_data);
+    train_codes_with_dataset(const DatasetPtr& train_data, const DatasetPtr& full_data);
 
     // Batch-local encoded rows, indexed by input position rather than reserved inner ID.
     // Keep them alive until every insertion task has drained, including on failure.
@@ -901,7 +942,10 @@ private:
 
     /// Read label (external id) mappings from stream.
     void
-    deserialize_label_info(StreamReader& reader) const;
+    deserialize_label_rows(StreamReader& reader);
+
+    void
+    deserialize_label_info(StreamReader& reader);
 
     /// Legacy serialize for version [0.12.*, 0.14.*].
     void
@@ -951,6 +995,9 @@ private:
                        Timer* time_cost = nullptr) const;
 
     DatasetPtr
+    search_with_params(const SearchRequest& request, HGraphSearchParameters params) const;
+
+    DatasetPtr
     search_iterator_with_request(const SearchRequest& request) const;
 
     DatasetPtr
@@ -995,6 +1042,9 @@ private:
     /// it. Paths that already hold the mutation locks may keep calling cal_memory_usage() eagerly.
     void
     mark_memory_usage_dirty() const;
+
+    [[nodiscard]] std::shared_ptr<VisitedListPool>
+    make_visited_list_pool(uint64_t capacity) const;
 
     /// True when reorder uses a separate high-precision flatten (not base codes).
     [[nodiscard]] bool
@@ -1302,9 +1352,14 @@ private:
     FlattenInterfacePtr high_precise_codes_{nullptr};  // precise codes for reorder (optional)
     std::shared_ptr<CodeSlotMap> code_slot_map_{nullptr};
 
+    bool fused_csr_reordered_{false};
     Vector<GraphInterfacePtr> route_graphs_;   // upper-layer route graphs
     GraphInterfacePtr bottom_graph_{nullptr};  // base-level graph (all vectors)
     std::shared_ptr<HGraphRaBitQFusedDataCell> rabitq_fused_datacell_{nullptr};
+    // During deserialization, wait for both the label and code components before
+    // publishing the soft deletions. These components can be read in parallel.
+    uint64_t pending_csr_deleted_count_{0};
+    Vector<InnerIdType> pending_csr_deleted_ids_{allocator_};
     std::shared_ptr<RaBitQSplitDataCellInterface> rabitq_split_codes_{nullptr};
     std::shared_ptr<HGraphRaBitQSearcher> rabitq_fused_searcher_{nullptr};
     SparseGraphDatacellParamPtr hierarchical_datacell_param_{nullptr};  // params for route graphs
@@ -1399,9 +1454,15 @@ private:
     mutable std::once_flag early_stop_skip_warned_;
     // Single-flights physical code growth before taking the global writer lock.
     mutable std::mutex physical_code_resize_mutex_;
-    std::atomic<bool> physical_code_resize_pending_{false};
+    // Only readers arriving behind a queued writer need the admission mutex.
+    mutable std::mutex global_writer_gate_;
+    std::atomic<bool> global_writer_pending_{false};
 
     std::atomic<InnerIdType> max_capacity_{0};  // allocated storage capacity
+
+    // Search resources can outlive the graph. Share only an invalidation flag.
+    const std::shared_ptr<std::atomic<bool>> search_memory_changed_{
+        std::make_shared<std::atomic<bool>>(false)};
 
     /// Memory-usage cache bookkeeping. A mutation either invalidates the counter by bumping the
     /// version (the per-element Add/Remove paths) or recomputes it eagerly while it already holds

@@ -16,7 +16,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 
 #include "typing.h"
@@ -41,8 +43,16 @@ public:
     virtual void
     SharedUnlock(uint32_t i) = 0;
 
+    // The owner must exclude all other access, including outstanding locks,
+    // throughout Resize and ResizeForLoad. Growth can relocate directory entries
+    // and shrinking can destroy the mutexes of removed blocks.
     virtual void
     Resize(uint32_t new_element_num) = 0;
+
+    virtual void
+    ResizeForLoad(uint32_t count, const std::shared_ptr<std::atomic<bool>>&) {
+        Resize(count);
+    }
 
     virtual uint64_t
     GetMemoryUsage() = 0;
@@ -53,6 +63,11 @@ public:
     static constexpr uint64_t kMutexesPerBlock = 1024;
 
     PointsMutex(uint32_t element_num, Allocator* allocator);
+
+    // A non-null change flag opts in to allocating each block on first lock.
+    void
+    ResizeForLoad(uint32_t count,
+                  const std::shared_ptr<std::atomic<bool>>& memory_changed) override;
 
     void
     SharedLock(uint32_t i) override;
@@ -77,23 +92,43 @@ private:
         std::array<std::shared_mutex, kMutexesPerBlock> mutexes;
     };
 
-    struct MutexBlockDeleter {
-        Allocator* allocator{nullptr};
+    // Resize remains exclusive. Moving a directory entry transfers ownership
+    // without moving any of the mutexes that protect existing nodes.
+    struct Slot {
+        Slot(Allocator* owner, MutexBlock* value) : allocator(owner), block(value) {
+        }
+        Slot(Slot&& other) noexcept
+            : allocator(other.allocator),
+              block(other.block.exchange(nullptr, std::memory_order_relaxed)) {
+        }
+        ~Slot() {
+            allocator->Delete(block.load(std::memory_order_relaxed));
+        }
 
-        void
-        operator()(MutexBlock* block) const;
+        Allocator* allocator;
+        std::atomic<MutexBlock*> block;
     };
 
-    using MutexBlockPtr = std::unique_ptr<MutexBlock, MutexBlockDeleter>;
+    MutexBlock*
+    allocate_block();
+
+    MutexBlock*
+    materialize(Slot& slot);
 
     std::shared_mutex&
     GetMutex(uint32_t i) {
-        return mutex_blocks_[i / kMutexesPerBlock]->mutexes[i % kMutexesPerBlock];
+        auto& slot = mutex_blocks_[i / kMutexesPerBlock];
+        auto* block = slot.block.load(std::memory_order_acquire);
+        if (block == nullptr) {
+            block = materialize(slot);
+        }
+        return block->mutexes[i % kMutexesPerBlock];
     }
 
     Allocator* const allocator_{nullptr};
-    Vector<MutexBlockPtr> mutex_blocks_;
-    uint32_t element_num_{0};
+    Vector<Slot> mutex_blocks_;
+    std::mutex allocation_mutex_;
+    std::shared_ptr<std::atomic<bool>> memory_changed_;
 };
 
 class EmptyMutex : public MutexArray {

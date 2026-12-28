@@ -111,13 +111,19 @@ TEST_CASE("HGraph conjugate graph feedback, update, and serialization",
     const auto search_disabled = R"({"hgraph":{"ef_search":1,"use_conjugate_graph_search":false}})";
     const auto search_enabled = R"({"hgraph":{"ef_search":1,"use_conjugate_graph_search":true}})";
     const auto memory_before_feedback = index->GetMemoryUsage();
-    const auto graph_memory_before_feedback = index->GetMemoryUsageDetail().at("conjugate_graph");
+    const auto before = index->GetMemoryUsageDetail();
     REQUIRE(index->Feedback(query, 1, search_disabled, 30).value() == 1);
+    const auto after = index->GetMemoryUsageDetail();
     constexpr uint64_t serialized_edge_size = 2 * sizeof(int64_t) + sizeof(uint64_t);
-    REQUIRE(index->GetMemoryUsage() == memory_before_feedback + serialized_edge_size);
-    REQUIRE(index->GetMemoryUsageDetail().at("conjugate_graph") ==
-            graph_memory_before_feedback + serialized_edge_size);
+    REQUIRE(after.at("conjugate_graph") == before.at("conjugate_graph") + serialized_edge_size);
+    // Feedback performs a KNN search. Its first visit to a pool shard can allocate
+    // a visited list in addition to the single new edge.
+    REQUIRE(after.at("pool") >= before.at("pool"));
+    const auto pool_growth = after.at("pool") - before.at("pool");
+    REQUIRE(index->GetMemoryUsage() == memory_before_feedback + serialized_edge_size + pool_growth);
+    const auto after_first_feedback = index->GetMemoryUsage();
     REQUIRE(index->Feedback(query, 1, search_disabled, 30).value() == 0);
+    REQUIRE(index->GetMemoryUsage() == after_first_feedback);
     REQUIRE_FALSE(index->Feedback(query, 0, search_disabled, 30).has_value());
     REQUIRE_FALSE(index->Feedback(query, 1, search_disabled, 99).has_value());
     REQUIRE(index->UpdateId(30, 300).value());

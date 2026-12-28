@@ -133,6 +133,42 @@ TEST_CASE("Aligned blocks preserve records across growth and wire layouts",
     REQUIRE(layout.GetRecord(0) == first);
 }
 
+TEST_CASE("Aligned block size estimates include alignment and partial blocks",
+          "[ut][AlignedBlockLayout]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    for (uint64_t stride : {64, 128, 576}) {
+        AlignedBlockLayout layout(stride, allocator.get());
+        const auto capacity = layout.RecordsPerBlock();
+        const auto bytes = AlignedBlockLayout::EstimateBlockBytes(stride, 1);
+        CHECK(AlignedBlockLayout::EstimateBlockBytes(stride, 0) == 0);
+        REQUIRE(bytes >= capacity * stride + 63);
+        CHECK(AlignedBlockLayout::EstimateBlockBytes(stride, capacity) == bytes);
+        CHECK(AlignedBlockLayout::EstimateBlockBytes(stride, capacity + 1) == 2 * bytes);
+    }
+}
+
+TEST_CASE("Aligned block estimates and reservations share custom layout limits",
+          "[ut][AlignedBlockLayout]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t stride = 32;
+    constexpr uint64_t bytes = 4096;
+    AlignedBlockLayout layout(stride, allocator.get(), bytes, stride);
+    const auto capacity = layout.RecordsPerBlock();
+    const auto estimate = [](uint64_t count) {
+        return AlignedBlockLayout::EstimateBlockBytes(stride, count, bytes, stride);
+    };
+    REQUIRE(capacity == 126);
+    CHECK(estimate(0) == 0);
+    CHECK(estimate(capacity) == bytes);
+    CHECK(estimate(capacity + 1) == 2 * bytes);
+
+    constexpr auto max_blocks = std::numeric_limits<uint64_t>::max() / bytes;
+    const auto max_count = max_blocks * capacity;
+    CHECK(estimate(max_count) == max_blocks * bytes);
+    REQUIRE_THROWS_AS(estimate(max_count + 1), VsagException);
+    REQUIRE_THROWS_AS(layout.Reserve(max_count + 1), VsagException);
+}
+
 TEST_CASE("Aligned blocks validate sizes and support large records and parallel writes",
           "[ut][AlignedBlockLayout]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
