@@ -82,6 +82,20 @@ RaBitQuantizerParameter::FromJson(const JsonType& json) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             "rabitq_version=split requires rabitq_bits_per_dim_query=32");
     }
+    split_cluster_count_ = 1;
+    if (json.Contains(RABITQ_SPLIT_CLUSTER_COUNT_KEY)) {
+        const auto& value = json[RABITQ_SPLIT_CLUSTER_COUNT_KEY];
+        if (not value.IsNumberInteger() or (value.GetInt() != 1 and value.GetInt() != 16)) {
+            throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                "rabitq_split_cluster_count must be 1 or 16");
+        }
+        split_cluster_count_ = value.GetUint64();
+        if (split_cluster_count_ > 1 and (not IsSplitVersion(rabitq_version_) or
+                                          num_bits_per_dim_filter_ >= num_bits_per_dim_base_)) {
+            throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                "multi-center RaBitQ requires Split with supplement bits");
+        }
+    }
     if (json.Contains(RABITQ_QUANTIZATION_ERROR_RATE_KEY)) {
         this->rabitq_error_rate_ = json[RABITQ_QUANTIZATION_ERROR_RATE_KEY].GetFloat();
     }
@@ -128,6 +142,9 @@ RaBitQuantizerParameter::ToJson() const {
     json[RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY].SetUint64(this->num_bits_per_dim_base_);
     json[RABITQ_QUANTIZATION_BITS_PER_DIM_FILTER_KEY].SetUint64(this->num_bits_per_dim_filter_);
     json[RABITQ_QUANTIZATION_ERROR_RATE_KEY].SetFloat(this->rabitq_error_rate_);
+    if (split_cluster_count_ > 1) {
+        json[RABITQ_SPLIT_CLUSTER_COUNT_KEY].SetUint64(split_cluster_count_);
+    }
     json[USE_FHT_KEY].SetBool(this->use_fht_);
     json[FAST_ENCODE_RABITQ_KEY].SetBool(this->fast_encode_rabitq_);
     json[FAST_ENCODE_RABITQ_ROUNDS_KEY].SetUint64(this->fast_encode_rabitq_rounds_);
@@ -142,6 +159,7 @@ RaBitQuantizerParameter::CheckCompatibility(const ParamPtr& other) const {
     CHECK_FIELD_EQ(*this, *p, num_bits_per_dim_base_);
     CHECK_FIELD_EQ(*this, *p, num_bits_per_dim_filter_);
     CHECK_FIELD_EQ(*this, *p, rabitq_version_);
+    CHECK_FIELD_EQ(*this, *p, split_cluster_count_);
     CHECK_FIELD_EQ(*this, *p, use_fht_);
     return true;
 }

@@ -46,6 +46,7 @@ RaBitQ x+y split 是 HGraph 面向低比特底库码的存储与搜索模式。�
 | `rabitq_error_rate` | lower-bound 误差项的默认正数倍率。 |
 | `fast_encode_rabitq` | 默认 `true`，先用 CAQ 选择完整的 `x+y` 位码，再拆成两段。设为 `false` 可切回原有 RaBitQ 编码器。 |
 | `fast_encode_rabitq_rounds` | CAQ 最多微调的轮数，取值 1 到 32，默认 6。若一轮没有坐标变化则提前结束。 |
+| `rabitq_split_cluster_count` | 默认 `1`。设为 `16` 时训练多个聚类中心。 |
 | `use_reorder` | 建议设为 `true`，使用 `x+y` 距离排序候选。 |
 
 参数约束为：
@@ -83,6 +84,16 @@ x + y <= 8
 和 `mci_use_memory_quantization`。关闭 `enable_reorder` 时，两条路径都返回 x-bit
 距离。显式选中的精确暴力扫描仍使用其配置的完整精度存储。
 
+## 多中心编码
+
+对于未做 PCA 降维的 float32、L2 数据，在 Split 建库参数 `index_param` 中加入
+`"rabitq_split_cluster_count": 16`。KMeans++ 初始化后，最多训练 16 个中心。
+训练向量不足 16 条时循环复用已有中心。每个向量按最近中心的残差编码。
+中心编号连同对齐填充使每条 x-bit 记录增加 4 字节，y-bit 补码长度不变。
+
+索引保存中心和共享旋转。加载时应使用建库时的中心数。默认配置可读取旧的单中心快照。
+更改中心数需要用原始向量重建，不能通过 `Tune()` 切换。
+
 ## 增量 Add
 
 在 1.0 中，split RaBitQ 设置 `store_raw_vector: false` 后仍可增量 `Add()`。
@@ -105,12 +116,20 @@ x + y <= 8
 缓存按需分配，每个点每个编码维度约占一字节，另有元数据开销。缓存不写入快照，
 重载后从空缓存开始，调用 `SetImmutable()` 后释放。
 
+## 更新、删除与恢复
+
+- 更新向量后，索引会同步更新中心编号、两部分编码以及单独存储的原始向量（如有）。
+- 物理删除需要开启 `support_force_remove`。修复图边时优先使用原始向量。
+  未保存原始向量时，索引使用完整的 `x+y` 编码计算点对距离，并考虑两点各自的中心。
+- 写入带有删除标记的非 MCI 快照前，请先升级读取端。若旧快照未保存删除标记，
+  请先按日志重放删除或用有效数据重建，再提供查询。详见
+  [过滤搜索](../advanced/filtered_search.md)。
+
 ## 搜索流程
 
 split 搜索分为四个阶段：
 
-1. query 只做一次变换和归一化；对支持的 filter bit 数，还会为每个 query
-   构建一次 byte lookup table。
+1. 查询向量只旋转一次，再分别对各中心归一化。每个候选用自身对应的中心计算下界和完整距离。
 2. 图遍历只读取 filter record，为每个访问到的向量计算 x-bit 距离估计和
    保守的 lower bound。
 3. 重排先丢弃 lower bound 不可能进入结果集的候选，只为剩余候选读取 y-bit
@@ -178,6 +197,7 @@ x > 1 时的 filter-code norm
 IP/cosine 使用的可选 raw norm
 lower-bound error
 filter approximation error
+多中心模式的中心编号和对齐填充
 ```
 
 每条向量的 filter plane payload 为：
@@ -252,8 +272,12 @@ lower bound 只用于安全地排除候选。`D_x` 是图遍历距离，最终�
 
 ## Query lookup table 和 SIMD
 
-当 `x = 2` 或 `x = 3` 时，query computer 会构建 FastScan 风格的 byte lookup
-table。每一行对应八个 query 坐标，并包含 256 个表项：
+多中心模式直接使用各中心的查询残差。当 `x = 4` 时，AVX2 和 AVX-512 内核从四个
+位平面计算中心化内积，同一中心的四个候选可以批量打分。若中心不同，则分别用各自
+中心对应的查询残差打分。其他处理器可使用标量实现。
+
+当 `x = 2` 或 `x = 3` 时，单中心查询会构建字节查找表。
+每一行对应八个查询坐标，包含 256 个表项。
 
 ```text
 LUT[block][byte_value]
@@ -272,7 +296,7 @@ scalar 实现作为可移植 fallback。关键入口为：
 
 不在专用范围内的 x-bit 宽度仍由通用 bit-plane 计算路径支持。
 
-## Reorder 只扫描 y 个 supplement bits
+## 重排时复用粗排距离
 
 完整无符号 code 满足：
 
@@ -282,8 +306,8 @@ sum_i q_i * u_i
       + sum_i q_i * s_i
 ```
 
-对使用 x-bit lookup filter 的 L2 搜索，HGraph 会把之前计算的 filter distance
-作为 hint 传给 reorder。`ComputeDistWithSplitCodeAndFilterDist` 从 hint 恢复第一项，
+当 `x = 2` 或 `x = 3` 时，单中心和多中心 L2 搜索都可以把粗排距离作为提示
+传给重排。`ComputeDistWithSplitCodeAndFilterDist` 从 hint 恢复第一项，
 只从 y 个 supplement planes 计算第二项：
 
 ```text
@@ -291,8 +315,8 @@ full contribution = shifted filter contribution + supplement contribution
 ```
 
 因此 `3+5` 索引会复用 3-bit filter 结果，每个重排候选只扫描 5 个新的 bit-plane。
-如果 hint 不存在或不能使用，代码会回退到 `ComputeDistWithSplitCode`，直接从两个
-split records 计算相同的最终距离。
+对于 `4+4` 等无法复用粗排距离的情况，`ComputeDistWithSplitCode` 直接从两部分编码
+计算完整距离。
 
 ## 内存、磁盘和混合 IO
 
@@ -374,7 +398,8 @@ x/y bit 数和 query bits。修改编码参数需要重建索引；只调整搜�
 
 用同一个已训练的 Split 索引调用 `ExportModel()`，创建空分片和空的目标索引。
 向各分片写入数据，并为每个 `MergeUnit` 提供标签映射函数。
-位数相同的两个模型仍可能使用不同的质心和旋转矩阵。
+映射后的标签必须唯一，且不能与目标索引已有标签冲突。
+位数相同的两个模型仍可能使用不同的中心和旋转矩阵。
 
 Split 合并按物理行顺序复制编码、标签和图边，要求 HGraph 布局兼容且行号连续。
 如果任一分片或目标索引独立存储原始向量、含有删除标记、启用重复向量跟踪，
@@ -384,7 +409,7 @@ Split 合并按物理行顺序复制编码、标签和图边，要求 HGraph 布
 ## 使用注意
 
 - split storage 当前是 HGraph 功能，并且要求 fp32 query code。
-- 支持 `l2`、`ip` 和 `cosine`；利用 filter hint 的 reorder 快速路径当前针对 L2。
+- 单中心模式支持 `l2`、`ip` 和 `cosine`，多中心模式只支持 `l2`。
 - 除非已经验证仅靠 x-bit 遍历距离能满足召回要求，否则应保持
   `use_reorder: true`。
 - 修改 x、y、metric 或 transform 参数后必须重建索引；在搜索参数中覆盖

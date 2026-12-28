@@ -185,9 +185,7 @@ public:
               bool is_last_filter) const override;
 
     [[nodiscard]] InnerIndexPtr
-    Fork(const IndexCommonParam& param) override {
-        return std::make_shared<HGraph>(this->create_param_ptr_, param);
-    }
+    Fork(const IndexCommonParam& param) override;
 
     void
     Merge(const std::vector<MergeUnit>& merge_units) override;
@@ -383,6 +381,15 @@ private:
     void
     deserialize_label_info_streaming(StreamReader& reader,
                                      std::optional<uint64_t> logical_count) const;
+
+    HGraphParameterPtr
+    fork_parameters() const;
+
+    [[nodiscard]] bool
+    is_rabitq_split() const;
+
+    void
+    validate_split_input(const DatasetPtr& data) const;
 
     class AddImpl;
     class StorageState;

@@ -75,6 +75,18 @@ RaBitQFloatThreeBitCenteredIPBatch4(const float* vector,
                                     float* results);
 
 float
+RaBitQFloatFourBitCenteredIP(const float* vector, const uint8_t* bits, uint64_t dim);
+
+void
+RaBitQFloatFourBitCenteredIPBatch4(const float* vector,
+                                   const uint8_t* bits1,
+                                   const uint8_t* bits2,
+                                   const uint8_t* bits3,
+                                   const uint8_t* bits4,
+                                   uint64_t dim,
+                                   float* results);
+
+float
 RaBitQFloatThreeBitIPByLookup(const float* lookup,
                               const uint8_t* bits,
                               uint64_t dim,
@@ -190,6 +202,18 @@ RaBitQFloatThreeBitCenteredIPBatch4(const float* vector,
                                     const uint8_t* bits4,
                                     uint64_t dim,
                                     float* results);
+
+float
+RaBitQFloatFourBitCenteredIP(const float* vector, const uint8_t* bits, uint64_t dim);
+
+void
+RaBitQFloatFourBitCenteredIPBatch4(const float* vector,
+                                   const uint8_t* bits1,
+                                   const uint8_t* bits2,
+                                   const uint8_t* bits3,
+                                   const uint8_t* bits4,
+                                   uint64_t dim,
+                                   float* results);
 
 float
 RaBitQFloatThreeBitIPByLookup(const float* lookup,
@@ -410,6 +434,18 @@ RaBitQFloatThreeBitCenteredIPBatch4(const float* vector,
                                     const uint8_t* bits4,
                                     uint64_t dim,
                                     float* results);
+
+float
+RaBitQFloatFourBitCenteredIP(const float* vector, const uint8_t* bits, uint64_t dim);
+
+void
+RaBitQFloatFourBitCenteredIPBatch4(const float* vector,
+                                   const uint8_t* bits1,
+                                   const uint8_t* bits2,
+                                   const uint8_t* bits3,
+                                   const uint8_t* bits4,
+                                   uint64_t dim,
+                                   float* results);
 
 void
 RaBitQFloatBuildByteIPLookupTable(const float* vector, uint64_t dim, float* lookup);
@@ -711,6 +747,10 @@ extern RaBitQFloatBinaryBatch4Type RaBitQFloatBinaryIPBatch4;
 extern RaBitQFloatThreeBitBatch4Type RaBitQFloatThreeBitIPBatch4;
 extern RaBitQFloatTwoBitCenteredType RaBitQFloatTwoBitCenteredIP;
 extern RaBitQFloatTwoBitCenteredBatch4Type RaBitQFloatTwoBitCenteredIPBatch4;
+using RaBitQFloatFourBitCenteredType = decltype(&generic::RaBitQFloatFourBitCenteredIP);
+using RaBitQFloatFourBitCenteredBatch4Type = decltype(&generic::RaBitQFloatFourBitCenteredIPBatch4);
+extern RaBitQFloatFourBitCenteredType RaBitQFloatFourBitCenteredIP;
+extern RaBitQFloatFourBitCenteredBatch4Type RaBitQFloatFourBitCenteredIPBatch4;
 extern RaBitQFloatThreeBitCenteredType RaBitQFloatThreeBitCenteredIP;
 extern RaBitQFloatThreeBitCenteredBatch4Type RaBitQFloatThreeBitCenteredIPBatch4;
 extern RaBitQFloatThreeBitByLookupType RaBitQFloatThreeBitIPByLookup;

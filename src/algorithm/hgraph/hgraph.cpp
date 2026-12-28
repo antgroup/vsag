@@ -17,8 +17,10 @@
 #include <datacell/compressed_graph_datacell_parameter.h>
 #include <fmt/format.h>
 
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <typeinfo>
 #include <utility>
@@ -43,6 +45,7 @@
 #include "index/index_impl.h"
 #include "io/reader_io/reader_io_parameter.h"
 #include "typing.h"
+#include "utils/float_utils.h"
 #include "utils/util_functions.h"
 #include "utils/visited_list.h"
 #include "vsag/options.h"
@@ -191,6 +194,15 @@ HGraph::Tune(const std::string& parameters, bool disable_future_tuning) {
     hgraph_parameter->FromJson(inner_json);
     auto inner_parameter = std::make_shared<InnerIndexParameter>();
     inner_parameter->FromJson(inner_json);
+
+    // A change of Split layout needs a rebuild. Comparing only the quantizer
+    // name would silently retain old codes while reporting a successful Tune.
+    const auto current = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
+    const auto& target = hgraph_parameter->base_codes_param;
+    if ((is_rabitq_split() or target->name == RABITQ_SPLIT_DATA_CELL) and
+        not current->base_codes_param->CheckCompatibility(target)) {
+        return false;
+    }
 
     // init new_basic_code obj
     auto common_param = this->basic_flatten_codes_->ExportCommonParam();
@@ -476,9 +488,59 @@ HGraph::GetMinAndMaxId() const {
     return {min_id, max_id};
 }
 
+bool
+HGraph::is_rabitq_split() const {
+    const auto config = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
+    return config != nullptr and config->base_codes_param != nullptr and
+           config->base_codes_param->name == RABITQ_SPLIT_DATA_CELL;
+}
+
+void
+HGraph::validate_split_input(const DatasetPtr& data) const {
+    if (not is_rabitq_split()) {
+        return;
+    }
+    CHECK_ARGUMENT(data != nullptr and data->GetDim() == dim_ and data->GetNumElements() >= 0,
+                   "invalid RaBitQ Split input shape");
+    const auto* values = data->GetFloat32Vectors();
+    CHECK_ARGUMENT(values != nullptr, "missing RaBitQ Split vectors");
+    // Reject invalid rows before reserving IDs, including rows outside the training sample.
+    const auto count = static_cast<uint64_t>(data->GetNumElements());
+    CHECK_ARGUMENT(dim_ > 0 and count <= std::numeric_limits<size_t>::max() / sizeof(float) / dim_,
+                   "invalid RaBitQ Split vector count");
+    CHECK_ARGUMENT(std::all_of(values, values + count * dim_, IsFiniteFloatBits),
+                   "non-finite RaBitQ Split vector");
+}
+
+InnerIndexPtr
+HGraph::Fork(const IndexCommonParam& param) {
+    return std::make_shared<HGraph>(fork_parameters(), param);
+}
+
+HGraphParameterPtr
+HGraph::fork_parameters() const {
+    const auto config = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
+    if (not is_rabitq_split()) {
+        return config;
+    }
+    // A clone or exported model must never reopen the original writable code files.
+    auto copy = std::make_shared<HGraphParameter>(*config);
+    auto json = config->base_codes_param->ToJson();
+    for (const auto* key : {IO_PARAMS_KEY, SUPPLEMENT_IO_PARAMS_KEY}) {
+        if (json.Contains(key) and json[key].Contains(IO_FILE_PATH_KEY)) {
+            auto path = json[key][IO_FILE_PATH_KEY].GetString();
+            std::random_device random;
+            json[key][IO_FILE_PATH_KEY].SetString(
+                fmt::format("{}.fork-{:08x}{:08x}", path, random(), random()));
+        }
+    }
+    copy->base_codes_param = CreateFlattenParam(json);
+    return copy;
+}
+
 InnerIndexPtr
 HGraph::ExportModel(const IndexCommonParam& param) const {
-    auto index = std::make_shared<HGraph>(this->create_param_ptr_, param);
+    auto index = std::make_shared<HGraph>(fork_parameters(), param);
     this->basic_flatten_codes_->ExportModel(index->basic_flatten_codes_);
     if (has_precise_reorder()) {
         this->high_precise_codes_->ExportModel(index->high_precise_codes_);
@@ -538,6 +600,8 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
     }
     std::vector<std::shared_ptr<HGraph>> sources;
     sources.reserve(merge_units.size());
+    Vector<LabelType> mapped_labels(allocator_);
+    UnorderedSet<LabelType> pending(allocator_);
     int64_t total_count = this->GetNumElements();
     for (const auto& unit : merge_units) {
         const auto source = std::dynamic_pointer_cast<IndexImpl<HGraph>>(unit.index);
@@ -560,6 +624,20 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
                 typeid(*dst_graph) == typeid(*src_graph) and
                     create_param_ptr_->CheckCompatibility(other_index->create_param_ptr_),
                 "RaBitQ Split merge requires compatible HGraph layouts");
+            // LabelTable copies dense rows in order. Validate every mapping before any
+            // mutation, and do not invoke a stateful mapping function a second time.
+            const auto count = other_index->label_table_->GetTotalCount();
+            CHECK_ARGUMENT(count == other_index->GetNumElements(),
+                           "inconsistent Split label count");
+            for (int64_t i = 0; i < count; ++i) {
+                const auto label = other_index->label_table_->GetLabelById(i);
+                const auto [keep, mapped] = unit.id_map_func(label);
+                CHECK_ARGUMENT(keep, "Split merge requires a mapping for every row");
+                CHECK_ARGUMENT(
+                    not label_table_->CheckLabel(mapped) and pending.insert(mapped).second,
+                    "duplicate label in Split merge");
+                mapped_labels.push_back(mapped);
+            }
         }
         total_count += other_index->GetNumElements();
         sources.push_back(other_index);
@@ -567,6 +645,7 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
     if (max_capacity_ < total_count) {
         this->resize(total_count);
     }
+    uint64_t cursor = 0;
     for (uint64_t i = 0; i < merge_units.size(); ++i) {
         const auto& merge_unit = merge_units[i];
         const auto& other_index = sources[i];
@@ -575,7 +654,13 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
             this->entry_point_id_ = other_index->entry_point_id_;
         }
         basic_flatten_codes_->MergeOther(other_index->basic_flatten_codes_, logical_bias);
-        label_table_->MergeOther(other_index->label_table_, merge_unit.id_map_func);
+        if (split_merge) {
+            label_table_->MergeOther(other_index->label_table_, [&](int64_t) {
+                return std::make_tuple(true, mapped_labels.at(cursor++));
+            });
+        } else {
+            label_table_->MergeOther(other_index->label_table_, merge_unit.id_map_func);
+        }
         if (has_precise_reorder()) {
             high_precise_codes_->MergeOther(other_index->high_precise_codes_, logical_bias);
         }
@@ -855,6 +940,10 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         inner_id = this->label_table_->GetIdByLabel(id);
     }
 
+    if (is_rabitq_split()) {
+        validate_split_input(new_base);
+        CHECK_ARGUMENT(new_base->GetNumElements() == 1, "update requires one vector");
+    }
     // the validation of the new vector
     void* new_base_vec = nullptr;
     uint64_t data_size = 0;
@@ -866,7 +955,9 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         GetVectorByInnerId(inner_id, (float*)base_data.data());
         float old_self_dist = this->CalcDistanceById((float*)base_data.data(), id);
         float self_dist = this->CalcDistanceById((float*)new_base_vec, id);
-        if (std::abs(old_self_dist - self_dist) < 1e-3) {
+        // A small distance change is not proof that the raw vector is unchanged.
+        if (is_rabitq_split() ? std::memcmp(base_data.data(), new_base_vec, data_size) == 0
+                              : std::abs(old_self_dist - self_dist) < 1e-3) {
             return true;
         }
 
@@ -929,6 +1020,9 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
     bool update_status = basic_flatten_codes_->UpdateVector(new_base_vec, inner_id);
     if (has_precise_reorder()) {
         update_status = update_status && high_precise_codes_->UpdateVector(new_base_vec, inner_id);
+    }
+    if (update_status and is_rabitq_split() and create_new_raw_vector_) {
+        update_status = raw_vector_->UpdateVector(new_base_vec, inner_id);
     }
     return update_status;
 }

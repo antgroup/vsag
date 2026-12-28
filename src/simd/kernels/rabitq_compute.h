@@ -234,6 +234,57 @@ RaBitQFloatTwoBitCenteredIPBatch4Impl(const float* vector,
     }
 }
 
+// Split stores the four filter planes MSB first, with low dimensions in the low bits.
+// Keep the original plane stride for the partial vector at the end.
+inline float
+RaBitQFloatFourBitCenteredTail(const float* vector, const uint8_t* bits, uint64_t dim, uint64_t d) {
+    const uint64_t stride = (dim + 7) / 8;
+    float sum = 0.0F;
+    for (; d < dim; ++d) {
+        const uint8_t* p = bits + (d >> 3);
+        const uint8_t mask = static_cast<uint8_t>(1U << (d & 7));
+        const int code = ((p[0] & mask) ? 8 : 0) + ((p[stride] & mask) ? 4 : 0) +
+                         ((p[2 * stride] & mask) ? 2 : 0) + ((p[3 * stride] & mask) ? 1 : 0);
+        sum += vector[d] * (static_cast<float>(code) - 7.5F);
+    }
+    return sum;
+}
+
+template <typename T, uint64_t N>
+inline void
+RaBitQFloatFourBitCenteredIPImpl(const float* vector,
+                                 const uint8_t* const (&bits)[N],
+                                 uint64_t dim,
+                                 float* results) {
+    static_assert(T::Width % 8 == 0);
+    const uint64_t stride = (dim + 7) / 8;
+    typename T::FloatVec sums[N];
+    for (auto& sum : sums) {
+        sum = T::zero();
+    }
+
+    uint64_t d = 0;
+    for (; d + T::Width <= dim; d += T::Width) {
+        const auto query = T::load(vector + d);
+        for (uint64_t i = 0; i < N; ++i) {
+            // Signed contributions sum to the unsigned nibble minus 7.5.
+            const auto* p = bits[i] + (d >> 3);
+            const auto b3 = T::bits_to_signed(p, T::set1(4.0F), T::set1(-4.0F));
+            const auto b2 = T::bits_to_signed(p + stride, T::set1(2.0F), T::set1(-2.0F));
+            const auto b1 = T::bits_to_signed(p + 2 * stride, T::set1(1.0F), T::set1(-1.0F));
+            const auto b0 = T::bits_to_signed(p + 3 * stride, T::set1(0.5F), T::set1(-0.5F));
+            const auto weight = T::add(T::add(b3, b2), T::add(b1, b0));
+            sums[i] = T::fmadd(query, weight, sums[i]);
+        }
+    }
+    for (uint64_t i = 0; i < N; ++i) {
+        results[i] = T::reduce_add(sums[i]);
+        if (d < dim) {
+            results[i] += RaBitQFloatFourBitCenteredTail(vector, bits[i], dim, d);
+        }
+    }
+}
+
 template <typename T>
 inline float
 RaBitQFloatThreeBitCenteredIPImpl(const float* vector,

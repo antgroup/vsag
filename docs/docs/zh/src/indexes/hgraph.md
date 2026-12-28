@@ -76,6 +76,7 @@ auto result = index->KnnSearch(
 | `pipnn_build_quantization_type` | string | `"fp32"` | CPU PiPNN 批量构图阶段使用的内部精度：`"fp32"`（默认无损）或 `"sq8_local"`（显式开启逐向量非对称 8-bit 量化与多指令集 SIMD 加速，要求 `dim <= 65535`，仅影响初始 `Build`） |
 | `use_reorder` | bool | `false` | 是否额外保留一份高精度副本用于精排 |
 | `precise_quantization_type` | string | `"fp32"` | 精排使用的量化类型（仅在 `use_reorder: true` 时生效） |
+| `rabitq_split_cluster_count` | int | `1` | Split 设为 `16` 可启用多中心，要求 float32、L2 且无 PCA 降维。 |
 | `base_pq_dim` | int | `1` | PQ 子空间数（`pq` / `pqfs` 时必填） |
 | `build_thread_count` | int | `100` | 构建阶段并发线程数 |
 | `support_duplicate` | bool | `false` | 合并重复向量的图节点，并保留各自的标签 |
@@ -102,6 +103,11 @@ HGraph 现有的路由层、向量存储、搜索、过滤、精排、增量 `Ad
 存储可以使用 `sq8` 等受支持的量化器，包括 RaBitQ 配合 SQ8 精排。PiPNN 支持通过 `ExportCache`/`ImportCache`（配合 `source_id`）进行构建缓存复用；启用重复向量分组（`support_duplicate` / `duplicate_distance_threshold`）时不启用该缓存。
 上表的 `pipnn_*` 参数用于调节该构建器，`ef_construction` 不生效；
 现有的 `alpha` 参数控制 PiPNN 的最终 robust pruning。
+
+PiPNN 剪枝后，HGraph 检查底图中各代表点是否能沿有向边互相到达。若有多个强连通分量，
+就在出度上限内补充跨分量边，必要时替换已有边。复用构建缓存时也执行检查。
+这一步增加一次图遍历和与点数成正比的临时空间。它保证建图完成时的可达性，
+有限的 `ef_search` 仍会限制召回。已有快照需重建才能获得这些连接。
 
 `build_thread_count` 会并行化向量预处理、分区、候选边生成和最终剪枝。性能测试时应固定
 `OPENBLAS_NUM_THREADS=1`，避免 BLAS 线程影响构建线程扩展性。可复现配置

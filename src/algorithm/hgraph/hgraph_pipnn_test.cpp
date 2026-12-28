@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <random>
 #include <vector>
 
 #include "framework/hgraph_storage.h"
@@ -26,6 +27,7 @@
 #include "impl/odescent/odescent_graph_parameter.h"
 #include "index/index_impl.h"
 #include "index_common_param.h"
+#include "pipnn_connectivity.h"
 #include "unittest.h"
 
 namespace {
@@ -120,6 +122,124 @@ TEST_CASE("HGraph PiPNN builds and searches with all supported metrics",
     REQUIRE(search_result.has_value());
     REQUIRE(search_result.value()->GetDim() == 3);
     REQUIRE(search_result.value()->GetIds()[0] == labels[0]);
+}
+
+TEST_CASE("HGraph PiPNN reaches every isolated cluster from the routing layer",
+          "[ut][pipnn][hgraph][connectivity]") {
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 128;
+    const bool split = GENERATE(false, true);
+    auto param = MakePiPNNHGraphParam();
+    param["max_degree"].SetInt(16);
+    param["ef_construction"].SetInt(80);
+    if (split) {
+        param["base_quantization_type"].SetString("rabitq");
+        param["precise_quantization_type"].SetString("rabitq");
+        param["rabitq_bits_per_dim_base"].SetInt(3);
+        param["rabitq_bits_per_dim_precise"].SetInt(5);
+        param["rabitq_split_cluster_count"].SetInt(16);
+        param["rabitq_use_fht"].SetBool(true);
+        param["use_reorder"].SetBool(true);
+        param["reorder_source"].SetString("base");
+    }
+    auto index = MakePiPNNIndex(param, MakePiPNNCommonParam(dim));
+    // One leaf, sixteen well-separated groups of eight. The five nearest
+    // neighbors of each row are all in its own group.
+    std::mt19937 rng(997);
+    std::normal_distribution<float> noise;
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = 1000 + i;
+        for (int64_t j = 0; j < dim; ++j) {
+            vectors[i * dim + j] = noise(rng) * 0.15F;
+        }
+        vectors[i * dim + i % 16] += 2.0F;
+    }
+    REQUIRE(index->Build(MakeDataset(vectors, labels, dim, count)).has_value());
+    const auto search =
+        split ? R"({"hgraph":{"ef_search":128,"rabitq_one_bit_search":true,"enable_reorder":true}})"
+              : R"({"hgraph":{"ef_search":128}})";
+    for (int64_t i = 0; i < count; ++i) {
+        CAPTURE(i);
+        auto query = vsag::Dataset::Make()->Owner(false)->NumElements(1)->Dim(dim)->Float32Vectors(
+            vectors.data() + i * dim);
+        auto knn = index->KnnSearch(query, 10, search);
+        REQUIRE(knn.has_value());
+        REQUIRE(knn.value()->GetDim() == 10);
+        REQUIRE(knn.value()->GetIds()[0] == labels[i]);
+        auto range = index->RangeSearch(query, 0.05F, search);
+        REQUIRE(range.has_value());
+        REQUIRE(range.value()->GetDim() == 1);
+        REQUIRE(range.value()->GetIds()[0] == labels[i]);
+    }
+}
+
+TEST_CASE("HGraph PiPNN bridges directed components within the degree bound",
+          "[ut][pipnn][hgraph][connectivity]") {
+    using namespace vsag;
+    auto common = MakePiPNNCommonParam(4);
+    auto* allocator = common.allocator_.get();
+    const uint32_t degree = GENERATE(1, 2, 3, 6);
+    auto config = JsonType::Parse(R"({"io_params":{"type":"memory_io"},"init_capacity":4})");
+    config["max_degree"].SetInt(degree);
+    auto params = GraphInterfaceParameter::GetGraphParameterByJson(
+        GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT, config);
+    auto graph = GraphInterface::MakeInstance(params, common);
+    graph->Resize(4);
+    Vector<InnerIdType> ids(allocator);
+    for (InnerIdType i = 0; i < 4; ++i) {
+        ids.push_back(i);
+    }
+    Vector<InnerIdType> row(allocator);
+    // Enumerate every loop-free directed graph on four vertices within the
+    // degree cap, including full rows, one-way edges and isolated vertices.
+    for (uint32_t mask = 0; mask < (1U << 12); ++mask) {
+        bool valid = true;
+        uint32_t bit = 1;
+        for (auto i : ids) {
+            row.clear();
+            for (auto j : ids) {
+                if (i != j) {
+                    if ((mask & bit) != 0) {
+                        row.push_back(j);
+                    }
+                    bit <<= 1;
+                }
+            }
+            if (row.size() > degree) {
+                valid = false;
+                break;
+            }
+            graph->InsertNeighborsById(i, row);
+        }
+        if (not valid) {
+            continue;
+        }
+        CAPTURE(mask, degree);
+        connect_pipnn_components(*graph, ids, ids.size(), allocator);
+        std::array<uint32_t, 4> reach{};
+        for (auto i : ids) {
+            graph->GetNeighbors(i, row);
+            REQUIRE(row.size() <= degree);
+            reach[i] = 1U << i;
+            for (auto j : row) {
+                REQUIRE(j < 4);
+                REQUIRE((reach[i] & (1U << j)) == 0);
+                reach[i] |= 1U << j;
+            }
+        }
+        for (auto through : ids) {
+            for (auto& seen : reach) {
+                if ((seen & (1U << through)) != 0) {
+                    seen |= reach[through];
+                }
+            }
+        }
+        for (auto seen : reach) {
+            REQUIRE(seen == 15);
+        }
+    }
 }
 
 TEST_CASE("HGraph PiPNN keeps configured ODescent routing parameters", "[ut][pipnn][hgraph]") {

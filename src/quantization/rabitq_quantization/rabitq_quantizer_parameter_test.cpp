@@ -23,6 +23,29 @@
 #include "unittest.h"
 using namespace vsag;
 
+TEST_CASE("RaBitQ Split center count", "[ut][RaBitQuantizerParameter][multicenter]") {
+    auto single = std::make_shared<RaBitQuantizerParameter>();
+    auto multi = std::make_shared<RaBitQuantizerParameter>();
+    auto config = JsonType::Parse(R"({"rabitq_version":"split","rabitq_bits_per_dim_base":8,
+                                    "rabitq_bits_per_dim_filter":3})");
+    single->FromJson(config);
+    REQUIRE(single->split_cluster_count_ == 1);
+    REQUIRE_FALSE(single->ToJson().Contains("rabitq_split_cluster_count"));
+    config["rabitq_split_cluster_count"].SetInt(16);
+    multi->FromJson(config);
+    REQUIRE(multi->split_cluster_count_ == 16);
+    REQUIRE_FALSE(single->CheckCompatibility(multi));
+    single->FromJson(multi->ToJson());
+    REQUIRE(single->CheckCompatibility(multi));
+    config["rabitq_split_cluster_count"].SetInt(8);
+    REQUIRE_THROWS(multi->FromJson(config));
+    config["rabitq_split_cluster_count"].SetFloat(1.5F);
+    REQUIRE_THROWS(multi->FromJson(config));
+    config["rabitq_split_cluster_count"].SetInt(16);
+    config["rabitq_version"].SetString("standard");
+    REQUIRE_THROWS(multi->FromJson(config));
+}
+
 struct RaBitQDefaultParam {
     int pca_dim = 256;
     std::string rabitq_version = "standard";
