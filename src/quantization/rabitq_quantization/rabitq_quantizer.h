@@ -750,6 +750,16 @@ public:
                              float* dists,
                              bool lane_packed = false) const;
 
+    bool
+    SupportsSplitQuery4() const;
+    // Requires SupportsSplitQuery4() and four non-stable queries sharing one document token.
+    // On failure the caller must recompute all four rows.
+    bool
+    ComputeSplitQuery4(Computer<RaBitQuantizer>* const* computers,
+                       const uint8_t* filter,
+                       const uint8_t* supplement,
+                       float* distances) const;
+
     // Computes the full x+y split distance from the raw x-bit inner product emitted by
     // ComputeDistWithOneBitLowerBound(). Only the y-bit supplement record is required.
     // [reorder-stage] Full distance from a pre-computed filter inner
@@ -844,6 +854,12 @@ public:
     //  Private — Internal Methods
     // =============================================================================
 private:
+    bool
+    finish_split_distance(const uint8_t* query,
+                          const uint8_t* supplement_code,
+                          float ip_bq_estimate,
+                          float* dists) const;
+
     bool
     finish_training(const float* rotation_input, uint64_t count);
 

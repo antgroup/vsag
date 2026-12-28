@@ -23,6 +23,7 @@
 
 #include "fp32_simd.h"
 #include "kernels/rabitq_compute.h"
+#include "simd/maxsim.h"
 #include "simd/rabitq_lane.h"
 #include "simd/rabitq_refine_simd.h"
 #include "simd_status.h"
@@ -1360,6 +1361,103 @@ TEST_CASE("RaBitQ FP32 split-code SIMD Compute Codes", "[ut][simd]") {
                 REQUIRE(std::abs(expected - sve_result) < 1e-4F);
             }
         }
+    }
+}
+
+TEST_CASE("MaxSim selects only matching SIMD registrations", "[ut][simd]") {
+    using namespace maxsim_detail;
+    REQUIRE(SelectMaxSim(generic::FP32ComputeIP) == nullptr);
+    REQUIRE(SelectSplit(generic::RaBitQFloatThreeBitCenteredIP,
+                        generic::RaBitQFloatSupplementCodeIP) == nullptr);
+#if defined(ENABLE_AVX512)
+    // Compare addresses only: the runner may not implement the compiled ISA.
+    REQUIRE(SelectMaxSim(avx512::FP32ComputeIP) == avx512::MaxSim128);
+    REQUIRE(SelectSplit(avx512::RaBitQFloatThreeBitCenteredIP,
+                        avx512::RaBitQFloatSupplementCodeIP) == avx512::SplitIPQuery4);
+    REQUIRE(SelectSplit(generic::RaBitQFloatThreeBitCenteredIP,
+                        avx512::RaBitQFloatSupplementCodeIP) == nullptr);
+    REQUIRE(SelectSplit(avx512::RaBitQFloatThreeBitCenteredIP,
+                        generic::RaBitQFloatSupplementCodeIP) == nullptr);
+#endif
+}
+
+TEST_CASE("MaxSim block dispatch handles document tails and leaves query tails", "[ut][simd]") {
+    constexpr uint32_t dim = 128;
+    std::array<float, 9 * dim> queries{};
+    std::array<float, 7 * dim> docs{};
+    for (uint32_t i = 0; i < 9; ++i) {
+        queries[i * dim + i % 7] = static_cast<float>(i + 1);
+    }
+    for (uint32_t i = 0; i < 7; ++i) {
+        docs[i * dim + i] = 0.5F;
+    }
+    float total = 2.0F;
+    const auto run = [&](uint32_t rows, uint32_t count, uint32_t stride) {
+        return ComputeMaxSimBlocks(queries.data(), rows, docs.data(), count, stride, total);
+    };
+    REQUIRE(run(3, 7, dim) == 0);
+    REQUIRE(run(9, 3, dim) == 0);
+    REQUIRE(run(9, 7, 64) == 0);
+    REQUIRE(total == 2.0F);
+    // Exercise the same tiling contract with a portable reference on every CPU.
+    const auto reference =
+        [](const float* q, uint32_t rows, const float* d, uint32_t count, float& sum) {
+            for (uint32_t i = 0; i < rows; ++i) {
+                float best = std::numeric_limits<float>::max();
+                for (uint32_t j = 0; j < count; ++j) {
+                    best = std::min(best,
+                                    1.0F - generic::FP32ComputeIP(q + i * dim, d + j * dim, dim));
+                }
+                sum += best;
+            }
+        };
+    float expected = total;
+    REQUIRE(maxsim_detail::RunBlocks(reference, queries.data(), 9, docs.data(), 7, dim, expected) ==
+            8);
+    REQUIRE(expected == 2.0F + 8.0F - 0.5F * 36.0F);
+    const auto processed = run(9, 7, dim);
+    if (FP32ComputeIP == avx512::FP32ComputeIP && SimdStatus::SupportAVX512()) {
+        REQUIRE(processed == 8);
+        // All eight rows match one document, including matches in the three-document tail.
+        REQUIRE(total == expected);
+    } else {
+        REQUIRE(processed == 0);
+        REQUIRE(total == 2.0F);
+    }
+}
+
+TEST_CASE("RaBitQ split query block matches independent scalar reductions", "[ut][simd]") {
+    const auto block = GetSplitQueryBlock();
+    if (!SimdStatus::SupportAVX512()) {
+        REQUIRE(block == nullptr);
+        return;
+    }
+    REQUIRE(block != nullptr);
+    constexpr uint64_t dim = 128;
+    std::array<float, 4 * dim> data{};
+    std::array<const float*, 4> rows{};
+    std::array<uint8_t, 3 * dim / 8> filter{};
+    std::array<uint8_t, 5 * dim / 8> supplement{};
+    std::mt19937 rng(42);
+    for (auto& value : data) {
+        value = static_cast<float>(static_cast<int>(rng() % 31) - 15) / 32.0F;
+    }
+    for (auto& byte : filter) {
+        byte = static_cast<uint8_t>(rng());
+    }
+    for (auto& byte : supplement) {
+        byte = static_cast<uint8_t>(rng());
+    }
+    for (uint64_t i = 0; i < rows.size(); ++i) {
+        rows[i] = data.data() + i * dim;
+    }
+    std::array<float, 4> high{};
+    std::array<float, 4> low{};
+    block(rows.data(), filter.data(), supplement.data(), dim, high.data(), low.data());
+    for (uint64_t i = 0; i < rows.size(); ++i) {
+        CAPTURE(i);
+        REQUIRE(high[i] == generic::RaBitQFloatThreeBitCenteredIP(rows[i], filter.data(), dim));
+        REQUIRE(low[i] == generic::RaBitQFloatSupplementCodeIP(rows[i], supplement.data(), dim, 5));
     }
 }
 

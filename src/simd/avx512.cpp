@@ -14,6 +14,7 @@
 // limitations under the License.
 #include "simd/int8_simd.h"
 #include "simd/kernels/rabitq_pack.h"
+#include "simd/maxsim.h"
 #include "simd/rabitq_lane.h"
 #include "simd/rabitq_refine_simd.h"
 #if defined(ENABLE_AVX512)
@@ -1718,6 +1719,101 @@ RaBitQFloatThreePlusFiveBitIPBatch4(const float* query,
         query, filter_codes, supplement_codes, dim, count, query_sum, results);
 }
 
+#if defined(ENABLE_AVX512)
+namespace {
+inline uint16_t
+PlaneMask(const uint8_t* p) {
+    uint16_t mask;
+    std::memcpy(&mask, p, sizeof(mask));
+    return mask;
+}
+// Integer adds avoid a chain of dependent floating-point additions. 0..31 is exact.
+inline __m512
+DecodeFive(const uint8_t* p, uint64_t stride) {
+    auto v = _mm512_maskz_set1_epi32(PlaneMask(p), 1);
+    for (int bit = 1; bit < 5; ++bit) {
+        v = _mm512_mask_add_epi32(v, PlaneMask(p + bit * stride), v, _mm512_set1_epi32(1 << bit));
+    }
+    return _mm512_cvtepi32_ps(v);
+}
+}  // namespace
+
+void
+SplitIPQuery4(const float* const* queries,
+              const uint8_t* filter,
+              const uint8_t* supplement,
+              uint64_t dim,
+              float* high,
+              float* low) {
+    __m512 h[4] = {};
+    __m512 l[4] = {};
+    const auto stride = dim / 8;
+    for (uint64_t k = 0; k < dim; k += 16) {
+        const auto* p = filter + k / 8;
+        const auto center = _mm512_set1_ps(-3.5F);
+        auto w = _mm512_mask_add_ps(center, PlaneMask(p), center, _mm512_set1_ps(4));
+        w = _mm512_mask_add_ps(w, PlaneMask(p + stride), w, _mm512_set1_ps(2));
+        w = _mm512_mask_add_ps(w, PlaneMask(p + 2 * stride), w, _mm512_set1_ps(1));
+        const auto code = DecodeFive(supplement + k / 8, stride);
+        // Keep the two reductions separate: merging the codes changes rounding near ties.
+        for (int i = 0; i < 4; ++i) {
+            const auto q = _mm512_loadu_ps(queries[i] + k);
+            h[i] = _mm512_fmadd_ps(q, w, h[i]);
+            l[i] = _mm512_fmadd_ps(q, code, l[i]);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        high[i] = _mm512_reduce_add_ps(h[i]);
+        low[i] = _mm512_reduce_add_ps(l[i]);
+    }
+}
+
+void
+MaxSim128(const float* queries, uint32_t rows, const float* docs, uint32_t count, float& total) {
+    for (uint64_t q = 0; q < rows; q += 4) {
+        float best[4];
+        std::fill_n(best, 4, std::numeric_limits<float>::max());
+        uint64_t d = 0;
+        for (; d + 4 <= count; d += 4) {
+            __m512 dot[4][4] = {};
+            // Match ComputeIPImpl's four accumulators by folding each pair of chunks
+            // 64 floats apart before adding it to the tile. Only 16 sums stay live.
+            for (int k = 0; k < 64; k += 16) {
+                __m512 x[4];
+                __m512 y[4];
+                for (int j = 0; j < 4; ++j) {
+                    const auto* doc = docs + (d + j) * 128 + k;
+                    x[j] = _mm512_loadu_ps(doc);
+                    y[j] = _mm512_loadu_ps(doc + 64);
+                }
+                for (int i = 0; i < 4; ++i) {
+                    const auto* row = queries + (q + i) * 128 + k;
+                    const auto a = _mm512_loadu_ps(row);
+                    const auto b = _mm512_loadu_ps(row + 64);
+                    for (int j = 0; j < 4; ++j) {
+                        const auto pair = _mm512_fmadd_ps(b, y[j], _mm512_mul_ps(a, x[j]));
+                        dot[i][j] = _mm512_add_ps(dot[i][j], pair);
+                    }
+                }
+            }
+            for (int i = 0; i < 4; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    best[i] = std::min(best[i], 1.0F - _mm512_reduce_add_ps(dot[i][j]));
+                }
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            for (auto j = d; j < count; ++j) {
+                best[i] = std::min(
+                    best[i],
+                    1.0F - avx512::FP32ComputeIP(queries + (q + i) * 128, docs + j * 128, 128));
+            }
+            total += best[i];
+        }
+    }
+}
+#endif
+
 float
 RaBitQFloatSupplementCodeIP(const float* vector,
                             const uint8_t* supplement_code,
@@ -1725,27 +1821,11 @@ RaBitQFloatSupplementCodeIP(const float* vector,
                             uint32_t supplement_bits) {
 #if defined(ENABLE_AVX512)
     if (supplement_bits == 5) {
-        // The common 3+5 split needs five fixed planes. Decode directly into the
-        // running code vector instead of materializing and adding each selected bit.
         const uint64_t plane_bytes = (dim + 7) / 8;
-        const auto one = _mm512_set1_ps(1.0F);
-        const auto two = _mm512_set1_ps(2.0F);
-        const auto four = _mm512_set1_ps(4.0F);
-        const auto eight = _mm512_set1_ps(8.0F);
-        const auto sixteen = _mm512_set1_ps(16.0F);
         auto sum = _mm512_setzero_ps();
         uint64_t d = 0;
         for (; d + 16 <= dim; d += 16) {
-            uint16_t masks[5];
-            for (uint64_t bit = 0; bit < 5; ++bit) {
-                std::memcpy(
-                    masks + bit, supplement_code + bit * plane_bytes + (d >> 3), sizeof(uint16_t));
-            }
-            auto code = _mm512_maskz_mov_ps(masks[0], one);
-            code = _mm512_mask_add_ps(code, masks[1], code, two);
-            code = _mm512_mask_add_ps(code, masks[2], code, four);
-            code = _mm512_mask_add_ps(code, masks[3], code, eight);
-            code = _mm512_mask_add_ps(code, masks[4], code, sixteen);
+            const auto code = DecodeFive(supplement_code + (d >> 3), plane_bytes);
             sum = _mm512_fmadd_ps(code, _mm512_loadu_ps(vector + d), sum);
         }
         float result = _mm512_reduce_add_ps(sum);
