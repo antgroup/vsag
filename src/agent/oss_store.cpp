@@ -15,16 +15,16 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
-#include <iomanip>
 #include <limits>
-#include <locale>
 #include <map>
+#include <optional>
 #include <regex>
-#include <sstream>
 #include <string_view>
 
 #include "encoding.h"
@@ -109,7 +109,6 @@ struct CryptoApi {
     Library library{"libcrypto.so.3", "libcrypto.so.1.1"};
 #endif
     decltype(&HMAC) hmac = VSAG_OSS_API(HMAC);
-    decltype(&EVP_sha1) sha1 = VSAG_OSS_API(EVP_sha1);
     decltype(&EVP_sha256) sha256 = VSAG_OSS_API(EVP_sha256);
     decltype(&EVP_md5) md5 = VSAG_OSS_API(EVP_md5);
     decltype(&EVP_Digest) digest = VSAG_OSS_API(EVP_Digest);
@@ -119,6 +118,17 @@ const CryptoApi&
 crypto_api() {
     static const CryptoApi api;
     return api;
+}
+
+// Resolve this legacy symbol only when a V1 request needs it.
+const EVP_MD*
+legacy_sha1() {
+#ifdef VSAG_OSS_LAZY_LOAD
+    static const auto sha1 = crypto_api().library.Lookup<decltype(&EVP_sha1)>("EVP_sha1");
+    return sha1();
+#else
+    return EVP_sha1();
+#endif
 }
 #endif
 #undef VSAG_OSS_API
@@ -199,7 +209,7 @@ sign_hmac(const std::string& key, const std::string& input, Signature version = 
 #else
     const auto& crypto = crypto_api();
     if (key.size() > std::numeric_limits<int>::max() ||
-        crypto.hmac(legacy ? crypto.sha1() : crypto.sha256(),
+        crypto.hmac(legacy ? legacy_sha1() : crypto.sha256(),
                     key.data(),
                     static_cast<int>(key.size()),
                     reinterpret_cast<const unsigned char*>(input.data()),
@@ -246,14 +256,33 @@ utc_now() {
     return utc;
 }
 
+// HTTP dates always use English weekday and month names, regardless of LC_TIME.
+std::string
+http_date() {
+    static constexpr std::array weekdays{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr std::array months{
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    const auto utc = utc_now();
+    char date[30];
+    if (std::snprintf(date,
+                      sizeof(date),
+                      "%s, %02d %s %04d %02d:%02d:%02d GMT",
+                      weekdays.at(utc.tm_wday),
+                      utc.tm_mday,
+                      months.at(utc.tm_mon),
+                      utc.tm_year + 1900,
+                      utc.tm_hour,
+                      utc.tm_min,
+                      utc.tm_sec) != sizeof(date) - 1) {
+        throw std::runtime_error("OSS timestamp failed");
+    }
+    return date;
+}
+
 // Some private endpoints only accept V1. Never downgrade on an authentication error.
 void
 sign_v1(Headers& headers, const std::string& method, const std::string& resource) {
-    const auto utc = utc_now();
-    std::ostringstream date;
-    date.imbue(std::locale::classic());
-    date << std::put_time(&utc, "%a, %d %b %Y %H:%M:%S GMT");
-    headers["Date"] = date.str();
+    headers["Date"] = http_date();
     auto canonical = method + "\n";
     for (const auto* field : {"content-md5", "content-type", "Date"}) {
         const auto it = headers.find(field);
@@ -533,8 +562,7 @@ public:
         if (data.size() > std::numeric_limits<uint64_t>::max() - position) {
             throw std::invalid_argument("OSS append would overflow position");
         }
-        const auto response =
-            request("POST", key, "append&position=" + std::to_string(position), &data);
+        const auto response = request("POST", key, position, &data);
         if (response.status == 409 &&
             (response.body.find("<Code>PositionNotEqualToLength</Code>") != std::string::npos ||
              response.body.find("<Code>ObjectNotAppendable</Code>") != std::string::npos)) {
@@ -577,7 +605,7 @@ private:
     Response
     request(const std::string& method,
             const std::string& key,
-            const std::string& query = {},
+            std::optional<uint64_t> append_position = std::nullopt,
             const std::string* body = nullptr,
             const std::string& range = {}) const {
         check_path(key);
@@ -594,6 +622,10 @@ private:
         if (!range.empty()) {
             headers["x-oss-range-behavior"] = "standard";
         }
+        // The only query we send is AppendObject. Both "append" and "position"
+        // are signed V1 subresources, already in canonical order.
+        const auto query =
+            append_position ? "append&position=" + std::to_string(*append_position) : "";
         const auto suffix = query.empty() ? "" : "?" + query;
         if (version_ == Signature::V1) {
             sign_v1(headers, method, "/" + bucket_ + prefix_ + key + suffix);

@@ -29,8 +29,10 @@ def signed(request, key):
             return False
         fields = "".join(f"{k}:{v}\n" for k, v in sorted(headers.items()) if k.startswith("x-oss-"))
         resource = "/test-bucket/" + key
-        if query:
-            resource += "?" + "&".join(f"{k}={v}" if v else k for k, v in sorted(query))
+        # V1 signs only recognized subresources. This client uses AppendObject.
+        subresources = sorted((k, v) for k, v in query if k in {"append", "position"})
+        if subresources:
+            resource += "?" + "&".join(f"{k}={v}" if v else k for k, v in subresources)
         message = "\n".join([request.command, headers.get("content-md5", ""),
                              headers.get("content-type", ""), date, fields + resource])
         signature = base64.b64encode(hmac.digest(b"test-secret", message.encode(), "sha1")).decode()

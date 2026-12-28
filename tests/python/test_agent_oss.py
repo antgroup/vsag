@@ -4,6 +4,7 @@
 """Exercise native OSS signing, recovery and errors over real loopback HTTP."""
 
 import importlib.util
+import locale
 import sys
 from pathlib import Path
 from threading import Event
@@ -77,7 +78,23 @@ def test_rejects_cleartext_outside_loopback(credentials):
         PersonAgent(oss=OSSConfig("test-bucket", "cn-hangzhou", endpoint="http://oss.example"))
 
 
-def test_signer_matches_reference_signature(stub):
+def test_v1_signer_matches_reference_signature(stub):
+    # Known answer from Alibaba Cloud OSS SDK V2 SignerV1 for b"a\0b" at position 3.
+    request = SimpleNamespace(
+        command="POST", path="/test-bucket/agents/%E8%8C%B6%20%2B%25/events?position=3&trace=ignored&append",
+        headers={
+            "content-type": "application/octet-stream", "content-md5": "cDUPYCe843E/a3ZHMIQwmw==",
+            "Date": "Mon, 03 Feb 2025 04:05:06 GMT", "x-oss-security-token": "test-token",
+            "Authorization": "OSS test-id:hpa9VhnE8FmfDjwCrx03ch6JFqY=",
+        },
+    )
+    key = "agents/茶 +%/events"
+    assert stub.signed(request, key)
+    request.path = request.path.replace("position=3", "position=4")
+    assert not stub.signed(request, key)
+
+
+def test_v4_signer_matches_reference_signature(stub):
     # Known answer from Alibaba Cloud OSS SDK V2 for b"a\0b" and the test credentials.
     request = SimpleNamespace(
         command="POST", path="/test-bucket/agents/%E8%8C%B6%20%2B%25/events?append&position=3",
@@ -382,7 +399,27 @@ def test_signature_version_is_per_store(bucket, monkeypatch, version):
     assert schemes == {"OSS" if version == "v1" else "OSS4-HMAC-SHA256"}
 
 
-def test_reads_and_writes(bucket):
+def test_v1_date_is_english_under_non_english_locale(bucket, monkeypatch):
+    monkeypatch.setenv("OSS_SIGNATURE_VERSION", "v1")
+    original = locale.setlocale(locale.LC_TIME)
+    try:
+        for name in ("zh_CN.UTF-8", "fr_FR.UTF-8", "de_DE.UTF-8"):
+            try:
+                locale.setlocale(locale.LC_TIME, name)
+                break
+            except locale.Error:
+                continue
+        else:
+            pytest.skip("No supported non-English locale installed")
+        # The stub checks each Date against the English HTTP-date format.
+        assert PersonAgent(oss=bucket.config).list() == []
+    finally:
+        locale.setlocale(locale.LC_TIME, original)
+
+
+@pytest.mark.parametrize("version", ["v1", "v4"])
+def test_reads_and_writes(bucket, monkeypatch, version):
+    monkeypatch.setenv("OSS_SIGNATURE_VERSION", version)
     uploads = []
 
     def inspect(request, key, data):
