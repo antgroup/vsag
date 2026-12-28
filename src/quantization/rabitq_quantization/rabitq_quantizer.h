@@ -323,6 +323,15 @@ private:
     [[nodiscard]] bool
     HasFilterQueryLookupTable() const;
 
+    [[nodiscard]] bool
+    UseCenteredPcaSplit() const;
+
+    [[nodiscard]] float
+    CenteredSplitProjection(const float* query,
+                            const uint8_t* filter,
+                            const uint8_t* supplement,
+                            float code_norm) const;
+
     [[nodiscard]] uint64_t
     FilterQueryLookupTableSize() const;
 

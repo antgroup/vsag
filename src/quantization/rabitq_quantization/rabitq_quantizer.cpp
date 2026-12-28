@@ -734,31 +734,34 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
         *(norm_type*)(codes + offset_norm_code_) = norm_code;
 
         // 5. compute encode error
-        float o_sum = 0;
-        for (auto i = 0; i < this->dim_; i++) {
-            o_sum += normed_data[i];
-        }
-
         error_type one_bit_error = 0.0F;
-        if (SupportSplitCodeStorage()) {
-            uint64_t plane_bytes = (this->dim_ + 7) / 8;
-            const auto* one_bit_plane =
-                GetStoredPlane(codes + offset_code_,
-                               static_cast<uint32_t>(num_bits_per_dim_base_ - 1),
-                               plane_bytes);
-            if (FilterBits() == 1) {
-                one_bit_error =
-                    RaBitQFloatBinaryIP(normed_data.data(), one_bit_plane, this->dim_, inv_sqrt_d_);
-            } else {
-                const float filter_ip_yu_q = RaBitQFloatSQIPBySplitCode(
-                    normed_data.data(), one_bit_plane, nullptr, FilterBits(), 0);
-                one_bit_error = ip_obar_q(filter_ip_yu_q, o_sum, filter_norm_code, FilterBits());
+        error_type error = 0.0F;
+        const auto* planes = codes + offset_code_;
+        if (UseCenteredPcaSplit()) {
+            one_bit_error =
+                CenteredSplitProjection(normed_data.data(), planes, nullptr, filter_norm_code);
+            error = CenteredSplitProjection(
+                normed_data.data(), planes, planes + FilterPlanesSize(), norm_code);
+        } else {
+            float o_sum = 0;
+            for (uint64_t i = 0; i < this->dim_; ++i) {
+                o_sum += normed_data[i];
             }
+            if (SupportSplitCodeStorage()) {
+                // Split stores the high filter planes first.
+                if (FilterBits() == 1) {
+                    one_bit_error =
+                        RaBitQFloatBinaryIP(normed_data.data(), planes, this->dim_, inv_sqrt_d_);
+                } else {
+                    const float filter_ip_yu_q = RaBitQFloatSQIPBySplitCode(
+                        normed_data.data(), planes, nullptr, FilterBits(), 0);
+                    one_bit_error =
+                        ip_obar_q(filter_ip_yu_q, o_sum, filter_norm_code, FilterBits());
+                }
+            }
+            const float ip_yu_q = RaBitQFloatSQIPByPlanes(normed_data.data(), planes);
+            error = ip_obar_q(ip_yu_q, o_sum, norm_code, num_bits_per_dim_base_);
         }
-
-        float ip_yu_q = RaBitQFloatSQIPByPlanes(normed_data.data(), codes + offset_code_);
-
-        error_type error = ip_obar_q(ip_yu_q, o_sum, norm_code, num_bits_per_dim_base_);
 
         // 6. store norm, error, sum
         *(norm_type*)(codes + offset_norm_) = norm;
@@ -967,6 +970,40 @@ RaBitQuantizer<metric>::HasFilterQueryLookupTable() const {
 }
 
 template <MetricType metric>
+bool
+RaBitQuantizer<metric>::UseCenteredPcaSplit() const {
+    // Only 2/3-bit filters mix scalar encoding, centered SIMD and lookup sums.
+    return UsesPcaNorms() and not legacy_norms_ and HasFilterQueryLookupTable();
+}
+
+template <MetricType metric>
+float
+RaBitQuantizer<metric>::CenteredSplitProjection(const float* query,
+                                                const uint8_t* filter,
+                                                const uint8_t* supplement,
+                                                float code_norm) const {
+    if (code_norm <= 0.0F) {
+        return 0.0F;
+    }
+    const float high = FilterBits() == 2 ? RaBitQFloatTwoBitCenteredIP(query, filter, this->dim_)
+                                         : RaBitQFloatThreeBitCenteredIP(query, filter, this->dim_);
+    if (supplement == nullptr) {
+        return high / code_norm;
+    }
+
+    // Appending a bit to a centered code gives 2 * centered + (bit - 0.5).
+    // Fold the low planes from MSB to LSB in double. Use the same reduction
+    // for the stored correction and the query: even one ulp of disagreement
+    // is amplified by the squared residual length for a large PCA mean.
+    double dot = high;
+    for (uint32_t i = ReorderBits(); i > 0; --i) {
+        const auto* plane = supplement + (i - 1) * PlaneBytes();
+        dot = 2.0 * dot + RaBitQFloatBinaryIP(query, plane, this->dim_, 0.5F);
+    }
+    return static_cast<float>(dot / code_norm);
+}
+
+template <MetricType metric>
 uint64_t
 RaBitQuantizer<metric>::FilterQueryLookupTableSize() const {
     return PlaneBytes() * 256 * sizeof(float);
@@ -1020,7 +1057,7 @@ RaBitQuantizer<metric>::CanMergeSplitCodes(const RaBitQuantizer& other) const {
         not other.SupportSplitCodeStorage() or original_dim_ != other.original_dim_ or
         pca_dim_ != other.pca_dim_ or use_mrq_ != other.use_mrq_ or use_fht_ != other.use_fht_ or
         FilterBits() != other.FilterBits() or ReorderBits() != other.ReorderBits() or
-        centroid_ != other.centroid_) {
+        legacy_norms_ != other.legacy_norms_ or centroid_ != other.centroid_) {
         return false;
     }
 
@@ -1242,23 +1279,9 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
         sum_type query_raw_sum = *((sum_type*)(query + query_offset_sum_));
         memcpy(
             &base_norm_code, one_bit_code + OneBitRecordNormCodeOffset(), sizeof(base_norm_code));
-        if (FilterBits() == 2) {
-            filter_ip_yu_q = RaBitQFloatTwoBitCenteredIP(
-                reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
-            filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
-        } else if (FilterBits() == 3) {
-            filter_ip_yu_q = RaBitQFloatThreeBitCenteredIP(
-                reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
-            filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
-        } else if (HasFilterQueryLookupTable()) {
-            filter_ip_yu_q = RaBitQFloatMultiBitIPByLookup(
-                reinterpret_cast<const float*>(query + query_offset_filter_lut_),
-                one_bit_code,
-                this->dim_,
-                0,
-                FilterBits());
-            filter_ip_estimate =
-                ip_obar_q(filter_ip_yu_q, query_raw_sum, base_norm_code, FilterBits());
+        if (FilterBits() == 2 or FilterBits() == 3) {
+            filter_ip_estimate = CenteredSplitProjection(
+                reinterpret_cast<const float*>(query), one_bit_code, nullptr, base_norm_code);
         } else {
             filter_ip_yu_q = RaBitQFloatSQIPBySplitCode(
                 reinterpret_cast<const float*>(query), one_bit_code, nullptr, FilterBits(), 0);
@@ -1518,6 +1541,11 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& compu
     if (num_bits_per_dim_base_ == 1) {
         ip_bq_estimate = RaBitQFloatBinaryIP(
             reinterpret_cast<const float*>(query), one_bit_code, this->dim_, inv_sqrt_d_);
+    } else if (UseCenteredPcaSplit()) {
+        norm_type base_norm_code = 0;
+        memcpy(&base_norm_code, meta_field(offset_norm_code_), sizeof(base_norm_code));
+        ip_bq_estimate = CenteredSplitProjection(
+            reinterpret_cast<const float*>(query), one_bit_code, supplement_code, base_norm_code);
     } else if (FilterBits() == 1) {
         sum_type query_raw_sum = *((sum_type*)(query + query_offset_sum_));
         float ip_yu_q = RaBitQFloatSplitCodeIP(reinterpret_cast<const float*>(query),
@@ -1689,6 +1717,13 @@ RaBitQuantizer<metric>::ComputeQueryBaseImpl(const uint8_t* query_codes,
     } else if (num_bits_per_dim_query_ == 32 and num_bits_per_dim_base_ == 1) {
         ip_bq_estimate = RaBitQFloatBinaryIP(
             reinterpret_cast<const float*>(query_codes), base_codes, this->dim_, inv_sqrt_d_);
+    } else if (UseCenteredPcaSplit()) {
+        const auto* planes = base_codes + offset_code_;
+        ip_bq_estimate = CenteredSplitProjection(
+            reinterpret_cast<const float*>(query_codes),
+            planes,
+            planes + FilterPlanesSize(),
+            *reinterpret_cast<const norm_type*>(base_codes + offset_norm_code_));
     } else if (num_bits_per_dim_query_ == 32 and num_bits_per_dim_base_ != 1) {
         sum_type query_raw_sum = *((sum_type*)(query_codes + query_offset_sum_));
 
@@ -1833,22 +1868,32 @@ RaBitQuantizer<metric>::ComputeScalarCodesDistance(const uint8_t* scalar_code1,
     norm_type norm2 = 0;
     memcpy(&norm1, metadata_field(metadata1, offset_norm_), sizeof(norm1));
     memcpy(&norm2, metadata_field(metadata2, offset_norm_), sizeof(norm2));
-    // Fix the evaluation order even when fast-math reassociates the L2 expression.
-    float result = l2_ube(std::min(norm1, norm2), std::max(norm1, norm2), code_ip);
+    norm_type mrq_norm1 = 0;
+    norm_type mrq_norm2 = 0;
     if (pca_dim_ != original_dim_ and use_mrq_) {
-        norm_type mrq_norm1 = 0;
-        norm_type mrq_norm2 = 0;
         memcpy(&mrq_norm1, metadata_field(metadata1, offset_mrq_norm_), sizeof(mrq_norm1));
         memcpy(&mrq_norm2, metadata_field(metadata2, offset_mrq_norm_), sizeof(mrq_norm2));
-        result += mrq_norm1 + mrq_norm2;
     }
 
+    // Fix the evaluation order even when fast-math reassociates the L2 expression.
+    const float result =
+        l2_ube(std::min(norm1, norm2), std::max(norm1, norm2), code_ip) + (mrq_norm1 + mrq_norm2);
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
                   metric == MetricType::METRIC_TYPE_COSINE) {
         norm_type raw_norm1 = 0;
         norm_type raw_norm2 = 0;
         memcpy(&raw_norm1, metadata_field(metadata1, offset_raw_norm_), sizeof(raw_norm1));
         memcpy(&raw_norm2, metadata_field(metadata2, offset_raw_norm_), sizeof(raw_norm2));
+        if (UsesPcaNorms() and not legacy_norms_) {
+            // Rounded code norms can give identical directions a spurious angular gap.
+            // Only the direction is shared: the two residual lengths can still differ.
+            if (code_ip < 1.0F and code_sum1 == code_sum2 and
+                std::memcmp(scalar_code1, scalar_code2, this->dim_) == 0) {
+                code_ip = 1.0F;
+            }
+            return reconstruct_distance<metric>(
+                {norm1, raw_norm1, mrq_norm1}, {norm2, raw_norm2, mrq_norm2}, code_ip, 1.0F, true);
+        }
         if (metric == MetricType::METRIC_TYPE_IP
                 ? (raw_norm1 == 0.0F or raw_norm2 == 0.0F)
                 : (is_approx_zero(raw_norm1) or is_approx_zero(raw_norm2))) {
@@ -2079,7 +2124,7 @@ RaBitQuantizer<metric>::ProcessQueryImpl(const float* query,
             *(sum_type*)(computer.buf_ + query_offset_sum_) = query_raw_sum;
         }
 
-        if (HasFilterQueryLookupTable()) {
+        if (HasFilterQueryLookupTable() and not UseCenteredPcaSplit()) {
             generic::RaBitQFloatBuildByteIPLookupTable(
                 normed_data.data(),
                 this->dim_,

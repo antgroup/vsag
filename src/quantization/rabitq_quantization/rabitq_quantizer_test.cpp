@@ -897,17 +897,11 @@ TEST_CASE("RaBitQ Split keeps legacy small residuals until retraining",
           "[ut][RaBitQuantizer][split_norms][split_legacy]") {
     constexpr uint64_t dim = 32;
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
-    RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q(
-        dim,
-        dim,
-        32,
-        8,
-        false,
-        false,
-        allocator.get(),
-        RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
-        RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
-        3);
+    const auto version = RaBitQuantizerParameter::RABITQ_VERSION_SPLIT;
+    auto make_quantizer = [&]() {
+        return RaBitQuantizer<>(dim, dim, 32, 8, false, false, allocator.get(), version, 1.9F, 3);
+    };
+    auto q = make_quantizer();
     std::vector<float> center(dim, 0.0F);
     std::vector<float> identity(dim * dim, 0.0F);
     for (uint64_t i = 0; i < dim; ++i) {
@@ -926,6 +920,23 @@ TEST_CASE("RaBitQ Split keeps legacy small residuals until retraining",
     StreamWriter::WriteVector(writer, identity);
     IOStreamReader reader(legacy);
     q.Deserialize(reader);
+    // Identical transforms and layouts cannot make incompatible residuals mergeable.
+    auto other = make_quantizer();
+    std::stringstream same(legacy.str());
+    IOStreamReader same_reader(same);
+    other.Deserialize(same_reader);
+    REQUIRE(q.CanMergeSplitCodes(other));
+    std::stringstream current;
+    IOStreamWriter current_writer(current);
+    StreamWriter::WriteObj(current_writer, std::numeric_limits<uint64_t>::max());
+    StreamWriter::WriteObj(current_writer, uint64_t{1});
+    StreamWriter::WriteVector(current_writer, center);
+    StreamWriter::WriteVector(current_writer, identity);
+    IOStreamReader current_reader(current);
+    other.DeserializeImpl(current_reader);
+    REQUIRE_FALSE(q.CanMergeSplitCodes(other));
+    REQUIRE_FALSE(other.CanMergeSplitCodes(q));
+
     std::vector<uint8_t> frozen(52, 0);
     std::memset(frozen.data(), 0xff, 4);
     const float metadata[] = {
@@ -1076,6 +1087,72 @@ TEMPLATE_TEST_CASE_SIG("RaBitQ PCA preserves small distances far from the traini
     check(b, a, opposite);
     check(a, training, 1.0F);  // Zero projected norm.
     check(training, a, 1.0F);
+}
+
+TEMPLATE_TEST_CASE_SIG("RaBitQ Split agrees across scoring paths for shifted PCA",
+                       "[ut][RaBitQuantizer][rabitq_split][split_norms][pca_shift]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    const auto filter_bits = GENERATE(2U, 3U);
+    const bool fast_encode = GENERATE(false, true);
+    CAPTURE(filter_bits, fast_encode);
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<metric> q(3,
+                             2,
+                             32,
+                             4,
+                             false,
+                             false,
+                             allocator.get(),
+                             RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                             RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                             filter_bits,
+                             fast_encode);
+    // Freeze the rotation and retained axes so the normalized residual is
+    // (0.6, 0.8). For the original codes (10, 11), scalar and 3+1 lookup IPs can
+    // differ by one ulp, amplified by the squared residual length of 1280^2.
+    constexpr float e = 1.0F / 64.0F;
+    std::stringstream model;
+    IOStreamWriter writer(model);
+    StreamWriter::WriteObj(writer, std::numeric_limits<uint64_t>::max());
+    StreamWriter::WriteObj(writer, uint64_t{1});
+    StreamWriter::WriteVector(writer, std::vector<float>{0, 0});
+    StreamWriter::WriteVector(writer, std::vector<float>{1, 0, 0, 1});
+    StreamWriter::WriteVector(writer, std::vector<float>{1, 0, 0, 0, 1, 0});
+    StreamWriter::WriteVector(writer, std::vector<float>{e - 768, e - 1024, 0});
+    IOStreamReader reader(model);
+    q.DeserializeImpl(reader);
+
+    const float base[] = {e, e, 0};
+    std::vector<uint8_t> code(q.GetCodeSize());
+    std::vector<uint8_t> filter(q.GetOneBitCodeSize());
+    std::vector<uint8_t> supplement(q.GetSupplementCodeSize());
+    REQUIRE(q.EncodeOne(base, code.data()));
+    q.SplitCode(code.data(), filter.data(), supplement.data());
+    auto computer = q.FactoryComputer();
+    auto check = [&](const float* query, float expected) {
+        computer->SetQuery(query);
+        float filtered = 0.0F;
+        float reranked = 0.0F;
+        REQUIRE(q.ComputeDistWithOneBitLowerBound(*computer, filter.data(), &filtered, nullptr));
+        REQUIRE(q.ComputeDistWithSplitCode(*computer, filter.data(), supplement.data(), &reranked));
+        const float full = q.ComputeDist(*computer, code.data());
+        std::vector<uint8_t> other(q.GetCodeSize());
+        REQUIRE(q.EncodeOne(query, other.data()));
+        const float pair = q.Compute(code.data(), other.data());
+        CAPTURE(expected, full, filtered, reranked, pair);
+        REQUIRE(std::abs(full - expected) < 1e-5F);
+        REQUIRE(std::abs(reranked - expected) < 1e-5F);
+        REQUIRE(std::abs(filtered - expected) < 1e-5F);
+        REQUIRE(std::abs(pair - expected) < 1e-5F);
+        REQUIRE(q.Compute(other.data(), code.data()) == pair);
+    };
+    constexpr bool cosine = metric == MetricType::METRIC_TYPE_COSINE;
+    check(base, cosine ? 0.0F : 1.0F - 2 * e * e);
+    // Same residual direction, but the projected dot product is negative.
+    const float nearby[] = {-2 * e, -3 * e, 0};
+    check(nearby, cosine ? 1.0F + 5 / std::sqrt(26.0F) : 1.0F + 5 * e * e);
 }
 
 TEST_CASE("Standard RaBitQ L2 keeps its unit divisor at the centroid",
