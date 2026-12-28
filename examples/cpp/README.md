@@ -130,6 +130,22 @@ together when the directory is listed:
 | [`406_feature_read_cache.cpp`](406_feature_read_cache.cpp) | Build HGraph with in-memory SQ8 codes, then restore and query disk-backed FP32 codes with a one-page read cache. See the [Disk-Backed Search guide](../../docs/docs/en/src/scenarios/disk_search.md#hgraph-in-memory-graph--on-disk-precise-reorder). |
 | [`407_feature_ivf_read_cache.cpp`](407_feature_ivf_read_cache.cpp) | Disk-backed IVF precise codes accelerated by a bounded page read cache. |
 | [`408_feature_reader_prefetch.cpp`](408_feature_reader_prefetch.cpp) | Optional `ReaderPrefetcher` implementation, public load parameter activation, and observable search-time hints. |
+| [`409_person_agent.cpp`](409_person_agent.cpp) | Batch-add vectors with text and metadata to OSS and run a filtered search. |
+| [`410_person_agent_recovery.cpp`](410_person_agent_recovery.cpp) | Recover an automatic snapshot and a later log entry in a separate process. |
+
+The two [PersonAgent examples](../../docs/docs/en/src/scenarios/person_agent.md) require
+`-DENABLE_PERSON_AGENT=ON` and `-DENABLE_EXAMPLES=ON`. For `410`, set `OSS_BUCKET`,
+`OSS_REGION`, `OSS_PREFIX`, `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET`. Choose a
+fresh private prefix. The demo stores five rows under `$OSS_PREFIX/person-agent-demo`.
+Use `write` for a normal exit or `crash` to skip destruction immediately after the last
+confirmed write. Keep the same settings for `recover`.
+
+```bash
+cmake -S . -B build-agent -DENABLE_EXAMPLES=ON -DENABLE_PERSON_AGENT=ON
+cmake --build build-agent --target 410_person_agent_recovery --parallel 4
+./build-agent/examples/cpp/410_person_agent_recovery crash
+./build-agent/examples/cpp/410_person_agent_recovery recover
+```
 
 ### Quantization (`5xx`)
 
