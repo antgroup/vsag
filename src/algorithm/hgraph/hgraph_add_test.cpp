@@ -3569,14 +3569,22 @@ TEST_CASE("HGraph restore validates reservation metadata and accepts legacy coun
           "[ut][hgraph][hgraph_review_lifecycle]") {
     const auto mode =
         GENERATE(std::string("ordinary"), std::string("streaming"), std::string("parallel"));
-    const auto mutation =
-        GENERATE(std::string("capacity"), std::string("overflow"), std::string("legacy"));
+    const auto mutation = GENERATE(std::string("capacity"),
+                                   std::string("overflow"),
+                                   std::string("legacy"),
+                                   std::string("count_type"),
+                                   std::string("flag_type"),
+                                   std::string("marked_missing"),
+                                   std::string("marked_type"));
     CAPTURE(mode, mutation);
     auto param = MakeFp32HGraphJson(false);
     auto index = MakeHGraphIndex(param, MakeCommonParam(4));
     std::vector<float> vectors{0, 0, 0, 0, 1, 1, 1, 1};
     std::vector<int64_t> labels{10, 20};
     REQUIRE(index->Build(MakeFloatDataset(vectors, labels, 4, 2)).has_value());
+    if (mutation == "marked_missing" or mutation == "marked_type" or mutation == "flag_type") {
+        REQUIRE(index->Remove({10}, vsag::RemoveMode::MARK_REMOVE).value() == 1);
+    }
     class Snapshot : public vsag::SerializeWriter, public vsag::DeserializeReader {
     public:
         void
@@ -3598,8 +3606,12 @@ TEST_CASE("HGraph restore validates reservation metadata and accepts legacy coun
     } snapshot;
     auto mutate = [&](const vsag::MetadataPtr& metadata) {
         auto info = metadata->Get(vsag::BASIC_INFO);
-        if (mutation == "legacy") {
-            info.GetInnerJson()->erase("total_count");
+        if (mutation == "legacy" or mutation == "marked_missing") {
+            info.Erase("total_count");
+        } else if (mutation == "count_type" or mutation == "marked_type") {
+            info["total_count"].SetString("invalid");
+        } else if (mutation == "flag_type") {
+            info["has_deleted_ids"].SetString("true");
         } else {
             const uint64_t count =
                 mutation == "capacity"
