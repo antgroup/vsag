@@ -60,6 +60,28 @@ python tests/agent/oss_stub.py build-agent/tests/oss_store_test
 python tests/agent/interop.py build-agent/tests/agent_interop
 ```
 
+For an opt-in end-to-end test on real OSS, install the matching wheel and
+`ossutil` v2. Use a private scratch prefix that supports append, read, list
+and delete. Export `OSS_BUCKET`, `OSS_REGION`, `OSS_PREFIX`, `OSS_ACCESS_KEY_ID`
+and `OSS_ACCESS_KEY_SECRET` in the process environment. For STS include
+`OSS_SESSION_TOKEN`. Use `OSS_ENDPOINT` for a custom HTTPS endpoint. The
+default is V4. Set `OSS_SIGNATURE_VERSION=v1` only on a legacy service that
+requires it.
+
+```bash
+cmake --build build-agent --parallel 4 --target live_oss_writer
+python tests/agent/live_oss.py build-agent/tests/live_oss_writer
+```
+
+This command creates synthetic records under a fresh UUID, incurs OSS charges
+and kills three child processes. It checks a lost append response, automatic
+snapshots, foreground progress during publication, recovery request counts and
+idempotent retries against the parent's receipts. The driver uses `ossutil`
+to inspect snapshots and remove only this run's keys, even on assertion failure.
+If the driver itself is interrupted, inspect the printed run ID under `OSS_PREFIX`.
+Versioned buckets can retain previous versions. The regular test suite never
+requires a live bucket.
+
 `make test-module MODULE=<name>` is the local acceleration path for one unit-test subsystem. The maintained module names are `gpu`, `simd`, `common`, `algorithm`, `factory`, `attr`, `datacell`, `layout`, `quantization`, `storage`, `io`, `utils`, and `impl`. It accepts the same `CASE` and `SHARD` runtime arguments as `make test`; use the aggregate `make test` path before submitting changes.
 
 ## Development environment

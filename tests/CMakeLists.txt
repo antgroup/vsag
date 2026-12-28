@@ -22,6 +22,9 @@ if (TARGET vsag_agent)
     target_link_libraries (oss_store_test PRIVATE vsag::agent coverage_config)
     add_executable (agent_interop agent/agent_interop.cpp)
     target_link_libraries (agent_interop PRIVATE vsag::agent coverage_config)
+    # Only built on request. The driver uses a real bucket and must never run in CTest.
+    add_executable (live_oss_writer EXCLUDE_FROM_ALL agent/live_oss_writer.cpp)
+    target_link_libraries (live_oss_writer PRIVATE vsag::agent coverage_config)
 endif ()
 
 

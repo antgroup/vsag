@@ -19,9 +19,12 @@
 #include <charconv>
 #include <cstdlib>
 #include <ctime>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
 #include <regex>
+#include <sstream>
 #include <string_view>
 
 #include "encoding.h"
@@ -106,6 +109,7 @@ struct CryptoApi {
     Library library{"libcrypto.so.3", "libcrypto.so.1.1"};
 #endif
     decltype(&HMAC) hmac = VSAG_OSS_API(HMAC);
+    decltype(&EVP_sha1) sha1 = VSAG_OSS_API(EVP_sha1);
     decltype(&EVP_sha256) sha256 = VSAG_OSS_API(EVP_sha256);
     decltype(&EVP_md5) md5 = VSAG_OSS_API(EVP_md5);
     decltype(&EVP_Digest) digest = VSAG_OSS_API(EVP_Digest);
@@ -167,15 +171,35 @@ encode_path(std::string_view path) {
     return result;
 }
 
+enum class Signature { V4, V1 };
+
+Signature
+signature_version() {
+    const auto version = credential("OSS_SIGNATURE_VERSION", false);
+    if (version.empty() || version == "v4") {
+        return Signature::V4;
+    }
+    if (version == "v1") {
+        return Signature::V1;
+    }
+    throw std::invalid_argument("Expected OSS_SIGNATURE_VERSION v4 or v1");
+}
+
 std::string
-hmac_sha256(const std::string& key, const std::string& input) {
-    std::string bytes(32, '\0');
+sign_hmac(const std::string& key, const std::string& input, Signature version = Signature::V4) {
+    const bool legacy = version == Signature::V1;
+    std::string bytes(legacy ? 20 : 32, '\0');
 #ifdef __APPLE__
-    CCHmac(kCCHmacAlgSHA256, key.data(), key.size(), input.data(), input.size(), bytes.data());
+    CCHmac(legacy ? kCCHmacAlgSHA1 : kCCHmacAlgSHA256,
+           key.data(),
+           key.size(),
+           input.data(),
+           input.size(),
+           bytes.data());
 #else
     const auto& crypto = crypto_api();
     if (key.size() > std::numeric_limits<int>::max() ||
-        crypto.hmac(crypto.sha256(),
+        crypto.hmac(legacy ? crypto.sha1() : crypto.sha256(),
                     key.data(),
                     static_cast<int>(key.size()),
                     reinterpret_cast<const unsigned char*>(input.data()),
@@ -212,36 +236,66 @@ content_md5(const std::string& body) {
 
 using Headers = std::map<std::string, std::string>;
 
-void
-sign(Headers& headers, const std::string& region, std::string canonical) {
+std::tm
+utc_now() {
     const auto now = std::time(nullptr);
     std::tm utc{};
+    if (gmtime_r(&now, &utc) == nullptr) {
+        throw std::runtime_error("OSS timestamp failed");
+    }
+    return utc;
+}
+
+// Some private endpoints only accept V1. Never downgrade on an authentication error.
+void
+sign_v1(Headers& headers, const std::string& method, const std::string& resource) {
+    const auto utc = utc_now();
+    std::ostringstream date;
+    date.imbue(std::locale::classic());
+    date << std::put_time(&utc, "%a, %d %b %Y %H:%M:%S GMT");
+    headers["Date"] = date.str();
+    auto canonical = method + "\n";
+    for (const auto* field : {"content-md5", "content-type", "Date"}) {
+        const auto it = headers.find(field);
+        if (it != headers.end()) {
+            canonical += it->second;
+        }
+        canonical += '\n';
+    }
+    for (const auto& [name, value] : headers) {
+        if (name.starts_with("x-oss-")) {
+            canonical.append(name).append(":").append(value).append("\n");
+        }
+    }
+    const auto mac =
+        sign_hmac(credential("OSS_ACCESS_KEY_SECRET"), canonical + resource, Signature::V1);
+    headers["Authorization"] = "OSS " + credential("OSS_ACCESS_KEY_ID") + ":" + base64_encode(mac);
+}
+
+void
+sign_v4(Headers& headers, const std::string& region, std::string canonical) {
+    const auto utc = utc_now();
     char timestamp[17];
-    if (gmtime_r(&now, &utc) == nullptr ||
-        std::strftime(timestamp, sizeof(timestamp), "%Y%m%dT%H%M%SZ", &utc) == 0) {
+    if (std::strftime(timestamp, sizeof(timestamp), "%Y%m%dT%H%M%SZ", &utc) == 0) {
         throw std::runtime_error("OSS timestamp failed");
     }
     const std::string day(timestamp, 8);
     const std::string scope = day + "/" + region + "/oss/aliyun_v4_request";
     headers["x-oss-content-sha256"] = "UNSIGNED-PAYLOAD";
     headers["x-oss-date"] = timestamp;
-    const auto token = credential("OSS_SESSION_TOKEN", false);
-    if (!token.empty()) {
-        headers["x-oss-security-token"] = token;
-    }
     for (const auto& [name, value] : headers) {
         canonical.append(name).append(":").append(value).append("\n");
     }
     canonical += "\n\nUNSIGNED-PAYLOAD";
     const auto message = std::string("OSS4-HMAC-SHA256\n") + timestamp + "\n" + scope + "\n" +
                          agent::hex_encode(agent::sha256(canonical));
-    auto key = hmac_sha256("aliyun_v4" + credential("OSS_ACCESS_KEY_SECRET"), day);
-    key = hmac_sha256(key, region);
-    key = hmac_sha256(key, "oss");
-    key = hmac_sha256(key, "aliyun_v4_request");
+    auto key = sign_hmac("aliyun_v4" + credential("OSS_ACCESS_KEY_SECRET"), day);
+    key = sign_hmac(key, region);
+    key = sign_hmac(key, "oss");
+    key = sign_hmac(key, "aliyun_v4_request");
     headers["Authorization"] = "OSS4-HMAC-SHA256 Credential=" + credential("OSS_ACCESS_KEY_ID") +
                                "/" + scope +
-                               ",Signature=" + agent::hex_encode(hmac_sha256(key, message));
+                               ",Signature=" + agent::hex_encode(sign_hmac(key, message));
 }
 
 uint64_t
@@ -400,7 +454,7 @@ public:
         }
         const auto prefix = config.prefix.substr(0, config.prefix.find_last_not_of('/') + 1);
         check_path(prefix);
-        prefix_ = "/" + encode_path(prefix) + "/";
+        prefix_ = "/" + prefix + "/";
         const auto endpoint =
             config.endpoint.empty() ? "oss-" + region_ + ".aliyuncs.com" : config.endpoint;
         std::smatch parts;
@@ -527,8 +581,12 @@ private:
             const std::string* body = nullptr,
             const std::string& range = {}) const {
         check_path(key);
-        const auto path = prefix_ + encode_path(key);
+        const auto path = encode_path(prefix_ + key);
         Headers headers;
+        const auto token = credential("OSS_SESSION_TOKEN", false);
+        if (!token.empty()) {
+            headers["x-oss-security-token"] = token;
+        }
         if (body != nullptr) {
             headers["content-type"] = "application/octet-stream";
             headers["content-md5"] = content_md5(*body);
@@ -536,14 +594,19 @@ private:
         if (!range.empty()) {
             headers["x-oss-range-behavior"] = "standard";
         }
-        sign(headers, region_, method + "\n/" + bucket_ + path + "\n" + query + "\n");
+        const auto suffix = query.empty() ? "" : "?" + query;
+        if (version_ == Signature::V1) {
+            sign_v1(headers, method, "/" + bucket_ + prefix_ + key + suffix);
+        } else {
+            sign_v4(headers, region_, method + "\n/" + bucket_ + path + "\n" + query + "\n");
+        }
         if (!range.empty()) {
             headers["Range"] = range;
         }
-        return send(
-            base_ + path + (query.empty() ? "" : "?" + query), method, headers, body, loopback_);
+        return send(base_ + path + suffix, method, headers, body, loopback_);
     }
 
+    const Signature version_{signature_version()};
     std::string bucket_;
     std::string region_;
     std::string prefix_;

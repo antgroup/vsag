@@ -1,7 +1,7 @@
 # Copyright 2026 the vsag project
 # SPDX-License-Identifier: Apache-2.0
 
-"""Loopback OSS server with independent verification of OSS V4 requests."""
+"""Loopback OSS server with independent verification of OSS V4 and V1 requests."""
 
 import base64
 import hashlib
@@ -11,6 +11,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from datetime import datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock, Thread
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
@@ -18,6 +19,23 @@ from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
 
 def signed(request, key):
     headers = {k.lower(): v.strip() for k, v in request.headers.items()}
+    query = parse_qsl(urlsplit(request.path).query, keep_blank_values=True)
+    if headers.get("authorization", "").startswith("OSS "):
+        date = headers.get("date", "")
+        try:
+            if format_datetime(parsedate_to_datetime(date), usegmt=True) != date:
+                return False
+        except ValueError:
+            return False
+        fields = "".join(f"{k}:{v}\n" for k, v in sorted(headers.items()) if k.startswith("x-oss-"))
+        resource = "/test-bucket/" + key
+        if query:
+            resource += "?" + "&".join(f"{k}={v}" if v else k for k, v in sorted(query))
+        message = "\n".join([request.command, headers.get("content-md5", ""),
+                             headers.get("content-type", ""), date, fields + resource])
+        signature = base64.b64encode(hmac.digest(b"test-secret", message.encode(), "sha1")).decode()
+        return hmac.compare_digest(headers["authorization"], "OSS test-id:" + signature)
+
     timestamp = headers.get("x-oss-date", "")
     try:
         day = datetime.strptime(timestamp, "%Y%m%dT%H%M%SZ").strftime("%Y%m%d")
@@ -25,7 +43,6 @@ def signed(request, key):
         return False
     if headers.get("x-oss-content-sha256") != "UNSIGNED-PAYLOAD":
         return False
-    query = parse_qsl(urlsplit(request.path).query, keep_blank_values=True)
     parameters = sorted(quote(k, safe="") + ("=" + quote(v, safe="") if v else "") for k, v in query)
     fields = "".join(f"{k}:{v}\n" for k, v in sorted(headers.items())
                      if k.startswith("x-oss-") or k in ("content-md5", "content-type"))

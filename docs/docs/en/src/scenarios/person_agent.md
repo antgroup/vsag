@@ -30,6 +30,8 @@ pyvsag agent --port 8000
 
 Set `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET` in the process environment. Include `OSS_SESSION_TOKEN` for STS credentials. Use a private prefix with `oss:GetObject` and `oss:PutObject` permissions and support for [AppendObject](https://help.aliyun.com/en/oss/developer-reference/appendobject). The native client derives the endpoint from the region. To override it, use `OSSConfig.endpoint` in Python or `OSS_ENDPOINT` for the CLI. Use HTTPS for remote endpoints. Plain HTTP is limited to `localhost` and `127.0.0.1`. Grant `oss:DeleteObject` on this prefix for cleanup of retired segments and snapshots.
 
+Both clients default to OSS V4 signatures. Only for a legacy endpoint that requires [V1](https://www.alibabacloud.com/help/en/oss/developer-reference/include-signatures-in-the-authorization-header), set `OSS_SIGNATURE_VERSION=v1` before creating the agent. The client keeps that choice for the lifetime of the store. An authentication error never triggers a downgrade.
+
 The service sends `{"model":"my-embedding-model","input":"text"}` to the configured URL and reads `data[0].embedding` from the JSON response. Set `EMBEDDING_API_KEY` if the endpoint requires a bearer token. The service sends text and queries to that endpoint. Credentials stay outside the persisted data.
 
 Try these requests in another terminal. Stop and restart the service with the same settings between the two commands to test recovery.

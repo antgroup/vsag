@@ -30,6 +30,8 @@ pyvsag agent --port 8000
 
 在进程环境中设置 `OSS_ACCESS_KEY_ID` 和 `OSS_ACCESS_KEY_SECRET`。使用 STS 临时凭证时还要设置 `OSS_SESSION_TOKEN`。选择支持 [AppendObject](https://help.aliyun.com/zh/oss/developer-reference/appendobject) 的私有存储空间，给专用前缀授予 `oss:GetObject` 和 `oss:PutObject` 权限。原生客户端根据地域选择访问地址，也可以通过 Python 的 `OSSConfig.endpoint` 或命令行的 `OSS_ENDPOINT` 指定。远程访问使用 HTTPS，明文 HTTP 仅限 `localhost` 和 `127.0.0.1`。清理已合并的旧段和旧快照还需要该前缀的 `oss:DeleteObject` 权限。
 
+Python 和 C++ 默认使用 OSS V4 签名。只有旧端点明确要求 [V1](https://www.alibabacloud.com/help/en/oss/developer-reference/include-signatures-in-the-authorization-header) 时，才需要在创建实例前设置 `OSS_SIGNATURE_VERSION=v1`。实例创建后保持该签名版本，认证失败时不会自动降级。
+
 服务向 `EMBEDDING_URL` 发送 `{"model":"my-embedding-model","input":"文本"}`，从 JSON 响应的 `data[0].embedding` 读取向量。若嵌入服务需要 Bearer 令牌，设置 `EMBEDDING_API_KEY`。写入的原文和检索词会发送给该服务。凭证不会写入记忆数据。
 
 打开另一个终端，先写入一条记忆。用相同配置重启服务后再检索，即可验证恢复效果。

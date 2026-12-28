@@ -28,6 +28,7 @@ def stub():
 
 @pytest.fixture
 def credentials(monkeypatch):
+    monkeypatch.delenv("OSS_SIGNATURE_VERSION", raising=False)
     monkeypatch.setenv("OSS_ACCESS_KEY_ID", "test-id")
     monkeypatch.setenv("OSS_ACCESS_KEY_SECRET", "test-secret")
     monkeypatch.setenv("OSS_SESSION_TOKEN", "test-token")
@@ -321,7 +322,9 @@ def test_writer_to_retired_first_segment_gets_conflict(app_client):
             assert [row["text"] for row in delayed.get("/memories").json()] == ["winner"]
 
 
-def test_default_location_and_credentials(stub, credentials, monkeypatch):
+@pytest.mark.parametrize("version", ["v1", "v4"])
+def test_default_location_and_credentials(stub, credentials, monkeypatch, version):
+    monkeypatch.setenv("OSS_SIGNATURE_VERSION", version)
     monkeypatch.delenv("OSS_SESSION_TOKEN")
     with stub.bucket() as (endpoint, _, requests):
         config = OSSConfig("test-bucket", "cn-hangzhou", endpoint=endpoint)
@@ -331,6 +334,52 @@ def test_default_location_and_credentials(stub, credentials, monkeypatch):
     monkeypatch.delenv("OSS_ACCESS_KEY_SECRET")
     with pytest.raises(ValueError, match="OSS_ACCESS_KEY_SECRET"):
         PersonAgent(oss=OSSConfig("test-bucket", "cn-hangzhou"))
+
+
+@pytest.mark.parametrize("version", ["V1", "v2"])
+def test_unknown_signature_version_rejected(bucket, monkeypatch, version):
+    monkeypatch.setenv("OSS_SIGNATURE_VERSION", version)
+    with pytest.raises(ValueError, match="OSS_SIGNATURE_VERSION"):
+        PersonAgent(oss=bucket.config)
+    assert not bucket.requests
+
+
+def test_no_signature_downgrade_on_rejection(bucket):
+    def reject(request, key, data):
+        return request.error(400, "InvalidArgument")
+
+    bucket.intercept = reject
+    with pytest.raises(RuntimeError, match="400"):
+        PersonAgent(oss=bucket.config).list()
+    assert len(bucket.requests) == 1
+
+
+@pytest.mark.parametrize("version", [None, "v4", "v1"])
+def test_signature_version_is_per_store(bucket, monkeypatch, version):
+    schemes = set()
+
+    def inspect(request, key, data):
+        schemes.add(request.headers["Authorization"].split(" ")[0])
+        if request.command in ("PUT", "POST"):
+            assert request.headers["Content-MD5"]
+            assert request.headers["Content-Type"] == "application/octet-stream"
+
+    bucket.intercept = inspect
+    if version:
+        monkeypatch.setenv("OSS_SIGNATURE_VERSION", version)
+    writer = PersonAgent(oss=bucket.config, segment_events=2, compact_after_segments=1)
+    with monkeypatch.context() as changed:
+        changed.setenv("OSS_SIGNATURE_VERSION", "v4" if version == "v1" else "v1")
+        saved = writer.add_batch([[1, 0], [0, 1]], ids=["one", "two"], texts=["茶", None])
+        writer.wait_for_background(timeout=10)
+        tail = writer.add([1, 1], id="three")
+        writer.wait_for_background(timeout=10)
+    manifest, = (key for key in bucket.objects if key.endswith("/manifest"))
+    bucket.requests.clear()
+    assert PersonAgent(oss=bucket.config).list() == [tail, *saved[::-1]]
+    assert bucket.requests[0] == ("GET", manifest, "bytes=-65")
+    assert len(bucket.requests) == 3  # Manifest suffix, latest snapshot and tail.
+    assert schemes == {"OSS" if version == "v1" else "OSS4-HMAC-SHA256"}
 
 
 def test_reads_and_writes(bucket):
