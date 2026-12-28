@@ -279,6 +279,75 @@ TEST_CASE("Agent accepts only a full batch at the requested offset after timeout
     }
 }
 
+TEST_CASE("Agent keeps the journal available during embedding", "[agent][concurrent]") {
+    auto store = std::make_shared<MemoryStore>();
+    std::promise<void> started;
+    std::promise<void> release;
+    PersonAgentOptions options;
+    options.embed = [&](const std::string&) {
+        started.set_value();
+        if (release.get_future().wait_for(15s) != std::future_status::ready) {
+            throw std::runtime_error("embedding blocked foreground");
+        }
+        return std::vector<float>{1, 0};
+    };
+    PersonAgent agent(store, options);
+
+    SECTION("a query sees its original rows even after replacement and compaction") {
+        SECTION("cached index") {
+            agent.Add({1, 0}, "old");
+            agent.WaitForBackground();
+        }
+        SECTION("cold index") {
+            PersonAgent(store).Add({1, 0}, "old");
+        }
+        auto query = std::async(std::launch::async, [&] { return agent.Search("query"); });
+        REQUIRE(started.get_future().wait_for(5s) == std::future_status::ready);
+        auto foreground = std::async(std::launch::async, [&] {
+            agent.Delete("old");
+            agent.Add({0, 1}, "new");
+            agent.Compact();
+            agent.WaitForBackground();
+            return agent.SearchVector({0, 1});
+        });
+        const auto status = foreground.wait_for(5s);
+        release.set_value();
+        REQUIRE(status == std::future_status::ready);
+        REQUIRE(foreground.get().at(0).memory.id == "new");
+        REQUIRE(query.get().at(0).memory.id == "old");
+        REQUIRE_FALSE(agent.Get("old"));
+        REQUIRE(agent.SearchVector({0, 1}).at(0).memory.id == "new");
+    }
+
+    SECTION("a text write reuses a matching vector committed during embedding") {
+        auto writing = std::async(std::launch::async, [&] { return agent.Remember("tea", "a"); });
+        REQUIRE(started.get_future().wait_for(5s) == std::future_status::ready);
+        auto direct = std::async(std::launch::async, [&] { return agent.Add({0, 1}, "a", "tea"); });
+        const auto status = direct.wait_for(5s);
+        release.set_value();
+        REQUIRE(status == std::future_status::ready);
+        REQUIRE(writing.get().updated_at == direct.get().updated_at);
+        agent.WaitForBackground();
+        REQUIRE(store->appends.size() == 1);
+        REQUIRE(PersonAgent(store).SearchVector({0, 1}).at(0).score > 0.99F);
+    }
+
+    SECTION("a failed refresh cannot redirect a pending write to a missing segment") {
+        auto writing = std::async(std::launch::async, [&] { return agent.Remember("tea", "a"); });
+        REQUIRE(started.get_future().wait_for(5s) == std::future_status::ready);
+        PersonAgent other(store);
+        other.Add({0, 1}, "b");
+        REQUIRE(other.Compact());
+        other.WaitForBackground();
+        const auto segment = store->Key("/segments/");
+        store->objects.erase(segment);
+        REQUIRE_THROWS(agent.List());
+        release.set_value();
+        REQUIRE_THROWS(writing.get());
+        REQUIRE(store->objects.count(segment) == 0);
+    }
+}
+
 TEST_CASE("Agent reads and writes during snapshot upload, then restores only the latest tail",
           "[agent][concurrent]") {
     auto store = std::make_shared<MemoryStore>();
@@ -357,6 +426,8 @@ TEST_CASE("Agent scopes text memories and protects the recovery chain", "[agent]
         return std::vector<float>{1, 0};
     };
     PersonAgent writer(store, options);
+    REQUIRE(writer.Search("empty").empty());
+    REQUIRE(calls == 0);
     writer.Remember("绿茶", "tea");
     writer.Add({0, 1}, "milk", "milk");
     REQUIRE(calls == 1);

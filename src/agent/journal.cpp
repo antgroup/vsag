@@ -80,6 +80,9 @@ parse_record(const std::string& data) {
 namespace {
 constexpr uint64_t POINTER_SIZE = 65;
 constexpr auto RETIRED = "compacted\n";
+constexpr auto INCOMPLETE_JOURNAL =
+    "Incomplete journal data. Stop writers and verify the active segment. "
+    "If damaged, restore it from a verified backup before retrying.";
 
 bool
 has_large_integer(const Json& value) {
@@ -371,6 +374,18 @@ Journal::append_confirmed(const std::string& key,
             // An as-yet unlinked successor must contain only its header.
             return key == key_ || *tail == payload;
         }
+        // A short GET alone cannot establish that an atomic append was torn.
+        // A competing writer may also have committed a shorter, valid batch.
+        if (key == key_ && !tail->empty() && tail->size() < payload.size() &&
+            std::equal(tail->begin(), tail->end(), payload.begin()) &&
+            (!conflict || tail->back() != '\n') && store->Size(key) == offset + tail->size()) {
+            if (tail->back() != '\n') {
+                throw std::runtime_error(INCOMPLETE_JOURNAL);
+            }
+            throw std::runtime_error(
+                "Only a prefix of the journal batch was found. Check the stored IDs before "
+                "retrying with the same IDs.");
+        }
         if (conflict && !successor.empty()) {
             // A retired segment or a short read cannot disprove our seal.
             // Reclaim only if a different verified record won this position.
@@ -397,6 +412,9 @@ Journal::append_confirmed(const std::string& key,
 
 void
 Journal::Commit(const View& changes, const std::string& deleted) {
+    // A refresh during an embedding callback may have followed a seal but failed
+    // to read the successor. Never recreate a missing segment without its header.
+    require(key_ == first_ || position_ != 0, "Missing journal segment header");
     std::string next = digest;
     std::string data;
     for (const auto& row : changes) {
@@ -512,7 +530,7 @@ Journal::replay() {
     if (!data || *data == RETIRED) {
         throw AgentInvalidOffset("segment retired during recovery");
     }
-    require(!data->empty() && data->back() == '\n', "Incomplete journal data");
+    require(!data->empty() && data->back() == '\n', INCOMPLETE_JOURNAL);
     uint64_t cursor = 0;
     if (position_ == 0 && key_ != first_) {
         const auto header = segment_header(digest);

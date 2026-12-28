@@ -105,6 +105,7 @@ curl -fsS http://127.0.0.1:8000/memories/batch \
 - Omitting `ids` generates an ID per row. Omitted text and metadata columns or individual `None` entries (`null` in JSON) reset those fields to null and `{}` respectively. Use stable IDs for retries. Identical records require no new append. Changed records replace the previous value for that ID.
 - The agent refreshes OSS state once per batch and writes all changes in one position-checked journal append. It confirms the full payload before reporting success and scheduling background indexing. After a lost acknowledgement, it checks the complete batch at the original offset. If the outcome remains uncertain, check the IDs before retrying. Rotation, snapshots and index uploads require additional requests.
 - Allow enough memory to encode a batch and keep it within the OSS single-append limit. For larger imports, submit smaller batches. Each call commits independently.
+- `POST /memories/batch` accepts up to 1024 rows by default. Set `VSAG_BATCH_MAX_ROWS` to a positive integer before starting the server. If any column exceeds this limit, the server returns HTTP 422 before calling the agent. Set a request body limit at the gateway to bound the size of individual vectors, text and metadata. The row limit applies only to HTTP.
 
 ## Native C++ API
 
@@ -206,7 +207,9 @@ Stop older writers first. The service reads the original `events` object as the 
 
 ## Failure handling and limits
 
+- The agent serializes embedding callbacks per instance. While a callback runs, vector operations, lookups and compaction can proceed. A text search uses the records visible when it started. If the embedding service returns an invalid vector, the server logs a warning without the input or provider response and returns HTTP 502.
 - A change commits with one position-checked append. On `WriteConflict` or HTTP 409, read the current value before retrying. Check the ID after a timeout. Keep the same model and vector dimension even after deleting all memories.
+- Alibaba Cloud OSS provides [atomic object operations](https://www.alibabacloud.com/help/en/oss/terms-2). A partial readback never confirms a batch. If only complete records are present, check the stored IDs and retry with the same IDs and content. If recovery reports `Incomplete journal data`, stop writers and verify the active segment. Restore a damaged segment from a verified backup that includes all acknowledged writes. The agent never truncates the log automatically.
 - Automatic compaction failures emit a warning. Retry with `compact()` or wait for another rotation. If instances compete to publish, the first manifest append wins and others follow the new manifest. A backlog increases the number of segments to replay after restart.
 - Treat the manifest, latest data snapshot and following segments as durable data. Missing or damaged required objects stop recovery. Protect them from manual changes, deletion and expiration. Allow memory for live rows, older versions referenced by the worker, serialized snapshots and indexes.
 - Cleanup runs after publication. Failed cleanup, interrupted uploads, bucket versioning or older index caches can retain historical data. Logical deletion does not guarantee immediate physical erasure.

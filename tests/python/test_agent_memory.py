@@ -1188,6 +1188,40 @@ def test_batch_timeout_requires_confirmation_of_every_row(store, complete):
     assert create(vector_only=True).list() == recovered
 
 
+@pytest.mark.parametrize("torn", [False, True])
+def test_partial_batch_append_never_acknowledges_or_truncates(store, torn):
+    writer = create(vector_only=True)
+    previous = writer.add([1, 0], id="old")
+    writer.wait_for_background(timeout=10)
+    vectors, ids = [[1, 0], [0, 1]], ["a", "b"]
+    append = store.append
+
+    def partial_append(key, offset, data):
+        first, second = data.splitlines(keepends=True)
+        append(key, offset, first + (second[:10] if torn else b""))
+        raise TimeoutError("append interrupted")
+
+    message = "Stop writers" if torn else "Check the stored IDs"
+    with patch.object(store, "append", partial_append), pytest.raises(RuntimeError, match=message):
+        writer.add_batch(vectors, ids)
+
+    saved = store.objects.copy()
+    restarted = create(vector_only=True)
+    if torn:
+        for agent in (writer, restarted):
+            with pytest.raises(RuntimeError, match="restore.*verified backup"):
+                agent.add_batch(vectors, ids)
+        assert store.objects == saved
+        return
+
+    # The first record is complete. Replay verifies it and a retry adds only the missing row.
+    assert [row["id"] for row in restarted.list()] == ["a", "old"]
+    rows = writer.add_batch(vectors, ids)
+    assert restarted.list() == [*rows[::-1], previous]
+    events = next(value for key, value in store.objects.items() if key.endswith("/events"))
+    assert events.count(b"\n") == 3
+
+
 def test_journal_damage_fails_closed(store):
     agent = create()
     agent.upsert("绿茶")

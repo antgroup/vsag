@@ -98,6 +98,7 @@ public:
         worker_.join();
     }
 
+    // Never hold mutex while waiting for embed_mutex_ or running user code.
     [[nodiscard]] std::vector<float>
     Embed(const std::string& text) const {
         check_text(text);
@@ -112,8 +113,23 @@ public:
 
     std::vector<AgentMemory>
     Write(std::vector<agent::Row> batch, bool embed = false) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         journal.Refresh();
+        if (embed) {
+            // Remember supplies a single text row. A metadata-only update needs no callback.
+            auto& row = batch.front();
+            if (!row.info.text) {
+                throw std::invalid_argument("Text is required for embedding");
+            }
+            const auto old = journal.Find(row.info.id);
+            if (!old || old->info.text != row.info.text) {
+                lock.unlock();
+                row.vector = Embed(row.info.text.value());
+                lock.lock();
+            }
+        }
+        // Read the current rows and dimension after embedding. Commit checks the OSS
+        // append position for writes from other instances.
         agent::View changes;
         std::vector<AgentMemory> result;
         result.reserve(batch.size());
@@ -122,11 +138,8 @@ public:
             auto& info = row.info;
             const auto old = journal.Find(info.id);
             const bool same_text = old && old->info.text == info.text;
-            if (embed) {
-                if (!info.text) {
-                    throw std::invalid_argument("Text is required for embedding");
-                }
-                row.vector = same_text ? old->vector : Embed(info.text.value());
+            if (embed && same_text) {
+                row.vector = old->vector;
             }
             check_dimension(journal.dim, row.vector.size());
             if (same_text && old->info.metadata == info.metadata && old->vector == row.vector) {
@@ -222,16 +235,21 @@ public:
         if (journal.rows.empty()) {
             return {};
         }
+        // Pin the rows, dimension and digest from one refresh before the callback.
+        const auto dim = journal.dim;
+        auto index = index_;
+        const bool cold = !index;
+        const bool rebuild = cold || index->digest != journal.digest;
+        if (rebuild) {
+            index = std::make_shared<agent::MemoryIndex>(journal.digest, journal.Capture());
+        }
+        lock.unlock();
         std::vector<float> embedded;
         if (text != nullptr) {
             embedded = Embed(*text);
-            check_dimension(journal.dim, embedded.size());
+            check_dimension(dim, embedded.size());
         }
-        auto index = index_;
-        if (!index || index->digest != journal.digest) {
-            const bool cold = !index;
-            index = std::make_shared<agent::MemoryIndex>(journal.digest, journal.Capture());
-            lock.unlock();
+        if (rebuild) {
             bool loaded = false;
             if (cold) {
                 try {
@@ -243,7 +261,7 @@ public:
             if (!loaded) {
                 index->Build();
             }
-            lock.lock();
+            std::lock_guard<std::mutex> guard(mutex);
             if (journal.digest == index->digest && (!index_ || index_->digest != index->digest)) {
                 index_ = index;
                 if (!loaded) {
@@ -252,7 +270,6 @@ public:
                 }
             }
         }
-        lock.unlock();
         return index->Search(text == nullptr ? vector : embedded, k, filter);
     }
 
