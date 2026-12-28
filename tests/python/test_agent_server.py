@@ -25,6 +25,7 @@ def test_agent_help_without_extras(monkeypatch, capsys):
     help_text = capsys.readouterr().out
     assert "vector-only" in help_text and "EMBEDDING_URL" in help_text
     assert all(key in help_text for key in LOG_LIMITS)
+    assert "VSAG_BATCH_MAX_ROWS" in help_text
     assert main(["agent", "--port", "65536"]) == 2
 
 
@@ -94,6 +95,29 @@ def test_batch_dispatches_once_with_optional_columns(client_type):
         store.add_batch.assert_called_with(vectors, ids=None, texts=None, metadatas=None)
         store.add.assert_not_called()
         store.upsert.assert_not_called()
+
+
+@pytest.mark.parametrize("limit", [None, 2])
+def test_batch_row_limit_before_dispatch(client_type, monkeypatch, limit):
+    if limit is None:
+        monkeypatch.delenv("VSAG_BATCH_MAX_ROWS", raising=False)
+        limit = 1024
+    else:
+        monkeypatch.setenv("VSAG_BATCH_MAX_ROWS", str(limit))
+    store = Mock(spec=agent.PersonAgent)
+    store.add_batch.return_value = []
+    path = "/memories/batch"
+    vectors = [[1, 0, 0]] * limit
+    with client_type(agent.create_app(store)) as client:
+        for key, value in (("vectors", [1]), ("ids", "private"), ("texts", "private"),
+                           ("metadatas", {"private": True})):
+            body = {"vectors": vectors, key: [value] * (limit + 1)}
+            response = client.post(path, json=body)
+            assert response.status_code == 422
+            assert response.json() == {"detail": "Invalid request"}
+        store.add_batch.assert_not_called()
+        assert client.post(path, json={"vectors": vectors}).status_code == 200
+        store.add_batch.assert_called_once_with(vectors, ids=None, texts=None, metadatas=None)
 
 
 def test_batch_rejects_invalid_types_and_redacts_errors(client_type):
@@ -170,6 +194,25 @@ def test_rejects_foreign_origin_and_redacts_errors(client_type):
         for status in (422, 409, 502):
             response = client.post("/memories", json=body)
             assert response.status_code == status and "private" not in response.text
+
+
+@pytest.mark.parametrize("vector, hint", [
+    (["private-provider"], "numeric"), ([0, 0], "norm"), ([1, 2, 3], "dimension"),
+])
+def test_invalid_embeddings_log_only_a_redacted_hint(client_type, caplog, vector, hint):
+    from test_agent_memory import Store, host_store
+
+    with host_store(Store()):
+        store = agent.PersonAgent(lambda text: vector, agent.OSSConfig("demo", "cn-hangzhou"))
+        store.add([1, 0], id="one")
+        with client_type(agent.create_app(store)) as client:
+            for path, key in (("/memories", "text"), ("/search", "query")):
+                caplog.clear()
+                response = client.post(path, json={key: "private-request"})
+                assert response.status_code == 502
+                assert response.json() == {"detail": "Backend failure"}
+                assert "Invalid embedding vector" in caplog.text and hint in caplog.text
+                assert "private" not in caplog.text
 
 
 def test_agent_cli(client_type, monkeypatch, capsys):
@@ -253,8 +296,11 @@ def test_agent_cli_vector_only(client_type, monkeypatch, model):
     ("VSAG_LOG_SEGMENT_BYTES", "0"),
     ("VSAG_LOG_SEGMENT_EVENTS", "-1"),
     ("VSAG_COMPACT_AFTER_SEGMENTS", "1.5"),
+    ("VSAG_BATCH_MAX_ROWS", "0"),
+    ("VSAG_BATCH_MAX_ROWS", "-1"),
+    ("VSAG_BATCH_MAX_ROWS", "1.5"),
 ])
-def test_invalid_log_limit_blocks_startup(client_type, monkeypatch, key, value):
+def test_invalid_limit_blocks_startup(client_type, monkeypatch, key, value):
     uvicorn = pytest.importorskip("uvicorn")
     run = Mock()
     monkeypatch.setattr(uvicorn, "run", run)

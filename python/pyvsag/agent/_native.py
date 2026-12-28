@@ -93,6 +93,9 @@ def _check(error, errors=None, *, text=False):
         raise TimeoutError(message)
     if code == lib.VSAG_INVALID_ARGUMENT:
         if text:
+            logging.getLogger(__name__).warning(
+                "Invalid embedding vector. Check the dimension against the stored collection."
+            )
             raise ValueError(f"Invalid vector from the embedding service. {message}")
         raise AgentInputError(message)
     raise RuntimeError(message)

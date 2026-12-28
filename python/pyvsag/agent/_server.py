@@ -16,12 +16,22 @@ def create_app(agent, *, token=None):
     from fastapi import FastAPI, HTTPException, Response
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse
-    from pydantic import BaseModel, StrictFloat, StrictInt, StrictStr
+    from pydantic import BaseModel, StrictFloat, StrictInt, StrictStr, conlist
     from starlette.concurrency import run_in_threadpool
 
     from . import AgentInputError, WriteConflict
 
     Vector = list[StrictInt | StrictFloat]
+    limit = os.getenv("VSAG_BATCH_MAX_ROWS", "1024")
+    if not limit.isdecimal() or int(limit) < 1:
+        raise ValueError("VSAG_BATCH_MAX_ROWS must be a positive integer")
+    max_rows = min(int(limit), sys.maxsize)
+
+    def column(item):
+        # Constrain only the outer list, not the individual vector dimensions.
+        if hasattr(BaseModel, "model_validate"):
+            return conlist(item, max_length=max_rows)
+        return conlist(item, max_items=max_rows)  # Pydantic 1
 
     class Memory(BaseModel, extra="forbid", allow_inf_nan=False):
         id: StrictStr | None = None
@@ -35,10 +45,10 @@ def create_app(agent, *, token=None):
         text: StrictStr | None = None
 
     class VectorBatch(BaseModel, extra="forbid", allow_inf_nan=False):
-        vectors: list[Vector]
-        ids: list[StrictStr] | None = None
-        texts: list[StrictStr | None] | None = None
-        metadatas: list[dict | None] | None = None
+        vectors: column(Vector)
+        ids: column(StrictStr) | None = None
+        texts: column(StrictStr | None) | None = None
+        metadatas: column(dict | None) | None = None
 
     class Search(BaseModel, extra="forbid", allow_inf_nan=False):
         k: StrictInt = 5
@@ -180,7 +190,8 @@ def main(argv=None, *, prog="pyvsag agent"):
                "omit EMBEDDING_URL and optionally set EMBEDDING_MODEL (defaults to 'default'). "
                "Optional settings include OSS_PREFIX, "
                "OSS_ENDPOINT, OSS_SESSION_TOKEN, EMBEDDING_API_KEY, VSAG_USER_ID, "
-               "VSAG_AGENT_ID and VSAG_AGENT_TOKEN. Optional log limits are positive integers. "
+               "VSAG_AGENT_ID and VSAG_AGENT_TOKEN. Batch and log limits are positive integers. "
+               "VSAG_BATCH_MAX_ROWS defaults to 1024 per HTTP batch. "
                "VSAG_LOG_SEGMENT_BYTES defaults to 4194304, VSAG_LOG_SEGMENT_EVENTS to 1024 "
                "and VSAG_COMPACT_AFTER_SEGMENTS to 4.",
     )
@@ -206,7 +217,8 @@ def main(argv=None, *, prog="pyvsag agent"):
         return 2
     except Exception:
         # Keep credentials and HTTP configuration out of logs.
-        print(f"{prog} received an invalid OSS, log or embedding configuration", file=sys.stderr)
+        print(f"{prog} received an invalid OSS, batch, log or embedding configuration",
+              file=sys.stderr)
         return 2
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
     return 0

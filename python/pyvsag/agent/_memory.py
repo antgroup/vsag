@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import sys
@@ -99,6 +100,9 @@ def _embed_vector(embed, text):
         return _vector(result)
     except AgentInputError as exc:
         # Bad provider responses are backend errors, not invalid HTTP input.
+        logging.getLogger(__name__).warning(
+            "Invalid embedding vector. Expected a numeric vector with a finite, nonzero norm."
+        )
         raise ValueError(f"Invalid vector from the embedding service. {exc}") from exc
 
 
