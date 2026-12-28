@@ -22,6 +22,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <tuple>
 
@@ -338,7 +339,7 @@ public:
     }
 
     void
-    Deserialize(StreamReader& reader);
+    Deserialize(StreamReader& reader, std::optional<uint64_t> logical_count = std::nullopt);
 
     void
     Resize(uint64_t new_size) {
@@ -485,9 +486,9 @@ private:
     // Body of RebuildActivePaddingLabelIds(). Callers hold delete_ids_mutex_ and
     // storage_mutex_ exclusively: the padding set is also read under storage alone.
     void
-    RebuildActivePaddingLabelIdsLocked() {
+    RebuildActivePaddingLabelIdsLocked(std::optional<uint64_t> logical_count = std::nullopt) {
         active_padding_label_ids_.clear();
-        for (InnerIdType id = 0; id < label_table_.size(); ++id) {
+        for (InnerIdType id = 0; id < logical_count.value_or(label_table_.size()); ++id) {
             if (label_table_[id] == -1 && deleted_ids_.count(id) == 0) {
                 active_padding_label_ids_.insert(id);
             }

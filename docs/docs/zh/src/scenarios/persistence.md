@@ -368,6 +368,8 @@ int main() {
 
 ## 约束与版本兼容性
 
+保存带标记删除的非 MCI HGraph 快照前，请先升级读取端。LazyHGraph 的图阶段同样适用。旧版读取端加载普通快照后可能重新返回已删除的记录，或因无法识别关键块 `hgraph_deleted_ids` 而拒绝流式快照。若旧快照缺少删除标记，请重放删除记录或用有效数据重建。v0.14 格式不支持保存带标记删除的索引。
+
 - **`Deserialize*` 要求目标为空索引（`ErrorType::INDEX_NOT_EMPTY`）**：`Deserialize`、`DeserializeStreaming` 与 `ParallelDeserialize` 在目标索引非空时直接返回 `INDEX_NOT_EMPTY`，且要求创建空索引时的 `dtype`、`metric_type`、`dim` 与量化配置同序列化文件一致。若希望由加载器根据文件元数据自动构造索引，请使用静态方法 `Index::Load`（C++ 流式格式）或 `pyvsag.Index.from_file`（Python HGraph footer 格式）。
 - **`tl::expected<void, Error>` 返回值判空**：`Serialize(ostream)`、`Serialize(WriteFuncType)`、`Serialize(SerializeWriter&)`、`SerializeStreaming`、`Deserialize`、`DeserializeStreaming` 与 `ParallelDeserialize` 返回 `tl::expected<void, Error>`，请通过 `.has_value()` 或布尔转换检查错误，切勿对其调用 `.value()`。
 - **持久化与加载期间禁止并发写操作**：执行序列化或反序列化期间不得并发调用 `Build`、`Add`、`Remove` 或 `Update*`（并发读写契约与 `SetImmutable()` 只读冻结见[索引生命周期与增量更新](index_lifecycle.md)）。

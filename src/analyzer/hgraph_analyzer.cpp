@@ -1204,6 +1204,7 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
         reasoning_request.query_ = query;
         reasoning_request.topk_ = topk_;
         reasoning_request.params_str_ = request.params_str_;
+        reasoning_request.enable_filter_ = filter_ != nullptr;
         reasoning_request.filter_ = filter_;
         reasoning_request.threshold_ = threshold;
         reasoning_request.expected_labels_.assign(eligible.begin(), eligible.end());
@@ -1256,6 +1257,7 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
             probe_request.query_ = query;
             probe_request.topk_ = static_cast<int64_t>(pool_size);
             probe_request.params_str_ = pool_probe_params;
+            probe_request.enable_filter_ = filter_ != nullptr;
             probe_request.filter_ = filter_;
             probe_request.threshold_ = threshold;
             const DatasetPtr pool_result = hgraph_->SearchWithRequest(probe_request);

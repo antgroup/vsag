@@ -367,6 +367,8 @@ int main() {
 
 ## Constraints and compatibility
 
+Upgrade readers before writing non-MCI HGraph snapshots with marked deletions. This also applies to the graph phase of LazyHGraph. Older readers may expose deleted rows in ordinary snapshots or reject the critical `hgraph_deleted_ids` streaming block. If an old snapshot omitted deletion marks, replay the deletions or rebuild from live rows. The v0.14 writer rejects indexes with marked deletions.
+
 - **Empty target index required (`ErrorType::INDEX_NOT_EMPTY`)**: `Deserialize`, `DeserializeStreaming`, and `ParallelDeserialize` fail with `INDEX_NOT_EMPTY` if the target index already holds vectors, and require build parameters (`dtype`, `metric_type`, `dim`, quantizer layout) compatible with the serialized artifact. Use static `Index::Load` (streaming C++) or `pyvsag.Index.from_file` (footer HGraph Python) when you want the loader to construct the index from stored metadata.
 - **Check `.has_value()` on void persistence results**: `Serialize(ostream)`, `Serialize(WriteFuncType)`, `Serialize(SerializeWriter&)`, `SerializeStreaming`, `Deserialize`, `DeserializeStreaming`, and `ParallelDeserialize` return `tl::expected<void, Error>` (which provides `.has_value()` and `operator bool()`, not `.value()`).
 - **No concurrent mutation during `Serialize*` or `Deserialize*`**: Ensure no `Build`, `Add`, `Remove`, or `Update*` call runs concurrently while serializing or restoring an index (see [Index Lifecycle and Updates](index_lifecycle.md) for concurrency contracts and `SetImmutable()`).

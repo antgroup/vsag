@@ -411,6 +411,47 @@ TEST_CASE("CorruptingFrameReader preserves the prefix when truncating",
     }
 }
 
+TEST_CASE("HGraph parallel restore preserves marked labels without MCI",
+          "[ut][hgraph][serialize][parallel_deserialize][remove]") {
+    const std::string mode = GENERATE("compressed", "chunked", "sequential", "probe");
+    CAPTURE(mode);
+    auto data = MakeTestData(8, 96);
+    auto params = MakeHGraphJson();
+    params["graph_type"].SetString("nsw");
+    params["use_mci"].SetBool(false);
+    auto index = MakeHGraphIndex(MakeCommonParam(data.dim), params);
+    REQUIRE(index->Build(MakeDataset(data)).has_value());
+    REQUIRE(index->Remove({0, 2, 4}, vsag::RemoveMode::MARK_REMOVE).value() == 3);
+    auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, MakeThreadPool(4)), params);
+    if (mode == "compressed") {
+        FrameSerializeWriter writer;
+        REQUIRE(index->Serialize(writer, 512).has_value());
+        FrameMemoryReader reader(writer.buffer_);
+        REQUIRE(loaded->ParallelDeserialize(reader).has_value());
+    } else if (mode == "probe") {
+        std::ostringstream writer;
+        REQUIRE(index->Serialize(writer).has_value());
+        PlainMemoryReader reader(writer.str());
+        REQUIRE(loaded->ParallelDeserialize(reader).has_value());
+    } else {
+        BufferSerializeWriter writer;
+        REQUIRE(index->Serialize(writer, 512).has_value());
+        if (mode == "sequential") {
+            std::istringstream reader(writer.buffer_);
+            REQUIRE(loaded->Deserialize(reader).has_value());
+        } else {
+            PlainMemoryReader reader(writer.buffer_);
+            REQUIRE(loaded->ParallelDeserialize(reader).has_value());
+        }
+    }
+    REQUIRE(loaded->GetNumElements() == data.count - 3);
+    REQUIRE(loaded->GetNumberRemoved() == 3);
+    REQUIRE(loaded->CheckIdExist(1));
+    REQUIRE_FALSE(loaded->CheckIdExist(0));
+    REQUIRE(loaded->Remove({0, 2, 4}, vsag::RemoveMode::MARK_REMOVE).value() == 0);
+    RequireSameKnnResults(index, loaded, data);
+}
+
 TEST_CASE("HGraph ParallelDeserialize Compressed Chunked Round-Trip",
           "[ut][hgraph][parallel_deserialize]") {
     auto data = MakeTestData(32, 500);
