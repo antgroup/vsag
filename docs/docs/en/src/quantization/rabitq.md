@@ -147,6 +147,23 @@ On [BruteForce](../indexes/brute_force.md), `"base_quantization_type": "rabitq"`
 
 During training, RaBitQ prepares a random orthogonal rotation (or a fixed Fast Hadamard Transform when `rabitq_use_fht: true`, optionally preceded by PCA when `rabitq_pca_dim > 0`) so coordinate energy is distributed evenly across axes. Each rotated vector is quantized into 1-bit hyperplane signs (`ceil(dim / 8)` code bytes) or `[2, 8]`-bit grid levels alongside compact norm and error-correction scalars. Multi-bit builds (`fast_encode_rabitq: true`) initialize codes with lattice quantization and refine them in fixed CAQ rounds, accelerating HGraph and Pyramid graph construction with temporary scalar SIMD distances before packing final bit planes. At query time, bitwise popcount or byte lookup-table SIMD kernels compute unbiased inner-product and distance estimates, while `use_reorder: true` removes binary quantization noise on the final top-k candidates.
 
+## PCA scoring and snapshot compatibility
+
+When internal PCA reduces the dimension, the default `ip` and `cosine` scores use
+the retained subspace. For the centered transform `T(x) = P(x - mean)`, the query
+and base norms are both computed from `T(x) - T(0) = Px`. Changing only a discarded
+coordinate leaves the score unchanged when the projection stays the same.
+
+Newly trained [RaBitQ Split](rabitq_split.md) models and standard RaBitQ models
+with PCA reduction and `ip` or `cosine` store a 16-byte version header per model.
+The per-vector code size stays the same. These models use true residual lengths,
+including zero at the centroid.
+
+Upgrade all readers before saving new models. When loading an unversioned index,
+queries and subsequent inserts keep the original norm convention, including the
+input prefix norm for PCA. Rebuild the index to use the corrected scores. Only
+merge shards trained with the same model and norm convention.
+
 ## Constraints and pitfalls
 
 - **Always pair 1-bit codes with reranking:** standalone 1-bit distances carry high variance; enable `use_reorder: true` with `"fp16"`, `"fp32"`, or [`x+y` split](rabitq_split.md) supplement bits unless 1-bit recall has been validated on your dataset.
