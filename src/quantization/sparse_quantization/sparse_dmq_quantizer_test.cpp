@@ -342,6 +342,36 @@ TEST_CASE("SparseDmqQuantizer retrieval policies preserve an empty vocabulary",
     }
 }
 
+TEST_CASE("SparseDmqQuantizer keeps extreme retrieval scales finite", "[ut][SparseDmqQuantizer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    uint32_t ids[] = {2, 4, 7};
+    constexpr float high = std::numeric_limits<float>::max() / 8;
+    float weights[] = {0.0F, high, high};
+    SparseVector row{3, ids, weights};
+    SparseDmqQuantizer model(32, allocator.get(), std::numeric_limits<uint32_t>::max());
+    REQUIRE(model.TrainImpl(reinterpret_cast<const float*>(&row), 1));
+    const uint64_t offsets[] = {0, model.GetEncodedSize(row)};
+    std::vector<uint8_t> bytes(offsets[1]);
+    // Compress the first 240 intervals so that fitting both peaks to the
+    // body would need a scale greater than FLT_MAX.
+    std::stringstream in;
+    in << "1 0 16 ";
+    for (int i = 0; i <= 240; ++i) in << i / 5000.0F << ' ';
+    constexpr float start = 240.0F / 5000.0F;
+    for (int i = 1; i <= 15; ++i) in << start + (1 - start) * i / 15 << ' ';
+    for (int i = 0; i < 1920; ++i) in << "1 ";
+    const auto* policy = GENERATE("strict", "dual");
+    model.EncodeRetrievalBatch(&row, 1, offsets, bytes.data(), in, policy);
+    float unit = 1.0F;
+    SparseVector query{1, ids + 1, &unit};
+    auto computer = model.FactoryComputer();
+    computer->SetQuery(reinterpret_cast<const float*>(&query));
+    float distance = 0.0F;
+    computer->ComputeDist(bytes.data(), &distance);
+    REQUIRE(std::isfinite(distance));
+    REQUIRE(distance == 1.0F - high);
+}
+
 TEST_CASE("SparseDmqQuantizer dual reuses a zero-weight slot for a second code",
           "[ut][SparseDmqQuantizer]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();

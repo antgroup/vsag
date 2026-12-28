@@ -87,6 +87,8 @@ encode(const float* x, const float* w, int n, const Model& model) {
     std::vector<float> z(n);
     for (int i = 0; i < n; i++) z[i] = (x[i] - *l) / span;
     double best = 1e100;
+    // The min-max fit is the fallback for search(). A normalized trial can
+    // have low loss but overflow when converted to the stored FP32 scale.
     float bestb = 0, besta = 1;
     constexpr int keep = 4;
     struct Trial {
@@ -143,7 +145,7 @@ encode(const float* x, const float* w, int n, const Model& model) {
                 suu += weight * t * t;
                 sux += weight * v * t;
             }
-            if (loss < best) {
+            if (loss < best && std::isfinite(span * a) && std::isfinite(*l + span * b)) {
                 best = loss;
                 bestb = b;
                 besta = a;
