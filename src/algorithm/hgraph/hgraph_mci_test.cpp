@@ -1401,7 +1401,7 @@ TEST_CASE("HGraph MCI one-bit dispatch shares HGraph scoring and same-base reord
     build["rabitq_bits_per_dim_precise"].SetInt(7);
     build["base_io_type"].SetString("block_memory_io");
     build["use_reorder"].SetBool(configured_reorder);
-    // The 1.0 MCI builder needs pair distances, which RaBitQ alone does not implement.
+    // Keep raw vectors here to exercise the legacy precise MCI scoring path.
     build["store_raw_vector"].SetBool(true);
     auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
     REQUIRE(index->Build(make_dataset(ids, vectors, 0, total, dim)).has_value());
@@ -1503,6 +1503,153 @@ TEST_CASE("HGraph MCI one-bit dispatch shares HGraph scoring and same-base reord
             REQUIRE(result.value()->GetIds()[i] == refined.value()->GetIds()[i]);
             REQUIRE(result.value()->GetDistances()[i] == refined.value()->GetDistances()[i]);
         }
+    }
+}
+
+TEST_CASE("HGraph MCI can append split RaBitQ codes without raw vectors",
+          "[ut][hgraph][mci][mci_split_add][incremental_retirement]") {
+#ifdef HAVE_LIBAIO
+    const bool disk = GENERATE(false, true);
+#else
+    constexpr bool disk = false;
+#endif
+    CAPTURE(disk);
+    constexpr int64_t total = 12;
+    constexpr int64_t dim = 64;
+    std::vector<int64_t> labels(total);
+    std::iota(labels.begin(), labels.end(), 100);
+    // Distinct equidistant vectors form one maximal clique, with a unique nearest self-match.
+    std::vector<float> vectors(total * dim, 0.0F);
+    for (int64_t row = 0; row < total; ++row) {
+        vectors[row * dim + row] = 1.0F;
+    }
+    auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+    auto build = config["index_param"];
+    build["graph_type"].SetString("nsw");
+    build["max_degree"].SetInt(16);
+    build["ef_construction"].SetInt(32);
+    build["build_thread_count"].SetInt(1);
+    build["use_mci"].SetBool(true);
+    build["mci_mcs"].SetInt(16);
+    build["mci_alpha"].SetFloat(2.0F);
+    build["mci_clique_retirement_interval"].SetInt(1);
+    build["base_quantization_type"].SetString("rabitq");
+    build["precise_quantization_type"].SetString("rabitq");
+    build["rabitq_bits_per_dim_base"].SetInt(3);
+    build["rabitq_bits_per_dim_precise"].SetInt(5);
+    build["base_io_type"].SetString("block_memory_io");
+    build["store_raw_vector"].SetBool(false);
+    build["use_reorder"].SetBool(true);
+    if (disk) {
+        build["base_supplement_io_type"].SetString("async_io");
+        build["base_supplement_file_path"].SetString(
+            (std::filesystem::temp_directory_path() /
+             ("vsag-split-add-" +
+              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())))
+                .string());
+    }
+
+    SECTION("Bootstrap with more neighbors than fit in the candidate pool") {
+        const bool use_pca = GENERATE(false, true);
+        CAPTURE(use_pca);
+        if (use_pca) {
+            build["rabitq_pca_dim"].SetInt(32);
+        }
+        build["mci_mcs"].SetInt(4);
+        auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
+        REQUIRE(index->Train(make_dataset(labels, vectors, 0, total, dim)).has_value());
+        REQUIRE(index->Add(make_dataset(labels, vectors, 0, 1, dim)).has_value());
+        REQUIRE_FALSE(vsag::HGraphMCITestAccess::GetCliques(index)->HasCliqueIndex(1));
+        // Rebuild over all rows without source vectors. PCA forbids Decode on stored rows.
+        auto batch = index->Add(make_dataset(labels, vectors, 1, total - 1, dim));
+        REQUIRE(batch.has_value());
+        REQUIRE(batch.value().empty());
+        REQUIRE(index->GetNumElements() == total);
+        REQUIRE(vsag::HGraphMCITestAccess::GetCliques(index)->HasCliqueIndex(total));
+        REQUIRE(vsag::JsonType::Parse(index->GetStats())["mci_covered_nodes"].GetInt() == total);
+    }
+
+    SECTION("Single Add after reloading a partial index") {
+        const bool scalar = GENERATE(false, true);
+        CAPTURE(scalar);
+        build["mci_rabitq_scalar_cache"].SetBool(scalar);
+        const auto json = config.Dump();
+        auto index = vsag::Factory::CreateIndex("hgraph", json).value();
+        REQUIRE(index->Train(make_dataset(labels, vectors, 0, total, dim)).has_value());
+        REQUIRE(index->GetNumElements() == 0);
+        for (int64_t row = 0; row < total; ++row) {
+            CAPTURE(row);
+            auto added = index->Add(make_dataset(labels, vectors, row, 1, dim));
+            REQUIRE(added.has_value());
+            REQUIRE(added.value().empty());
+            if (row + 1 == total / 2) {
+                std::stringstream snapshot;
+                REQUIRE(index->Serialize(snapshot).has_value());
+                index.reset();
+                index = vsag::Factory::CreateIndex("hgraph", json).value();
+                REQUIRE(index->Deserialize(snapshot).has_value());
+                REQUIRE(index->GetNumElements() == row + 1);
+                const auto stats = vsag::JsonType::Parse(index->GetStats());
+                REQUIRE(stats["mci_add_candidate_reuse_count"].GetUint64() == 0);
+            }
+        }
+        const auto base = vsag::HGraphMCITestAccess::GetBaseCodes(index);
+        REQUIRE(vsag::HGraphMCITestAccess::GetPreciseCodes(index) == base);
+        REQUIRE(base->InMemory() == not disk);
+        const auto visible = visible_cliques(*vsag::HGraphMCITestAccess::GetCliques(index), total);
+        REQUIRE(visible.entrances == CliqueRows(total, {0}));
+
+        const std::vector<int64_t> valid{labels[0], labels[3], labels[8], labels.back()};
+        auto filter = std::make_shared<HalfRatioAllValidFilter>(valid);
+        auto result = index->KnnSearch(make_dataset(labels, vectors, total - 1, 1, dim),
+                                       valid.size(),
+                                       R"({"hgraph":{"ef_search":16,"use_mci":true,
+                                       "hgraph_valid_ratio_threshold":1.0,
+                                       "mci_seed_ratio":0.1,"mci_seed_coverage":0.0,
+                                       "mci_use_memory_quantization":true,
+                                       "rabitq_one_bit_search":true,"enable_reorder":true}})",
+                                       filter);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == valid.size());
+        const auto* ids = result.value()->GetIds();
+        REQUIRE(ids[0] == labels.back());
+        std::vector<int64_t> found(ids, ids + valid.size());
+        std::sort(found.begin(), found.end());
+        REQUIRE(found == valid);
+        const auto stats = vsag::JsonType::Parse(result.value()->GetStatistics());
+        REQUIRE(stats["mci_hybrid_route"].GetString() == "mci");
+        REQUIRE(stats["mci_seed_count"].GetInt() == 1);
+        REQUIRE(stats["hops"].GetInt() == 1);
+        REQUIRE(stats["rabitq_filter_count"].GetInt() > 0);
+        REQUIRE(stats["reorder_distance_count"].GetInt() > 0);
+        const auto index_stats = vsag::JsonType::Parse(index->GetStats());
+        const auto reused = index_stats["mci_add_candidate_reuse_count"].GetUint64();
+        if (disk) {
+            REQUIRE(reused == 0);
+        } else {
+            REQUIRE(reused > 0);
+            REQUIRE(reused <= total / 2);
+        }
+        const auto before_freeze = base->GetMemoryUsage();
+        REQUIRE(index->SetImmutable().has_value());
+        if (scalar and not disk) {
+            REQUIRE(base->GetMemoryUsage() < before_freeze);
+        } else {
+            REQUIRE(base->GetMemoryUsage() == before_freeze);
+        }
+    }
+
+    SECTION("Too small an insertion beam keeps the KNN fallback") {
+        build["mci_mcs"].SetInt(64);
+        build["mci_rabitq_scalar_cache"].SetBool(true);
+        auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
+        REQUIRE(index->Train(make_dataset(labels, vectors, 0, total, dim)).has_value());
+        for (int64_t row = 0; row < total; ++row) {
+            REQUIRE(index->Add(make_dataset(labels, vectors, row, 1, dim)).has_value());
+        }
+        const auto stats = vsag::JsonType::Parse(index->GetStats());
+        REQUIRE(stats["mci_add_candidate_reuse_count"].GetUint64() == 0);
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
     }
 }
 

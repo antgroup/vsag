@@ -27,7 +27,9 @@
 #include "../mci/mci_coverage.h"
 #include "../mci/mci_local_builder.h"
 #include "../mci/mci_seed_clique.h"
+#include "datacell/code_slot_flatten_adapter.h"
 #include "datacell/graph_interface.h"
+#include "datacell/rabitq_split_datacell.h"
 #include "datacell/sparse_graph_datacell_parameter.h"
 #include "hgraph.h"
 #include "hgraph_storage_state.h"
@@ -1069,7 +1071,12 @@ HGraph::build_mci_clique_index(const void* vectors) {
     Vector<Vector<float>> decoded_queries(this->allocator_);
     const float* contiguous_vectors = nullptr;
     uint64_t contiguous_stride = 0;
-    if (use_hgraph_knng) {
+    // Split rows can be scored directly by ID. In particular, PCA-reduced codes cannot
+    // reconstruct the original query when an Add has to rebuild MCI over earlier rows.
+    const bool use_split_pairs = use_hgraph_knng and vectors == nullptr and
+                                 dynamic_cast<const RaBitQSplitDataCellBase*>(
+                                     GetCodeSlotPhysicalFlatten(precise_codes).get()) != nullptr;
+    if (use_hgraph_knng and not use_split_pairs) {
         if (vectors == nullptr) {
             CHECK_ARGUMENT(this->data_type_ == DataTypes::DATA_TYPE_FLOAT,
                            "hgraph mci requires source vectors for non-float input");
@@ -1084,6 +1091,45 @@ HGraph::build_mci_clique_index(const void* vectors) {
         }
     }
     auto search_neighbors = [&](InnerIdType inner_id, uint64_t worker_id) {
+        if (use_split_pairs) {
+            Vector<InnerIdType> neighbors(this->allocator_);
+            if (total - 1 <= mci_parameters_.mcs) {
+                neighbors.reserve(total - 1);
+                for (InnerIdType id = 0; id < total; ++id) {
+                    if (id != inner_id and not label_table_->IsRemoved(id)) {
+                        neighbors.push_back(id);
+                    }
+                }
+                return neighbors;
+            }
+
+            // Start at the seed's graph representative. Bind the logical IDs so deduplicated
+            // storage still resolves both code slots, and reserve one result for the seed.
+            const auto view = RaBitQSplitDataCellBase::MakeStoredCodeView(precise_codes, inner_id);
+            const auto query_k = mci_parameters_.mcs + 1;
+            InnerSearchParam param;
+            param.ep = this->bottom_graph_->GetGroupId(inner_id);
+            param.topk = static_cast<int64_t>(query_k);
+            param.ef = std::max<uint64_t>(query_k, 100);
+            param.min_results = query_k;
+            param.consider_duplicate = this->support_duplicate_;
+            param.is_inner_id_allowed = this->label_table_->GetDeletedIdsFilter();
+            auto result = this->search_one_graph(
+                nullptr, this->bottom_graph_, view, param, VisitedListPtr{}, nullptr);
+            neighbors.reserve(result->Size());
+            while (not result->Empty()) {
+                const auto id = result->Top().second;
+                result->Pop();
+                if (id != inner_id) {
+                    neighbors.push_back(id);
+                }
+            }
+            std::reverse(neighbors.begin(), neighbors.end());
+            if (neighbors.size() > mci_parameters_.mcs) {
+                neighbors.resize(mci_parameters_.mcs);
+            }
+            return neighbors;
+        }
         const void* query = nullptr;
         if (vectors != nullptr) {
             if (this->data_type_ == DataTypes::DATA_TYPE_FLOAT) {

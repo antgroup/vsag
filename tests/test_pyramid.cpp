@@ -293,6 +293,35 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
+                             "Pyramid multi-bit RaBitQ fast encoding",
+                             "[ft][pyramid][rabitq]") {
+    constexpr int64_t dim = 64;
+    constexpr uint64_t count = 256;
+    const bool fast_encode = GENERATE(false, true);
+
+    PyramidParam pyramid_param;
+    pyramid_param.no_build_levels = {0, 1, 2};
+    pyramid_param.base_quantization_type = "rabitq";
+    pyramid_param.precise_quantization_type = "fp32";
+    pyramid_param.use_reorder = true;
+
+    CAPTURE(fast_encode);
+    auto param =
+        nlohmann::json::parse(GeneratePyramidBuildParametersString("l2", dim, pyramid_param));
+    param["index_param"]["rabitq_bits_per_dim_base"] = 8;
+    param["index_param"]["fast_encode_rabitq"] = fast_encode;
+    param["index_param"]["fast_encode_rabitq_rounds"] = 6;
+    auto index = TestFactory("pyramid", param.dump(), true);
+    auto dataset = pool.GetDatasetAndCreate(dim, count, "l2", /*with_path=*/true);
+    TestBuildIndex(index, dataset, true);
+    auto query = fixtures::get_one_query(dataset->query_, 0);
+    auto result = index->KnnSearch(query, 5, GeneratePyramidSearchParametersString(100));
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() > 0);
+    REQUIRE(result.value()->GetDim() <= 5);
+}
+
+TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Duplicate Path Semantics Same Path",
                              "[ft][build][pyramid][pipnn]") {
     PyramidParam pyramid_param;

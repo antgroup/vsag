@@ -486,6 +486,10 @@ private:
         return use_reorder_ and not reorder_by_base_;
     }
 
+    /// Serialize UpdateVector with Add if the latter needs stable physical codes.
+    [[nodiscard]] bool
+    needs_add_storage_lock() const;
+
     /// True when force-remove is enabled.
     [[nodiscard]] bool
     support_force_remove() const {

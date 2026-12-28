@@ -55,7 +55,10 @@ public:
         std::string rabitq_version = RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION,
         float rabitq_error_rate = RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
         uint64_t num_bits_per_dim_filter =
-            RaBitQuantizerParameter::DEFAULT_RABITQ_BITS_PER_DIM_FILTER);
+            RaBitQuantizerParameter::DEFAULT_RABITQ_BITS_PER_DIM_FILTER,
+        bool fast_encode_rabitq = RaBitQuantizerParameter::DEFAULT_FAST_ENCODE_RABITQ,
+        uint64_t fast_encode_rabitq_rounds =
+            RaBitQuantizerParameter::DEFAULT_FAST_ENCODE_RABITQ_ROUNDS);
 
     explicit RaBitQuantizer(const RaBitQuantizerParamPtr& param,
                             const IndexCommonParam& common_param);
@@ -79,6 +82,21 @@ public:
 
     float
     ComputeImpl(const uint8_t* codes1, const uint8_t* codes2) const;
+
+    // Temporary split build records contain one scalar byte per dimension followed
+    // by the existing full-code metadata. They are never serialized.
+    [[nodiscard]] uint64_t
+    GetScalarCodeSize() const;
+
+    // Returns the sum of scalar coordinates used to center integer dot products.
+    uint64_t
+    UnpackScalarCode(const uint8_t* codes, uint8_t* scalar_code) const;
+
+    float
+    ComputeScalarCodesDistance(const uint8_t* scalar_code1,
+                               uint64_t code_sum1,
+                               const uint8_t* scalar_code2,
+                               uint64_t code_sum2) const;
 
     float
     ComputeQueryBaseImpl(const uint8_t* query_codes, const uint8_t* base_codes) const;
@@ -140,6 +158,8 @@ public:
     // base multi-bit related
     void
     EncodeExtendRaBitQ(const float* o_prime, uint8_t* code, float& y_norm) const;
+    void
+    FastEncodeRaBitQ(const float* o_prime, uint8_t* code, float& y_norm) const;
 
     void
     PackIntoPlanes(const uint8_t* src, uint8_t* dst) const;
@@ -170,6 +190,9 @@ public:
 
     [[nodiscard]] bool
     SupportSplitCodeStorage() const;
+
+    [[nodiscard]] bool
+    CanMergeSplitCodes(const RaBitQuantizer& other) const;
 
     [[nodiscard]] uint64_t
     GetOneBitCodeSize() const;
@@ -305,6 +328,8 @@ private:
     uint32_t num_bits_per_dim_filter_{RaBitQuantizerParameter::DEFAULT_RABITQ_BITS_PER_DIM_FILTER};
 
     // compute related
+    bool fast_encode_rabitq_{RaBitQuantizerParameter::DEFAULT_FAST_ENCODE_RABITQ};
+    uint64_t fast_encode_rabitq_rounds_{RaBitQuantizerParameter::DEFAULT_FAST_ENCODE_RABITQ_ROUNDS};
     float inv_sqrt_d_{0.0F};
     std::string rabitq_version_{RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION};
     float rabitq_error_rate_{RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE};

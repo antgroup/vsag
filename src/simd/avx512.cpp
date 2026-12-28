@@ -869,6 +869,16 @@ RaBitQFloatMultiBitIPBatch4ByLookup(const float* lookup,
 #endif
 }
 
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim) {
+#if defined(ENABLE_AVX512)
+    return simd::RaBitQScalarCodesIPImpl<simd::UniformCodeTraits<simd::AVX512_Uniform_Tag>>(
+        codes1, codes2, dim, &avx2::RaBitQCodeCodeIP);
+#else
+    return avx2::RaBitQCodeCodeIP(codes1, codes2, dim);
+#endif
+}
+
 float
 RaBitQFloatSplitCodeIP(const float* vector,
                        const uint8_t* one_bit_code,

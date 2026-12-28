@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <typeinfo>
 #include <utility>
 
 #include "algorithm/inner_index_interface.h"
@@ -28,6 +29,7 @@
 #include "common.h"
 #include "datacell/code_slot_flatten_adapter.h"
 #include "datacell/flatten_interface.h"
+#include "datacell/rabitq_split_datacell.h"
 #include "datacell/sparse_graph_datacell.h"
 #include "dataset_impl.h"
 #include "hgraph_storage_state.h"
@@ -498,21 +500,68 @@ void
 HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
     CHECK_ARGUMENT(not this->storage_state_->deduplicate_storage_,
                    "HGraph deduplicate_storage does not support Merge");
+    // Preflight every shard before changing capacity, entry points, codes or labels.
+    auto check_split = [](const FlattenInterfacePtr& dst, const FlattenInterfacePtr& src) {
+        if (const auto* split = dynamic_cast<const RaBitQSplitDataCellBase*>(dst.get())) {
+            split->ValidateMergeSource(src);
+        } else {
+            CHECK_ARGUMENT(dynamic_cast<const RaBitQSplitDataCellBase*>(src.get()) == nullptr,
+                           "Cannot merge RaBitQ Split records into a different datacell");
+        }
+    };
+    const bool split_merge =
+        dynamic_cast<const RaBitQSplitDataCellBase*>(basic_flatten_codes_.get()) != nullptr or
+        dynamic_cast<const RaBitQSplitDataCellBase*>(high_precise_codes_.get()) != nullptr;
+    // The copy loop transfers dense physical rows, graph edges and labels. It cannot
+    // compact tombstones or reconstruct independent per-row stores from Split codes.
+    auto check_split_rows = [](const HGraph& shard) {
+        CHECK_ARGUMENT(not shard.create_new_raw_vector_,
+                       "RaBitQ Split merge does not support a separate raw vector store");
+        CHECK_ARGUMENT(shard.GetNumberRemoved() == 0,
+                       "RaBitQ Split merge requires shards without marked removals");
+        CHECK_ARGUMENT(not shard.support_duplicate_,
+                       "RaBitQ Split merge does not support duplicate tracking");
+        CHECK_ARGUMENT(shard.extra_infos_ == nullptr and shard.attr_filter_index_ == nullptr and
+                           shard.label_table_->GetSourceIdTableRef().empty(),
+                       "RaBitQ Split merge cannot preserve extra info, attributes or source IDs");
+    };
+    if (split_merge) {
+        check_split_rows(*this);
+    }
+    std::vector<std::shared_ptr<HGraph>> sources;
+    sources.reserve(merge_units.size());
     int64_t total_count = this->GetNumElements();
     for (const auto& unit : merge_units) {
-        total_count += unit.index->GetNumElements();
-    }
-    if (max_capacity_ < total_count) {
-        this->resize(total_count);
-    }
-    for (const auto& merge_unit : merge_units) {
-        const auto other_index = std::dynamic_pointer_cast<HGraph>(
-            std::dynamic_pointer_cast<IndexImpl<HGraph>>(merge_unit.index)->GetInnerIndex());
+        const auto source = std::dynamic_pointer_cast<IndexImpl<HGraph>>(unit.index);
+        CHECK_ARGUMENT(source != nullptr, "HGraph merge requires HGraph sources");
+        const auto other_index = std::dynamic_pointer_cast<HGraph>(source->GetInnerIndex());
+        CHECK_ARGUMENT(other_index != nullptr, "HGraph merge requires HGraph sources");
+        CHECK_ARGUMENT(other_index.get() != this, "HGraph cannot merge itself");
         CHECK_ARGUMENT(this->support_duplicate_ == other_index->support_duplicate_,
                        "cannot merge HGraph with different support_duplicate settings");
         CHECK_ARGUMENT(not other_index->storage_state_->deduplicate_storage_,
                        "HGraph deduplicate_storage does not support Merge");
-
+        check_split(basic_flatten_codes_, other_index->basic_flatten_codes_);
+        check_split(high_precise_codes_, other_index->high_precise_codes_);
+        if (split_merge) {
+            check_split_rows(*other_index);
+            CHECK_ARGUMENT(unit.id_map_func != nullptr, "RaBitQ Split merge requires a label map");
+            const auto* dst_graph = this->bottom_graph_.get();
+            const auto* src_graph = other_index->bottom_graph_.get();
+            CHECK_ARGUMENT(
+                typeid(*dst_graph) == typeid(*src_graph) and
+                    create_param_ptr_->CheckCompatibility(other_index->create_param_ptr_),
+                "RaBitQ Split merge requires compatible HGraph layouts");
+        }
+        total_count += other_index->GetNumElements();
+        sources.push_back(other_index);
+    }
+    if (max_capacity_ < total_count) {
+        this->resize(total_count);
+    }
+    for (uint64_t i = 0; i < merge_units.size(); ++i) {
+        const auto& merge_unit = merge_units[i];
+        const auto& other_index = sources[i];
         auto logical_bias = this->total_count_.load(std::memory_order_acquire);
         if (total_count_ == 0) {
             this->entry_point_id_ = other_index->entry_point_id_;
@@ -597,6 +646,10 @@ HGraph::SetImmutable() {
     if (this->mci_parameters_.enabled) {
         mci_mutation_lock.lock();
         this->storage_state_->FlushPendingMCISingleAdds(*this);
+        if (auto* split = dynamic_cast<RaBitQSplitDataCellBase*>(basic_flatten_codes_.get())) {
+            split->ReleaseScalarBuildCache();
+            this->mark_memory_usage_dirty();
+        }
     }
     std::scoped_lock<std::shared_mutex> add_lock(this->add_mutex_);
     if (this->immutable_.load(std::memory_order_acquire)) {
@@ -658,6 +711,8 @@ HGraph::GetStats() const {
     if (this->mci_cliques_ != nullptr) {
         const auto mci_stats = this->mci_cliques_->CollectStats(this->total_count_.load());
         stats["mci_has_index"].SetBool(mci_stats.has_index);
+        stats["mci_add_candidate_reuse_count"].SetUint64(
+            this->storage_state_->mci_add_candidate_reuse_count_.load(std::memory_order_relaxed));
         stats["mci_total_nodes"].SetInt(static_cast<int64_t>(mci_stats.total_nodes));
         stats["mci_covered_nodes"].SetInt(static_cast<int64_t>(mci_stats.covered_nodes));
         stats["mci_covered_node_ratio"].SetFloat(static_cast<float>(mci_stats.covered_node_ratio));
@@ -762,20 +817,28 @@ HGraph::check_and_init_raw_vector(const FlattenInterfaceParamPtr& raw_vector_par
 }
 
 bool
+HGraph::needs_add_storage_lock() const {
+    return this->storage_state_->deduplicate_storage_ or
+           (this->raw_vector_ == nullptr and dynamic_cast<const RaBitQSplitDataCellBase*>(
+                                                 this->basic_flatten_codes_.get()) != nullptr);
+}
+
+bool
 HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
-    std::shared_lock<std::shared_mutex> force_remove_rlock;
-    if (this->support_force_remove()) {
-        force_remove_rlock = std::shared_lock<std::shared_mutex>(this->force_remove_mutex_);
-    }
-    // Serialize the singleton check and overwrite with dedup probing/publication in Add.
+    // Match Add's lock order. A split overwrite must not interleave with reads of the
+    // filter and supplement planes, even when the scalar build cache is disabled.
     std::unique_lock<std::shared_mutex> storage_lock(this->storage_state_->storage_mutation_mutex_,
                                                      std::defer_lock);
-    if (this->storage_state_->deduplicate_storage_) {
+    if (this->needs_add_storage_lock()) {
         storage_lock.lock();
         CHECK_ARGUMENT(
             not this->storage_state_->pipnn_initial_add_pending_.load(std::memory_order_acquire),
             "initial PiPNN Add failed after reserving IDs; recreate the index before updating "
             "vectors");
+    }
+    std::shared_lock<std::shared_mutex> force_remove_rlock;
+    if (this->support_force_remove()) {
+        force_remove_rlock = std::shared_lock<std::shared_mutex>(this->force_remove_mutex_);
     }
     // check if id exists and get copied base data
     uint32_t inner_id = 0;
