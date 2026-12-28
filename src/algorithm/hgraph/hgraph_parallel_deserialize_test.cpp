@@ -1286,6 +1286,37 @@ InsertZeroByteIntoChunkedBody(const std::string& buffer,
 
 }  // namespace
 
+TEST_CASE("HGraph parallel restore rejects marked snapshots without a valid count",
+          "[ut][hgraph][serialize][parallel_deserialize][remove]") {
+    auto data = MakeTestData(8, 96);
+    auto params = MakeHGraphJson();
+    params["graph_type"].SetString("nsw");
+    params["use_mci"].SetBool(false);
+    auto index = MakeHGraphIndex(MakeCommonParam(data.dim), params);
+    REQUIRE(index->Build(MakeDataset(data)).has_value());
+    REQUIRE(index->Remove({0}, vsag::RemoveMode::MARK_REMOVE).value() == 1);
+    BufferSerializeWriter writer;
+    REQUIRE(index->Serialize(writer, 512).has_value());
+
+    for (bool missing : {true, false}) {
+        CAPTURE(missing);
+        auto bytes = RewriteFooterMetadata(writer.buffer_, [missing](vsag::MetadataPtr& meta) {
+            auto info = meta->Get(vsag::BASIC_INFO);
+            if (missing) {
+                info.Erase("total_count");
+            } else {
+                info["total_count"].SetString("invalid");
+            }
+            meta->Set(vsag::BASIC_INFO, info);
+        });
+        PlainMemoryReader reader(std::move(bytes));
+        auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, MakeThreadPool(4)), params);
+        const auto result = loaded->ParallelDeserialize(reader);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+    }
+}
+
 TEST_CASE(
     "HGraph Serialize coverage: GetMemoryUsageDetail, v0.14 guardrails, and basic_info errors",
     "[ut][hgraph][serialize][coverage]") {
