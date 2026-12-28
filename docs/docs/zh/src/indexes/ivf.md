@@ -275,6 +275,8 @@ void RunProfiledIvfSearch(const vsag::IndexPtr& index, vsag::SearchRequest& requ
 | `buckets`、`candidates`、`batches`、`attr_ms`、`dist_ms` | 单 worker 扫描桶数、提交距离回调的候选数与批次数、属性过滤耗时及距离回调耗时。 |
 | `attr_rejected` | 评分前被属性条件拒绝的有效桶条目数。副本分别计数，不含无效槽位和后置过滤拒绝。对于成功且未超时的请求，先跨 worker 汇总，再按 `sum(attr_rejected) / (sum(attr_rejected) + sum(candidates))` 计算剪枝率；分母为零时不计算。 |
 
+在 `ivf` 搜索参数中设置 `enable_gpu_search` 为 `true` 可启用 CUDA 批量路由，`gpu_min_batch` 默认为 32。对于符合条件的无过滤 FP32 残差 RaBitQ 批量查询，若启用精排、每条向量仅属于一个桶且候选数不超过 64，GPU 还会执行候选扫描和精排。不支持的请求或不可用的 CUDA 操作回退至 CPU 处理。
+
 ## 工作原理
 
 ![IVF overview](../figures/indexes/ivf-overview.svg)

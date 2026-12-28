@@ -429,6 +429,19 @@
           "description": "Required number of nearest inverted-list buckets probed per query.",
           "x-vsag-tier": 1
         },
+        "enable_gpu_search": {
+          "type": "boolean",
+          "default": false,
+          "description": "Try CUDA for eligible batch searches with CPU fallback.",
+          "x-vsag-tier": 3
+        },
+        "gpu_min_batch": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 32,
+          "description": "Minimum query count for GPU batch search.",
+          "x-vsag-tier": 3
+        },
         "disable_bucket_scan": {
           "type": "boolean",
           "default": false,

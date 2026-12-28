@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <optional>
 
 #include "algorithm/inner_index_interface.h"
@@ -115,6 +116,13 @@ private:
     std::optional<Vector<BucketIdType>>
     classify_datas_on_device(const void* datas, int64_t count, BucketIdType buckets_per_data) const;
 
+    std::optional<Vector<BucketIdType>>
+    classify_search_on_device(const void* datas,
+                              int64_t count,
+                              BucketIdType buckets_per_data,
+                              int64_t min_batch,
+                              QueryContext* ctx) const;
+
 private:
     bool use_route_graph_{true};
 
@@ -130,6 +138,8 @@ private:
 
     void
     set_medoid_labels(Vector<LabelType> labels);
+    mutable std::shared_ptr<const Vector<float>> gpu_route_centroids_;
+    mutable std::mutex gpu_route_centroids_mutex_;
 
     // Copied common param, used to lazily create the routing HGraph when a route-graph-layout
     // index is deserialized by a reader configured with use_route_graph=false.
