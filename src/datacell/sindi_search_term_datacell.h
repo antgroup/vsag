@@ -171,6 +171,7 @@ struct SindiQueryContext {
     bool profile_work{false};
     uint64_t scanned_postings{0};
     mutable SparseEvaluationTracker candidate_tracker;
+    std::shared_ptr<void> custom_query_state;
 };
 
 /**
@@ -187,6 +188,18 @@ public:
     virtual QueryTermBuffers
     LoadQueryTermBuffers(const Vector<uint32_t>& query_term_ids,
                          Allocator* query_allocator = nullptr) const = 0;
+
+    virtual void
+    PrepareQueryContext(const SparseTermComputerPtr& computer,
+                        const Vector<uint32_t>& query_term_ids,
+                        const SINDIV2SearchParameter& search_param,
+                        SindiQueryContext& query_context,
+                        Allocator* query_allocator = nullptr) const {
+        (void)computer;
+        (void)search_param;
+        query_context.query_term_buffers =
+            this->LoadQueryTermBuffers(query_term_ids, query_allocator);
+    }
 
     virtual void
     QueryWindow(float* dists,

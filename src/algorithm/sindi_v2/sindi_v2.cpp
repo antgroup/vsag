@@ -28,6 +28,7 @@
 
 #include "analyzer/analyzer.h"
 #include "datacell/extra_info_datacell_parameter.h"
+#include "datacell/skeleton_sindi_term_datacell.h"
 #include "datacell/sparse_dmq_datacell.h"
 #include "datacell/sparse_vector_datacell_parameter.h"
 #include "impl/filter/filter_callback_limiter.h"
@@ -78,6 +79,7 @@ constexpr const char* SINDI_V2_TERM_LAYOUT_VERSION_KEY = "sindi_v2_term_layout_v
 constexpr int64_t SINDI_V2_TERM_LAYOUT_VERSION = 2;
 constexpr const char* SINDI_V2_TERM_LAYOUT_KIND_KEY = "sindi_v2_term_layout_kind";
 constexpr const char* SINDI_V2_TERM_LAYOUT_KIND = "term";
+constexpr const char* SINDI_V2_SKELETON_TERM_LAYOUT_KIND = "skeleton_tail_v1";
 constexpr uint64_t TERM_ID_MAPPER_ENTRY_MEMORY_BYTES = 54;
 
 class BinaryReader : public Reader {
@@ -349,6 +351,8 @@ SINDIV2::CheckAndMappingExternalParam(const JsonType& external_param,
         SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD,
         SPARSE_IMMUTABLE,
         "posting_cache_capacity_bytes",
+        "skeleton_ratio",
+        "tail_group_cap_bytes",
         "rerank_layout",
         "term_io",
         "rerank_io",
@@ -1022,8 +1026,8 @@ SINDIV2::knn_search(const DatasetPtr& query,
     auto query_term_ids = collect_query_term_ids(computer, search_allocator);
     {
         QueryProfileTimer timer(execution.enabled ? &execution.prepare_ns : nullptr);
-        query_context.query_term_buffers =
-            term_datacell_->LoadQueryTermBuffers(query_term_ids, search_allocator);
+        term_datacell_->PrepareQueryContext(
+            computer, query_term_ids, search_param, query_context, search_allocator);
     }
     execution.query_terms = query_term_ids.size();
     const bool use_term_lists_heap_insert =
@@ -1495,8 +1499,8 @@ SINDIV2::RangeSearch(const DatasetPtr& query,
     SindiQueryContext query_context(allocator_);
     {
         QueryProfileTimer timer(execution.enabled ? &execution.prepare_ns : nullptr);
-        query_context.query_term_buffers =
-            term_datacell_->LoadQueryTermBuffers(query_term_ids, allocator_);
+        term_datacell_->PrepareQueryContext(
+            computer, query_term_ids, search_param, query_context, allocator_);
     }
     execution.query_terms = query_term_ids.size();
     const SparseVector* rerank_query =
@@ -1707,8 +1711,8 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     auto query_term_ids = collect_query_term_ids(computer, search_allocator);
     {
         QueryProfileTimer timer(execution.enabled ? &execution.prepare_ns : nullptr);
-        query_context.query_term_buffers =
-            term_datacell_->LoadQueryTermBuffers(query_term_ids, search_allocator);
+        term_datacell_->PrepareQueryContext(
+            computer, query_term_ids, search_param, query_context, search_allocator);
     }
     execution.query_terms = query_term_ids.size();
     const bool use_term_lists_heap_insert =
@@ -1802,11 +1806,68 @@ void
 SINDIV2::serialize_term_layout(StreamWriter& writer) const {
     const auto term_dict_count = this->get_term_dict_count();
     CHECK_ARGUMENT(term_datacell_ != nullptr, "SINDIV2 has no term data cell to serialize");
+    if (param_->skeleton_ratio > 0.0F) {
+        if (std::dynamic_pointer_cast<SkeletonDiskSindiTermDataCellInterface>(term_datacell_) !=
+            nullptr) {
+            term_datacell_->SerializeTermLayout(writer, term_dict_count);
+            return;
+        }
+        std::vector<sindi_datacell_utils::TermPostingRecord> postings;
+        const uint32_t window_count = term_datacell_->GetWindowCount();
+        if (auto mutable_dc = std::dynamic_pointer_cast<MutableSindiTermDataCell>(term_datacell_);
+            mutable_dc != nullptr) {
+            for (uint32_t w = 0; w < window_count; ++w) {
+                const auto& win = mutable_dc->GetWindow(w);
+                for (uint32_t t = 0; t < win.term_capacity_; ++t) {
+                    const uint32_t sz = win.term_sizes_[t];
+                    if (sz == 0) {
+                        continue;
+                    }
+                    postings.push_back(
+                        {t, w, {win.term_ids_[t]->data(), win.term_datas_[t]->data(), sz}});
+                }
+            }
+        } else if (auto imm_dc =
+                       std::dynamic_pointer_cast<ImmutableSindiTermDataCell>(term_datacell_);
+                   imm_dc != nullptr) {
+            const auto& windows = imm_dc->GetWindows();
+            for (uint32_t w = 0; w < windows.size(); ++w) {
+                const auto& win = windows[w];
+                for (size_t i = 0; i < win.sorted_global_terms.size(); ++i) {
+                    const uint32_t t = win.sorted_global_terms[i];
+                    const uint32_t beg = win.offsets[i];
+                    const uint32_t cnt = win.offsets[i + 1] - beg;
+                    if (cnt == 0) {
+                        continue;
+                    }
+                    postings.push_back(
+                        {t, w, {win.id_payloads.data() + beg, win.value_payloads.data() + beg, cnt}});
+                }
+            }
+        } else {
+            throw VsagException(
+                ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                "SINDI_V2 cannot serialize skeleton layout from current term data cell");
+        }
+        sindi_skeleton_utils::BuildAndSerializeSkeletonTailLayout(writer,
+                                                                  term_dict_count,
+                                                                  window_count,
+                                                                  window_size_,
+                                                                  param_->skeleton_ratio,
+                                                                  param_->tail_group_cap_bytes,
+                                                                  std::move(postings));
+        return;
+    }
     term_datacell_->SerializeTermLayout(writer, term_dict_count);
 }
 
 MetadataPtr
 SINDIV2::collect_streaming_header() const {
+    if (param_->skeleton_ratio > 0.0F) {
+        throw VsagException(
+            ErrorType::UNSUPPORTED_INDEX_OPERATION,
+            "SINDI_V2 skeleton_ratio > 0 does not support streaming serialization");
+    }
     auto metadata = std::make_shared<Metadata>();
     metadata->Set("format", "vsag_stream_v1");
     metadata->Set("index_name", this->GetName());
@@ -2196,7 +2257,9 @@ SINDIV2::Serialize(StreamWriter& writer) const {
     jsonify_basic_info[DIM].SetInt(static_cast<int64_t>(dim_));
     jsonify_basic_info["metric"].SetInt(static_cast<int64_t>(metric_));
     jsonify_basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].SetInt(SINDI_V2_TERM_LAYOUT_VERSION);
-    jsonify_basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].SetString(SINDI_V2_TERM_LAYOUT_KIND);
+    jsonify_basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].SetString(
+        param_->skeleton_ratio > 0.0F ? SINDI_V2_SKELETON_TERM_LAYOUT_KIND
+                                      : SINDI_V2_TERM_LAYOUT_KIND);
     if (metadata_filter_.HasHostMetadata()) {
         jsonify_basic_info[SINDI_HAS_HOST_METADATA_KEY].SetBool(true);
     } else if (metadata_filter_.HasTimeMetadata()) {
@@ -2276,9 +2339,12 @@ SINDIV2::Deserialize(StreamReader& reader) {
     CHECK_ARGUMENT(jsonify_basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].GetInt() ==
                        SINDI_V2_TERM_LAYOUT_VERSION,
                    "unsupported SINDI_V2 term layout version");
+    const char* expected_layout_kind = param_->skeleton_ratio > 0.0F
+                                           ? SINDI_V2_SKELETON_TERM_LAYOUT_KIND
+                                           : SINDI_V2_TERM_LAYOUT_KIND;
     CHECK_ARGUMENT(jsonify_basic_info.Contains(SINDI_V2_TERM_LAYOUT_KIND_KEY) &&
                        jsonify_basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].GetString() ==
-                           SINDI_V2_TERM_LAYOUT_KIND,
+                           expected_layout_kind,
                    "invalid SINDIV2 term layout kind");
     const bool has_time_metadata =
         jsonify_basic_info.Contains(SINDI_TIME_METADATA_FORMAT_VERSION_KEY);
@@ -2348,6 +2414,16 @@ SINDIV2::Deserialize(StreamReader& reader) {
             mutable_datacell->DeserializeTermLayout(reader, window_count, cur_element_count_);
             term_datacell_ = std::move(mutable_datacell);
         }
+    } else if (param_->skeleton_ratio > 0.0F) {
+        auto skel_datacell =
+            SkeletonDiskSindiTermDataCellInterface::MakeInstance(term_id_limit_,
+                                                                 allocator_,
+                                                                 quantization_params_,
+                                                                 window_size_,
+                                                                 param_->term_io_parameter,
+                                                                 common_param_);
+        skel_datacell->DeserializeTermLayout(reader, window_count, cur_element_count_);
+        term_datacell_ = std::move(skel_datacell);
     } else {
         auto disk_datacell = DiskSindiTermDataCellInterface::MakeInstance(term_id_limit_,
                                                                           allocator_,
