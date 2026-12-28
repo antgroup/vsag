@@ -722,3 +722,126 @@ TEST_CASE("LazyHGraph supports concurrent search during transition", "[ut][lazy_
     REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
     REQUIRE(index->CheckIdExist(2000));
 }
+
+TEST_CASE("LazyHGraph zero-row builds preserve flat data and extra info", "[ut][lazy_hgraph]") {
+    constexpr uint64_t extra_info_size = 4;
+    auto index = MakeLazyIndex(10, "fp32", false, extra_info_size);
+    auto empty = vsag::Dataset::Make()->NumElements(0);
+    REQUIRE(index->Build(empty).empty());
+    REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
+    REQUIRE(index->GetNumElements() == 0);
+
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    auto data = MakeDataset(3, 350, vectors, ids);
+    std::vector<char> extra_infos;
+    AttachExtraInfos(data, {'A', 'B', 'A'}, extra_infos, extra_info_size);
+    REQUIRE(index->Add(data).empty());
+    REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
+
+    auto binary = static_cast<vsag::InnerIndexInterface*>(index.get())->Serialize();
+    auto restored = MakeLazyIndex(10, "fp32", false, extra_info_size);
+    static_cast<vsag::InnerIndexInterface*>(restored.get())->Deserialize(binary);
+    REQUIRE(restored->Build(empty).empty());
+    REQUIRE(restored->GetNumElements() == 3);
+    REQUIRE(restored->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
+    REQUIRE_THROWS_AS(restored->Build(data), vsag::VsagException);
+
+    auto filter = std::make_shared<TagExtraInfoFilter>('B');
+    auto result = restored->KnnSearch(MakeQuery(vectors, 0),
+                                      1,
+                                      R"({"hgraph":{"ef_search":40,"use_extra_info_filter":true}})",
+                                      filter);
+    REQUIRE(result->GetDim() == 1);
+    REQUIRE(result->GetIds()[0] == 351);
+}
+
+TEST_CASE("LazyHGraph preserves marked deletions in graph phase", "[ut][lazy_hgraph][serialize]") {
+    auto make_index = []() {
+        auto common = MakeCommonParam(0);
+        auto config = MakeLazyParam(4);
+        config["hgraph"]["use_mci"].SetBool(false);
+        auto param = vsag::LazyHGraph::CheckAndMappingExternalParam(config, common);
+        auto index = std::make_shared<vsag::LazyHGraph>(param, common);
+        index->InitFeatures();
+        return index;
+    };
+    auto index = make_index();
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    auto data = MakeDataset(8, 1000, vectors, ids);
+    REQUIRE(index->Build(data).empty());
+    REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
+    const bool mark_all = GENERATE(false, true);
+    const auto removed = mark_all ? ids : std::vector<int64_t>{1000};
+    REQUIRE(index->Remove(removed, vsag::RemoveMode::MARK_REMOVE) == removed.size());
+    auto binary = static_cast<vsag::InnerIndexInterface*>(index.get())->Serialize();
+    auto restored = make_index();
+    static_cast<vsag::InnerIndexInterface*>(restored.get())->Deserialize(binary);
+    // A zero-row view can still have valid ID and vector buffers.
+    for (const auto& empty : {data->NumElements(0), vsag::Dataset::Make()->NumElements(0)}) {
+        REQUIRE(restored->Build(empty).empty());
+        REQUIRE(restored->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
+        REQUIRE(restored->GetNumberRemoved() == removed.size());
+    }
+    if (mark_all) {
+        REQUIRE(restored->GetNumElements() == 0);
+        REQUIRE(restored->GetNumberRemoved() == 8);
+        REQUIRE(restored->Build(MakeDataset(2, 2000, vectors, ids)).empty());
+        REQUIRE(restored->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
+        REQUIRE(restored->GetNumElements() == 2);
+        REQUIRE(restored->GetNumberRemoved() == 0);
+        REQUIRE_FALSE(restored->CheckIdExist(1000));
+        REQUIRE(restored->CheckIdExist(2000));
+        return;
+    }
+    REQUIRE(restored->GetNumElements() == 7);
+    REQUIRE(restored->GetNumberRemoved() == 1);
+    REQUIRE_FALSE(restored->CheckIdExist(1000));
+    auto result =
+        restored->KnnSearch(MakeQuery(vectors, 0), 1, R"({"hgraph":{"ef_search":40}})", nullptr);
+    REQUIRE(result->GetDim() == 1);
+    CHECK(result->GetIds()[0] == 1001);
+}
+
+TEST_CASE("LazyHGraph keeps mixed removals until a rebuild commits", "[ut][lazy_hgraph]") {
+    auto index = MakeLazyIndex(4, "fp32", true);
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    REQUIRE(index->Build(MakeDataset(4, 1000, vectors, ids)).empty());
+    REQUIRE(index->Remove({1000, 1001, 1002}, vsag::RemoveMode::MARK_REMOVE) == 3);
+    REQUIRE(index->Remove({1003}, vsag::RemoveMode::FORCE_REMOVE) == 1);
+    REQUIRE(index->GetNumElements() == 0);
+    REQUIRE(index->GetNumberRemoved() == 3);
+
+    const int64_t count = GENERATE(2, 4);
+    const bool duplicate = GENERATE(false, true);
+    CAPTURE(count, duplicate);
+    auto replacement = MakeDataset(count, 2000, vectors, ids);
+    ids[0] = 1000;  // Reuse a marked label with a different vector.
+    replacement->Dim(DIM - 1);
+    REQUIRE_THROWS_AS(index->Build(replacement), vsag::VsagException);
+    REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
+    REQUIRE(index->GetNumElements() == 0);
+    REQUIRE(index->GetNumberRemoved() == 3);
+    REQUIRE_FALSE(index->CheckIdExist(1000));
+
+    replacement->Dim(DIM);
+    if (duplicate) {
+        ids.back() = ids.front();
+    }
+    auto failed = index->Build(replacement);
+    if (duplicate) {
+        REQUIRE(failed == std::vector<int64_t>{1000});
+    } else {
+        REQUIRE(failed.empty());
+    }
+    const auto phase = count < 4 ? vsag::LazyHGraph::Phase::FLAT : vsag::LazyHGraph::Phase::GRAPH;
+    REQUIRE(index->GetPhase() == phase);
+    REQUIRE(index->GetNumElements() == count - (duplicate ? 1 : 0));
+    REQUIRE(index->GetNumberRemoved() == 0);
+    REQUIRE(index->CheckIdExist(1000));
+    REQUIRE(index->CalcDistanceById(vectors.data(), 1000) == 0.0F);
+    REQUIRE_FALSE(index->CheckIdExist(1001));
+    REQUIRE_FALSE(index->CheckIdExist(1003));
+}

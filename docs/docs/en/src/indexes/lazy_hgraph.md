@@ -81,9 +81,8 @@ the supplied HGraph search parameters such as `ef_search`.
 
 ## Lifecycle notes
 
-- `Build` chooses the initial phase from the input size: below
-  `transition_threshold` stays flat; at or above the threshold builds HGraph
-  directly.
+- A zero-row `Build` leaves the index unchanged. For nonempty input, `Build` requires zero live vectors. Below `transition_threshold` it builds a flat index. Otherwise it builds HGraph.
+- Graph snapshots preserve marked deletions. A failed rebuild keeps the previous deletion marks. A completed rebuild replaces the old index with accepted rows and resets the removal count, even if it reports some failed IDs.
 - `Add` can trigger the one-way transition from flat to graph.
 - Flat-phase `Remove` always performs physical removal, even if the caller
   passes `RemoveMode::MARK_REMOVE`, so graph transition does not carry

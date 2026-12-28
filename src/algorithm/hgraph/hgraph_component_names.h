@@ -21,6 +21,8 @@ namespace vsag {
 /// (hgraph_parallel_deserialize.cpp) must agree on every name, so they are
 /// declared once here: adding or renaming a component in only one of the two
 /// would otherwise surface as a load-time error instead of a compile error.
+constexpr const char* K_HAS_DELETED_IDS = "has_deleted_ids";
+constexpr const char* COMPONENT_DELETED_IDS = "hgraph_deleted_ids";
 constexpr const char* COMPONENT_LABEL_TABLE = "label_table";
 constexpr const char* COMPONENT_CODE_SLOT_MAP = "code_slot_map";
 constexpr const char* COMPONENT_BASE_CODES = "base_codes";

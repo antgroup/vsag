@@ -321,7 +321,7 @@ public:
                 int64_t limited_size = -1) const override;
 
     [[nodiscard]] DatasetPtr
-    SearchWithRequest(const SearchRequest& request) const override;
+    SearchWithRequest(const SearchRequest& input) const override;
 
     uint32_t
     Remove(const std::vector<int64_t>& ids, RemoveMode mode = RemoveMode::MARK_REMOVE) override;
@@ -345,6 +345,9 @@ public:
 
     void
     ParallelDeserialize(DeserializeReader& reader) override;
+
+    void
+    SerializeStreaming(std::ostream& out_stream) const override;
 
     /// Set the number of threads used during Build().
     void
@@ -546,10 +549,10 @@ private:
     }
 
     MetadataPtr
-    collect_streaming_header() const override;
+    make_streaming_header(bool has_deleted_ids) const;
 
     void
-    serialize_streaming_body(StreamWriter& writer) const override;
+    write_streaming_body(StreamWriter& writer, const Vector<InnerIdType>& deleted_ids) const;
 
     void
     deserialize_streaming_body(StreamReader& reader, const MetadataPtr& metadata) override;
@@ -565,7 +568,8 @@ private:
                         const LoadParameters* load_parameters = nullptr);
 
     void
-    deserialize_label_info_streaming(StreamReader& reader) const;
+    deserialize_label_info_streaming(StreamReader& reader,
+                                     std::optional<uint64_t> logical_count) const;
 
     DatasetPtr
     sample_train_dataset(const DatasetPtr& base) const;
@@ -838,7 +842,13 @@ private:
 
     /// Read label (external id) mappings from stream.
     void
-    deserialize_label_info(StreamReader& reader) const;
+    restore_deleted_ids(StreamReader& reader,
+                        uint64_t payload_end,
+                        uint64_t total,
+                        bool exact_size = true);
+
+    void
+    deserialize_label_info(StreamReader& reader, std::optional<uint64_t> logical_count) const;
 
     /// Legacy serialize for version [0.12.*, 0.14.*].
     void
