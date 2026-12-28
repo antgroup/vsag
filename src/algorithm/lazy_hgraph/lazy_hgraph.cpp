@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "dataset_impl.h"
@@ -149,17 +150,42 @@ LazyHGraph::ActiveIndex() const {
     return graph_index_.get();
 }
 
+std::shared_ptr<HGraph>
+LazyHGraph::create_graph() const {
+    // A second HGraph can truncate the active graph's files before it validates the input.
+    if (graph_index_ != nullptr and not graph_index_->InMemory()) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "cannot replace a disk-backed LazyHGraph in place");
+    }
+    auto graph = std::make_shared<HGraph>(graph_param_, common_param_);
+    graph->InitFeatures();
+    return graph;
+}
+
 std::vector<int64_t>
 LazyHGraph::Build(const DatasetPtr& data) {
+    const auto count = data->GetNumElements();
+    if (count == 0) {
+        return {};
+    }
     std::unique_lock lock(this->phase_mutex_);
     CHECK_ARGUMENT(ActiveIndex()->GetNumElements() == 0, "index is not empty");
-    if (static_cast<uint64_t>(data->GetNumElements()) < transition_threshold_) {
+    // Keep the old marks if Build throws. Per-row failures still commit the accepted rows.
+    if (static_cast<uint64_t>(count) < transition_threshold_) {
+        if (flat_index_ != nullptr) {
+            return flat_index_->Build(data);
+        }
+        auto flat = std::make_shared<BruteForce>(flat_param_, common_param_);
+        flat->InitFeatures();
+        auto failed_ids = flat->Build(data);
+        flat_index_ = std::move(flat);
+        graph_index_.reset();
         phase_.store(Phase::FLAT, std::memory_order_release);
-        return flat_index_->Build(data);
+        return failed_ids;
     }
-    graph_index_ = std::make_shared<HGraph>(graph_param_, this->common_param_);
-    graph_index_->InitFeatures();
-    auto failed_ids = graph_index_->Build(data);
+    auto graph = create_graph();
+    auto failed_ids = graph->Build(data);
+    graph_index_ = std::move(graph);
     phase_.store(Phase::GRAPH, std::memory_order_release);
     flat_index_.reset();
     return failed_ids;
@@ -220,8 +246,7 @@ LazyHGraph::TransitionToGraph() {
         throw VsagException(ErrorType::NO_ENOUGH_MEMORY, "failed to get lazy_hgraph vectors");
     }
 
-    auto new_graph = std::make_shared<HGraph>(graph_param_, this->common_param_);
-    new_graph->InitFeatures();
+    auto new_graph = create_graph();
     auto failed_ids = new_graph->Build(build_data);
     CHECK_ARGUMENT(failed_ids.empty(), "lazy_hgraph transition failed to build all ids");
     graph_index_ = new_graph;
@@ -315,8 +340,12 @@ LazyHGraph::EstimateMemory(uint64_t num_elements) const {
         auto flat_index = std::make_shared<BruteForce>(flat_param_, this->common_param_);
         return flat_index->EstimateMemory(num_elements);
     }
-    auto graph_index = std::make_shared<HGraph>(graph_param_, this->common_param_);
-    return graph_index->EstimateMemory(num_elements);
+    // Serialize temporary graph creation with transitions and other estimates using the same files.
+    std::unique_lock lock(this->phase_mutex_);
+    if (graph_index_ != nullptr) {
+        return graph_index_->EstimateMemory(num_elements);
+    }
+    return create_graph()->EstimateMemory(num_elements);
 }
 
 DatasetPtr
@@ -408,9 +437,9 @@ LazyHGraph::Deserialize(StreamReader& reader) {
         phase_.store(Phase::FLAT, std::memory_order_release);
         return;
     }
-    graph_index_ = std::make_shared<HGraph>(graph_param_, this->common_param_);
-    graph_index_->InitFeatures();
-    graph_index_->Deserialize(reader);
+    auto graph = create_graph();
+    graph->Deserialize(reader);
+    graph_index_ = std::move(graph);
     flat_index_.reset();
     phase_.store(Phase::GRAPH, std::memory_order_release);
 }

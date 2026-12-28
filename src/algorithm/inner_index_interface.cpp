@@ -168,13 +168,22 @@ InnerIndexInterface::Serialize() const {
     std::string time_record_name = this->GetName() + " Serialize";
     SlowTaskTimer t(time_record_name);
 
-    uint64_t num_bytes = this->CalSerializeSize();
-    // TODO(LHT): use try catch
-
+    const uint64_t num_bytes = this->CalSerializeSize();
     std::shared_ptr<int8_t[]> bin(new int8_t[num_bytes]);
-    auto* buffer = reinterpret_cast<char*>(const_cast<int8_t*>(bin.get()));
-    BufferStreamWriter writer(buffer);
+    // A mutation between passes can grow the payload. Check before each copy.
+    auto write = [buffer = bin.get(), num_bytes](uint64_t offset, uint64_t size, void* data) {
+        if (offset > num_bytes or size > num_bytes - offset) {
+            throw VsagException(ErrorType::WRONG_STATUS, "index grew during serialization");
+        }
+        if (size != 0) {
+            std::memcpy(buffer + offset, data, size);
+        }
+    };
+    WriteFuncStreamWriter writer(write, 0);
     this->Serialize(writer);
+    if (writer.GetCursor() != num_bytes) {
+        throw VsagException(ErrorType::WRONG_STATUS, "index shrank during serialization");
+    }
     Binary b{
         .data = bin,
         .size = num_bytes,

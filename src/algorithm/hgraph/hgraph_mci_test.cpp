@@ -41,6 +41,7 @@
 #include "index/index_impl.h"
 #include "storage/serialization.h"
 #include "unittest.h"
+#include "vsag/attribute.h"
 #include "vsag/bitset.h"
 #include "vsag/dataset.h"
 #include "vsag/factory.h"
@@ -605,13 +606,130 @@ TEST_CASE("PathSeer routing respects label mapping and existing strategies",
     request.params_str_ = path;
     request.enable_bitset_filter_ = true;
     check_route(index->SearchWithRequest(request), "disabled");
-    request.enable_bitset_filter_ = false;
     request.bitset_filter_ = invalid;
+    auto request_masked = check_route(index->SearchWithRequest(request), "pathseer");
+    REQUIRE(request_masked->GetDim() == 2);
+    CHECK(request_masked->GetIds()[0] == masked->GetIds()[0]);
+    CHECK(request_masked->GetIds()[1] == masked->GetIds()[1]);
+    request.enable_bitset_filter_ = false;
     request.enable_attribute_filter_ = true;
     request.attribute_filter_str_ = "allowed = 1";
     auto unfiltered = check_route(index->SearchWithRequest(request), "disabled");
     REQUIRE(unfiltered->GetDim() == 2);
     CHECK(unfiltered->GetIds()[0] == 8000);
+}
+
+TEST_CASE("HGraph request filters respect flags and intersect external labels",
+          "[ut][hgraph][filter][mci]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 32;
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 8000);
+    std::vector<float> vectors(dim * count, 0);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    auto made = vsag::Factory::CreateIndex("hgraph", generate_hgraph_mci_params(dim));
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    REQUIRE(index->Build(make_dataset(ids, vectors, 0, count, dim)).has_value());
+    vsag::HGraphMCITestAccess::ConnectLine(index, count);
+
+    auto callback =
+        std::make_shared<CountingValidIdsFilter>(std::vector<int64_t>{8001, 8003, 8004, 8005});
+    vsag::SearchRequest req;
+    req.query_ = make_dataset(ids, vectors, 0, 1, dim);
+    req.filter_ = callback;
+    req.bitset_filter_ = vsag::Bitset::Make();
+    req.bitset_filter_->Set(8001);
+    req.topk_ = 2;
+    req.radius_ = 30.0F;
+    req.limited_size_ = 2;
+    auto check = [&](bool enable_callback, bool enable_mask, int64_t first, int64_t second) {
+        req.enable_filter_ = enable_callback;
+        req.enable_bitset_filter_ = enable_mask;
+        const auto calls = callback->CheckCount();
+        auto result = index->SearchWithRequest(req);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 2);
+        CHECK(result.value()->GetIds()[0] == first);
+        CHECK(result.value()->GetIds()[1] == second);
+        if (not enable_callback) {
+            CHECK(callback->CheckCount() == calls);
+        }
+    };
+    for (auto mode : {vsag::SearchMode::KNN_SEARCH, vsag::SearchMode::RANGE_SEARCH}) {
+        req.mode_ = mode;
+        for (const auto* settings :
+             {R"({"hgraph":{"ef_search":32,"skip_ratio":0}})",
+              R"({"hgraph":{"ef_search":32,"skip_ratio":0,"hgraph_valid_ratio_threshold":1.0}})",
+              R"({"hgraph":{"ef_search":32,"brute_force_threshold":1.0}})"}) {
+            req.params_str_ = settings;
+            CAPTURE(settings, mode);
+            check(false, false, 8000, 8001);
+            check(false, true, 8000, 8002);
+            check(true, false, 8001, 8003);
+            check(true, true, 8003, 8004);
+        }
+    }
+}
+
+TEST_CASE("HGraph brute force applies attributes before selecting neighbors",
+          "[ut][hgraph][filter]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 32;
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<float> vectors(dim * count, 0);
+    std::vector<vsag::AttributeValue<int32_t>> parity(count);
+    std::vector<vsag::AttributeSet> attrs(count);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+        parity[i].name_ = "parity";
+        parity[i].GetValue().push_back(static_cast<int32_t>(i % 2));
+        attrs[i].attrs_.push_back(&parity[i]);
+    }
+    auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+    config["index_param"]["graph_type"].SetString("nsw");
+    config["index_param"]["use_attribute_filter"].SetBool(true);
+    auto made = vsag::Factory::CreateIndex("hgraph", config.Dump());
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    auto base = make_dataset(ids, vectors, 0, count, dim);
+    base->AttributeSets(attrs.data());
+    REQUIRE(index->Build(base).has_value());
+
+    vsag::SearchRequest req;
+    req.query_ = make_dataset(ids, vectors, 0, 1, dim);
+    req.params_str_ = R"({"hgraph":{"ef_search":32,"brute_force_threshold":1.0}})";
+    req.topk_ = 2;
+    req.radius_ = 50.0F;
+    req.limited_size_ = count;
+    req.enable_attribute_filter_ = true;
+    req.attribute_filter_str_ = R"(multi_in(parity, "1", "|"))";
+    req.filter_ =
+        std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{2, 3, 4, 5, 6, 7, 8, 9});
+    req.bitset_filter_ = vsag::Bitset::Make();
+    req.bitset_filter_->Set(3);
+
+    auto check = [&](const std::vector<int64_t>& expected) {
+        auto result = index->SearchWithRequest(req);
+        REQUIRE(result.has_value());
+        auto data = result.value();
+        auto stats = vsag::JsonType::Parse(data->GetStatistics());
+        CHECK(stats["mci_hybrid_route"].GetString() == "brute_force");
+        REQUIRE(data->GetDim() == expected.size());
+        CHECK(std::vector<int64_t>(data->GetIds(), data->GetIds() + data->GetDim()) == expected);
+    };
+    check({1, 3});
+    req.enable_filter_ = true;
+    req.enable_bitset_filter_ = true;
+    check({5, 7});
+    req.mode_ = vsag::SearchMode::RANGE_SEARCH;
+    check({5, 7});
+    req.enable_filter_ = false;
+    req.enable_bitset_filter_ = false;
+    check({1, 3, 5, 7});
 }
 
 TEST_CASE("HGraph companion MCI selectively repairs under-covered members", "[ut][hgraph][mci]") {
