@@ -876,6 +876,53 @@ TEST_CASE("External fused KNN preserves survivors across queue modes",
     REQUIRE(std::max(ids[0], ids[1]) == labels.back());
 }
 
+namespace vsag {
+extern thread_local uint64_t hgraph_topk_selections;
+}
+
+TEST_CASE("HGraph top-k agrees with full heap replay including cutoff ties",
+          "[ut][hgraph][topk_finalize]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 96;
+    constexpr int64_t k = 10;
+    auto common = MakeCommonParam(dim);
+    auto index = MakeHGraphIndex(MakeFp32HGraphJson(false), common);
+    std::vector<float> vectors(count * dim, 0.0F);
+    std::vector<int64_t> labels(count);
+    std::iota(labels.begin(), labels.end(), 1000);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    REQUIRE(index->Build(MakeFloatDataset(vectors, labels, dim, count)).has_value());
+    // Outside the line all ranks are distinct. At 4.5 there are internal ties;
+    // at 5 the tenth and eleventh candidates are equally far away.
+    std::vector<float> queries = {-1, 0, 0, 0, 4.5F, 0, 0, 0, 5, 0, 0, 0};
+    const std::string params = R"({"hgraph":{"ef_search":96,"brute_force_threshold":0}})";
+    for (int64_t rows : {1, 3}) {
+        auto query = MakeFloatQuery(queries, dim);
+        query->NumElements(rows);
+        const auto before = vsag::hgraph_topk_selections;
+        const auto full = index->KnnSearch(query, count, params);
+        REQUIRE(vsag::hgraph_topk_selections == before);
+        const auto top = index->KnnSearch(query, k, params);
+        REQUIRE(full.has_value());
+        REQUIRE(top.has_value());
+        // Only the first row has unique ranks; both tied rows must replay the heap.
+        REQUIRE(vsag::hgraph_topk_selections == before + 1);
+        REQUIRE(full.value()->GetDim() == count);
+        REQUIRE(top.value()->GetDim() == k);
+        REQUIRE(top.value()->GetNumElements() == rows);
+        for (int64_t row = 0; row < rows; ++row) {
+            for (int64_t j = 0; j < k; ++j) {
+                REQUIRE(top.value()->GetIds()[row * k + j] ==
+                        full.value()->GetIds()[row * count + j]);
+                REQUIRE(top.value()->GetDistances()[row * k + j] ==
+                        full.value()->GetDistances()[row * count + j]);
+            }
+        }
+    }
+}
+
 TEST_CASE("External fused reranking follows the kth full distance",
           "[ut][hgraph][external_supplement]") {
     constexpr int64_t dim = 64;

@@ -356,3 +356,23 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 | `mci_seed_ratio` | float | `0.1` | Non-negative multiplier on `sqrt(N)` for the baseline MCI seed budget. |
 | `mci_seed_coverage` | float | `1.0` | Non-negative fraction of valid IDs targeted during MCI seeding when within `mci_seed_max_count`. |
 | `mci_seed_max_count` | int64 | `32768` | Maximum valid-set size eligible for `mci_seed_coverage` (`0` means unlimited). |
+
+### D²Graph (experimental, static in-memory indexes only)
+
+Add `"use_d2graph": true` to PiPNN `index_param` to select the PCA navigation width from sampled neighbor coverage. The extra codes increase resident memory. This is off by default. The earlier Draft option `d2_dim` still enables a fixed width by itself and conflicts with `use_d2graph: false`.
+
+With fewer than 1024 training rows, automatic selection keeps the full width. D²Graph shares the bottom graph and reranks with the existing codes (full split scores for fused RaBitQ). It stores no separate adjacency list or residual codes. For quantized indexes the returned distances depend on the existing quantizer.
+
+Search example: `{"hgraph":{"ef_search":64,"d2_rerank":64}}`. Here `ef_search` budgets node expansions, `d2_rerank` must be at least K, and distances approximate squared L2. Omit `d2_rerank` for ordinary HGraph search.
+
+During initial Build or PiPNN Add, mutations such as MARK_REMOVE are rejected. Before any rows are visible a search can return empty. Once rows are visible, `d2_rerank` reports `D2Graph build in progress` until the snapshot is ready. Retry after successful construction; there is no fallback to ordinary search.
+
+Provide a nonempty batch with a non-null ID array and unique external labels. D²Graph requires `support_duplicate: false` (default): navigation does not expand the aliases of representative nodes. For grouped duplicates use ordinary HGraph. Invalid labels and unsupported grouping are rejected before rows are published. Non-finite coordinates, excessive finite norms and quantization overflow have distinct error messages.
+
+D²Graph requires finite training and query vectors. To leave headroom for FP32 covariance and distance calculations, the squared training-row norm must not exceed `FLT_MAX / (16 * min(80000, row_count))`, and the centered squared query norm must not exceed `FLT_MAX / 8`. Invalid inputs or overflowing projections return `INVALID_ARGUMENT`.
+
+Automatic mode uses 384-slot INT4 records for nearly constant sampled norms with at least 1024 training rows and dimension at least 384. Other inputs and explicit `d2_dim` use INT8. Each record starts with eight bytes for scale and original-space norm, leaving 16 fewer components for INT4 or eight fewer for INT8. The projection matrix uses INT8. Compact searches may read only a 256-slot prefix at low budgets and stop early on a distance gap for Top10. `ef_search` caps expansions; check recall on representative queries.
+
+With `d2_rerank`, only `ef_search`, `search_no_lock` and `use_conjugate_graph_search: false` are accepted alongside it in `hgraph`. Disable conjugate search explicitly on conjugate indexes. External supplements and ordinary HGraph tuning options are unsupported. Results include stored extra information.
+
+Requires FP32, L2, dimensions divisible by 64 (64–2048), degree at most 64, unique labels, at most ten million rows, no build cache, and single-query unfiltered KNN. The trained snapshot is read-only. Serialization omits D²Graph codes: after loading, rebuild from original vectors in a fresh index before using `d2_rerank`.

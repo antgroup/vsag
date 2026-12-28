@@ -16,7 +16,7 @@
           "minimum": 1,
           "maximum": 50000000,
           "default": 1000000,
-          "description": "Vocabulary upper bound in (0, 50000000] (must be >= max_term_id + 1 unless remap_term_ids is true).",
+          "description": "Inclusive maximum term ID in [1, 50000000]. With remap_term_ids enabled, limits the number of distinct terms.",
           "x-vsag-tier": 1
         },
         "window_size": {

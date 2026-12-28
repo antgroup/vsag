@@ -259,19 +259,34 @@ RaBitQSplitBucketDataCell::rebuild_residual_centroid_transforms() {
             transformed_centroid[i] -= zero_transform[i];
         }
     };
-    if (this->common_param_.thread_pool_ == nullptr) {
+    if (this->common_param_.thread_pool_ == nullptr or
+        this->common_param_.thread_pool_->IsCurrentThread()) {
         for (BucketIdType bucket_id = 0; bucket_id < this->bucket_count_; ++bucket_id) {
             transform_centroid(bucket_id);
         }
     } else {
         std::vector<std::future<void>> futures;
         futures.reserve(this->bucket_count_);
-        for (BucketIdType bucket_id = 0; bucket_id < this->bucket_count_; ++bucket_id) {
-            futures.emplace_back(
-                this->common_param_.thread_pool_->GeneralEnqueue(transform_centroid, bucket_id));
+        std::exception_ptr first_exception = nullptr;
+        try {
+            for (BucketIdType bucket_id = 0; bucket_id < this->bucket_count_; ++bucket_id) {
+                futures.emplace_back(this->common_param_.thread_pool_->GeneralEnqueue(
+                    transform_centroid, bucket_id));
+            }
+        } catch (...) {
+            first_exception = std::current_exception();
         }
         for (auto& future : futures) {
-            future.get();
+            try {
+                future.get();
+            } catch (...) {
+                if (first_exception == nullptr) {
+                    first_exception = std::current_exception();
+                }
+            }
+        }
+        if (first_exception != nullptr) {
+            std::rethrow_exception(first_exception);
         }
     }
     this->residual_centroid_transforms_ready_.store(true, std::memory_order_release);

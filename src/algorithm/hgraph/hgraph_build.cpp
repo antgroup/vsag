@@ -25,6 +25,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "d2_graph.h"
 #include "datacell/duplicate_group_resolver.h"
 #include "datacell/flatten_build_utils.h"
 #include "datacell/flatten_datacell_parameter.h"
@@ -185,6 +186,7 @@ wait_all_futures(std::vector<std::future<void>>& futures) {
 
 void
 HGraph::Train(const DatasetPtr& base) {
+    auto d2_guard = lock_d2_mutation();
     this->check_fused_mutation_supported("Train");
     this->train_codes_with_dataset(this->sample_train_dataset(base));
 }
@@ -224,8 +226,69 @@ HGraph::train_codes_with_dataset(const DatasetPtr& train_data) {
     }
 }
 
+std::unique_lock<std::mutex>
+HGraph::lock_d2_mutation() const {
+    if (!use_d2graph_) {
+        return {};
+    }
+    std::unique_lock<std::mutex> guard(d2_lifecycle_mutex_, std::try_to_lock);
+    CHECK_ARGUMENT(guard.owns_lock(), "D2Graph initialization or mutation in progress");
+    CHECK_ARGUMENT(!d2_, "D2Graph is read-only after build");
+    return guard;
+}
+
+std::shared_ptr<D2Graph>
+HGraph::d2_snapshot() const {
+    std::lock_guard<std::mutex> guard(d2_snapshot_mutex_);
+    CHECK_ARGUMENT(!d2_building_, "D2Graph build in progress; retry after completion");
+    return d2_;
+}
+
 std::vector<int64_t>
 HGraph::Build(const DatasetPtr& data) {
+    if (!use_d2graph_) {
+        return build_impl(data);
+    }
+    auto lifecycle = lock_d2_mutation();
+    CHECK_ARGUMENT(!has_loaded_cache(), "D2Graph does not support imported cache");
+    const bool valid_data = data && data->GetDim() == dim_ && data->GetNumElements() > 0 &&
+                            data->GetNumElements() <= 10000000 && dim_ >= 64 && dim_ <= 2048;
+    CHECK_ARGUMENT(valid_data, "invalid D2 training dataset");
+    const bool supported_build = metric_ == MetricType::METRIC_TYPE_L2SQR &&
+                                 data_type_ == DataTypes::DATA_TYPE_FLOAT && dim_ % 64 == 0 &&
+                                 dim_ >= d2_dim_ && graph_type_ == GRAPH_TYPE_VALUE_PIPNN;
+    CHECK_ARGUMENT(supported_build, "unsupported D2 build");
+    CHECK_ARGUMENT(!support_duplicate_, "D2Graph requires support_duplicate=false");
+    CHECK_ARGUMENT(bottom_graph_->MaximumDegree() <= 64, "unsupported D2 graph degree");
+    const auto* labels = data->GetIds();
+    CHECK_ARGUMENT(labels, "D2Graph requires non-null IDs");
+    {
+        // PiPNN can publish a partial batch on duplicate labels. Validate first and
+        // release the temporary copy before allocating graph storage.
+        std::vector<int64_t> sorted(labels, labels + data->GetNumElements());
+        std::sort(sorted.begin(), sorted.end());
+        CHECK_ARGUMENT(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(),
+                       "D2Graph requires unique labels");
+    }
+    // Reject invalid vectors before PiPNN publishes any labels or trains its own codes.
+    D2Graph::ValidateTrainingData(
+        data->GetFloat32Vectors(), data->GetNumElements(), static_cast<int>(dim_));
+    struct BuildScope {
+        HGraph& graph;
+        explicit BuildScope(HGraph& index) : graph(index) {
+            std::lock_guard<std::mutex> lock(graph.d2_snapshot_mutex_);
+            graph.d2_building_ = true;
+        }
+        ~BuildScope() {
+            std::lock_guard<std::mutex> lock(graph.d2_snapshot_mutex_);
+            graph.d2_building_ = false;
+        }
+    } scope(*this);
+    return build_impl(data);
+}
+
+std::vector<int64_t>
+HGraph::build_impl(const DatasetPtr& data) {
     CHECK_ARGUMENT(GetNumElements() == 0, "index is not empty");
     if (this->rabitq_fused_datacell_ != nullptr) {
         this->validate_add_data(data);
@@ -276,6 +339,23 @@ HGraph::Build(const DatasetPtr& data) {
     if (this->mci_parameters_.enabled and
         (using_build_cache or graph_type_ != GRAPH_TYPE_VALUE_NSW)) {
         this->build_mci_clique_index(ret.empty() ? this->get_data(data) : nullptr);
+    }
+    if (use_d2graph_) {
+        const bool complete = ret.empty() && GetNumElements() == nodes;
+        CHECK_ARGUMENT(complete, "incomplete D2 build");
+        std::vector<int> rows(nodes, -1);
+        for (int i = 0; i < nodes; ++i) {
+            auto id = label_table_->GetIdByLabel(data->GetIds()[i]);
+            const bool valid_id = id < nodes && rows[id] == -1;
+            CHECK_ARGUMENT(valid_id, "invalid D2 label mapping");
+            rows[id] = i;
+        }
+        auto d2 = std::make_shared<D2Graph>();
+        d2->Train(data->GetFloat32Vectors(), rows, static_cast<int>(dim_), d2_dim_);
+        log_hgraph_build(*this, "[hgraph_build] D2 navigation dimension={}", d2->D);
+        // Initial PiPNN Add can overlap searches. Publish only the fully trained snapshot.
+        std::lock_guard<std::mutex> lock(d2_snapshot_mutex_);
+        d2_ = std::move(d2);
     }
     const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - build_begin)
@@ -693,6 +773,7 @@ HGraph::Add(const DatasetPtr& data) {
         if (this->total_count_.load() == 0) {
             return this->Build(data);
         }
+        CHECK_ARGUMENT(!use_d2graph_, "D2Graph is read-only after build");
         if (pipnn_add_) {
             return pipnn_add_->Add(*this, data);
         }
@@ -2018,8 +2099,9 @@ HGraph::refine_nodes_two_phase(
     const uint32_t effective_refine_ef = refine_ef == 0 ? this->ef_construct_ : refine_ef;
     CHECK_ARGUMENT(effective_refine_ef > 0, "refine ef must be greater than 0");
 
-    const bool use_parallel =
-        this->thread_pool_ != nullptr && this->build_thread_count_ > 1 && ids_to_refine.size() > 1;
+    const bool use_parallel = this->thread_pool_ != nullptr &&
+                              not this->thread_pool_->IsCurrentThread() &&
+                              this->build_thread_count_ > 1 && ids_to_refine.size() > 1;
 
     constexpr uint64_t block_size = cache_refine_block_size_;
     const size_t num_blocks =
@@ -2185,7 +2267,8 @@ HGraph::refine_nodes_two_phase(
             // Each node independently searches and writes back edges.
             // neighbors_mutex_ ensures correctness of concurrent writes.
             std::vector<std::future<void>> futures;
-            futures.reserve((ids_to_refine.size() + block_size - 1) / block_size);
+            HGraphBuildTaskGuard future_guard(futures,
+                                              (ids_to_refine.size() + block_size - 1) / block_size);
             for (size_t i = 0; i < ids_to_refine.size(); i += block_size) {
                 const auto end = std::min<uint64_t>(i + block_size, ids_to_refine.size());
                 futures.emplace_back(this->thread_pool_->GeneralEnqueue(
@@ -2320,8 +2403,9 @@ HGraph::cache_encode_codes_parallel(const DatasetPtr& data, BuildCachePlan& plan
     const auto* extra_infos = data->GetExtraInfos();
     const auto* attr_sets = data->GetAttributeSets();
     const auto prepare_encode_begin = build_cache_now_us();
-    const bool use_parallel_prepare =
-        this->thread_pool_ != nullptr && this->build_thread_count_ > 1;
+    const bool use_parallel_prepare = this->thread_pool_ != nullptr &&
+                                      not this->thread_pool_->IsCurrentThread() &&
+                                      this->build_thread_count_ > 1;
     auto& valid_indices = plan.valid_indices;
     auto& inner_ids = plan.inner_ids;
     if (use_parallel_prepare) {
@@ -2330,7 +2414,7 @@ HGraph::cache_encode_codes_parallel(const DatasetPtr& data, BuildCachePlan& plan
         const uint64_t block_size =
             std::max<uint64_t>(1, (total_jobs + num_threads - 1) / num_threads);
         std::vector<std::future<void>> futures;
-        futures.reserve(num_threads);
+        HGraphBuildTaskGuard future_guard(futures, num_threads);
         for (uint64_t lo = 0; lo < total_jobs; lo += block_size) {
             const uint64_t hi = std::min<uint64_t>(lo + block_size, total_jobs);
             futures.emplace_back(this->thread_pool_->GeneralEnqueue(
@@ -2504,11 +2588,11 @@ HGraph::cache_warm_start_and_classify(BuildCachePlan& plan) {
         }
     };
 
-    if (this->thread_pool_ == nullptr || num_blocks <= 1) {
+    if (this->thread_pool_ == nullptr || this->thread_pool_->IsCurrentThread() || num_blocks <= 1) {
         warm_start_worker(0, total_nodes);
     } else {
         std::vector<std::future<void>> warm_futures;
-        warm_futures.reserve(num_blocks);
+        HGraphBuildTaskGuard warm_guard(warm_futures, num_blocks);
         for (uint64_t b = 0; b < num_blocks; ++b) {
             const uint64_t lo = b * warm_start_block;
             const uint64_t hi = std::min(lo + warm_start_block, total_nodes);

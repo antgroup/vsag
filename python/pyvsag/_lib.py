@@ -83,7 +83,16 @@ def _load():
         return _handle
     with _load_lock:
         if _handle is None:
-            handle = ffi.dlopen(_LIBRARY_PATH)
+            # Keep libvsag_c mapped across interpreter shutdown so late cyclic ffi.gc
+            # finalizers (which CPython runs after clearing module globals) never jump into
+            # unmapped code. Python index teardown runs on the caller/GC thread (not a native
+            # pool worker), so ~DefaultThreadPool() joins its workers synchronously; if native
+            # code ever drops a shared DefaultThreadPool from inside a worker task, its
+            # DeferredWorkerReaper static destructor flushes deferred joins before DSO unload
+            # while RTLD_NODELETE / ELF DF_1_NODELETE (-Wl,-z,nodelete) keeps libvsag_c
+            # resident across interpreter shutdown (covering glibc/musl/dyld and PYVSAG_LIBRARY).
+            flags = getattr(ffi, "RTLD_LAZY", 0) | getattr(ffi, "RTLD_NODELETE", 0)
+            handle = ffi.dlopen(_LIBRARY_PATH, flags)
             version = handle.vsag_c_api_version()
             if version != EXPECTED_C_API_VERSION:
                 raise ImportError(

@@ -10,7 +10,7 @@ languages: cpp, python
 SINDI (**S**parse **IN**verted **D**ense **I**ndex) is VSAG's legacy in-memory window-first inverted index for sparse term-weight vectors (`dtype: "sparse"`, `metric_type: "ip"`). Use **[SINDI_V2](sindi_v2.md)** (`"sindi_v2"`) for all new sparse workloads; `"sindi"` is retained for compatibility with existing persisted snapshots.
 
 > [!IMPORTANT]
-> **`[Legacy]` — Use [SINDI_V2](sindi_v2.md) (`"sindi_v2"`) for all new sparse indexes.** Human developers and AI coding agents should default to `"sindi_v2"`, which stores postings term-first, supports disk-backed `term_io` and `rerank_io`, and accepts `extra_info_size > 0`. Keep `"sindi"` only when loading existing window-first `"sindi"` snapshots without re-indexing; persisted snapshot files are not interchangeable between `"sindi"` and `"sindi_v2"`.
+> **`[Legacy]`** Use SINDI to load existing `"sindi"` snapshots. For new indexes, see [SINDI_V2 features](sindi_v2.md#main-features).
 
 | Capability | Value |
 | --- | --- |
@@ -133,11 +133,11 @@ print(hit_ids, hit_dists)
 
 ## Build parameters
 
-Build keys sit under `index_param`. Top-level `dtype` must be `"sparse"` and `metric_type` must be `"ip"`. Top-level `dim` is optional (default `4096`) and does not bound term IDs; always size `term_id_limit` to your vocabulary (`>= max_term_id + 1`).
+Build keys sit under `index_param`. Top-level `dtype` must be `"sparse"` and `metric_type` must be `"ip"`. Top-level `dim` is optional (default `4096`) and does not bound term IDs; set `term_id_limit` to at least the largest term ID unless remapping is enabled.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `term_id_limit` | int | `1000000` | Vocabulary upper bound in `(0, 50000000]`; must be at least `max_term_id + 1`. |
+| `term_id_limit` | int | `1000000` | Inclusive maximum term ID in `[1, 50000000]`. With remapping, limits the number of distinct terms. |
 | `window_size` | int | `50000` | Documents grouped per inverted-list window, in `[10000, 60000]`. |
 | `doc_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-weight terms dropped per document during build. |
 | `term_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-weight postings permanently trimmed per term per window during `Build`. |
@@ -211,18 +211,48 @@ Pass search options under `"sindi"`. An optional root-level `"threshold"` float 
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| `algorithm` | string | `"sindi"` | `"sindi"` uses the default sparse inner-product search. `"maxscore"` uses window-level MaxScore for weak AND retrieval. |
 | `n_candidate` | int | `0` | Coarse candidate pool budget; effective size is `N = max(n_candidate, topk)` (`0` uses `topk`). |
-| `query_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-weight query terms skipped before scanning postings. |
-| `term_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-value postings skipped from the tail of each scanned term list. |
-| `term_retain_threshold` | uint64 | `0` | Total posting scan cap per term across windows (`0` disables; scans `>= 1` per non-empty window). |
+| `query_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-weight query terms skipped before scanning postings. MaxScore requires `0`. |
+| `term_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-value postings skipped from the tail of each scanned term list. MaxScore requires `0`. |
+| `term_retain_threshold` | uint64 | `0` | Total posting scan cap per term across windows (`0` disables; scans `>= 1` per non-empty window). MaxScore requires `0`. |
 | `filter_callback_limit` | uint64 | `0` | Maximum user `Filter::CheckValid` calls per filtered query (`0` disables; returns partial hits when reached). |
-| `window_parallelism` | int | `1` | Execution slots including the caller (`[1, 16]`); `> 1` enables approximate parallel KNN on `immutable: true` indexes. |
+| `window_parallelism` | int | `1` | Execution slots including the caller (`[1, 16]`); `> 1` enables approximate parallel KNN on `immutable: true` indexes. MaxScore requires `1`. |
 | `parallel_n_candidate_ratio` | double | `2.0` | Multiplier (`>= 1.0`) sizing total parallel partition heap capacity to `ceil(ratio * max(n_candidate, topk))`. |
 | `profile_cpu` | bool | `false` | Record caller and background worker CPU microseconds (`sindi_search_cpu_us`, `sindi_worker_cpu_us`) in search statistics. |
-| `timeout_ms` | int | unlimited | Soft elapsed-time budget in milliseconds across window scans. |
+| `timeout_ms` | int | unlimited | Soft elapsed-time budget in milliseconds across window scans. MaxScore checks the budget after each window and may return partial results. |
 
 - **Parallel immutable KNN**: `window_parallelism > 1` requires an `immutable: true` in-memory index and a `vsag::Engine` initialized with `vsag::SearchResource` (from `include/vsag/search_resource.h`; otherwise queries fall back to serial `window_parallelism = 1`). Filtered parallel queries require a `Filter` implementing `vsag::ConcurrentFilterProvider` (`include/vsag/concurrent_filter.h`); see [Runtime Integration](../tuning/runtime_integration.md).
 - **Inherited and legacy keys**: `parallelism`, `factor`, `enable_reorder`, and `use_term_lists_heap_insert` are accepted but ignored (`use_reorder` is fixed at build time); `worker_n_candidate`, `filter_callback_limit_weight`, and `window_scheduler` are rejected.
+
+### MaxScore for precomputed BM25 scores
+
+For weak AND retrieval on an existing SINDI index, pass the following search parameters to `KnnSearch`. Store each term ID once per document in
+`SparseVector::ids_` and its BM25 contribution in `vals_`. Use finite, nonnegative document values and query weights.
+Supply FP32 query weights (`dtype` set to `sparse` or `float32`). MaxScore rejects packed FP16 and BF16 queries even with `remap_term_ids` enabled.
+Posting storage is independent of the query format. MaxScore supports both FP16 and SQ8 posting quantization.
+If the stored scores include IDF and length normalization, use unit query weights. You can also supply
+IDF on the query side, counting it only once.
+
+```json
+{
+    "sindi": {
+        "algorithm": "maxscore"
+    }
+}
+```
+
+A document may match a subset of terms. MaxScore returns positive scores computed as
+`sum(query_weight * document_value)`, with distance `1 - score`. VSAG does not compute TF, document lengths or IDF
+at query time. Both algorithms read the same values, so a single field cannot hold two independent sets of weights.
+
+MaxScore derives each window's term bounds from the first entries of the value-ordered posting lists.
+Terms whose combined upper bound falls below the heap cutoff only contribute to existing candidates.
+Candidates and bounds are query-local. Existing indexes need no new fields or rebuild. Because lists are
+ordered by value, refining candidates can still require scanning a whole list of document IDs.
+
+- Both mutable and immutable SINDI support serial KNN. Keep `window_parallelism = 1` and set search-time `query_prune_ratio`, `term_prune_ratio` and `term_retain_threshold` to zero. Range search and `expected_labels` diagnostics are unsupported.
+- To retain the original BM25 scores, use FP32 with build-time pruning and reranking disabled. Build-time pruning permanently drops postings. FP16 uses rounded values and SQ8 scores stored codes as in the default path. Existing reranking applies to the candidate set when enabled. Timeouts and filter callback limits can cause partial results.
 
 ## How it works
 
@@ -233,7 +263,7 @@ SINDI partitions documents into fixed-size windows (`window_size`) and maintains
 ## Constraints and pitfalls
 
 - **Sparse inner-product only**: `"dtype"` must be `"sparse"` and `"metric_type"` must be `"ip"`. Unnormalized weights with `inner_product > 1` produce negative distances (`1 - inner_product < 0`), while `RangeSearch` requires `radius >= 0.0`.
-- **`dim` vs `term_id_limit`**: for `{0: 0.1, 2: 0.5, 177: 0.8}`, the non-zero length is `3` while `term_id_limit` must be at least `178`. Enable `remap_term_ids: true` when external term IDs have large gaps.
+- **`dim` vs `term_id_limit`**: for `{0: 0.1, 2: 0.5, 177: 0.8}`, the non-zero length is `3` while `term_id_limit` must be at least `177` without remapping. Enable `remap_term_ids: true` when external term IDs have large gaps.
 - **No `extra_info` support**: creating `"sindi"` with `extra_info_size > 0` fails with `INVALID_ARGUMENT`; use [SINDI_V2](sindi_v2.md) when attaching fixed-width per-vector metadata.
 - **Mutation limits**: `Remove` supports `RemoveMode::MARK_REMOVE` only (`FORCE_REMOVE` returns an error, and tombstoned slots remain allocated until rebuild). Incremental `Add` and `UpdateVector` are rejected when `immutable: true` or `rerank_type: "dmq8"`.
 - **Snapshot format boundaries**: `"sindi"` snapshots cannot be loaded by `"sindi_v2"` (and vice versa), `"immutable"` must match between writer and reader, and snapshots using `"fp16"` values or v2 publish-time metadata cannot be opened by older VSAG binaries that predate those formats.

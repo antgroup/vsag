@@ -1853,7 +1853,8 @@ public:
                                                     not std::is_same_v<SupplementIOTmpl, MMapIO>;
         // MMapIO writes update shared logical size state even after Resize, so disjoint writes are
         // not thread-safe for that backend.
-        if (thread_pool != nullptr and worker_count > 1 and supports_parallel_finalize) {
+        if (thread_pool != nullptr and not thread_pool->IsCurrentThread() and worker_count > 1 and
+            supports_parallel_finalize) {
             const uint64_t block_size =
                 (static_cast<uint64_t>(this->total_count_.load(std::memory_order_relaxed)) +
                  worker_count - 1) /

@@ -46,19 +46,6 @@ public:
     SetMutexArray(MutexArrayPtr new_mutex_array);
 
 private:
-    // rid means the neighbor's rank (e.g., the first neighbor's rid == 0)
-    //  id means the neighbor's  id  (e.g., the first neighbor's  id == 12345)
-    uint32_t
-    visit(const GraphInterfacePtr& graph,
-          const VisitedListPtr& vl,
-          const Vector<std::pair<float, uint64_t>>& node_pair,
-          const FilterPtr& filter,
-          FilterSearchSkipStrategy* skip_strategy,
-          Vector<InnerIdType>& to_be_visited_id,
-          std::vector<Vector<InnerIdType>>& neighbors,
-          uint64_t point_visited_num,
-          Vector<InnerIdType>* deferred_ids = nullptr) const;
-
     template <InnerSearchMode mode = KNN_SEARCH>
     DistHeapPtr
     search_impl(const GraphInterfacePtr& graph,

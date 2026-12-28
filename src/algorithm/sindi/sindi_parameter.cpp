@@ -268,6 +268,15 @@ SINDISearchParameter::FromJson(const JsonType& json) {
                    fmt::format("parameters must contains {}", INDEX_SINDI));
     const auto search_json = json[INDEX_SINDI];
 
+    use_maxscore = false;
+    if (search_json.Contains("algorithm")) {
+        CHECK_ARGUMENT(search_json["algorithm"].IsString(), "SINDI algorithm must be a string");
+        const auto algorithm = search_json["algorithm"].GetString();
+        CHECK_ARGUMENT(algorithm == "sindi" or algorithm == "maxscore",
+                       "SINDI algorithm must be sindi or maxscore");
+        use_maxscore = algorithm == "maxscore";
+    }
+
     // Parse common search parameters (timeout_ms, factor, etc.)
     IndexSearchParameter::FromJson(search_json);
 
@@ -343,6 +352,13 @@ SINDISearchParameter::FromJson(const JsonType& json) {
                    "unsupported SINDI execution parameter; use window_parallelism and "
                    "parallel_n_candidate_ratio");
 
+    if (use_maxscore) {
+        CHECK_ARGUMENT(window_parallelism == 1, "SINDI MaxScore requires serial search");
+        const bool full_query =
+            query_prune_ratio == 0 and term_prune_ratio == 0 and term_retain_threshold == 0;
+        CHECK_ARGUMENT(full_query, "SINDI MaxScore does not support search-time pruning");
+    }
+
     if (search_json.Contains(LEGACY_USE_TERM_LISTS_HEAP_INSERT_KEY)) {
         logger::warn(
             "SINDI search parameter use_term_lists_heap_insert is ignored. "
@@ -354,6 +370,7 @@ JsonType
 SINDISearchParameter::ToJson() const {
     JsonType json;
     json[INDEX_SINDI].SetJson(JsonType());
+    json[INDEX_SINDI]["algorithm"].SetString(use_maxscore ? "maxscore" : "sindi");
     json[INDEX_SINDI][SPARSE_QUERY_PRUNE_RATIO].SetFloat(query_prune_ratio);
     json[INDEX_SINDI][SPARSE_N_CANDIDATE].SetInt(n_candidate);
     json[INDEX_SINDI]["window_parallelism"].SetInt(window_parallelism);

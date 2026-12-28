@@ -19,6 +19,8 @@
 #include <cstring>
 
 #include "attr/argparse.h"
+#include "d2_graph.h"
+#include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "dataset_impl.h"
 #include "hgraph.h"  // IWYU pragma: keep
@@ -39,6 +41,31 @@
 namespace vsag {
 namespace {
 constexpr uint64_t ORDINARY_SCAN_ID_LIMIT = 1024;
+
+// Only bypass heap replay when every returned rank is unambiguous. Include the
+// first discarded candidate so a tie across the top-k boundary also falls back.
+bool
+try_select_unique_topk(const DistanceHeap& heap, uint64_t k, DistanceRecordVector& records) {
+    const auto size = heap.Size();
+    if (size < 64 or k > size / 2 or heap.StoresAuxiliary()) {
+        return false;
+    }
+    const auto* data = heap.GetData();
+    if (std::any_of(data, data + size, [](const auto& item) { return std::isnan(item.first); })) {
+        return false;
+    }
+    records.resize(k + 1);
+    std::partial_sort_copy(
+        data, data + size, records.begin(), records.end(), DistanceHeap::CompareMax{});
+    for (uint64_t i = 0; i < k; ++i) {
+        if (records[i].first == records[i + 1].first) {
+            records.clear();
+            return false;
+        }
+    }
+    records.pop_back();
+    return true;
+}
 
 class FusedLabelFilter final : public Filter {
 public:
@@ -649,7 +676,10 @@ HGraph::search_one_graph(const void* query,
     const bool parallel_search_requested = inner_search_param.parallel_search_thread_count > 1;
     const bool has_parallel_search_executor =
         this->thread_pool_ != nullptr and static_cast<bool>(this->parallel_searcher_);
-    if (result == nullptr and parallel_search_requested and has_parallel_search_executor) {
+    const bool run_inline_on_current_pool =
+        has_parallel_search_executor and this->thread_pool_->IsCurrentThread();
+    if (result == nullptr and parallel_search_requested and has_parallel_search_executor and
+        not run_inline_on_current_pool) {
         result = this->parallel_searcher_->Search(
             graph,
             flatten,
@@ -660,7 +690,8 @@ HGraph::search_one_graph(const void* query,
             ctx,
             rabitq_candidates == nullptr ? nullptr : &rabitq_candidates->generic);
     } else if (result == nullptr) {
-        if (parallel_search_requested and ctx != nullptr and ctx->stats != nullptr) {
+        if (parallel_search_requested and not run_inline_on_current_pool and ctx != nullptr and
+            ctx->stats != nullptr) {
             ctx->stats->parallel_search_fallback_count.fetch_add(1, std::memory_order_relaxed);
         }
         result = this->searcher_->Search(
@@ -1039,20 +1070,100 @@ HGraph::search_iterator_with_request(const SearchRequest& request) const {
                            request.is_last_search_);
 }
 
-[[nodiscard]] DatasetPtr
-HGraph::SearchWithRequest(const SearchRequest& request) const {
-    ValidateSearchThreshold(request.threshold_);
-
-    if (request.enable_iterator_search_) {
-        return this->search_iterator_with_request(request);
+DatasetPtr
+HGraph::search_d2(const D2Graph& d2,
+                  const float* raw,
+                  const HGraphSearchParameters& params,
+                  int64_t k,
+                  QueryContext& ctx) const {
+    const auto& stats = *ctx.stats;
+    auto candidates = d2.Candidates(raw,
+                                    static_cast<int>(params.ef_search),
+                                    params.d2_rerank,
+                                    static_cast<int>(k),
+                                    *bottom_graph_,
+                                    ctx.alloc);
+    Vector<float> scores(candidates.size(), 0.0F, ctx.alloc);
+    if (rabitq_fused_datacell_ && get_reorder_codes() == basic_flatten_codes_) {
+        auto* split = rabitq_split_codes_.get();
+        CHECK_ARGUMENT(split != nullptr, "D2 requires split codes for fused scoring");
+        constexpr uint64_t stride = 8;
+        for (uint64_t j = 0; j < stride && j < candidates.size(); ++j) {
+            rabitq_fused_datacell_->PrefetchFusedCodes(candidates[j], true);
+        }
+        auto computer = split->FactoryFusedComputer(raw);
+        // Navigation scores are PCA dot products, not valid RaBitQ filter-IP hints.
+        rabitq_fused_datacell_->VisitScoringViews(
+            candidates.data(),
+            candidates.size(),
+            true,
+            ctx.alloc,
+            [&](uint64_t i, const auto& code) {
+                if (i + stride < candidates.size()) {
+                    rabitq_fused_datacell_->PrefetchFusedCodes(candidates[i + stride], true);
+                }
+                if (!split->ComputeFusedFull(computer,
+                                             code.cluster_id,
+                                             code.one_bit_code,
+                                             code.supplement_code,
+                                             &scores[i],
+                                             nullptr,
+                                             rabitq_fused_datacell_->UsesLanePacking())) {
+                    throw VsagException(ErrorType::INTERNAL_ERROR, "D2 fused scoring failed");
+                }
+            });
+    } else {
+        const auto& codes = use_reorder_ ? get_reorder_codes() : basic_flatten_codes_;
+        auto computer = codes->FactoryComputer(raw);
+        codes->Query(scores.data(), computer, candidates.data(), candidates.size(), &ctx);
     }
-
-    SearchStatistics stats;
-    QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
-    if (request.search_allocator_ != nullptr) {
-        ctx.alloc = request.search_allocator_;
+    Vector<std::pair<float, InnerIdType>> hits(ctx.alloc);
+    hits.reserve(candidates.size());
+    for (uint64_t i = 0; i < candidates.size(); ++i) {
+        hits.emplace_back(scores[i], candidates[i]);
     }
+    std::partial_sort(hits.begin(), hits.begin() + k, hits.end());
+    hits.resize(k);
+    auto [result, distances, ids] = create_fast_dataset(k, ctx.alloc);
+    char* extra = nullptr;
+    if (extra_info_size_ > 0 && extra_infos_ != nullptr) {
+        extra = static_cast<char*>(ctx.alloc->Allocate(extra_info_size_ * hits.size()));
+        result->ExtraInfos(extra)->ExtraInfoSize(static_cast<int64_t>(extra_info_size_));
+    }
+    for (uint64_t i = 0; i < hits.size(); ++i) {
+        if (extra != nullptr) {
+            extra_infos_->GetExtraInfoById(hits[i].second, extra + i * extra_info_size_);
+        }
+        distances[i] = hits[i].first;
+        ids[i] = label_table_->GetLabelById(hits[i].second);
+    }
+    result->NumElements(1);
+    result->Dim(k);
+    const auto empty_stats = [&]() {
+        if (!stats.complete || stats.early_stop_armed || stats.is_timeout || stats.dist_cmp ||
+            stats.hops || stats.io_cnt || stats.io_time_ms || stats.reorder_distance_count ||
+            stats.reorder_candidate_count || stats.reorder_lower_bound_probe_count ||
+            stats.rabitq_filter_count || stats.rabitq_full_count ||
+            stats.rabitq_filter_fallback_full_count || stats.rabitq_reorder_hint_full_count ||
+            stats.rabitq_reorder_fallback_full_count || stats.query_computer_count ||
+            stats.parallel_search_fallback_count || stats.distance_evaluations) {
+            return false;
+        }
+        const auto zero = [](const auto& n) { return n == 0; };
+        return std::ranges::all_of(stats.distance_evaluations_by_phase, zero) &&
+               std::ranges::all_of(stats.distance_evaluations_by_backend, zero);
+    };
+    if (empty_stats()) {
+        static const auto empty = SearchStatistics{}.Dump();
+        result->Statistics(empty);
+    } else {
+        result->Statistics(stats.Dump());
+    }
+    return result;
+}
 
+void
+HGraph::validate_search_request(const SearchRequest& request) const {
     const auto& query = request.query_;
     bool is_range = (request.mode_ == SearchMode::RANGE_SEARCH);
     auto k = request.topk_;
@@ -1089,7 +1200,63 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         }
         CHECK_ARGUMENT(k > 0, fmt::format("k({}) must be greater than 0", k));
     }
+}
 
+#ifdef VSAG_HGRAPH_TEST_TOPK
+thread_local uint64_t hgraph_topk_selections = 0;
+#endif
+
+bool
+HGraph::finalize_knn_candidates(DistHeapPtr& heap,
+                                int64_t k,
+                                const std::optional<float>& threshold,
+                                Allocator* allocator,
+                                DistanceRecordVector& records) {
+    if (not threshold.has_value() and try_select_unique_topk(*heap, k, records)) {
+#ifdef VSAG_HGRAPH_TEST_TOPK
+        ++hgraph_topk_selections;
+#endif
+        return true;
+    }
+    records.reserve(heap->Size());
+    while (not heap->Empty()) {
+        const auto record = heap->Top();
+        heap->Pop();
+        if (not std::isnan(record.first) and
+            (not threshold.has_value() or std::isfinite(record.first))) {
+            records.push_back(record);
+        }
+    }
+    for (const auto& record : records) {
+        heap->Push(record);
+    }
+    filter_search_result_by_threshold(heap, threshold, allocator);
+    while (heap->Size() > k) {
+        heap->Pop();
+    }
+    return false;
+}
+
+[[nodiscard]] DatasetPtr
+HGraph::SearchWithRequest(const SearchRequest& request) const {
+    ValidateSearchThreshold(request.threshold_);
+
+    if (request.enable_iterator_search_) {
+        return this->search_iterator_with_request(request);
+    }
+
+    SearchStatistics stats;
+    QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
+    if (request.search_allocator_ != nullptr) {
+        ctx.alloc = request.search_allocator_;
+    }
+
+    const auto& query = request.query_;
+    bool is_range = (request.mode_ == SearchMode::RANGE_SEARCH);
+    auto k = request.topk_;
+    const bool use_custom_distance = request.distance_batch_func_ != nullptr;
+
+    validate_search_request(request);
     auto params = HGraphSearchParameters::FromJson(request.params_str_);
     if (request.enable_attribute_filter_) {
         CHECK_ARGUMENT(this->attr_filter_index_ != nullptr,
@@ -1098,6 +1265,12 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     const bool external =
         rabitq_fused_datacell_ != nullptr and rabitq_fused_datacell_->HasExternalSupplement();
     const bool conjugate_enhancement = use_conjugate_graph_ and params.use_conjugate_graph_search;
+    if (params.d2_rerank != 0) {
+        CHECK_ARGUMENT(!external, "d2_rerank does not support external_supplement");
+        CHECK_ARGUMENT(!conjugate_enhancement,
+                       "d2_rerank requires use_conjugate_graph_search=false when a conjugate graph "
+                       "is enabled");
+    }
     if (external) {
         const bool vector_knn = not is_range and not use_custom_distance;
         const bool protected_read =
@@ -1185,6 +1358,17 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
     k = std::min(k, element_count);
 
+    if (params.d2_rerank != 0) {
+        const auto d2 = d2_snapshot();
+        const bool supported_request =
+            !use_custom_distance && query && query->GetFloat32Vectors() != nullptr && k > 0 && d2 &&
+            d2->count == element_count && !is_range && query_count == 1 && !request.filter_ &&
+            !request.enable_attribute_filter_ && !request.enable_bitset_filter_ &&
+            !request.threshold_ && request.expected_labels_.empty() && params.d2_rerank >= k &&
+            params.ef_search > 0 && params.ef_search <= 10000000;
+        CHECK_ARGUMENT(supported_request, "unsupported D2 request");
+        return search_d2(*d2, query->GetFloat32Vectors(), params, k, ctx);
+    }
     if (!is_range && query_count > 1 && k == 0) {
         auto result = create_fast_dataset(0, ctx.alloc);
         std::get<0>(result)->NumElements(query_count);
@@ -1862,22 +2046,8 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             filter_deleted_candidates(search_result, this->label_table_, ctx.alloc);
         }
         DistanceRecordVector finite_records(ctx.alloc);
-        finite_records.reserve(search_result->Size());
-        while (not search_result->Empty()) {
-            const auto record = search_result->Top();
-            search_result->Pop();
-            if (not std::isnan(record.first) and
-                (not request.threshold_.has_value() or std::isfinite(record.first))) {
-                finite_records.push_back(record);
-            }
-        }
-        for (const auto& record : finite_records) {
-            search_result->Push(record);
-        }
-        filter_search_result_by_threshold(search_result, request.threshold_, ctx.alloc);
-        while (search_result->Size() > k) {
-            search_result->Pop();
-        }
+        const bool selected = finalize_knn_candidates(
+            search_result, k, request.threshold_, ctx.alloc, finite_records);
 
         // Single-query preserves the original contract: an empty result returns an empty dataset.
         if (query_count == 1 && search_result->Empty()) {
@@ -1920,7 +2090,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             CHECK_ARGUMENT(not this->label_table_->HasActivePaddingLabel(),
                            "batch KNN does not support an index containing external label -1");
         }
-        auto count = static_cast<int64_t>(search_result->Size());
+        const auto count = selected ? k : static_cast<int64_t>(search_result->Size());
         if (reasoning_ctx) {
             reasoning_result_inner_ids.resize(static_cast<size_t>(count));
         }
@@ -1940,35 +2110,25 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                 dataset_results->ExtraInfos(extra_infos);
                 dataset_results->ExtraInfoSize(static_cast<int64_t>(extra_info_size_));
             }
-            for (int64_t j = count - 1; j >= 0; --j) {
-                const auto& top = search_result->Top();
-                dists[j] = top.first;
-                ids[j] = this->label_table_->GetLabelById(top.second);
-                if (reasoning_ctx) {
-                    reasoning_result_inner_ids[static_cast<size_t>(j)] = top.second;
-                }
-                if (extra_infos != nullptr) {
-                    this->extra_infos_->GetExtraInfoById(top.second,
-                                                         extra_infos + extra_info_size_ * j);
-                }
+        }
+        int64_t offset = q_idx * k;
+        for (int64_t j = count - 1; j >= 0; --j) {
+            const auto& top = selected ? finite_records[j] : search_result->Top();
+            dists[offset + j] = top.first;
+            ids[offset + j] = this->label_table_->GetLabelById(top.second);
+            if (reasoning_ctx) {
+                reasoning_result_inner_ids[static_cast<size_t>(j)] = top.second;
+            }
+            if (extra_infos != nullptr) {
+                this->extra_infos_->GetExtraInfoById(top.second,
+                                                     extra_infos + extra_info_size_ * (offset + j));
+            }
+            if (not selected) {
                 search_result->Pop();
             }
+        }
+        if (query_count == 1) {
             dataset_results->Statistics(mci_result.MakeStatistics(stats).Dump());
-        } else {
-            int64_t offset = q_idx * k;
-            for (int64_t j = count - 1; j >= 0; --j) {
-                const auto& top = search_result->Top();
-                dists[offset + j] = top.first;
-                ids[offset + j] = this->label_table_->GetLabelById(top.second);
-                if (reasoning_ctx) {
-                    reasoning_result_inner_ids[static_cast<size_t>(j)] = top.second;
-                }
-                if (extra_infos != nullptr) {
-                    this->extra_infos_->GetExtraInfoById(
-                        top.second, extra_infos + extra_info_size_ * (offset + j));
-                }
-                search_result->Pop();
-            }
         }
     }
 

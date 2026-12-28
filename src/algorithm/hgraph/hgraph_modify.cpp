@@ -22,6 +22,7 @@ namespace vsag {
 
 uint32_t
 HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
+    auto d2_guard = lock_d2_mutation();
     uint32_t delete_count = 0;
     if (mode == RemoveMode::MARK_REMOVE) {
         std::unique_lock<std::mutex> mci_mutation_lock(this->mci_mutation_mutex_, std::defer_lock);
@@ -327,6 +328,7 @@ HGraph::shrink_to_fit() {
 
 void
 HGraph::UpdateAttribute(int64_t id, const AttributeSet& new_attrs) {
+    auto d2_guard = lock_d2_mutation();
     auto inner_id = this->label_table_->GetIdByLabel(id);
     this->attr_filter_index_->UpdateBitsetsByAttr(new_attrs, inner_id, 0);
 }
@@ -335,6 +337,7 @@ void
 HGraph::UpdateAttribute(int64_t id,
                         const AttributeSet& new_attrs,
                         const AttributeSet& origin_attrs) {
+    auto d2_guard = lock_d2_mutation();
     auto inner_id = this->label_table_->GetIdByLabel(id);
     this->attr_filter_index_->UpdateBitsetsByAttr(new_attrs, inner_id, 0, origin_attrs);
 }

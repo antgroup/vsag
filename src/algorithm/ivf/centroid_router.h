@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -131,19 +132,36 @@ struct FlatCentroidRouter {
                                 batch_count,
                                 bucket_count_,
                                 dim_);
-            if (thread_pool_ == nullptr or batch_count == 1) {
+            if (thread_pool_ == nullptr or thread_pool_->IsCurrentThread() or batch_count == 1) {
                 for (int64_t batch_row = 0; batch_row < batch_count; ++batch_row) {
                     task(batch_row, batch_begin + batch_row);
                 }
             } else {
                 Vector<std::future<void>> futures(allocator_);
                 futures.reserve(batch_count);
-                for (int64_t batch_row = 0; batch_row < batch_count; ++batch_row) {
-                    futures.push_back(
-                        thread_pool_->GeneralEnqueue(task, batch_row, batch_begin + batch_row));
+                std::exception_ptr submit_error;
+                try {
+                    for (int64_t batch_row = 0; batch_row < batch_count; ++batch_row) {
+                        futures.push_back(
+                            thread_pool_->GeneralEnqueue(task, batch_row, batch_begin + batch_row));
+                    }
+                } catch (...) {
+                    submit_error = std::current_exception();
                 }
                 for (auto& item : futures) {
-                    item.get();
+                    if (not item.valid()) {
+                        continue;
+                    }
+                    try {
+                        item.get();
+                    } catch (...) {
+                        if (submit_error == nullptr) {
+                            submit_error = std::current_exception();
+                        }
+                    }
+                }
+                if (submit_error != nullptr) {
+                    std::rethrow_exception(submit_error);
                 }
             }
         }
@@ -233,17 +251,35 @@ struct GraphCentroidRouter {
                                         eval_count);
             }
         };
-        if (thread_pool_ == nullptr or count == 1) {
+        if (thread_pool_ == nullptr or thread_pool_->IsCurrentThread() or count == 1) {
             for (int64_t i = 0; i < count; ++i) {
                 task(i);
             }
         } else {
             Vector<std::future<void>> futures(allocator_);
-            for (int64_t i = 0; i < count; ++i) {
-                futures.push_back(thread_pool_->GeneralEnqueue(task, i));
+            futures.reserve(count);
+            std::exception_ptr submit_error;
+            try {
+                for (int64_t i = 0; i < count; ++i) {
+                    futures.push_back(thread_pool_->GeneralEnqueue(task, i));
+                }
+            } catch (...) {
+                submit_error = std::current_exception();
             }
             for (auto& item : futures) {
-                item.get();
+                if (not item.valid()) {
+                    continue;
+                }
+                try {
+                    item.get();
+                } catch (...) {
+                    if (submit_error == nullptr) {
+                        submit_error = std::current_exception();
+                    }
+                }
+            }
+            if (submit_error != nullptr) {
+                std::rethrow_exception(submit_error);
             }
         }
 

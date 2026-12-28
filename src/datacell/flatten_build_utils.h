@@ -34,7 +34,8 @@ ParallelBatchInsertVector(const FlattenInterfacePtr& flatten,
                           uint64_t thread_count,
                           VectorAt&& vector_at) {
     constexpr InnerIdType BATCH_SIZE = 4096;
-    const bool use_parallel = thread_pool != nullptr and thread_count > 1;
+    const bool use_parallel =
+        thread_pool != nullptr and not thread_pool->IsCurrentThread() and thread_count > 1;
     std::vector<std::future<void>> futures;
     if (use_parallel) {
         // Allocate before enqueueing: retaining an accepted task's future must not throw.

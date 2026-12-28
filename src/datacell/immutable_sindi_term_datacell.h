@@ -129,6 +129,9 @@ public:
         return static_cast<uint32_t>(windows_.size());
     }
 
+    [[nodiscard]] SindiTermPostingView
+    GetTermPostingView(uint32_t term_id, uint32_t window_id) const;
+
     [[nodiscard]] uint32_t
     GetTermDictCount() const override;
 
@@ -138,9 +141,6 @@ public:
     }
 
 private:
-    [[nodiscard]] SindiTermPostingView
-    GetTermPostingView(uint32_t term_id, uint32_t window_id) const;
-
     [[nodiscard]] std::vector<sindi_datacell_utils::TermPostingRecord>
     CollectTermPostings() const;
 

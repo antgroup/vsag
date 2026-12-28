@@ -508,12 +508,18 @@ IVF::add(const DatasetPtr& base, bool try_optimized_build) {
         }
     };
 
+    const bool use_parallel =
+        this->thread_pool_ != nullptr and not this->thread_pool_->IsCurrentThread();
     std::vector<std::future<void>> futures;
+    if (use_parallel) {
+        futures.reserve(precise_bucket_ != nullptr ? static_cast<uint64_t>(num_element)
+                                                   : run_buckets.size());
+    }
     std::exception_ptr first_exception = nullptr;
     try {
         if (precise_bucket_ != nullptr) {
             for (int64_t i = 0; i < num_element; ++i) {
-                if (this->thread_pool_ != nullptr) {
+                if (use_parallel) {
                     futures.emplace_back(thread_pool_->GeneralEnqueue(add_func, i));
                 } else {
                     add_func(i);
@@ -522,7 +528,7 @@ IVF::add(const DatasetPtr& base, bool try_optimized_build) {
         } else {
             const auto run_count = run_buckets.size();
             for (uint64_t run = 0; run < run_count; ++run) {
-                if (this->thread_pool_ != nullptr) {
+                if (use_parallel) {
                     futures.emplace_back(thread_pool_->GeneralEnqueue(append_run, run));
                 } else {
                     append_run(run);
@@ -533,7 +539,7 @@ IVF::add(const DatasetPtr& base, bool try_optimized_build) {
         first_exception = std::current_exception();
     }
 
-    if (this->thread_pool_ != nullptr) {
+    if (use_parallel) {
         for (auto& future : futures) {
             try {
                 future.get();
@@ -716,14 +722,28 @@ IVF::build_bucket_graphs() {
         bucket_graphs_[b] = std::move(graph);
     };
 
-    if (this->thread_pool_ != nullptr) {
+    if (this->thread_pool_ != nullptr and not this->thread_pool_->IsCurrentThread()) {
         std::vector<std::future<void>> futures;
         futures.reserve(bucket_count);
-        for (BucketIdType b = 0; b < bucket_count; ++b) {
-            futures.emplace_back(this->thread_pool_->GeneralEnqueue(build_one_bucket, b));
+        std::exception_ptr first_exception = nullptr;
+        try {
+            for (BucketIdType b = 0; b < bucket_count; ++b) {
+                futures.emplace_back(this->thread_pool_->GeneralEnqueue(build_one_bucket, b));
+            }
+        } catch (...) {
+            first_exception = std::current_exception();
         }
         for (auto& future : futures) {
-            future.get();
+            try {
+                future.get();
+            } catch (...) {
+                if (first_exception == nullptr) {
+                    first_exception = std::current_exception();
+                }
+            }
+        }
+        if (first_exception != nullptr) {
+            std::rethrow_exception(first_exception);
         }
     } else {
         for (BucketIdType b = 0; b < bucket_count; ++b) {
