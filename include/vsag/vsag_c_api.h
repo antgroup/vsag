@@ -120,6 +120,75 @@ vsag_error_destroy(vsag_error_t* error);
 void
 vsag_string_destroy(char* str);
 
+/* Personal agent. The host supplies object storage and optional embeddings. */
+
+typedef struct VsagAgent vsag_agent_t;
+
+#define VSAG_AGENT_WRITE_CONFLICT -15
+#define VSAG_AGENT_TIMEOUT -16
+#define VSAG_AGENT_CALLBACK_ERROR -17
+
+/** Copies a callback's result immediately. Pass the supplied reply_context unchanged. */
+typedef void (*vsag_agent_reply_fn)(void* reply_context,
+                                    const void* bytes,
+                                    uint64_t length,
+                                    uint64_t total);
+
+/**
+ * May run on a foreground or background thread. All pointers are borrowed only for this
+ * invocation. Return 0 for success, 1 for missing key, 2 for invalid offset, 3 for append
+ * conflict and -1 for other failures. Do not unwind across this boundary or reenter the agent.
+ * Before returning -1, a host may reply with no bytes and a nonzero diagnostic tag as
+ * total. A waiting caller can retrieve this tag with vsag_agent_callback_tag().
+ *
+ * - get(key, offset), tail(key, length): reply with the bytes. For tail, also set total
+ *   to the full object length at the same version. size(key): reply with total only.
+ * - append(key, offset, bytes): atomically check the position and confirm every byte.
+ *   put(key, bytes) replaces an object. delete(key) removes it.
+ * - embed: input bytes contain UTF-8 text. Reply with native FP32 bytes.
+ *   warning: input bytes contain a UTF-8 maintenance diagnostic.
+ */
+typedef int32_t (*vsag_agent_callback_fn)(void* user_data,
+                                          const char* operation,
+                                          const char* key,
+                                          uint64_t offset,
+                                          const void* bytes,
+                                          uint64_t length,
+                                          vsag_agent_reply_fn reply,
+                                          void* reply_context);
+
+/** Options are a JSON object with optional user_id, agent_id, model, segment_bytes,
+ * segment_events, compact_after_segments and embed (boolean). Keep callback and user_data
+ * alive until vsag_agent_destroy returns. */
+vsag_error_t*
+vsag_agent_create(const char* options,
+                  vsag_agent_callback_fn callback,
+                  void* user_data,
+                  vsag_agent_t** out_agent);
+
+/**
+ * The JSON request selects op=add_batch, upsert, get, list, delete, search, search_vector,
+ * compact or wait. Pass a contiguous rows-by-dim FP32 buffer only for add_batch or
+ * search_vector (one row). Metadata and filters are JSON object strings. A batch takes
+ * optional ids, texts and metadatas columns. Texts may contain null. Wait takes an optional
+ * timeout_ms and does not cancel pending work. Free the JSON result with vsag_string_destroy.
+ */
+vsag_error_t*
+vsag_agent_call(vsag_agent_t* agent,
+                const char* request,
+                const float* vectors,
+                uint64_t rows,
+                uint64_t dim,
+                char** out_json);
+
+/** Returns the host's diagnostic tag, or zero for NULL and untagged errors. */
+uint64_t
+vsag_agent_callback_tag(const vsag_error_t* error);
+
+/** Drains the background worker. No concurrent callers may still be using the handle. */
+void
+vsag_agent_destroy(vsag_agent_t* agent);
+
 /* ---------------------------------------------------------------------------------------------
  * Logging (host extension point)
  * ------------------------------------------------------------------------------------------ */

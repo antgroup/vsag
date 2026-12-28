@@ -34,6 +34,13 @@ running `tests/python`. See the [pyvsag guide](../docs/en/src/guide/pyvsag.md).
 
 For OSS agent changes, install the built wheel with the `[agent]` extra to exercise the
 SDK and HTTP tests. Run `python -m pytest tests/python/test_agent_*.py`. No cloud credentials are needed.
+The wheel links the shared PersonAgent implementation into `libvsag_c` with
+`ENABLE_PYBINDS=ON`. It uses the Python SDK for OSS requests. The standalone
+`ENABLE_PERSON_AGENT` target is optional. The Linux C ABI build uses a pinned
+`lonesha256` archive for checksums. An offline build can set
+`VSAG_THIRDPARTY_LONESHA256` to its local `file://` URL.
+The suite includes raw CFFI validation, recovery of Python-generated snapshots
+and process termination during pending maintenance.
 
 To validate the optional native agent, install the libcurl and OpenSSL development files.
 Use a Python environment with the built `pyvsag[agent]` wheel for the loopback tests.

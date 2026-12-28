@@ -15,8 +15,6 @@
 #include <vsag/options.h>
 #include <vsag/vsag_eval_c_api.h>
 
-#include <cstdlib>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -28,7 +26,7 @@ using namespace vsag::c_api;
 
 namespace {
 
-constexpr uint64_t kMaxBuildThreads = 200;
+constexpr uint64_t MAX_BUILD_THREADS = 200;
 
 vsag::eval::EvalConfig
 parse_config(const char* config_json) {
@@ -52,22 +50,12 @@ require_metric(const char* metric_type) {
     return metric_type;
 }
 
-char*
-copy_string(const std::string& value) {
-    auto* buffer = static_cast<char*>(std::malloc(value.size() + 1));
-    if (buffer == nullptr) {
-        throw std::bad_alloc();
-    }
-    std::memcpy(buffer, value.c_str(), value.size() + 1);
-    return buffer;
-}
-
 // Restores the process-wide build thread count once the evaluation finished.
 class ScopedBuildThreads {
 public:
     explicit ScopedBuildThreads(int32_t num_threads)
         : original_(vsag::Options::Instance().num_threads_building()) {
-        if (num_threads < 1 || static_cast<uint64_t>(num_threads) > kMaxBuildThreads) {
+        if (num_threads < 1 || static_cast<uint64_t>(num_threads) > MAX_BUILD_THREADS) {
             throw std::invalid_argument("num_threads_building must be between 1 and 200");
         }
         vsag::Options::Instance().set_num_threads_building(static_cast<uint64_t>(num_threads));
@@ -93,7 +81,7 @@ vsag_error_t*
 vsag_eval_set_num_threads_building(int32_t num_threads, int32_t* out_previous) {
     return guarded([&]() -> vsag_error_t* {
         const auto previous = vsag::Options::Instance().num_threads_building();
-        if (num_threads < 1 || static_cast<uint64_t>(num_threads) > kMaxBuildThreads) {
+        if (num_threads < 1 || static_cast<uint64_t>(num_threads) > MAX_BUILD_THREADS) {
             throw std::invalid_argument("num_threads_building must be between 1 and 200");
         }
         vsag::Options::Instance().set_num_threads_building(static_cast<uint64_t>(num_threads));

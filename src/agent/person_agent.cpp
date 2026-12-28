@@ -8,6 +8,7 @@
 #include <ctime>
 #include <future>
 #include <iomanip>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -42,6 +43,42 @@ check_dimension(uint64_t expected, uint64_t actual) {
         throw std::invalid_argument("Vector dimension mismatch");
     }
 }
+
+template <typename Text, typename CopyVector>
+std::vector<agent::Row>
+make_batch(uint64_t size,
+           const std::vector<std::string>& ids,
+           const std::vector<Text>& texts,
+           const std::vector<std::string>& metadatas,
+           CopyVector copy_vector) {
+    if (size == 0 || (!ids.empty() && ids.size() != size) ||
+        (!texts.empty() && texts.size() != size) ||
+        (!metadatas.empty() && metadatas.size() != size)) {
+        throw std::invalid_argument("Expected nonempty vectors and aligned columns");
+    }
+    std::unordered_set<std::string> seen;
+    std::vector<agent::Row> batch(size);
+    for (uint64_t i = 0; i < size; ++i) {
+        auto& info = batch[i].info;
+        info.id = ids.empty() ? agent::new_id() : ids[i];
+        check_id(info.id);
+        if (!seen.insert(info.id).second) {
+            throw std::invalid_argument("Duplicate ID in batch");
+        }
+        if (!texts.empty()) {
+            info.text = texts[i];
+            if (info.text) {
+                check_text(*info.text);
+            }
+        }
+        info.metadata = metadatas.empty() ? "{}" : agent::canonical_metadata(metadatas[i]);
+        copy_vector(i, batch[i].vector);
+        check_vector(batch[i].vector);
+        check_dimension(batch.front().vector.size(), batch[i].vector.size());
+    }
+    return batch;
+}
+
 }  // namespace
 
 class PersonAgent::Impl {
@@ -103,6 +140,7 @@ public:
         }
         if (!changes.empty()) {
             journal.Commit(changes);
+            auto_index_ |= !embed;
             Maintain();
         }
         return result;
@@ -116,11 +154,13 @@ public:
                 pending_ = std::move(view);
             }
         } catch (...) {
-            error_ = std::current_exception();
+            warn("OSS journal maintenance deferred. The write is durable.");
         }
-        reindex_ = !journal.rows.empty();
-        if (!reindex_) {
+        if (journal.rows.empty()) {
+            reindex_ = false;
             index_.reset();
+        } else if (auto_index_) {
+            reindex_ = true;
         }
         ready_.notify_all();
     }
@@ -142,39 +182,64 @@ public:
             }
             result = future_;
             pending_ = std::move(view);
-            reindex_ |= before != journal.digest && !journal.rows.empty();
+            reindex_ |= auto_index_ && before != journal.digest && !journal.rows.empty();
             ready_.notify_all();
         }
         return result.get();
     }
 
-    void
-    Wait() {
+    bool
+    Wait(std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
         std::unique_lock<std::mutex> lock(mutex);
-        ready_.wait(lock, [&] { return !busy_ && !pending_ && !reindex_; });
+        auto idle = [&] { return !busy_ && !pending_ && !reindex_; };
+        if (timeout) {
+            if (!ready_.wait_for(lock, *timeout, idle)) {
+                return false;
+            }
+        } else {
+            ready_.wait(lock, idle);
+        }
         if (auto error = std::exchange(error_, nullptr)) {
             std::rethrow_exception(error);
         }
+        return true;
     }
 
     std::vector<AgentHit>
-    Search(const std::vector<float>& query, uint64_t k, const std::string& where) {
+    Search(const std::vector<float>& vector,
+           uint64_t k,
+           const std::string& where,
+           const std::string* text = nullptr) {
         if (k == 0) {
             throw std::invalid_argument("Expected positive k");
         }
         auto filter = agent::canonical_metadata(where);
         std::unique_lock<std::mutex> lock(mutex);
         journal.Refresh();
-        check_dimension(journal.dim, query.size());
+        if (text == nullptr) {
+            check_dimension(journal.dim, vector.size());
+        }
         if (journal.rows.empty()) {
             return {};
+        }
+        std::vector<float> embedded;
+        if (text != nullptr) {
+            embedded = Embed(*text);
+            check_dimension(journal.dim, embedded.size());
         }
         auto index = index_;
         if (!index || index->digest != journal.digest) {
             const bool cold = !index;
             index = std::make_shared<agent::MemoryIndex>(journal.digest, journal.Capture());
             lock.unlock();
-            const bool loaded = cold && index->Load(*journal.store, index_key_);
+            bool loaded = false;
+            if (cold) {
+                try {
+                    loaded = index->Load(*journal.store, index_key_);
+                } catch (const std::exception&) {
+                    warn("VSAG snapshot read failed. Rebuilding from the OSS journal.");
+                }
+            }
             if (!loaded) {
                 index->Build();
             }
@@ -188,13 +253,25 @@ public:
             }
         }
         lock.unlock();
-        return index->Search(query, k, filter);
+        return index->Search(text == nullptr ? vector : embedded, k, filter);
     }
 
     std::mutex mutex;
     agent::Journal journal;
 
 private:
+    void
+    warn(const char* message) const noexcept {
+        if (journal.options.warning) {
+            try {
+                journal.options.warning(message);
+            } catch (...) {
+                // User diagnostics cannot invalidate acknowledged data.
+                return;
+            }
+        }
+    }
+
     bool
     publish(const agent::Checkpoint& checkpoint) {
         std::unique_lock<std::mutex> lock(mutex);
@@ -267,11 +344,20 @@ private:
                     if (completion) {
                         completion->set_value(published);
                     }
+                } catch (const agent::ManifestConflict&) {
+                    // Refresh follows the competing checkpoint. Manual callers
+                    // still need to know that their checkpoint was superseded.
+                    if (completion) {
+                        completion->set_exception(std::current_exception());
+                    }
                 } catch (...) {
                     if (completion) {
                         completion->set_exception(std::current_exception());
                     } else {
-                        error = std::current_exception();
+                        const char* message =
+                            "OSS memory snapshot failed. Committed writes are durable.";
+                        warn(message);
+                        error = std::make_exception_ptr(std::runtime_error(message));
                     }
                 }
             }
@@ -279,7 +365,10 @@ private:
                 try {
                     persist_index();
                 } catch (...) {
-                    error = std::current_exception();
+                    const char* message =
+                        "VSAG snapshot write failed. Committed writes are durable.";
+                    warn(message);
+                    error = std::make_exception_ptr(std::runtime_error(message));
                 }
             }
             view.reset();
@@ -303,12 +392,9 @@ private:
     bool reindex_{false};
     bool busy_{false};
     bool stopping_{false};
+    bool auto_index_{!journal.options.defer_text_index};
     std::thread worker_;
 };
-
-PersonAgent::PersonAgent(const OSSConfig& oss, PersonAgentOptions options)
-    : PersonAgent(CreateOSSStore(oss), std::move(options)) {
-}
 
 PersonAgent::PersonAgent(std::shared_ptr<AgentStore> store, PersonAgentOptions options)
     : impl_(std::make_unique<Impl>(std::move(store), std::move(options))) {
@@ -333,31 +419,27 @@ PersonAgent::AddBatch(const std::vector<std::vector<float>>& vectors,
                       const std::vector<std::string>& ids,
                       const std::vector<std::string>& texts,
                       const std::vector<std::string>& metadatas) {
-    const auto size = vectors.size();
-    if (size == 0 || (!ids.empty() && ids.size() != size) ||
-        (!texts.empty() && texts.size() != size) ||
-        (!metadatas.empty() && metadatas.size() != size)) {
-        throw std::invalid_argument("Expected nonempty vectors and aligned columns");
+    return impl_->Write(
+        make_batch(vectors.size(), ids, texts, metadatas, [&](uint64_t i, std::vector<float>& row) {
+            row = vectors[i];
+        }));
+}
+
+std::vector<AgentMemory>
+PersonAgent::AddBatch(const float* values,
+                      uint64_t count,
+                      uint64_t dim,
+                      const std::vector<std::string>& ids,
+                      const std::vector<std::optional<std::string>>& texts,
+                      const std::vector<std::string>& metadatas) {
+    if (values == nullptr || dim == 0 ||
+        count > std::numeric_limits<std::ptrdiff_t>::max() / sizeof(float) / dim) {
+        throw std::invalid_argument("Invalid FP32 matrix");
     }
-    std::unordered_set<std::string> seen;
-    std::vector<agent::Row> batch(size);
-    for (uint64_t i = 0; i < size; ++i) {
-        auto& info = batch[i].info;
-        info.id = ids.empty() ? agent::new_id() : ids[i];
-        check_id(info.id);
-        if (!seen.insert(info.id).second) {
-            throw std::invalid_argument("Duplicate ID in batch");
-        }
-        if (!texts.empty()) {
-            check_text(texts[i]);
-            info.text = texts[i];
-        }
-        info.metadata = metadatas.empty() ? "{}" : agent::canonical_metadata(metadatas[i]);
-        check_vector(vectors[i]);
-        check_dimension(vectors.front().size(), vectors[i].size());
-        batch[i].vector = vectors[i];
-    }
-    return impl_->Write(std::move(batch));
+    return impl_->Write(
+        make_batch(count, ids, texts, metadatas, [&](uint64_t i, std::vector<float>& row) {
+            row.assign(values + i * dim, values + (i + 1) * dim);
+        }));
 }
 
 AgentMemory
@@ -424,7 +506,11 @@ PersonAgent::SearchVector(const std::vector<float>& query, uint64_t k, const std
 
 std::vector<AgentHit>
 PersonAgent::Search(const std::string& query, uint64_t k, const std::string& where) {
-    return impl_->Search(impl_->Embed(query), k, where);
+    check_text(query);
+    if (!impl_->journal.options.embed) {
+        throw std::invalid_argument("Text operations require an embedding callback");
+    }
+    return impl_->Search({}, k, where, &query);
 }
 
 bool
@@ -435,6 +521,11 @@ PersonAgent::Compact() {
 void
 PersonAgent::WaitForBackground() {
     impl_->Wait();
+}
+
+bool
+PersonAgent::WaitForBackground(std::chrono::milliseconds timeout) {
+    return impl_->Wait(timeout);
 }
 
 }  // namespace vsag

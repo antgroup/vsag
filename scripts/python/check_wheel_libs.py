@@ -16,7 +16,7 @@
 """Fails if a pyvsag wheel bundles or links libraries it must not depend on.
 
 The wheel has to work on a plain manylinux system, so it must not ship or require
-libgfortran, libquadmath, libaio or liburing (only libgomp is vendored on purpose).
+the Fortran, async I/O, crypto or HTTP libraries below. Only libgomp is vendored on purpose.
 """
 
 import argparse
@@ -29,7 +29,7 @@ import sys
 import tempfile
 import zipfile
 
-FORBIDDEN = ("libgfortran", "libquadmath", "libaio", "liburing")
+FORBIDDEN = ("libgfortran", "libquadmath", "libaio", "liburing", "libcrypto", "libssl", "libcurl")
 NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]")
 
 

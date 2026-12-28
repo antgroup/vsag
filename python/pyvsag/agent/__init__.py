@@ -3,8 +3,8 @@
 
 """Personal agent memories backed by Alibaba Cloud OSS and VSAG."""
 
-from ._journal import WriteConflict
-from ._memory import AgentInputError, PersonAgent
+from ._memory import PersonAgent
+from ._native import AgentInputError, WriteConflict
 from ._oss import OSSConfig
 from ._server import create_app
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <curl/curl.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
 
 #include <algorithm>
@@ -120,13 +121,14 @@ sign(Headers& headers, const std::string& region, std::string canonical) {
     }
     canonical += "\n\nUNSIGNED-PAYLOAD";
     const auto message = std::string("OSS4-HMAC-SHA256\n") + timestamp + "\n" + scope + "\n" +
-                         agent::Hex(agent::Sha256(canonical));
+                         agent::hex_encode(agent::sha256(canonical));
     auto key = hmac_sha256("aliyun_v4" + credential("OSS_ACCESS_KEY_SECRET"), day);
     key = hmac_sha256(key, region);
     key = hmac_sha256(key, "oss");
     key = hmac_sha256(key, "aliyun_v4_request");
     headers["Authorization"] = "OSS4-HMAC-SHA256 Credential=" + credential("OSS_ACCESS_KEY_ID") +
-                               "/" + scope + ",Signature=" + agent::Hex(hmac_sha256(key, message));
+                               "/" + scope +
+                               ",Signature=" + agent::hex_encode(hmac_sha256(key, message));
 }
 
 uint64_t
@@ -348,6 +350,11 @@ public:
         }
         const auto response =
             request("POST", key, "append&position=" + std::to_string(position), &data);
+        if (response.status == 409 &&
+            (response.body.find("<Code>PositionNotEqualToLength</Code>") != std::string::npos ||
+             response.body.find("<Code>ObjectNotAppendable</Code>") != std::string::npos)) {
+            throw AgentAppendConflict("OSS append position or object type changed");
+        }
         response.Require(200);
         if (number(response.next) != position + data.size()) {
             throw std::runtime_error("Incorrect OSS append position");
@@ -418,6 +425,10 @@ private:
 std::shared_ptr<AgentStore>
 CreateOSSStore(const OSSConfig& config) {
     return std::make_shared<OSSStore>(config);
+}
+
+PersonAgent::PersonAgent(const OSSConfig& oss, PersonAgentOptions options)
+    : PersonAgent(CreateOSSStore(oss), std::move(options)) {
 }
 
 }  // namespace vsag

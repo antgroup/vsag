@@ -9,9 +9,13 @@ languages: cpp, python
 
 配置阿里云 OSS 后，可以用 `pyvsag.agent.PersonAgent` 直接写入和检索已有向量。需要处理文本时，再提供嵌入函数或 HTTP 嵌入服务。VSAG 自动管理 ID、时间戳、向量、索引和重启恢复，适合小规模个人记忆，无需部署本地数据库或手动保存。
 
+Python 接口、HTTP 服务和原生 C++ 客户端共用 `vsag::PersonAgent`。Python 负责调用嵌入函数和 OSS SDK，C++ 负责写入确认、日志分段、快照发布、增量恢复和索引维护。批量写入时，连续的 FP32 向量矩阵和对应的各列数据通过一次调用传给 C++。
+
 ## 快速开始
 
 安装包含 `agent` 扩展的 wheel。若使用[源码构建](../guide/pyvsag.md#从源码构建)，先运行 `make pyvsag`，然后安装 `wheelhouse/` 中的 wheel 并启用 `[agent]` 扩展。
+
+wheel 的 `libvsag_c` 已包含 C++ 实现。只有单独构建原生 C++ 客户端才需要开启 `ENABLE_PERSON_AGENT`。升级时请一起更新 wheel 和其中的动态库。如果设置了 `PYVSAG_LIBRARY`，请指向配套构建。原有 Python 调用方式不变，沿用相同的集合配置即可读取已有的 OSS 快照和分段日志，无需迁移。使用 `fork` 时，请在子进程中重新创建 `PersonAgent`。
 
 ```bash
 python -m pip install "pyvsag[agent]"
@@ -124,7 +128,7 @@ int main() {
 }
 ```
 
-- `Add(vector, id, text, metadata)` 接收单条向量。批量可用 `AddBatch` 或 `Add(vectors, ids, texts, metadatas)`。元数据列使用 JSON 对象字符串。空列表示整列省略。传入的列需逐行对齐，重试时保持相同 ID 和内容。超出 64 位有符号或无符号整数范围的值请存为字符串，避免跨语言精度损失。
+- `Add(vector, id, text, metadata)` 接收单条向量。批量可用 `AddBatch` 或 `Add(vectors, ids, texts, metadatas)`。元数据列使用 JSON 对象字符串。空列表示整列省略。传入的列需逐行对齐，重试时保持相同 ID 和内容。连续的行优先 FP32 矩阵可以使用 `AddBatch(values, count, dim, ids, texts, metadatas)`，文本列每行可传 `std::nullopt`。元数据中的大整数在快照恢复和精确过滤时会保留原值。
 - 通过 `vsag::PersonAgentOptions options` 配置 `user_id`、`agent_id`、`model` 和下文的三个分段参数，作为第二个参数传给构造函数。设置 `options.embed` 为接收 `const std::string&`、返回 `std::vector<float>` 的回调后，即可使用 `Remember` 和 `Search`。回调不要重入同一实例。
 - `Get`、`List`、`Delete` 分别用于读取、分页和删除。`Compact()` 主动生成快照，`WaitForBackground()` 等待后台任务并报告错误。析构时会等待任务完成。写入返回成功时，恢复数据已经持久化，无需调用以上方法。发生异常后，先按 ID 核对实际结果再重试。
 - C++ 和 Python 使用相同的日志和数据快照格式。跨语言访问时保持存储桶、前缀、用户、Agent、模型和维度一致。原生索引是可重建的缓存，切换运行时后可能需要重建。
@@ -194,7 +198,7 @@ print(restored.search("茶", k=1)[0]["text"])
 1. 首次访问时只读 `manifest` 末尾 65 字节，找到最新已发布的数据快照，无需列举 Bucket 或扫描历史清单。
 2. 校验并加载 `snapshots/<hash>`。快照保存有效记录的原文、元数据、时间戳、按写入顺序排列的 ID、FP32 向量、模型、维度以及增量日志起点。已被覆盖的版本和已删除记录不进入新快照。
 3. 从该起点沿 `segments/<id>` 的链接顺序重放后续变更。尚未产生首份快照时，从 `events` 开始读取。运行中的实例检查活动段长度，只下载新增字节。如果旧段已经回收，落后的实例会从新快照追赶。
-4. 检索时再按需加载独立的 [BruteForce](../indexes/brute_force.md) FP32 索引缓存 `index.vsag`。缓存缺失、过期或损坏时，本次查询使用已恢复的向量重建索引，只需对查询文本做嵌入。索引的序列化和上传在后台进行。服务按日志摘要和索引格式校验缓存，忽略迟到的旧版本。原生索引读写使用临时文件。
+4. 检索时再按需加载独立的 [BruteForce](../indexes/brute_force.md) FP32 索引缓存 `index.vsag`。缓存缺失、过期或损坏时，本次查询使用已恢复的向量重建索引，只需对查询文本做嵌入。索引的序列化和上传在后台进行。服务按日志摘要和索引格式校验缓存，忽略迟到的旧版本。原生索引在内存中完成序列化。
 
 ## 故障处理和使用限制
 

@@ -5,17 +5,19 @@
 
 import json
 import multiprocessing
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 
-from pyvsag import Index
+from pyvsag._lib import lib
 from pyvsag.agent import AgentInputError, OSSConfig, PersonAgent, WriteConflict
-from pyvsag.agent._journal import Row
 from pyvsag.agent._oss import AppendConflict
 
 
@@ -78,6 +80,18 @@ def create(embed=None, *, vector_only=False, **kwargs):
 
 
 @contextmanager
+def restored_index(store, **options):
+    """A cold reader must load a matching native cache without replacing it."""
+    reader = create(**options)
+    store.reads.clear()
+    with patch.object(store, "put", wraps=store.put) as put:
+        yield reader
+        reader.wait_for_background(timeout=10)
+        assert sum(key.endswith("/index.vsag") for key, _ in store.reads) == 1
+        put.assert_not_called()
+
+
+@contextmanager
 def pause_first_call(monkeypatch, target, method, matches):
     """Hold a maintenance operation while the test submits foreground work."""
     started, resume = Event(), Event()
@@ -127,6 +141,42 @@ def _write_until_killed(objects, published, ready):
         assert writer.delete("obsolete")
         ready.send(writer.list())
         Event().wait()
+
+
+def _blocked_shutdown():
+    import atexit
+
+    store = Store()
+    blocked, release = Event(), Event()
+
+    def upload(key, data):
+        assert key.endswith("/index.vsag")
+        blocked.set()
+        assert release.wait(timeout=10)
+        store.objects[key] = data
+        print("index uploaded", flush=True)
+
+    store.put = upload
+    with patch("pyvsag.agent._memory.OSSStore", return_value=store):
+        writer = create(vector_only=True)
+        writer.add([1, 0], id="one")
+        assert blocked.wait(timeout=10)
+        # Release the worker only once interpreter shutdown has begun.
+        atexit.register(release.set)
+        return writer
+
+
+def test_interpreter_shutdown_drains_native_callbacks():
+    # Keep the writer alive until interpreter exit. Its finalizer must join the
+    # native thread while the Python callback and its context are still valid.
+    script = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from test_agent_memory import _blocked_shutdown; writer = _blocked_shutdown()"
+    )
+    child = subprocess.run([sys.executable, "-c", script, str(Path(__file__).parent)],
+                           timeout=30, capture_output=True, text=True)
+    assert child.returncode == 0, child.stderr
+    assert "index uploaded" in child.stdout, child.stderr
 
 
 @pytest.mark.parametrize("published", [False, True])
@@ -204,18 +254,21 @@ def test_pending_snapshots_coalesce_without_blocking_reads_or_writes(store, monk
     assert create().list() == [last, *expected]
 
 
-def test_snapshot_encoding_does_not_hold_the_foreground_lock(store, monkeypatch):
+def test_snapshot_view_is_immutable_during_verification(store, monkeypatch):
     writer = create(segment_events=2, compact_after_segments=1)
     old = writer.upsert("milk", id="one")
-    # Only checkpoint encoding touches the previously committed row here.
-    with pause_first_call(monkeypatch, Row, "dump", lambda row: row.info == old) as gate:
-        pool, started, _ = gate
+    # Pause after serialization, before publication. The delete belongs only in the tail.
+    with pause_first_call(monkeypatch, store, "get", lambda key: "/snapshots/" in key) as gate:
+        pool, started, reads = gate
         trigger = pool.submit(writer.upsert, "tea", id="two")
         assert started.wait(timeout=10)
         second = trigger.result(timeout=5)
         assert pool.submit(writer.delete, "one").result(timeout=5)
         assert pool.submit(writer.list).result(timeout=5) == [second]
     writer.wait_for_background(timeout=10)
+    snapshot, = reads
+    records = store.objects[snapshot].splitlines()[1:]
+    assert [json.loads(row)["info"] for row in records] == [old, second]
     assert create().list() == [second]
 
 
@@ -237,25 +290,26 @@ def test_manual_compaction_waits_without_locking_out_other_calls(store, monkeypa
     assert create().list() == [next_row, second]
 
 
-@pytest.mark.parametrize("stage", ["save", "put"])
+@pytest.mark.parametrize("stage", ["get", "put"])
 def test_native_snapshot_does_not_block_search_or_updates(store, monkeypatch, stage):
     agent = create()
     old = agent.upsert("绿茶", id="one")
-    target = Index if stage == "save" else store
-    with pause_first_call(monkeypatch, target, stage,
-                          lambda key: stage == "save" or key.endswith("/index.vsag")) as gate:
+    with pause_first_call(monkeypatch, store, stage, lambda key: key.endswith("/index.vsag")) as gate:
         pool, started, _ = gate
         hits = pool.submit(agent.search, "绿茶")
         assert started.wait(timeout=10)
-        assert hits.result(timeout=5) == [dict(old, score=1.0)]
+        if stage == "put":
+            assert hits.result(timeout=5) == [dict(old, score=1.0)]
+            assert pool.submit(agent.search, "绿茶").result(timeout=5) == hits.result()
         updated = pool.submit(agent.upsert, "coffee", id="one").result(timeout=5)
         assert pool.submit(agent.get, "one").result(timeout=5) == updated
+    assert hits.result(timeout=5) == [dict(old, score=1.0)]
     agent.wait_for_background(timeout=10)
     # The late upload belongs to the old digest, so it cannot serve the new row.
     assert create().search("绿茶") == [dict(updated, score=0.0)]
 
 
-def test_add_owns_vector_and_persists_native_index_before_first_search(store, monkeypatch):
+def test_add_owns_vector_and_persists_native_index_before_first_search(store):
     agent = create(vector_only=True, model="external")
     vector = np.array([1, 0], dtype=np.float32)
     metadata = {"tags": ["green"]}
@@ -273,13 +327,12 @@ def test_add_owns_vector_and_persists_native_index_before_first_search(store, mo
     agent.wait_for_background(timeout=10)
     assert store.objects == original
 
-    monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
     # Sealing a partial segment changes the journal digest but not the vectors.
     assert agent.compact()
     agent.wait_for_background(timeout=10)
-    restored = create(vector_only=True, model="external")
-    assert restored.list() == [stored]
-    assert restored.search_vector([1, 0]) == [dict(stored, score=1.0)]
+    with restored_index(store, vector_only=True, model="external") as restored:
+        assert restored.list() == [stored]
+        assert restored.search_vector([1, 0]) == [dict(stored, score=1.0)]
     with pytest.raises(RuntimeError, match="model"):
         create(vector_only=True, model="other").list()
 
@@ -314,15 +367,17 @@ def test_batch_uses_one_append_and_one_index_job_even_on_retry(store):
     with (
         patch.object(store, "append", wraps=store.append) as append,
         patch.object(store, "size", wraps=store.size) as head,
-        patch.object(agent._background, "submit", wraps=agent._background.submit) as submit,
+        patch.object(store, "put", wraps=store.put) as put,
     ):
         rows = agent.add(vectors, **cols)
         vectors[:] = 0
+        agent.wait_for_background(timeout=10)  # A duplicate job cannot coalesce into the first.
         assert agent.add_batch([[1, 0], [0, 1], [-1, 0]], **cols) == rows
         agent.wait_for_background(timeout=10)
         append.assert_called_once()
         head.assert_called_once()  # One warm refresh on retry, never one per row.
-        submit.assert_called_once()
+        put.assert_called_once()
+        assert put.call_args.args[0].endswith("/index.vsag")
     assert [row["id"] for row in rows] == cols["ids"]
     assert [row["text"] for row in rows] == cols["texts"]
     assert [row["metadata"] for row in rows] == [cols["metadatas"][0], {}, {}]
@@ -362,9 +417,11 @@ def test_batch_rollover_counts_changed_rows_and_never_splits_a_batch(store):
     assert create(vector_only=True).list() == [*tail[::-1], new, updated, first]
 
 
+@pytest.mark.filterwarnings("error::RuntimeWarning")
 @pytest.mark.parametrize("vectors, columns", [
     ([], {}), ([1, 0], {}), ([[1, 0], [0]], {}), ([[1, 0], [0, 0]], {}),
     ([[1, 0], [np.nan, 1]], {}), ([[1, 0, 0], [0, 0, 1]], {}),
+    (np.array([[1., 0.], [0., 1e100]]), {}),
     ([[1, 0], [0, 1]], {"ids": ["a", "a"]}),
     ([[1, 0], [0, 1]], {"ids": ["a"]}),
     ([[1, 0], [0, 1]], {"ids": "ab"}),
@@ -383,11 +440,11 @@ def test_invalid_batch_never_commits_a_prefix(store, vectors, columns):
     assert agent.list() == [first] and store.objects == original
 
 
-@pytest.mark.parametrize("search_during_build", [False, True])
-def test_add_during_background_build(store, monkeypatch, search_during_build):
+@pytest.mark.parametrize("search_during_upload", [False, True])
+def test_add_during_background_upload(store, monkeypatch, search_during_upload):
     agent = create(vector_only=True)
-    with pause_first_call(monkeypatch, Index, "build", lambda _: True) as gate:
-        pool, started, builds = gate
+    with pause_first_call(monkeypatch, store, "put", lambda key: key.endswith("/index.vsag")) as gate:
+        pool, started, uploads = gate
         first = pool.submit(agent.add, [1, 0], id="first")
         assert started.wait(timeout=10)
         old = first.result(timeout=5)
@@ -395,47 +452,45 @@ def test_add_during_background_build(store, monkeypatch, search_during_build):
         assert new["id"] and other["id"] and new["id"] != other["id"]
         assert create(vector_only=True).list() == [other, new, old]
         hits = [dict(new, score=1.0)]
-        if search_during_build:
+        if search_during_upload:
             assert pool.submit(agent.search_vector, [0, 1], 1).result(timeout=5) == hits
     agent.wait_for_background(timeout=10)
-    if not search_during_build:
-        assert len(builds) == 1  # Extend the first build when it finishes.
-    # A late build must not replace the snapshot for the newer journal digest.
-    monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("stale snapshot")))
-    restored = create(vector_only=True)
-    assert restored.search_vector([0, 1], 1) == hits
-    assert restored.search_vector([-1, 0], 1) == [dict(other, score=1.0)]
+    assert len(uploads) == 2
+    # The old upload must not replace the cache for the newer journal digest.
+    with restored_index(store, vector_only=True) as restored:
+        assert restored.search_vector([0, 1], 1) == hits
+        assert restored.search_vector([-1, 0], 1) == [dict(other, score=1.0)]
 
 
 def test_incremental_index_reuses_only_an_unchanged_prefix(store, monkeypatch):
     agent = create(vector_only=True)
-    with patch.object(Index, "build", autospec=True, side_effect=Index.build) as build:
-        agent.add([1, 0], id="first")
-        agent.wait_for_background(timeout=10)
-        build.assert_called_once()
-        # Append again while the worker is still extending the first native index.
-        with pause_first_call(monkeypatch, Index, "add", lambda _: True) as gate:
-            pool, started, additions = gate
-            second = pool.submit(agent.add, [0, 1], id="second").result(timeout=5)
-            assert started.wait(timeout=10)
-            third = pool.submit(agent.add, [-1, 0], id="third").result(timeout=5)
-        agent.wait_for_background(timeout=10)
-        build.assert_called_once()
-        assert len(additions) == 2
-        assert agent.search_vector([0, 1], 1) == [dict(second, score=1.0)]
-        assert agent.search_vector([-1, 0], 1) == [dict(third, score=1.0)]
+    first = agent.add([1, 0], id="first")
+    agent.wait_for_background(timeout=10)
+    # Append again while the worker is persisting the first index extension.
+    with pause_first_call(monkeypatch, store, "put", lambda key: key.endswith("/index.vsag")) as gate:
+        pool, started, uploads = gate
+        second = pool.submit(agent.add, [0, 1], id="second").result(timeout=5)
+        assert started.wait(timeout=10)
+        third = pool.submit(agent.add, [-1, 0], id="third").result(timeout=5)
+    agent.wait_for_background(timeout=10)
+    assert len(uploads) == 2
+    with restored_index(store, vector_only=True) as restored:
+        assert restored.search_vector([1, 0], 1) == [dict(first, score=1.0)]
+        assert restored.search_vector([0, 1], 1) == [dict(second, score=1.0)]
+        assert restored.search_vector([-1, 0], 1) == [dict(third, score=1.0)]
 
-        changed = agent.add([0, -1], id="first")
-        agent.wait_for_background(timeout=10)
-        assert agent.search_vector([0, -1], 1) == [dict(changed, score=1.0)]
-        external = create().upsert("绿茶", id="second")
-        agent.add([0, 1], id="fourth")
-        agent.wait_for_background(timeout=10)
-        assert agent.search_vector([1, 0], 1) == [dict(external, score=1.0)]
-        assert build.call_count == 3 and len(additions) == 2
+    changed = agent.add([0, -1], id="first")
+    agent.wait_for_background(timeout=10)
+    assert agent.search_vector([0, -1], 1) == [dict(changed, score=1.0)]
+    external = create().upsert("绿茶", id="second")
+    fourth = agent.add([0, 1], id="fourth")
+    agent.wait_for_background(timeout=10)
+    with restored_index(store, vector_only=True) as restored:
+        for vector, expected in [([1, 0], external), ([0, 1], fourth), ([-1, 0], third), ([0, -1], changed)]:
+            assert restored.search_vector(vector, 1) == [dict(expected, score=1.0)]
 
 
-def test_cold_start_and_native_snapshot_recovery(store, monkeypatch):
+def test_cold_start_and_native_snapshot_recovery(store):
     agent = create()
     assert agent.search("empty") == []
     assert agent.get("missing") is None
@@ -455,8 +510,8 @@ def test_cold_start_and_native_snapshot_recovery(store, monkeypatch):
     assert restarted.search("tea") == [dict(first, score=1.0), dict(second, score=0.0)]
     embed.assert_called_once_with("tea")
     restarted.wait_for_background(timeout=10)
-    monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
-    assert create().search("coffee", 1) == [dict(second, score=1.0)]
+    with restored_index(store) as restored:
+        assert restored.search("coffee", 1) == [dict(second, score=1.0)]
 
 
 def test_restart_reads_only_latest_snapshot_and_subsequent_segments(store):
@@ -569,6 +624,74 @@ def test_compact_existing_v1_journal_without_reembedding(store):
     assert create(embed).get("one") == info
     assert create().search("绿茶")[0]["score"] == 1.0
     embed.assert_not_called()
+
+
+def test_python_calls_native_agent_for_writes_recovery_and_search(store):
+    # Spy on the ABI itself. Each method must enter C++ even when the process
+    # has already seen the same collection through a different client.
+    with (
+        patch.object(lib, "vsag_agent_create", wraps=lib.vsag_agent_create) as opened,
+        patch.object(lib, "vsag_agent_call", wraps=lib.vsag_agent_call) as dispatched,
+    ):
+        def native(method, *args, **kwargs):
+            before = dispatched.call_count
+            result = method(*args, **kwargs)
+            assert dispatched.call_count == before + 1
+            return result
+
+        writer = create()
+        tea = native(writer.upsert, "绿茶", id="tea")
+        a, b = native(writer.add_batch, [[0, 1], [-1, 0]], ids=["a", "b"],
+                      texts=[None, "a\0b"], metadatas=[{"nested": ["a\0b", True]}, None])
+        assert native(writer.compact)
+        c = native(writer.add, [0, -1], id="c")
+        assert native(writer.delete, "tea")
+        writer.wait_for_background(timeout=10)
+        reader = create()
+        assert native(reader.list) == [c, b, a]
+        assert opened.call_count == 2
+        assert native(reader.get, tea["id"]) is None
+        assert native(reader.search, "coffee", 1) == [dict(a, score=1.0)]
+        assert native(reader.search_vector, [-1, 0], 1) == [dict(b, score=1.0)]
+        assert a["metadata"]["nested"] == ["a\0b", True] and b["text"] == "a\0b"
+
+
+def test_restore_python_written_snapshot_and_delta(store):
+    # Frozen OSS objects from pyvsag 1.2.0.dev342, before recovery moved into C++.
+    scope = "4b64bd60be4d7b5f6d344f98c749f7405e1712bc5021b8fb781f854d1914ff6c"
+    name = "5642572c2866e458abcc5f415c4321238aa3195f269e6a3d217d904f51ac5054"
+    digest = "d8ebd5e8b8115600ffd28921d09a2de5d3ae3c238168bd074a6d88f180b9077b"
+    segment = "59702fc265bc4a74bdfe45e53b41b289"
+    store.objects[scope + "/events"] = b"compacted\n"
+    store.objects[scope + "/manifest"] = (name + "\n").encode()
+    store.objects[scope + "/snapshots/" + name] = (
+        f'{{"v":1,"scope":"{scope}","model":"default","dim":2,"digest":"{digest}",'
+        f'"count":1,"end":65,"next":"{segment}"}}\n'
+        '{"info":{"id":"old","text":"绿茶","metadata":{"v":1},'
+        '"created_at":"2026-12-28T02:32:43.516799+00:00","updated_at":"2026-12-28T02:32:43.516799+00:00"},'
+        '"vector":"AACAPwAAAAA="}\n'
+    ).encode()
+    store.objects[scope + "/segments/" + segment] = (
+        f'VSAGLOG2 {digest}\n'
+        'f0131f16df19c204fd7d7abbbe39938f55413ea5df44609b5f37ac4fd2f91474 '
+        '{"v":1,"model":"default","id":"tail","op":"upsert","info":{"id":"tail","text":null,'
+        '"metadata":{"a":[true,null]},"created_at":"2026-12-28T02:32:43.548727+00:00",'
+        '"updated_at":"2026-12-28T02:32:43.548727+00:00"},"vector":"AAAAAAAAgD8="}\n'
+    ).encode()
+    reader = create(vector_only=True)
+    tail, old = reader.list()
+    assert store.reads == [(scope + "/manifest", -65), (scope + "/snapshots/" + name, 0),
+                           (scope + "/segments/" + segment, 0)]
+    with patch.object(store, "append", wraps=store.append) as append:
+        assert reader.add_batch([[1, 0], [0, 1]], ids=["old", "tail"], texts=["绿茶", None],
+                                metadatas=[{"v": 1}, {"a": [True, None]}]) == [old, tail]
+        append.assert_not_called()
+    assert reader.compact()
+    new = reader.add([0, -1], id="native")
+    reader.wait_for_background(timeout=10)
+    restarted = create(vector_only=True)
+    assert restarted.list() == [new, tail, old]
+    assert restarted.search_vector([1, 0], 1) == [dict(old, score=1.0)]
 
 
 @pytest.mark.parametrize("failure", ["upload", "verify", "publish"])
@@ -826,6 +949,69 @@ def test_json_types_survive_updates_and_filtering(store):
     assert not agent.search("tea", where={"tag": True})
 
 
+def test_large_integer_metadata_survives_replay_compaction_and_filters(store):
+    value = 2**100 + 1
+    metadata = {"key": value, "nested": [-value, str(value), {"number": 1.25e100}]}
+    writer = create()
+    first = writer.upsert("tea", id="large", metadata=metadata)
+    assert first["metadata"] == metadata
+    reader = create()
+    assert reader.get("large") == first
+    assert reader.compact()
+    restarted = create()
+    assert restarted.get("large") == first
+    assert restarted.search("tea", where={"key": value + 1}) == []
+    assert restarted.search("tea", where={"key": str(value)}) == []
+    assert restarted.search("tea", where=metadata)[0]["metadata"] == metadata
+
+
+def test_compact_preserves_worker_exception_for_caller(store):
+    agent = create()
+    row = agent.upsert("tea")
+    failure = OSError("test upload failure")
+    with patch.object(store, "put", side_effect=failure):
+        with pytest.raises(OSError) as caught:
+            agent.compact()
+    assert caught.value is failure
+    assert agent.compact()
+    assert create().list() == [row]
+
+
+def test_background_callback_cannot_wait_on_itself(store):
+    writer = create(vector_only=True)
+    original = store.put
+    observed = []
+
+    def save(key, data):
+        with pytest.raises(RuntimeError, match="reenter"):
+            writer.wait_for_background(timeout=0)
+        observed.append(key)
+        original(key, data)
+
+    with patch.object(store, "put", save):
+        writer.add([1, 0])
+        writer.wait_for_background(timeout=10)
+    assert len(observed) == 1
+
+
+def test_provider_exception_survives_native_callback(store):
+    class ProviderError(RuntimeError):
+        pass
+
+    failure = ProviderError("embedding unavailable")
+    provider = Mock(side_effect=[failure, [1, 0], failure, [1, 0]])
+    agent = create(provider)
+    with pytest.raises(ProviderError) as caught:
+        agent.upsert("tea", id="one")
+    assert caught.value is failure
+    assert not store.objects
+    row = agent.upsert("tea", id="one")
+    with pytest.raises(ProviderError) as caught:
+        agent.search("tea")
+    assert caught.value is failure
+    assert agent.search("tea") == [dict(row, score=1.0)]
+
+
 def test_scope_isolation_and_model_guard(store):
     a = create(user_id="a/b", agent_id="c")
     b = create(user_id="a", agent_id="b/c")
@@ -985,20 +1171,25 @@ def test_stale_or_corrupt_snapshot_rebuilt_without_reembedding(store, monkeypatc
             restarted.wait_for_background(timeout=10)
 
 
-def test_failed_native_load_rebuilds_in_fresh_index(store, monkeypatch):
+def test_failed_native_load_rebuilds_in_fresh_index(store):
     agent = create()
     agent.upsert("tea")
+    agent.search("绿茶")
+    agent.wait_for_background(timeout=10)
+    key, = (k for k in store.objects if k.endswith("/index.vsag"))
+    one_row = store.objects[key]
+    agent.upsert("coffee")
     expected = agent.search("绿茶")
     agent.wait_for_background(timeout=10)
-    load = Index.load
-
-    def load_then_fail(index, path):
-        load(index, path)
-        raise RuntimeError("snapshot incompatible")
-
-    monkeypatch.setattr(Index, "load", load_then_fail)
+    # The tag matches the current journal. The intact native payload and its
+    # checksum belong to an earlier view, detectable only after deserialization.
+    store.objects[key] = store.objects[key][:32] + one_row[32:]
+    reader = create()
     with pytest.warns(RuntimeWarning, match="snapshot read failed"):
-        assert create().search("绿茶") == expected
+        assert reader.search("绿茶") == expected
+    reader.wait_for_background(timeout=10)
+    with restored_index(store) as restored:
+        assert restored.search("绿茶") == expected
 
 
 @pytest.mark.parametrize("vector", [

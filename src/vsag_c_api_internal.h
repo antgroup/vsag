@@ -14,14 +14,15 @@
 
 #pragma once
 
-// Handle definitions and error helpers shared by the C ABI implementations
-// (vsag_c_api.cpp and the evaluation C ABI in tools/eval/vsag_eval_c_api.cpp).
+// Handle definitions and ownership helpers for the index, evaluation and agent C APIs.
 
 #include <vsag/dataset.h>
 #include <vsag/errors.h>
 #include <vsag/index.h>
 #include <vsag/vsag_c_api.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -31,6 +32,7 @@
 struct vsag_error {
     int32_t code;
     std::string message;
+    uint64_t callback_tag{0};
 };
 
 struct vsag_dataset {
@@ -53,6 +55,18 @@ struct vsag_index {
 
 namespace vsag::c_api {
 
+// Callers free these strings with vsag_string_destroy().
+inline char*
+copy_string(const std::string& value) {
+    auto* copy = static_cast<char*>(std::malloc(value.size() + 1));
+    if (copy == nullptr) {
+        throw std::bad_alloc();
+    }
+    std::memcpy(copy, value.data(), value.size());
+    copy[value.size()] = '\0';
+    return copy;
+}
+
 // Returned when allocating an error object fails; vsag_error_destroy() never frees it.
 inline vsag_error*
 out_of_memory_error() {
@@ -61,9 +75,9 @@ out_of_memory_error() {
 }
 
 inline vsag_error_t*
-make_error(int32_t code, const std::string& message) noexcept {
+make_error(int32_t code, const std::string& message, uint64_t callback_tag = 0) noexcept {
     try {
-        return new vsag_error{code, message};
+        return new vsag_error{code, message, callback_tag};
     } catch (...) {
         return out_of_memory_error();
     }

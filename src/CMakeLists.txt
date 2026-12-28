@@ -105,7 +105,7 @@ endif ()
 
 include (${PROJECT_SOURCE_DIR}/cmake/VSAGPythonBindings.cmake)  # Optional pyvsag C library.
 
-if (ENABLE_PERSON_AGENT)
+if (ENABLE_PERSON_AGENT OR ENABLE_PYBINDS)
     add_subdirectory (agent)
 endif ()
 

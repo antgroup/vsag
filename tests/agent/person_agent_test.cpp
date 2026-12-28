@@ -26,6 +26,7 @@ struct MemoryStore : AgentStore {
     uint64_t index_writes{0};
     bool lose_ack{false};
     bool truncate_readback{false};
+    bool fail_delete{false};
     std::function<void()> before_append;
     std::function<void()> before_snapshot;
 
@@ -80,7 +81,7 @@ struct MemoryStore : AgentStore {
             lock.lock();
         }
         if (objects[key].size() != position || objects[key] == "compacted\n") {
-            throw std::runtime_error("position conflict");
+            throw AgentAppendConflict("position conflict");
         }
         objects[key] += data;
         appends.push_back(data);
@@ -107,6 +108,9 @@ struct MemoryStore : AgentStore {
     void
     Delete(const std::string& key) override {
         std::lock_guard lock(mutex);
+        if (fail_delete) {
+            throw std::runtime_error("permission denied");
+        }
         objects.erase(key);
     }
 
@@ -177,9 +181,9 @@ TEST_CASE("Agent rejects an invalid row before committing any batch prefix", "[a
     REQUIRE_THROWS_AS(agent.AddBatch(vectors, {}, {"a", "\xff"}), std::invalid_argument);
     REQUIRE_THROWS_AS(agent.AddBatch(vectors, {}, {}, {"{}"}), std::invalid_argument);
     REQUIRE_THROWS_AS(agent.AddBatch(vectors, {}, {}, {"{}", "[]"}), std::invalid_argument);
-    REQUIRE_THROWS_AS(agent.AddBatch(vectors, {}, {}, {"{}", R"({"id":18446744073709551617})"}),
+    REQUIRE_THROWS_AS(agent.AddBatch(vectors, {}, {}, {"{}", R"({"id":018446744073709551617})"}),
                       std::invalid_argument);
-    REQUIRE_THROWS_AS(agent.Add({1}, "x", "text", R"({"id":-9223372036854775809})"),
+    REQUIRE_THROWS_AS(agent.Add({1}, "x", "text", R"({"id":-9223372036854775809x})"),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(agent.AddBatch(vectors, {}, {}, {"{}", "{"}), std::invalid_argument);
     REQUIRE_THROWS_AS(agent.AddBatch({{1}, {0, 1}}), std::invalid_argument);
@@ -205,6 +209,30 @@ TEST_CASE("Agent rejects an invalid row before committing any batch prefix", "[a
     REQUIRE((saved && saved->metadata == numeric));
 }
 
+TEST_CASE("Agent preserves large JSON integers across journal replay, filtering and compaction",
+          "[agent]") {
+    auto store = std::make_shared<MemoryStore>();
+    PersonAgent writer(store);
+    const std::string array = "[4,-9223372036854775809," + std::string(400, '9') + "]";
+    const std::string fields = R"("id":18446744073709551617,"quoted":"\"-9223372036854775809")";
+    const auto metadata = R"({"arr":)" + array + "," + fields + "}";
+    const auto first =
+        writer.Add({1, 0}, "large", "text", "{" + fields + R"(,"arr":)" + array + "}");
+    REQUIRE(first.metadata == metadata);
+    writer.WaitForBackground();
+    REQUIRE(store->appends.front().find(metadata) != std::string::npos);
+    PersonAgent reader(store);
+    const auto retry = reader.Add({1, 0}, "large", "text", metadata);
+    REQUIRE(retry.updated_at == first.updated_at);
+    REQUIRE(store->appends.size() == 1);
+    REQUIRE(reader.SearchVector({1, 0}, 1, R"({"id":18446744073709551616})").empty());
+    REQUIRE(reader.SearchVector({1, 0}, 1, R"({"id":"18446744073709551617"})").empty());
+    REQUIRE(reader.SearchVector({1, 0}, 1, R"({"id":18446744073709551617})").size() == 1);
+    REQUIRE(reader.Compact());
+    const auto saved = PersonAgent(store).Get("large");
+    REQUIRE((saved && saved->metadata == metadata));
+}
+
 TEST_CASE("Agent accepts only a full batch at the requested offset after timeout", "[agent]") {
     auto store = std::make_shared<MemoryStore>();
     PersonAgent writer(store);
@@ -220,8 +248,19 @@ TEST_CASE("Agent accepts only a full batch at the requested offset after timeout
     }
     SECTION("a competing writer wins the same position") {
         store->before_append = [&] { PersonAgent(store).Add({0, 1}, "winner"); };
-        REQUIRE_THROWS(writer.AddBatch(vectors, ids));
+        REQUIRE_THROWS_AS(writer.AddBatch(vectors, ids), AgentWriteConflict);
         REQUIRE_FALSE(writer.Get("new").has_value());
+        REQUIRE(writer.Get("winner").has_value());
+    }
+    SECTION("a competing write at the seal offset leaves no unlinked successor") {
+        store->before_append = [&] {
+            store->before_append = [&] { PersonAgent(store).Add({0, 1}, "winner"); };
+        };
+        REQUIRE_THROWS_AS(writer.Compact(), AgentWriteConflict);
+        writer.WaitForBackground();
+        REQUIRE(std::none_of(store->objects.begin(), store->objects.end(), [](const auto& pair) {
+            return pair.first.find("/segments/") != std::string::npos;
+        }));
         REQUIRE(writer.Get("winner").has_value());
     }
     SECTION("reply lost after a successful write") {
@@ -328,6 +367,12 @@ TEST_CASE("Agent scopes text memories and protects the recovery chain", "[agent]
         store->objects.at(store->Key("/events")).front() ^= 1;
         REQUIRE_THROWS(PersonAgent(store, options).List());
     }
+    SECTION("an unavailable segment fails closed and can be retried once restored") {
+        auto events = store->objects.extract(store->Key("/events"));
+        REQUIRE_THROWS(writer.List());
+        store->objects.insert(std::move(events));
+        REQUIRE(writer.List().size() == 2);
+    }
     SECTION("a corrupted snapshot cannot be replayed") {
         REQUIRE(writer.Compact());
         REQUIRE_FALSE(writer.Compact());
@@ -346,8 +391,25 @@ TEST_CASE("Agent scopes text memories and protects the recovery chain", "[agent]
             other.Delete("tea");
             other.Compact();
         };
-        REQUIRE_THROWS(writer.Compact());
+        REQUIRE_THROWS_AS(writer.Compact(), AgentWriteConflict);
+        writer.WaitForBackground();
+        REQUIRE(std::count_if(store->objects.begin(), store->objects.end(), [](const auto& pair) {
+                    return pair.first.find("/snapshots/") != std::string::npos;
+                }) == 1);
         REQUIRE_FALSE(writer.Get("tea").has_value());
+        REQUIRE(PersonAgent(store, options).List().at(0).id == "milk");
+    }
+    SECTION("cleanup failure warns without invalidating the published snapshot") {
+        REQUIRE(writer.Compact());
+        writer.WaitForBackground();
+        std::string warning;
+        options.warning = [&](const std::string& value) { warning = value; };
+        PersonAgent next(store, options);
+        store->fail_delete = true;
+        REQUIRE(next.Delete("tea"));
+        REQUIRE(next.Compact());
+        next.WaitForBackground();
+        REQUIRE(warning.find("retire") != std::string::npos);
         REQUIRE(PersonAgent(store, options).List().at(0).id == "milk");
     }
     SECTION("restoring a snapshot needs no embedding and checks model and scope") {

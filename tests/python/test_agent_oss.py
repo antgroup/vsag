@@ -128,26 +128,29 @@ def app_client(bucket):
     return start
 
 
-def test_http_recovery_with_sdk_and_native_index(app_client, monkeypatch):
-    """Start a second app with only the objects uploaded through the real SDK."""
-    from pyvsag import Index
+def assert_index_loaded_once(transport):
+    methods = [call.args[0].method for call in transport.call_args_list
+               if urlsplit(call.args[0].url).path.endswith("/index.vsag")]
+    assert methods == ["GET"]  # A rebuild would schedule a PUT before shutdown.
 
+
+def test_http_recovery_with_sdk_and_native_index(app_client, transport):
+    """Start a second app with only the objects uploaded through the real SDK."""
     embed = Mock(return_value=[1, 2])
     with app_client(embed) as client:
         saved = client.post("/memories", json={"text": "绿茶"}).json()
         assert client.post("/search", json={"query": "tea"}).json()[0]["id"] == saved["id"]
 
     embed.reset_mock()
-    monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
+    transport.reset_mock()
     with app_client(embed) as client:
         assert client.get("/memories").json() == [saved]
         assert client.post("/search", json={"query": "drink"}).json()[0]["text"] == "绿茶"
     embed.assert_called_once_with("drink")
+    assert_index_loaded_once(transport)
 
 
-def test_vector_only_http_builds_index_before_first_search(app_client, bucket, monkeypatch):
-    from pyvsag import Index
-
+def test_vector_only_http_builds_index_before_first_search(app_client, bucket, transport):
     objects, _ = bucket
     with app_client(None, segment_events=2, compact_after_segments=1) as client:
         first = client.post("/memories", json={"vector": [1, 0]}).raise_for_status().json()
@@ -160,13 +163,14 @@ def test_vector_only_http_builds_index_before_first_search(app_client, bucket, m
 
     # Neither a text embedding service nor a warmup search is needed for persistence.
     assert any(key.endswith("/index.vsag") for key in objects)
-    monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
+    transport.reset_mock()
     with app_client(None) as client:
         assert client.get("/memories").json() == [second, first]
         query = {"vector": [1, 0], "k": 1}
         assert client.post("/search", json=query).json() == [dict(first, score=1.0)]
         query["where"] = {"kind": "tea"}
         assert client.post("/search", json=query).json() == [dict(second, score=0.0)]
+    assert_index_loaded_once(transport)
 
 
 def test_http_batch_saves_requests_and_survives_retry(app_client, transport):

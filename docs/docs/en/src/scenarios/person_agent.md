@@ -9,9 +9,13 @@ languages: cpp, python
 
 Use `pyvsag.agent.PersonAgent` to store and search a small personal collection in Alibaba Cloud OSS. Add precomputed vectors directly or supply a Python embedding function or an HTTP endpoint for text. VSAG manages IDs, timestamps, vectors, the index and restart recovery. You do not need a local database or an explicit save step.
 
+The Python API and HTTP server use the same C++ `vsag::PersonAgent` as the native client. Python handles your embedding callback and the OSS SDK. The C++ engine confirms writes, rotates segments, publishes snapshots, replays changes and maintains the index. A batch crosses the binding once as a contiguous FP32 matrix with its aligned columns.
+
 ## Quick start
 
 Install a wheel that includes the `agent` extra. For a [source build](../guide/pyvsag.md#build-from-source), run `make pyvsag` first and install the wheel from `wheelhouse/` with the extra.
+
+The wheel includes the engine in `libvsag_c`. The `ENABLE_PERSON_AGENT` option is only needed to build the standalone C++ client. When upgrading, install the wheel and its bundled library together. If you set `PYVSAG_LIBRARY`, point it at the matching build. Existing Python calls and segmented OSS data work without conversion. Keep the same collection settings. Create a new `PersonAgent` in each child process after a fork.
 
 ```bash
 python -m pip install "pyvsag[agent]"
@@ -124,7 +128,7 @@ int main() {
 }
 ```
 
-- Use `Add(vector, id, text, metadata)` for a single vector. Both `AddBatch` and `Add(vectors, ids, texts, metadatas)` accept a matrix. Pass metadata as JSON object strings. Empty columns omit that field for all rows. Align supplied columns by row and retry with the same IDs and content. Store integers outside the signed or unsigned 64-bit range as strings to preserve precision across languages.
+- Use `Add(vector, id, text, metadata)` for a single vector. Both `AddBatch` and `Add(vectors, ids, texts, metadatas)` accept a matrix. Pass metadata as JSON object strings. Empty columns omit that field for all rows. Align supplied columns by row and retry with the same IDs and content. For contiguous data use `AddBatch(values, count, dim, ids, texts, metadatas)` with row-major FP32 values. The text column accepts `std::nullopt` per row. Large integer metadata survives checkpoints and exact filters.
 - Pass `vsag::PersonAgentOptions` as the second constructor argument to configure `user_id`, `agent_id`, `model` and the three rotation settings below. To use `Remember` and `Search`, assign a callback taking `const std::string&` and returning `std::vector<float>` to `options.embed`. Avoid reentering the same instance from the callback.
 - Use `Get`, `List` and `Delete` for lookup, pagination and deletion. `Compact()` forces a checkpoint. `WaitForBackground()` waits for maintenance and reports failures. The destructor drains pending tasks. A successful write is already durable. After an exception check the IDs before retrying.
 - Python and C++ share the journal and data snapshot formats. Match the bucket, prefix, user, agent, model and dimensions. Switching runtimes may rebuild the disposable native index cache.
@@ -194,7 +198,7 @@ Stop older writers first. The service reads the original `events` object as the 
 1. On first access, read the final 65 bytes of `manifest` to locate the latest committed snapshot. No bucket listing or scan of earlier manifest entries is required.
 2. Verify and load `snapshots/<hash>`. It contains the live text, metadata, timestamps, ordered IDs, FP32 vectors, model, dimension and the starting point of the remaining log. Superseded versions and deleted rows are omitted.
 3. Replay only the linked `segments/<id>` objects starting at that point. Before the first checkpoint, replay from `events`. Later calls check the active segment length and read only appended bytes. An instance that falls behind cleanup resumes from the newer snapshot.
-4. Search loads the separate [BruteForce](../indexes/brute_force.md) FP32 cache `index.vsag` on demand. If the cache is missing, stale or damaged, the query builds the index from the recovered vectors. Only the query requires embedding. Serialization and upload run in the background. The journal digest and native format identify stale uploads so search can ignore them. Native index I/O uses temporary files.
+4. Search loads the separate [BruteForce](../indexes/brute_force.md) FP32 cache `index.vsag` on demand. If the cache is missing, stale or damaged, the query builds the index from the recovered vectors. Only the query requires embedding. Serialization and upload run in the background. The journal digest and native format identify stale uploads so search can ignore them. The native index is serialized in memory.
 
 ## Failure handling and limits
 

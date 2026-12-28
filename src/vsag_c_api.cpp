@@ -544,19 +544,6 @@ make_empty_result(vsag_search_result_t** out_result) {
     return nullptr;
 }
 
-// Strings returned through the C ABI are released by the caller with vsag_string_destroy(), so
-// they must come from malloc and never from a C++ allocator.
-char*
-copy_string(const std::string& value) {
-    auto* copy = static_cast<char*>(std::malloc(value.size() + 1));
-    if (copy == nullptr) {
-        throw std::bad_alloc();
-    }
-    std::memcpy(copy, value.data(), value.size());
-    copy[value.size()] = '\0';
-    return copy;
-}
-
 struct FeatureNameEntry {
     const char* name;
     vsag::IndexFeature feature;

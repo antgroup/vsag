@@ -3,8 +3,6 @@
 
 #include "journal.h"
 
-#include <openssl/rand.h>
-
 #include <algorithm>
 #include <charconv>
 #include <climits>
@@ -12,35 +10,24 @@
 #include <cstring>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <random>
 #include <sstream>
 #include <string_view>
 
 #include "encoding.h"
+#include "utils/util_functions.h"
 
 namespace vsag::agent {
-namespace {
-
 using Json = nlohmann::json;
-constexpr uint64_t POINTER_SIZE = 65;
-constexpr auto RETIRED = "compacted\n";
 
-// Python preserves arbitrarily large integers. The JSON parser promotes an
-// overflowing integer to double. Check integer tokens before re-encoding a record
-// so compaction cannot silently round metadata (e.g. a large external ID).
+// nlohmann::json promotes integers outside int64/uint64 to double, potentially
+// rounding external IDs during snapshotting. Preserve only those integer tokens
+// as binary values (a type JSON itself cannot express) in the parsed tree.
 Json
 parse_record(const std::string& data) {
-    bool check_numbers = false;
-    auto parsed = Json::parse(data, [&](int, Json::parse_event_t, Json& value) {
-        if (value.is_number_float()) {
-            const double number = value.get<double>();
-            check_numbers |= number >= 0x1p64 || number <= -0x1p63;
-        }
-        return true;
-    });
-    if (!check_numbers) {
-        return parsed;
-    }
-    // Only inspect the already validated JSON on the rare overflow path.
+    std::vector<std::pair<uint64_t, std::string_view>> large;
+    std::string masked;
+    uint64_t number = 0;
     bool quoted = false;
     for (uint64_t i = 0; i < data.size(); ++i) {
         if (quoted && data[i] == '\\') {
@@ -50,21 +37,78 @@ parse_record(const std::string& data) {
         } else if (!quoted && (data[i] == '-' || (data[i] >= '0' && data[i] <= '9'))) {
             const auto end = data.find_first_not_of("0123456789.-+Ee", i);
             const auto token = std::string_view(data).substr(i, end - i);
-            if (token.find_first_of(".eE") == std::string_view::npos) {
+            if (token.size() >= 20 && token[token.front() == '-' ? 1 : 0] != '0') {
                 const auto* first = token.data();
                 const auto* last = first + token.size();
                 int64_t negative = 0;
                 uint64_t positive = 0;
                 const auto result = token.front() == '-' ? std::from_chars(first, last, negative)
                                                          : std::from_chars(first, last, positive);
-                if (result.ec != std::errc{}) {
-                    throw std::invalid_argument("Store integers outside 64-bit range as strings");
+                if (result.ptr == last && result.ec == std::errc::result_out_of_range) {
+                    if (large.empty()) {
+                        masked = data;
+                    }
+                    // Let the JSON parser check syntax and build the object in
+                    // the usual way. Its numeric callbacks follow input order.
+                    masked.replace(i, token.size(), token.size(), ' ');
+                    masked[i] = '0';
+                    large.emplace_back(number, token);
                 }
             }
+            ++number;
             i += token.size() - 1;
         }
     }
-    return parsed;
+    if (large.empty()) {
+        return Json::parse(data);
+    }
+    auto next = large.begin();
+    number = 0;
+    return Json::parse(masked, [&](int, Json::parse_event_t event, Json& value) {
+        if (event == Json::parse_event_t::value && value.is_number()) {
+            if (next != large.end() && next->first == number) {
+                const auto token = next->second;
+                value = Json::binary(std::vector<uint8_t>(token.begin(), token.end()));
+                ++next;
+            }
+            ++number;
+        }
+        return true;
+    });
+}
+
+namespace {
+constexpr uint64_t POINTER_SIZE = 65;
+constexpr auto RETIRED = "compacted\n";
+
+bool
+has_large_integer(const Json& value) {
+    return value.is_binary() ||
+           (value.is_structured() && std::any_of(value.begin(), value.end(), has_large_integer));
+}
+
+void
+append_record(std::string& data, const Json& value) {
+    if (value.is_binary()) {
+        const auto& digits = value.get_binary();
+        data.append(digits.begin(), digits.end());
+    } else if (value.is_primitive()) {
+        data += value.dump();
+    } else {
+        const bool object = value.is_object();
+        data += object ? '{' : '[';
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            if (it != value.begin()) {
+                data += ',';
+            }
+            if (object) {
+                data += Json(it.key()).dump();
+                data += ':';
+            }
+            append_record(data, it.value());
+        }
+        data += object ? '}' : ']';
+    }
 }
 
 void
@@ -80,6 +124,13 @@ is_hex(const std::string& value, uint64_t length) {
            value.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
+void
+check_pointer(const std::string& pointer, uint64_t end) {
+    require(end >= POINTER_SIZE && end % POINTER_SIZE == 0 && pointer.size() == POINTER_SIZE &&
+                pointer.back() == '\n' && is_hex(pointer.substr(0, 64), 64),
+            "Invalid OSS memory manifest");
+}
+
 std::string
 decode_digest(const std::string& value) {
     require(is_hex(value, 64), "Invalid snapshot digest");
@@ -93,7 +144,7 @@ decode_digest(const std::string& value) {
 
 std::string
 segment_header(const std::string& digest) {
-    return "VSAGLOG2 " + Hex(digest) + "\n";
+    return "VSAGLOG2 " + hex_encode(digest) + "\n";
 }
 
 std::string
@@ -120,13 +171,7 @@ encode_vector(const std::vector<float>& values) {
     require(length < INT_MAX / 2, "Vector too large");
     std::string bytes(reinterpret_cast<const char*>(values.data()), length);
     convert_byte_order(bytes.data(), length);
-    std::string result(4 * ((length + 2) / 3) + 1, '\0');
-    const int size = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(result.data()),
-                                     reinterpret_cast<const unsigned char*>(bytes.data()),
-                                     static_cast<int>(length));
-    require(size > 0, "Failed to encode vector");
-    result.resize(size);
-    return result;
+    return base64_encode(bytes);
 }
 
 std::vector<float>
@@ -139,11 +184,8 @@ decode_vector(const std::string& data, uint64_t dim) {
                     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") >=
                     data.size() - padding,
             "Invalid vector encoding or dimension");
-    std::string bytes(length + padding, '\0');
-    const int decoded = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(bytes.data()),
-                                        reinterpret_cast<const unsigned char*>(data.data()),
-                                        static_cast<int>(data.size()));
-    require(decoded == static_cast<int>(bytes.size()), "Invalid vector data");
+    auto bytes = base64_decode(data);
+    require(bytes.size() == length, "Invalid vector data");
     convert_byte_order(bytes.data(), length);
     std::vector<float> values(length / sizeof(float));
     std::memcpy(values.data(), bytes.data(), length);
@@ -156,7 +198,7 @@ dump(const Row& row) {
     const auto& info = row.info;
     Json fields = {{"id", info.id},
                    {"text", info.text ? Json(*info.text) : Json(nullptr)},
-                   {"metadata", Json::parse(info.metadata)},
+                   {"metadata", parse_record(info.metadata)},
                    {"created_at", info.created_at},
                    {"updated_at", info.updated_at}};
     return {{"info", std::move(fields)}, {"vector", encode_vector(row.vector)}};
@@ -173,7 +215,7 @@ load(const Json& item, uint64_t dim) {
         info.text = fields.at("text").get<std::string>();
     }
     require(fields.at("metadata").is_object(), "Invalid journal metadata");
-    info.metadata = fields.at("metadata").dump();
+    info.metadata = dump_record(fields.at("metadata"));
     info.created_at = fields.at("created_at").get<std::string>();
     info.updated_at = fields.at("updated_at").get<std::string>();
     row->vector = decode_vector(item.at("vector").get_ref<const std::string&>(), dim);
@@ -182,39 +224,33 @@ load(const Json& item, uint64_t dim) {
 
 std::string
 line(const Json& event, std::string& digest) {
-    auto payload = event.dump();
-    digest = Sha256(digest + payload);
-    return Hex(digest) + " " + payload + "\n";
+    auto payload = dump_record(event);
+    digest = sha256(digest + payload);
+    return hex_encode(digest) + " " + payload + "\n";
 }
 
-// A retry can encounter its own committed bytes after the append response was lost.
-// Only an exact match at the original offset is sufficient, including every row.
-void
-append_confirmed(AgentStore& store,
-                 const std::string& key,
-                 uint64_t offset,
-                 const std::string& payload,
-                 bool manifest = false) {
-    try {
-        store.Append(key, offset, payload);
-    } catch (...) {
-        std::optional<std::string> tail;
-        try {
-            tail = store.Get(key, offset);
-        } catch (const AgentInvalidOffset&) {
-            tail.reset();
-        }
-        if (tail && tail->size() >= payload.size() &&
-            std::equal(payload.begin(), payload.end(), tail->begin())) {
-            return;
-        }
-        if (manifest && tail && tail->size() >= POINTER_SIZE) {
-            throw ManifestConflict("Another writer published an OSS snapshot");
-        }
-        throw;
+std::optional<std::string>
+verified_hash(std::string_view record, const std::string& previous) {
+    if (record.size() <= 65 || record[64] != ' ') {
+        return std::nullopt;
     }
+    auto hash = sha256(previous + std::string(record.substr(65)));
+    if (record.substr(0, 64) != hex_encode(hash)) {
+        return std::nullopt;
+    }
+    return hash;
 }
 }  // namespace
+
+std::string
+dump_record(const Json& value) {
+    if (!has_large_integer(value)) {
+        return value.dump();
+    }
+    std::string data;
+    append_record(data, value);
+    return data;
+}
 
 void
 check_text(const std::string& text) {
@@ -249,10 +285,13 @@ check_vector(const std::vector<float>& values) {
 
 std::string
 new_id() {
+    static thread_local std::random_device random;
     std::string bytes(16, '\0');
-    require(RAND_bytes(reinterpret_cast<unsigned char*>(bytes.data()), 16) == 1,
-            "Failed to generate ID");
-    return Hex(bytes);
+    for (uint64_t i = 0; i < bytes.size(); i += sizeof(uint32_t)) {
+        const uint32_t value = random();
+        std::memcpy(bytes.data() + i, &value, sizeof(value));
+    }
+    return hex_encode(bytes);
 }
 
 std::string
@@ -260,7 +299,7 @@ canonical_metadata(const std::string& metadata) {
     try {
         const auto value = parse_record(metadata);
         if (value.is_object()) {
-            return value.dump();
+            return dump_record(value);
         }
     } catch (const Json::exception&) {
         throw std::invalid_argument("Invalid JSON metadata");
@@ -271,7 +310,7 @@ canonical_metadata(const std::string& metadata) {
 Journal::Journal(std::shared_ptr<AgentStore> storage, PersonAgentOptions config)
     : store(std::move(storage)),
       options(std::move(config)),
-      scope(Hex(Sha256(Json::array({options.user_id, options.agent_id}).dump()))),
+      scope(hex_encode(sha256(Json::array({options.user_id, options.agent_id}).dump()))),
       digest(decode_digest(scope)),
       first_(scope + "/events"),
       manifest_(scope + "/manifest"),
@@ -311,6 +350,51 @@ Journal::apply(const std::string& id, const RowPtr& row) {
     ++count_;
 }
 
+// Only a full match at the original offset confirms a lost acknowledgement.
+void
+Journal::append_confirmed(const std::string& key,
+                          uint64_t offset,
+                          const std::string& payload,
+                          const std::string& successor) const {
+    auto confirmed = [&](bool conflict) {
+        std::optional<std::string> tail;
+        try {
+            tail = store->Get(key, offset);
+        } catch (const AgentInvalidOffset&) {
+            return false;
+        }
+        if (!tail) {
+            return false;
+        }
+        if (tail->size() >= payload.size() &&
+            std::equal(payload.begin(), payload.end(), tail->begin())) {
+            // An as-yet unlinked successor must contain only its header.
+            return key == key_ || *tail == payload;
+        }
+        if (conflict && !successor.empty()) {
+            // A retired segment or a short read cannot disprove our seal.
+            // Reclaim only if a different verified record won this position.
+            const auto end = tail->find('\n');
+            if (end != std::string::npos && tail->compare(0, 64, payload, 0, 64) != 0 &&
+                verified_hash(std::string_view(*tail).substr(0, end), digest)) {
+                retire(successor);
+            }
+        }
+        return false;
+    };
+    try {
+        store->Append(key, offset, payload);
+    } catch (const AgentAppendConflict&) {
+        if (!confirmed(true)) {
+            throw AgentWriteConflict("Memory changed concurrently. Refresh and retry.");
+        }
+    } catch (...) {
+        if (!confirmed(false)) {
+            throw;
+        }
+    }
+}
+
 void
 Journal::Commit(const View& changes, const std::string& deleted) {
     std::string next = digest;
@@ -323,7 +407,7 @@ Journal::Commit(const View& changes, const std::string& deleted) {
     if (!deleted.empty()) {
         data += line({{"v", 1}, {"model", options.model}, {"op", "delete"}, {"id", deleted}}, next);
     }
-    append_confirmed(*store, key_, position_, data);
+    append_confirmed(key_, position_, data);
     for (const auto& row : changes) {
         apply(row->info.id, row);
     }
@@ -345,16 +429,14 @@ Journal::restore(bool require_new) {
     }
     const auto& line = pointer->first;
     const auto end = pointer->second;
-    require(end % POINTER_SIZE == 0 && line.size() == POINTER_SIZE && line.back() == '\n' &&
-                is_hex(line.substr(0, 64), 64),
-            "Invalid OSS manifest");
+    check_pointer(line, end);
     auto name = line.substr(0, 64);
     auto key = scope + "/snapshots/" + name;
     auto data = store->Get(key);
     if (!data) {
         throw AgentInvalidOffset("Snapshot retired during recovery");
     }
-    require(Hex(Sha256(*data)) == name, "Invalid OSS snapshot checksum");
+    require(hex_encode(sha256(*data)) == name, "Invalid OSS snapshot checksum");
 
     std::istringstream stream(*data);
     std::string entry;
@@ -394,14 +476,19 @@ Journal::Refresh() {
     // A racing publisher can retire the snapshot or a segment between two GETs.
     for (int attempt = 0; attempt < 3; ++attempt) {
         try {
-            if (reload_ || (key_ == first_ && position_ == 0)) {
-                restore(reload_);
+            const bool require_new = attempt != 0 || reload_;
+            if (require_new || (key_ == first_ && position_ == 0)) {
+                restore(require_new);
             }
             while (replay()) {
             }
             return;
         } catch (const AgentInvalidOffset&) {
-            reload_ = true;
+            continue;
+        } catch (const Json::exception&) {
+            throw std::runtime_error("Invalid OSS memory journal or snapshot");
+        } catch (const std::invalid_argument&) {
+            throw std::runtime_error("Invalid OSS memory journal or snapshot");
         }
     }
     throw std::runtime_error("OSS journal disappeared during recovery");
@@ -431,21 +518,23 @@ Journal::replay() {
         const auto header = segment_header(digest);
         require(data->size() >= header.size() &&
                     std::equal(header.begin(), header.end(), data->begin()),
-                "Invalid segment header");
+                "Invalid journal segment header");
         cursor = position_ = header.size();
     }
     while (cursor < data->size()) {
         const auto end = data->find('\n', cursor);
         const auto length = end - cursor + 1;
-        require(length > 66 && data->at(cursor + 64) == ' ', "Invalid journal line");
-        const auto payload = data->substr(cursor + 65, length - 66);
-        auto hash = Sha256(digest + payload);
-        require(data->compare(cursor, 64, Hex(hash)) == 0, "Invalid journal checksum or order");
-        const auto event = parse_record(payload);
-        require(event.at("model") == options.model, "Persisted embedding model differs");
+        const auto record = std::string_view(*data).substr(cursor, end - cursor);
+        auto hash = verified_hash(record, digest);
+        if (!hash) {
+            throw std::runtime_error("Invalid journal checksum or order");
+        }
+        const auto event = parse_record(std::string(record.substr(65)));
+        require(event.at("model") == options.model,
+                "Embedding model differs from the persisted model");
         if (event.at("v") == 2 && event.at("op") == "seal") {
-            require(count_ != 0 && end + 1 == data->size(), "Misplaced segment seal");
-            switch_segment(segment(scope, event.at("next")), std::move(hash), 0);
+            require(count_ != 0 && end + 1 == data->size(), "Misplaced journal segment seal");
+            switch_segment(segment(scope, event.at("next")), std::move(*hash), 0);
             return true;
         }
         require(event.at("v") == 1, "Unsupported journal version");
@@ -453,13 +542,13 @@ Journal::replay() {
         RowPtr row;
         if (event.at("op") == "upsert") {
             row = load(event, dim);
-            require(row->info.id == id, "Inconsistent memory ID");
+            require(row->info.id == id, "Inconsistent memory ID in journal");
         } else {
             require(event.at("op") == "delete" && Find(id), "Invalid journal operation");
         }
         apply(id, row);
         position_ += length;
-        digest = std::move(hash);
+        digest = std::move(*hash);
         cursor = end + 1;
     }
     return false;
@@ -484,8 +573,8 @@ Journal::rotate() {
     // Initialize the successor before making it reachable. Never remove it after
     // an ambiguous seal, since another writer may already be appending there.
     const auto header = segment_header(hash);
-    append_confirmed(*store, next, 0, header);
-    append_confirmed(*store, key_, position_, seal);
+    append_confirmed(next, 0, header);
+    append_confirmed(key_, position_, seal, next);
     switch_segment(std::move(next), std::move(hash), header.size());
 }
 
@@ -510,7 +599,10 @@ std::optional<Publication>
 Journal::Prepare(const Checkpoint& view) const {
     // Earlier publications may have advanced the manifest while this view waited.
     const auto end = std::find(closed_.begin(), closed_.end(), view.successor);
-    if (reload_ || end == closed_.begin() || (end == closed_.end() && view.successor != key_)) {
+    if (reload_) {
+        throw ManifestConflict("A newer OSS memory snapshot was published");
+    }
+    if (end == closed_.begin() || (end == closed_.end() && view.successor != key_)) {
         return std::nullopt;
     }
     return Publication{end_, snapshot_, {closed_.begin(), end}};
@@ -522,19 +614,51 @@ Journal::Publish(const Checkpoint& view, const Publication& publication) const {
                        {"scope", scope},
                        {"model", options.model},
                        {"dim", view.dim},
-                       {"digest", Hex(view.digest)},
+                       {"digest", hex_encode(view.digest)},
                        {"count", view.rows.size()},
                        {"end", publication.position + POINTER_SIZE},
                        {"next", view.successor.substr(view.successor.rfind('/') + 1)}};
     auto data = meta.dump() + '\n';
     for (const auto& row : view.rows) {
-        data += dump(*row).dump() + '\n';
+        data += dump_record(dump(*row)) + '\n';
     }
-    const auto name = Hex(Sha256(data));
+    const auto name = hex_encode(sha256(data));
     auto key = scope + "/snapshots/" + name;
     store->Put(key, data);
     require(store->Get(key) == data, "OSS snapshot verification failed");
-    append_confirmed(*store, manifest_, publication.position, name + "\n", true);
+    const auto pointer = name + "\n";
+    try {
+        store->Append(manifest_, publication.position, pointer);
+    } catch (...) {
+        // A retry may race with a newer publisher. Check our original slot and
+        // the latest pointer before retiring anything after an ambiguous reply.
+        const auto latest = store->Tail(manifest_, POINTER_SIZE);
+        const auto end = publication.position + POINTER_SIZE;
+        if (!latest || latest->second < end) {
+            throw;
+        }
+        check_pointer(latest->first, latest->second);
+        if (latest->second == end && latest->first == pointer) {
+            return key;
+        }
+        const auto suffix = store->Get(manifest_, publication.position);
+        const auto offset = latest->second - end;
+        if (!suffix || suffix->size() < offset + POINTER_SIZE ||
+            suffix->compare(offset, POINTER_SIZE, latest->first) != 0) {
+            throw std::runtime_error("Inconsistent OSS memory manifest");
+        }
+        const auto slot = suffix->substr(0, POINTER_SIZE);
+        check_pointer(slot, end);
+        if (slot == pointer) {
+            return key;
+        }
+        // The content hash commits to the manifest position. Once that slot
+        // belongs to another snapshot, ours can no longer become reachable.
+        if (latest->first != pointer) {
+            retire(key);
+        }
+        throw ManifestConflict("A newer OSS memory snapshot was published");
+    }
     return key;
 }
 
@@ -563,15 +687,31 @@ Journal::Published(const Publication& publication, const std::string& key) {
 void
 Journal::Retire(const Publication& publication) const {
     for (const auto& key : publication.segments) {
+        retire(key);
+    }
+    if (!publication.previous.empty()) {
+        retire(publication.previous);
+    }
+}
+
+void
+Journal::retire(const std::string& key) const {
+    try {
         if (key == first_) {
             // Fence a stale client that still expects to create the first segment.
             store->Put(key, RETIRED);
         } else {
             store->Delete(key);
         }
-    }
-    if (!publication.previous.empty()) {
-        store->Delete(publication.previous);
+    } catch (...) {
+        // Publication already succeeded. Cleanup is best effort per object.
+        if (options.warning) {
+            try {
+                options.warning("Could not retire an old OSS memory object.");
+            } catch (...) {
+                return;
+            }
+        }
     }
 }
 

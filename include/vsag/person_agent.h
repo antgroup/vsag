@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -25,6 +26,18 @@ struct OSSConfig {
 
 /** A concurrent compactor may retire an object between Size and Get. */
 class AgentInvalidOffset : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+/** Store-level signal that the requested append position is stale. */
+class AgentAppendConflict : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+/** A competing writer committed a different payload at the same position. */
+class AgentWriteConflict : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -63,6 +76,10 @@ struct PersonAgentOptions {
     uint64_t segment_events{1024};
     uint64_t compact_after_segments{4};
     std::function<std::vector<float>(const std::string&)> embed;
+    /** Optional diagnostic hook. Do not reenter this agent from a callback. */
+    std::function<void(const std::string&)> warning;
+    /** Defer building the cache for text-only workloads until the first query. */
+    bool defer_text_index{false};
 };
 
 /** Stored fields. Metadata is a UTF-8 JSON object and timestamps are UTC. */
@@ -107,6 +124,15 @@ public:
              const std::vector<std::string>& texts = {},
              const std::vector<std::string>& metadatas = {});
 
+    /** Borrow a row-major FP32 matrix for this call. Text may be absent per row. */
+    std::vector<AgentMemory>
+    AddBatch(const float* values,
+             uint64_t count,
+             uint64_t dim,
+             const std::vector<std::string>& ids,
+             const std::vector<std::optional<std::string>>& texts,
+             const std::vector<std::string>& metadatas);
+
     /** Matrix overload for callers supplying a column of IDs. */
     std::vector<AgentMemory>
     Add(const std::vector<std::vector<float>>& vectors,
@@ -145,6 +171,10 @@ public:
     /** Drain queued maintenance and report errors. Writes need no explicit flush. */
     void
     WaitForBackground();
+
+    /** Return false on timeout. Pending work continues. */
+    bool
+    WaitForBackground(std::chrono::milliseconds timeout);
 
 private:
     class Impl;

@@ -30,9 +30,10 @@ matches(const AgentMemory& memory, const Json& filter) {
     if (filter.empty()) {
         return true;
     }
-    const auto fields = Json::parse(memory.metadata);
+    const auto fields = parse_record(memory.metadata);
     for (auto it = filter.begin(); it != filter.end(); ++it) {
-        if (!fields.contains(it.key()) || fields.at(it.key()).dump() != it.value().dump()) {
+        if (!fields.contains(it.key()) ||
+            dump_record(fields.at(it.key())) != dump_record(it.value())) {
             return false;
         }
     }
@@ -48,30 +49,26 @@ MemoryIndex::MemoryIndex(std::string hash, View rows)
                    {"dim", rows_.front()->vector.size()},
                    {"index_param", {{"resize_increase_count_bit", 4}}}}
                   .dump()),
-      tag_(Sha256(digest + version() + params_)) {
+      tag_(sha256(digest + version() + params_)) {
 }
 
 bool
 MemoryIndex::Load(AgentStore& store, const std::string& key) {
     // The cache may be stale, incomplete or from a different VSAG build.
     // Its loss has no bearing on the journal.
-    try {
-        const auto blob = store.Get(key);
-        if (!blob || blob->size() <= 64 || blob->compare(0, 32, tag_) != 0 ||
-            blob->compare(32, 32, Sha256(std::string_view(*blob).substr(64))) != 0) {
-            return false;
-        }
-        std::istringstream data(blob->substr(64));
-        auto index = create(params_);
-        if (!index->Deserialize(data) ||
-            index->GetNumElements() != static_cast<int64_t>(rows_.size())) {
-            return false;
-        }
-        index_ = std::move(index);
-        return true;
-    } catch (const std::exception&) {
+    const auto blob = store.Get(key);
+    if (!blob || blob->size() <= 64 || blob->compare(0, 32, tag_) != 0 ||
+        blob->compare(32, 32, sha256(std::string_view(*blob).substr(64))) != 0) {
         return false;
     }
+    std::istringstream data(blob->substr(64));
+    auto index = create(params_);
+    if (!index->Deserialize(data) ||
+        index->GetNumElements() != static_cast<int64_t>(rows_.size())) {
+        throw std::runtime_error("Incompatible VSAG memory index");
+    }
+    index_ = std::move(index);
+    return true;
 }
 
 void
@@ -120,12 +117,12 @@ MemoryIndex::Save(AgentStore& store, const std::string& key) {
         }
     }
     const auto data = stream.str();
-    store.Put(key, tag_ + Sha256(data) + data);
+    store.Put(key, tag_ + sha256(data) + data);
 }
 
 std::vector<AgentHit>
 MemoryIndex::Search(const std::vector<float>& query, uint64_t k, const std::string& where) {
-    const auto filter = Json::parse(where);
+    const auto filter = parse_record(where);
     const auto count = filter.empty() ? std::min<uint64_t>(rows_.size(), k) : rows_.size();
     auto input = Dataset::Make();
     input->NumElements(1)

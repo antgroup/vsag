@@ -3015,9 +3015,13 @@ Source: https://vsag.io/docs/en/scenarios/person_agent.md | [Tier 2 - Specialize
 
 Use `pyvsag.agent.PersonAgent` to store and search a small personal collection in Alibaba Cloud OSS. Add precomputed vectors directly or supply a Python embedding function or an HTTP endpoint for text. VSAG manages IDs, timestamps, vectors, the index and restart recovery. You do not need a local database or an explicit save step.
 
+The Python API and HTTP server use the same C++ `vsag::PersonAgent` as the native client. Python handles your embedding callback and the OSS SDK. The C++ engine confirms writes, rotates segments, publishes snapshots, replays changes and maintains the index. A batch crosses the binding once as a contiguous FP32 matrix with its aligned columns.
+
 ## Quick start
 
 Install a wheel that includes the `agent` extra. For a [source build](../guide/pyvsag.md#build-from-source), run `make pyvsag` first and install the wheel from `wheelhouse/` with the extra.
+
+The wheel includes the engine in `libvsag_c`. The `ENABLE_PERSON_AGENT` option is only needed to build the standalone C++ client. When upgrading, install the wheel and its bundled library together. If you set `PYVSAG_LIBRARY`, point it at the matching build. Existing Python calls and segmented OSS data work without conversion. Keep the same collection settings. Create a new `PersonAgent` in each child process after a fork.
 
 ```bash
 python -m pip install "pyvsag[agent]"
