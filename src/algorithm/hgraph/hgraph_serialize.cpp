@@ -22,6 +22,7 @@
 #include "common.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "datacell/sparse_graph_datacell.h"
+#include "datacell/sq4_local_shared_view.h"
 #include "hgraph.h"
 #include "hgraph_component_names.h"  // IWYU pragma: keep
 #include "hgraph_pipnn_add.h"
@@ -42,6 +43,14 @@ namespace vsag {
 namespace {
 
 constexpr uint64_t K_MCI_FORMAT_VERSION = 2;
+
+void
+sync_shared_code_capacity(const FlattenInterfacePtr& base) {
+    auto physical = GetCodeSlotPhysicalFlatten(base);
+    if (auto view = std::dynamic_pointer_cast<SQ4LocalSharedView>(physical)) {
+        view->SyncCapacity();
+    }
+}
 
 std::string
 dump_basic_info_for_log(const JsonType& basic_info) {
@@ -1068,6 +1077,7 @@ HGraph::read_streaming_body(StreamReader& reader,
         throw VsagException(ErrorType::READ_ERROR,
                             "HGraph streaming serialization raw vector block is missing");
     }
+    sync_shared_code_capacity(this->basic_flatten_codes_);
     auto new_size = max_capacity_.load();
     if (this->using_dedup_storage()) {
         auto logical_count = this->code_slot_map_->PublishedLogicalCount();
@@ -1453,6 +1463,7 @@ HGraph::validate_and_publish_dedup_state(uint64_t serialized_total_count) {
 
 void
 HGraph::publish_physical_code_capacity() {
+    sync_shared_code_capacity(this->basic_flatten_codes_);
     this->physical_code_capacity_.store(
         static_cast<InnerIdType>(
             GetCodeSlotPhysicalFlatten(this->basic_flatten_codes_)->max_capacity_),

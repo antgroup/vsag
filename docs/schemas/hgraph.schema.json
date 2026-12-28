@@ -136,6 +136,7 @@
             "sq4_uniform",
             "sq8_local",
             "sq4_local",
+            "sq4_local_shared",
             "pq",
             "pqfs",
             "rabitq",
@@ -817,6 +818,23 @@
             "required": ["base_quantization_type"],
             "properties": {
               "base_quantization_type": { "const": "tq" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["base_quantization_type"],
+            "properties": {
+              "base_quantization_type": { "const": "sq4_local_shared" }
+            }
+          },
+          "then": {
+            "required": ["precise_quantization_type", "use_reorder"],
+            "properties": {
+              "precise_quantization_type": { "const": "sq8_local" },
+              "use_reorder": { "const": true },
+              "ignore_reorder": { "const": false },
+              "reorder_source": { "const": "precise" }
             }
           }
         },

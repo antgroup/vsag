@@ -1744,7 +1744,8 @@ HGraph::InitFeatures() {
                                    terminal_name == QUANTIZATION_TYPE_VALUE_BF16 or
                                    terminal_name == QUANTIZATION_TYPE_VALUE_FP16 or
                                    terminal_name == QUANTIZATION_TYPE_VALUE_SQ8_LOCAL or
-                                   terminal_name == QUANTIZATION_TYPE_VALUE_SQ4_LOCAL;
+                                   terminal_name == QUANTIZATION_TYPE_VALUE_SQ4_LOCAL or
+                                   terminal_name == QUANTIZATION_TYPE_VALUE_SQ4_LOCAL_SHARED;
     if (not no_train_terminal) {
         this->index_feature_list_->SetFeature(IndexFeature::NEED_TRAIN);
     } else {
@@ -1802,6 +1803,9 @@ HGraph::InitFeatures() {
         this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_ADD_SEARCH_CONCURRENT, false);
         this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_ADD_SEARCH_DELETE_CONCURRENT,
                                               false);
+    }
+    if (name == QUANTIZATION_TYPE_VALUE_SQ4_LOCAL_SHARED) {
+        this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_TUNE, false);
     }
 
     // Lifecycle copies (Clone / ExportModel) re-create datacells through the same IO
