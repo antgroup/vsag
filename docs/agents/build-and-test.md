@@ -74,9 +74,10 @@ python tests/agent/live_oss.py build-agent/tests/live_oss_writer
 ```
 
 This command creates synthetic records under a fresh UUID, incurs OSS charges
-and kills three child processes. It checks a lost append response, automatic
-snapshots, foreground progress during publication, recovery request counts and
-idempotent retries against the parent's receipts. The driver uses `ossutil`
+and kills four child processes. It checks recovery before the first snapshot,
+a lost append response, automatic snapshots and foreground progress during
+publication. It counts recovery requests and compares retries with the
+parent's receipts. The driver uses `ossutil`
 to inspect snapshots and remove only this run's keys, even on assertion failure.
 If the driver itself is interrupted, inspect the printed run ID under `OSS_PREFIX`.
 Versioned buckets can retain previous versions. The regular test suite never

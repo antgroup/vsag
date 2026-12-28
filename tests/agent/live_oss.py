@@ -55,8 +55,12 @@ class Objects:
                                    "--prefix", self.prefix, "--output-format", "json"))
         if page["Prefix"] != self.prefix or str(page["IsTruncated"]).lower() != "false":
             raise RuntimeError("Unexpected OSS listing")
+        # ossutil's XML-to-JSON conversion unwraps a single Contents entry.
+        entries = page.get("Contents") or []
+        if isinstance(entries, dict):
+            entries = [entries]
         objects = {}
-        for item in page.get("Contents") or []:
+        for item in entries:
             key = item["Key"]
             name = key.removeprefix(self.prefix)
             if not key.startswith(self.prefix) or not OBJECT.fullmatch(name):
@@ -104,14 +108,17 @@ def open_agent():
     return PersonAgent(oss=location(), segment_events=64, compact_after_segments=2)
 
 
-def tail_writer():
+def python_writer(first):
     if not re.fullmatch(r"[0-9a-f]{32}", location().prefix.split("/")[-1]):
         raise RuntimeError("Missing isolated test prefix")
     agent = open_agent()
-    if len(agent.list(limit=520)) != 519:
+    if len(agent.list(limit=520)) != (0 if first else 519):
         raise RuntimeError("Unexpected starting collection")
-    write(agent, 519, 576)
-    write(agent, 576, 583)
+    if first:
+        write(agent, 0, 32)
+    else:
+        write(agent, 519, 576)
+        write(agent, 576, 583)
     # Do not flush, close or wait for background indexing.
     os.kill(os.getpid(), signal.SIGKILL)
 
@@ -137,7 +144,7 @@ def crash(command, stage, receipts, count):
         finally:
             if proc.poll() is None:
                 proc.kill()
-        if stage != "tail":
+        if stage in ("before", "after"):
             assert f"READY {stage} {count}\n".encode() in output
         for begin, end, stamp in re.findall(rb"^ACK (\d+) (\d+) (\S+)$", output, re.MULTILINE):
             assert int(begin) == len(receipts) and int(end) > int(begin)
@@ -192,9 +199,19 @@ def verify(writer, objects, receipts, generation, checkpoint, segments):
 
 def exercise(writer, objects):
     receipts = []
+    crash([sys.executable, __file__, "--first"], "first", receipts, 32)
+    # Before the first rotation the only recovery data is the events object.
+    keys = objects.keys()
+    assert set(keys) - {"index.vsag"} == {"events"}
+    out = subprocess.check_output([writer, "verify"], timeout=120, text=True)
+    assert "VERIFY 32 1 0 0 1" in out.splitlines(), out
     agent = open_agent()
-    assert not agent.list()
-    for start in range(0, 256, 64):
+    assert agent.list() == receipts[::-1]
+    assert agent.add_batch(*batch(0, 32)) == receipts
+    assert objects.keys()["events"] == keys["events"]
+    print("Recovered 32/32 from events before the first snapshot, unchanged retry", flush=True)
+    receipts.extend(write(agent, 32, 64))
+    for start in range(64, 256, 64):
         receipts.extend(write(agent, start, start + 64))
         if len(receipts) % 128 == 0:
             agent.wait_for_background(timeout=120)
@@ -232,7 +249,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--tail"]:
-        tail_writer()
+    if sys.argv[1:] in (["--first"], ["--tail"]):
+        python_writer(sys.argv[1] == "--first")
     else:
         main()
