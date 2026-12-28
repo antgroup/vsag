@@ -1,8 +1,7 @@
 # VSAG Python Examples
 
 Short Python programs that exercise `pyvsag`, VSAG's official Python
-binding. Each example builds a small index from random vectors and
-runs a k-NN search; pick one as a template and swap in your data.
+binding. Pick an example as a template and swap in your data.
 
 ## Prerequisites
 
@@ -43,6 +42,34 @@ across languages. Use the numbered examples for new code.
 | [`110_index_sindi_sq8_dmq_reorder.py`](110_index_sindi_sq8_dmq_reorder.py) | SINDI SQ8 + DMQ8 | Sparse vectors with SQ8 quantization + DMQ reranking. |
 | [`333_feature_eval_api.py`](333_feature_eval_api.py) | HGraph / BruteForce | `pyvsag.eval` Python API: `EvalDataset.from_arrays`, `evaluate_build` / `evaluate_search`, `num_threads_building`, table / JSON export. |
 | [`334_feature_eval_job.py`](334_feature_eval_job.py) | HGraph | `pyvsag.eval` HDF5 dataset + YAML job (`run_job`) and the `pyvsag-eval` CLI. Needs `pip install "pyvsag[eval]"`. |
+| [`410_person_agent_recovery.py`](410_person_agent_recovery.py) | PersonAgent | Batch-write vectors to OSS, let the worker publish a snapshot and recover the snapshot and log in a new process. |
+
+### Recover personal memories from OSS
+
+Use a wheel with [PersonAgent](../../docs/docs/en/src/scenarios/person_agent.md) support.
+The demo uses precomputed vectors and the native OSS client. It needs no embedding
+service or Python OSS SDK. Set `OSS_BUCKET`, `OSS_REGION`, `OSS_ACCESS_KEY_ID` and
+`OSS_ACCESS_KEY_SECRET`. For temporary credentials also set `OSS_SESSION_TOKEN`.
+Use `OSS_ENDPOINT` for a custom HTTPS endpoint. Only legacy endpoints that require
+V1 need `OSS_SIGNATURE_VERSION=v1`.
+
+```bash
+export OSS_PREFIX="vsag-demo-$(python -c 'import uuid; print(uuid.uuid4().hex)')"
+python examples/python/410_person_agent_recovery.py demo
+```
+
+This writes five records to a real bucket under `$OSS_PREFIX/person-agent-demo`
+and leaves them there for subsequent reads. Two batches of two rows trigger an
+automatic snapshot. The writer waits for publication, adds `oolong` to the next
+log and calls `os._exit(0)` immediately after acknowledgement. A new process
+recovers all five rows and searches for drinks. Expect `oolong` from the log
+followed by `tea` from the snapshot.
+
+To run the steps yourself, use `crash` and then `recover` with the same environment.
+Use `write` for a normal exit. Both languages use the same IDs and model, so you can
+also run `recover` with the [C++ example](../cpp/410_person_agent_recovery.cpp).
+Use a fresh prefix to repeat the full demo. Identical writes to existing IDs are
+idempotent.
 
 ## Where to go next
 
