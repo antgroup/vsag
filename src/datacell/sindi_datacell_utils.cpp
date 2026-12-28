@@ -117,7 +117,8 @@ SortPostingListByValue(uint16_t* ids,
                        SparseValueQuantizationType quantization_type,
                        Vector<uint32_t>& order,
                        Vector<uint16_t>& sorted_ids,
-                       Vector<uint8_t>& sorted_data) {
+                       Vector<uint8_t>& sorted_data,
+                       uint32_t sorted_prefix) {
     if (posting_count == 0) {
         return;
     }
@@ -128,30 +129,57 @@ SortPostingListByValue(uint16_t* ids,
         return;
     }
 
-    const auto sort_by_code = [&order, ids, posting_count, &sorted_ids, &sorted_data](auto* codes) {
-        using CodeType = std::remove_pointer_t<decltype(codes)>;
-        const auto compare = [codes, ids](uint32_t left, uint32_t right) {
-            if (codes[left] != codes[right]) {
-                return codes[left] > codes[right];
+    const auto sort_by_code =
+        [&order, ids, posting_count, &sorted_ids, &sorted_data, sorted_prefix](auto* codes) {
+            using CodeType = std::remove_pointer_t<decltype(codes)>;
+            const auto compare = [codes, ids](uint32_t left, uint32_t right) {
+                if (codes[left] != codes[right]) {
+                    return codes[left] > codes[right];
+                }
+                return ids[left] < ids[right];
+            };
+            if (sorted_prefix != 0) {
+                // Sort just the appended run. Merge into caller-owned scratch so
+                // no allocation is needed once the slot transaction is published.
+                auto suffix = order.begin() + sorted_prefix;
+                std::sort(suffix, order.end(), compare);
+                if (suffix == order.end() || !compare(*suffix, sorted_prefix - 1)) {
+                    if (std::is_sorted(suffix, order.end())) {
+                        return;
+                    }
+                }
+                sorted_ids.resize(posting_count);
+                sorted_data.resize(static_cast<uint64_t>(posting_count) * sizeof(CodeType));
+                auto* sorted_codes = reinterpret_cast<CodeType*>(sorted_data.data());
+                uint32_t left = 0;
+                uint32_t right = sorted_prefix;
+                for (uint32_t out = 0; out < posting_count; ++out) {
+                    const bool from_right = right < posting_count &&
+                                            (left == sorted_prefix || compare(order[right], left));
+                    const auto src = from_right ? order[right++] : left++;
+                    sorted_ids[out] = ids[src];
+                    sorted_codes[out] = codes[src];
+                }
+                std::copy(sorted_ids.begin(), sorted_ids.end(), ids);
+                std::copy(sorted_codes, sorted_codes + posting_count, codes);
+                return;
             }
-            return ids[left] < ids[right];
-        };
-        if (std::is_sorted(order.begin(), order.end(), compare)) {
-            return;
-        }
-        std::sort(order.begin(), order.end(), compare);
+            if (std::is_sorted(order.begin(), order.end(), compare)) {
+                return;
+            }
+            std::sort(order.begin(), order.end(), compare);
 
-        sorted_ids.resize(posting_count);
-        sorted_data.resize(static_cast<uint64_t>(posting_count) * sizeof(CodeType));
-        auto* sorted_codes = reinterpret_cast<CodeType*>(sorted_data.data());
-        for (uint32_t i = 0; i < posting_count; ++i) {
-            const auto source = order[i];
-            sorted_ids[i] = ids[source];
-            sorted_codes[i] = codes[source];
-        }
-        std::copy(sorted_ids.begin(), sorted_ids.end(), ids);
-        std::copy(sorted_codes, sorted_codes + posting_count, codes);
-    };
+            sorted_ids.resize(posting_count);
+            sorted_data.resize(static_cast<uint64_t>(posting_count) * sizeof(CodeType));
+            auto* sorted_codes = reinterpret_cast<CodeType*>(sorted_data.data());
+            for (uint32_t i = 0; i < posting_count; ++i) {
+                const auto source = order[i];
+                sorted_ids[i] = ids[source];
+                sorted_codes[i] = codes[source];
+            }
+            std::copy(sorted_ids.begin(), sorted_ids.end(), ids);
+            std::copy(sorted_codes, sorted_codes + posting_count, codes);
+        };
     switch (quantization_type) {
         case SparseValueQuantizationType::SQ8:
             sort_by_code(data);

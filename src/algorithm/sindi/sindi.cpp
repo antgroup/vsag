@@ -42,6 +42,7 @@
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
 #include "sindi_maxscore.h"
+#include "sindi_slots.h"
 #include "storage/serialization.h"
 #include "storage/serialization_tags.h"
 #include "storage/tlv_section.h"
@@ -85,7 +86,7 @@ sparse_value_code_size(SparseValueQuantizationType type) {
 }
 
 DatasetPtr
-collect_heap_results(const DistHeapPtr& results, Allocator* allocator) {
+collect_heap_results(const DistHeapPtr& results, Allocator* allocator, const LabelTable& labels) {
     auto [result, dists, ids] =
         create_fast_dataset(static_cast<int64_t>(results->Size()), allocator);
     if (results->Empty()) {
@@ -95,7 +96,7 @@ collect_heap_results(const DistHeapPtr& results, Allocator* allocator) {
 
     for (auto j = static_cast<int64_t>(results->Size() - 1); j >= 0; --j) {
         dists[j] = results->Top().first;
-        ids[j] = results->Top().second;
+        ids[j] = labels.GetLabelById(results->Top().second);
         results->Pop();
     }
     return result;
@@ -218,6 +219,7 @@ SINDI::CheckAndMappingExternalParam(const JsonType& external_param,
         SPARSE_RERANK_TYPE,
         SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD,
         SPARSE_IMMUTABLE,
+        SINDI_HARD_REMOVE,
     };
     for (const auto& [key, value] : external_param.GetInnerJson()->items()) {
         (void)value;
@@ -251,6 +253,9 @@ SINDI::SINDI(const SINDIParameterPtr& param, const IndexCommonParam& common_para
       avg_doc_term_length_(param->avg_doc_term_length),
       remap_term_ids_(param->remap_term_ids),
       immutable_enabled_(param->immutable) {
+    if (param->enable_hard_remove) {
+        slots_ = std::make_shared<SindiSlots>(*param, common_param);
+    }
     if (immutable_enabled_) {
         immutable_term_datacell_ =
             std::make_shared<ImmutableSindiTermDataCell>(term_id_limit_,
@@ -287,6 +292,10 @@ constexpr uint64_t K_ANALYZE_BASE_SAMPLE_SIZE = 10;
 std::unordered_map<std::string, uint64_t>
 SINDI::GetMemoryUsageDetail() const {
     std::shared_lock rlock(this->global_mutex_);
+    if (slots_) {
+        return {{"slot_storage", slots_->MemoryUsage()},
+                {"postings", term_datacell_->GetMemoryUsage()}};
+    }
     if (rerank_type_ != SPARSE_RERANK_TYPE_DMQ8 || rerank_flat_ == nullptr) {
         return {};
     }
@@ -296,6 +305,15 @@ SINDI::GetMemoryUsageDetail() const {
 
 std::string
 SINDI::GetStats() const {
+    if (slots_) {
+        std::shared_lock lock(global_mutex_);
+        JsonType stats;
+        stats["total_count"].SetInt64(cur_element_count_.load());
+        stats["live_count"].SetInt64(GetNumElements());
+        stats["deleted_count"].SetInt64(GetNumberRemoved());
+        stats["free_count"].SetInt64(static_cast<int64_t>(slots_->free_ids.size()));
+        return stats.Dump();
+    }
     if (GetNumElements() == 0) {
         JsonType stats;
         stats["total_count"].SetInt64(0);
@@ -324,6 +342,13 @@ SINDI::CreateAnalyzer(const AnalyzerParam& param) const {
 
 std::string
 SINDI::AnalyzeIndexBySearch(const SearchRequest& request) {
+    if (slots_) {
+        if (request.query_ == nullptr) {
+            return GetStats();
+        }
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "SINDI slot indexes do not support dense-row search analysis");
+    }
     // Preserve the legacy null-query fallback to stats analysis for SINDI callers.
     // Query-driven analysis still validates top-k and handles empty indexes explicitly.
     if (request.query_ != nullptr) {
@@ -454,6 +479,13 @@ SINDI::init_quantization_params_from_vectors(const DatasetPtr& base) {
 
 std::vector<int64_t>
 SINDI::Add(const DatasetPtr& base) {
+    if (slots_) {
+        SindiSlots::SearchScope::CheckWrite(slots_.get());
+        std::unique_lock pin(slot_mutex_);
+        std::unique_lock lock(global_mutex_);
+        std::unique_lock labels(label_lookup_mutex_);
+        return add_slots(base, false);
+    }
     std::scoped_lock wlock(this->global_mutex_);
     CHECK_ARGUMENT(not immutable_enabled_, "immutable SINDI runtime does not support Add");
     if (rerank_type_ == SPARSE_RERANK_TYPE_DMQ8 and
@@ -572,6 +604,13 @@ SINDI::add(const DatasetPtr& base, bool sort_affected_windows) {
 
 std::vector<int64_t>
 SINDI::Build(const DatasetPtr& base) {
+    if (slots_) {
+        SindiSlots::SearchScope::CheckWrite(slots_.get());
+        std::unique_lock pin(slot_mutex_);
+        std::unique_lock lock(global_mutex_);
+        std::unique_lock labels(label_lookup_mutex_);
+        return add_slots(base, true);
+    }
     if (immutable_enabled_) {
         return this->build_immutable(base);
     }
@@ -700,6 +739,7 @@ SINDI::build_immutable(const DatasetPtr& base) {
 
 bool
 SINDI::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
+    std::shared_lock pin(slot_mutex_);
     // Note:
     // 1. we only check whether the old vector is a subset of the new vector
     // 2. we do not actually update the vector
@@ -739,7 +779,7 @@ SINDI::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
     if (use_reorder_) {
         if (not check_and_cleanup(
                 [this](InnerIdType inner_id, SparseVector* data, Allocator* allocator) {
-                    rerank_flat_->GetSparseVectorByInnerId(inner_id, data, allocator);
+                    read_rerank(inner_id, data, allocator);
                 })) {
             return false;
         }
@@ -776,6 +816,7 @@ SINDI::knn_search_impl(const DatasetPtr& query,
                        const FilterPtr& filter,
                        Allocator* allocator,
                        std::chrono::steady_clock::time_point entered) const {
+    SindiSlots::SearchScope scope(slots_.get());
     std::shared_lock rlock(this->global_mutex_);
 
     const auto* sparse_vectors = query->GetSparseVectors();
@@ -871,7 +912,7 @@ SINDI::knn_search_impl(const DatasetPtr& query,
             ? std::make_shared<uint64_t>(search_param.filter_callback_limit)
             : nullptr;
     const uint64_t* filter_callback_remaining_ptr = filter_callback_remaining.get();
-    inner_param.is_inner_id_allowed = this->create_search_filter(
+    inner_param.is_inner_id_allowed = this->slot_filter(
         create_filter_callback_limiter(effective_filter, filter_callback_remaining));
 
     SearchStatistics statistics;
@@ -901,7 +942,7 @@ SINDI::knn_search_impl(const DatasetPtr& query,
     metadata_filter_.ApplyFilter(metadata_route, inner_param.is_inner_id_allowed);
     if (parallel) {
         parallel->map_filter = [this, &metadata_route](const FilterPtr& evaluator) {
-            auto mapped = this->create_search_filter(evaluator);
+            auto mapped = this->slot_filter(evaluator);
             metadata_filter_.ApplyFilter(metadata_route, mapped);
             return mapped;
         };
@@ -1146,11 +1187,11 @@ SINDI::search_impl(const SparseTermComputerPtr& computer,
             check_deadline();
             QueryContext query_context{.stats = statistics,
                                        .distance_phase = DistanceEvaluationPhase::RERANK};
-            rerank_datacell->Query(rerank_distances.data() + start,
-                                   rerank_computer,
-                                   rerank_ids.data() + start,
-                                   std::min<uint64_t>(rerank_batch_size, candidate_size - start),
-                                   &query_context);
+            query_rerank(rerank_distances.data() + start,
+                         rerank_computer,
+                         rerank_ids.data() + start,
+                         std::min<uint64_t>(rerank_batch_size, candidate_size - start),
+                         &query_context);
         }
         for (uint64_t i = 0; i < candidate_size; ++i) {
             if (parallel != nullptr and i % deadline_batch_size == 0) {
@@ -1158,7 +1199,6 @@ SINDI::search_impl(const SparseTermComputerPtr& computer,
             }
             const auto inner_id = rerank_ids[i];
             const auto high_precise_distance = rerank_distances[i];
-            auto label = label_table_->GetLabelById(inner_id);
             if (reasoning_ctx != nullptr) {
                 reasoning_ctx->RecordReorder(
                     inner_id, 1.0F + approximate_distances[i], high_precise_distance);
@@ -1170,11 +1210,10 @@ SINDI::search_impl(const SparseTermComputerPtr& computer,
                      high_precise_distance <= inner_param.distance_threshold.value());
                 if (eligible and
                     (high_precise_distance < cur_heap_top or high_precise_heap->Size() < k)) {
-                    high_precise_heap->Push(high_precise_distance, label);
+                    high_precise_heap->Push(high_precise_distance, inner_id);
                     if (high_precise_heap->Size() > k) {
                         if (reasoning_ctx != nullptr) {
-                            auto evicted_label = high_precise_heap->Top().second;
-                            auto evicted_inner_id = this->label_table_->GetIdByLabel(evicted_label);
+                            auto evicted_inner_id = high_precise_heap->Top().second;
                             reasoning_ctx->RecordReorderEviction(evicted_inner_id,
                                                                  0);  // [reasoning]
                         }
@@ -1185,13 +1224,12 @@ SINDI::search_impl(const SparseTermComputerPtr& computer,
             }
             if constexpr (mode == RANGE_SEARCH) {
                 if (high_precise_distance <= inner_param.radius) {
-                    high_precise_heap->Push(high_precise_distance, label);
+                    high_precise_heap->Push(high_precise_distance, inner_id);
                 }
                 if (inner_param.range_search_limit_size != -1 and
                     high_precise_heap->Size() > inner_param.range_search_limit_size) {
                     if (reasoning_ctx != nullptr) {
-                        auto evicted_label = high_precise_heap->Top().second;
-                        auto evicted_inner_id = this->label_table_->GetIdByLabel(evicted_label);
+                        auto evicted_inner_id = high_precise_heap->Top().second;
                         reasoning_ctx->RecordReorderEviction(evicted_inner_id, 0);  // [reasoning]
                     }
                     high_precise_heap->Pop();
@@ -1199,7 +1237,7 @@ SINDI::search_impl(const SparseTermComputerPtr& computer,
             }
         }
 
-        return collect_heap_results(high_precise_heap, search_allocator);
+        return collect_heap_results(high_precise_heap, search_allocator, *label_table_);
     }
 
     // low precision
@@ -1236,6 +1274,7 @@ SINDI::RangeSearch(const DatasetPtr& query,
                    const std::string& parameters,
                    const FilterPtr& filter,
                    int64_t limited_size) const {
+    SindiSlots::SearchScope scope(slots_.get());
     std::shared_lock rlock(this->global_mutex_);
 
     const auto* sparse_vectors = query->GetSparseVectors();
@@ -1283,8 +1322,8 @@ SINDI::RangeSearch(const DatasetPtr& query,
             ? std::make_shared<uint64_t>(search_param.filter_callback_limit)
             : nullptr;
     const uint64_t* filter_callback_remaining_ptr = filter_callback_remaining.get();
-    inner_param.is_inner_id_allowed = this->create_search_filter(
-        create_filter_callback_limiter(filter, filter_callback_remaining));
+    inner_param.is_inner_id_allowed =
+        this->slot_filter(create_filter_callback_limiter(filter, filter_callback_remaining));
 
     auto computer = std::make_shared<SparseTermComputer>(
         effective_query, search_param, allocator_, term_datacell_->GetWindowCount());
@@ -1306,6 +1345,7 @@ SINDI::RangeSearch(const DatasetPtr& query,
 DatasetPtr
 SINDI::SearchWithRequest(const SearchRequest& request) const {
     const auto entered = SindiParallelState::Clock::now();
+    SindiSlots::SearchScope scope(slots_.get());
     std::shared_lock rlock(this->global_mutex_);
 
     CHECK_ARGUMENT(request.query_ != nullptr, "query should not be null");
@@ -1357,7 +1397,7 @@ SINDI::SearchWithRequest(const SearchRequest& request) const {
     const auto user_filter =
         filter_enabled ? create_filter_callback_limiter(request.filter_, filter_callback_remaining)
                        : nullptr;
-    inner_param.is_inner_id_allowed = this->create_search_filter(user_filter);
+    inner_param.is_inner_id_allowed = this->slot_filter(user_filter);
     if (search_param.enable_time_record and (is_range or search_param.window_parallelism == 1)) {
         inner_param.time_cost = std::make_shared<Timer>();
         inner_param.time_cost->SetThreshold(search_param.timeout_ms);
@@ -1520,7 +1560,7 @@ void
 SINDI::Serialize(StreamWriter& writer) const {
     std::shared_lock rlock(this->global_mutex_);
 
-    if (cur_element_count_ == 0) {
+    if (!slots_ && cur_element_count_ == 0) {
         const auto cur_element_count = cur_element_count_.load();
         StreamWriter::WriteObj(writer, cur_element_count);
         if (sparse_value_quant_type_ == SparseValueQuantizationType::SQ8) {
@@ -1540,6 +1580,9 @@ SINDI::Serialize(StreamWriter& writer) const {
     }
 
     const auto cur_element_count = cur_element_count_.load();
+    if (slots_) {
+        StreamWriter::WriteObj(writer, SindiSlots::MAGIC);
+    }
     StreamWriter::WriteObj(writer, cur_element_count);
 
     if (sparse_value_quant_type_ == SparseValueQuantizationType::SQ8) {
@@ -1556,14 +1599,18 @@ SINDI::Serialize(StreamWriter& writer) const {
         mutable_term_datacell_->SerializeWindows(writer);
     }
 
-    label_table_->Serialize(writer);
+    serialize_labels(writer);
 
-    if (use_reorder_) {
+    if (use_reorder_ && !slots_) {
         rerank_flat_->Serialize(writer);
     }
 
     if (remap_term_ids_ && term_id_mapper_) {
-        term_id_mapper_->Serialize(writer);
+        if (slots_) {
+            term_id_mapper_->SerializeSlots(writer);
+        } else {
+            term_id_mapper_->Serialize(writer);
+        }
     }
     if (metadata_filter_.HasHostMetadata()) {
         metadata_filter_.SerializeHostMetadata(writer);
@@ -1638,7 +1685,7 @@ SINDI::collect_streaming_header() const {
                                  label_tag,
                                  StreamSerializationBlockCurrentVersion(label_tag),
                                  StreamSerializationTagCritical(label_tag));
-    if (this->use_reorder_) {
+    if (this->use_reorder_ && !slots_) {
         auto tag = static_cast<uint32_t>(StreamSerializationTag::SINDI_RERANK_INDEX);
         AppendStreamingManifestBlock(manifest,
                                      tag,
@@ -1667,13 +1714,16 @@ SINDI::collect_streaming_header() const {
                                      StreamSerializationTagCritical(tag));
     }
     metadata->Set("block_manifest", manifest);
-    metadata->SetEmptyIndex(this->GetNumElements() == 0);
+    metadata->SetEmptyIndex(slots_ ? cur_element_count_ == 0 : GetNumElements() == 0);
     return metadata;
 }
 
 void
 SINDI::serialize_windows(StreamWriter& writer) const {
     auto cur_element_count = cur_element_count_.load();
+    if (slots_) {
+        StreamWriter::WriteObj(writer, SindiSlots::MAGIC);
+    }
     StreamWriter::WriteObj(writer, cur_element_count);
 
     if (sparse_value_quant_type_ == SparseValueQuantizationType::SQ8) {
@@ -1704,9 +1754,9 @@ SINDI::serialize_streaming_body(StreamWriter& writer) const {
         });
     WriteStreamingBlock(
         writer, label_tag, StreamSerializationTagCritical(label_tag), [this](StreamWriter& w) {
-            this->label_table_->Serialize(w);
+            this->serialize_labels(w);
         });
-    if (this->use_reorder_) {
+    if (this->use_reorder_ && !slots_) {
         auto tag = static_cast<uint32_t>(StreamSerializationTag::SINDI_RERANK_INDEX);
         WriteStreamingBlock(
             writer, tag, StreamSerializationTagCritical(tag), [this](StreamWriter& w) {
@@ -1717,7 +1767,11 @@ SINDI::serialize_streaming_body(StreamWriter& writer) const {
         auto tag = static_cast<uint32_t>(StreamSerializationTag::SINDI_TERM_ID_MAPPER);
         WriteStreamingBlock(
             writer, tag, StreamSerializationTagCritical(tag), [this](StreamWriter& w) {
-                this->term_id_mapper_->Serialize(w);
+                if (slots_) {
+                    this->term_id_mapper_->SerializeSlots(w);
+                } else {
+                    this->term_id_mapper_->Serialize(w);
+                }
             });
     }
     if (metadata_filter_.HasHostMetadata()) {
@@ -1739,6 +1793,11 @@ SINDI::serialize_streaming_body(StreamWriter& writer) const {
 void
 SINDI::deserialize_windows(StreamReader& reader_ref, bool postings_sorted) {
     uint64_t cur_element_count = 0;
+    if (slots_) {
+        uint64_t marker;
+        StreamReader::ReadObj(reader_ref, marker);
+        CHECK_ARGUMENT(marker == SindiSlots::MAGIC, "invalid SINDI slot format");
+    }
     StreamReader::ReadObj(reader_ref, cur_element_count);
     CHECK_ARGUMENT(cur_element_count <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
                    "SINDI element count overflows int64_t");
@@ -1752,6 +1811,10 @@ SINDI::deserialize_windows(StreamReader& reader_ref, bool postings_sorted) {
 
     uint32_t window_term_list_size = 0;
     StreamReader::ReadObj(reader_ref, window_term_list_size);
+    const bool valid_windows =
+        !slots_ || (cur_element_count <= LabelTable::INVALID_ID &&
+                    window_term_list_size == (cur_element_count + window_size_ - 1) / window_size_);
+    CHECK_ARGUMENT(valid_windows, "invalid SINDI slot window count");
     if (immutable_enabled_) {
         auto immutable = std::make_shared<ImmutableSindiTermDataCell>(term_id_limit_,
                                                                       window_size_,
@@ -1809,8 +1872,18 @@ SINDI::load_streaming_body(StreamReader& reader,
 
 void
 SINDI::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) {
+    SindiSlots::SearchScope::CheckWrite(slots_.get());
+    std::unique_lock pin(slot_mutex_);
     std::scoped_lock wlock(this->global_mutex_);
+    if (slots_) {
+        load_slots(reader, metadata);
+    } else {
+        read_streaming_in_place(reader, metadata);
+    }
+}
 
+void
+SINDI::read_streaming_in_place(StreamReader& reader, const MetadataPtr& metadata) {
     auto basic_info = metadata->Get(BASIC_INFO);
     const auto postings_sorted = has_sorted_posting_lists(basic_info);
     const bool expects_host_metadata = basic_info.Contains(SINDI_HAS_HOST_METADATA_KEY) &&
@@ -1878,23 +1951,30 @@ SINDI::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) {
         }
 
         switch (static_cast<StreamSerializationTag>(block_header.tag)) {
-            case StreamSerializationTag::SINDI_WINDOWS:
+            case StreamSerializationTag::SINDI_WINDOWS: {
+                const bool valid_windows = !slots_ || !loaded_windows;
+                CHECK_ARGUMENT(valid_windows, "duplicate SINDI windows");
                 ReadSeekableBlockPayload(
                     block_reader, block_header, [this, postings_sorted](StreamReader& block) {
                         this->deserialize_windows(block, postings_sorted);
                     });
                 loaded_windows = true;
                 break;
-            case StreamSerializationTag::LABEL_TABLE:
+            }
+            case StreamSerializationTag::LABEL_TABLE: {
+                const bool valid_labels = !slots_ || (loaded_windows && !loaded_label_table);
+                CHECK_ARGUMENT(valid_labels, "missing SINDI windows or duplicate SINDI slot block");
                 ReadSeekableBlockPayload(block_reader, block_header, [this](StreamReader& block) {
-                    this->label_table_->Deserialize(block);
+                    this->deserialize_labels(block);
                 });
                 this->delete_count_.store(
                     static_cast<int64_t>(this->label_table_->GetAllDeletedIds().size()),
                     std::memory_order_relaxed);
                 loaded_label_table = true;
                 break;
+            }
             case StreamSerializationTag::SINDI_RERANK_INDEX:
+                CHECK_ARGUMENT(!slots_, "unexpected rerank block in SINDI slot format");
                 if (this->use_reorder_) {
                     ReadSeekableBlockPayload(
                         block_reader,
@@ -1914,7 +1994,11 @@ SINDI::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) {
                 if (this->remap_term_ids_ && this->term_id_mapper_) {
                     ReadSeekableBlockPayload(
                         block_reader, block_header, [this](StreamReader& block) {
-                            this->term_id_mapper_->Deserialize(block);
+                            if (slots_) {
+                                this->term_id_mapper_->DeserializeSlots(block);
+                            } else {
+                                this->term_id_mapper_->Deserialize(block);
+                            }
                         });
                     loaded_term_mapper = true;
                 }
@@ -1966,7 +2050,7 @@ SINDI::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) {
         throw VsagException(ErrorType::READ_ERROR,
                             "SINDI streaming serialization required block is missing");
     }
-    if (this->use_reorder_ && !loaded_rerank) {
+    if (this->use_reorder_ && !slots_ && !loaded_rerank) {
         throw VsagException(ErrorType::READ_ERROR,
                             "SINDI streaming serialization rerank block is missing");
     }
@@ -1985,12 +2069,26 @@ SINDI::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) {
     if (!loaded_host_metadata && !loaded_time_metadata) {
         metadata_filter_.Clear();
     }
+    if (slots_) {
+        validate_slots();
+    }
     this->cal_memory_usage();
 }
 
 void
 SINDI::Deserialize(StreamReader& reader) {
+    SindiSlots::SearchScope::CheckWrite(slots_.get());
+    std::unique_lock pin(slot_mutex_);
     std::scoped_lock wlock(this->global_mutex_);
+    if (slots_) {
+        load_slots(reader, nullptr);
+    } else {
+        deserialize_in_place(reader);
+    }
+}
+
+void
+SINDI::deserialize_in_place(StreamReader& reader) {
     metadata_filter_.Clear();
 
     bool has_datacell_rerank_format = false;
@@ -2053,7 +2151,7 @@ SINDI::Deserialize(StreamReader& reader) {
         }
     }
     CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
-        has_footer || not immutable_enabled_,
+        has_footer || (!immutable_enabled_ && !slots_),
         "cannot deserialize SINDI storage without immutable format metadata into "
         "immutable runtime");
     auto* reader_ptr = &reader;
@@ -2066,6 +2164,11 @@ SINDI::Deserialize(StreamReader& reader) {
     auto& reader_ref = *reader_ptr;
 
     uint64_t cur_element_count = 0;
+    if (slots_) {
+        uint64_t marker;
+        StreamReader::ReadObj(reader_ref, marker);
+        CHECK_ARGUMENT(marker == SindiSlots::MAGIC, "invalid SINDI slot format");
+    }
     StreamReader::ReadObj(reader_ref, cur_element_count);
     CHECK_ARGUMENT(cur_element_count <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
                    "SINDI element count overflows int64_t");
@@ -2079,6 +2182,10 @@ SINDI::Deserialize(StreamReader& reader) {
 
     uint32_t window_term_list_size = 0;
     StreamReader::ReadObj(reader_ref, window_term_list_size);
+    const bool valid_windows =
+        !slots_ || (cur_element_count <= LabelTable::INVALID_ID &&
+                    window_term_list_size == (cur_element_count + window_size_ - 1) / window_size_);
+    CHECK_ARGUMENT(valid_windows, "invalid SINDI slot window count");
     if (immutable_enabled_) {
         auto immutable = std::make_shared<ImmutableSindiTermDataCell>(term_id_limit_,
                                                                       window_size_,
@@ -2104,11 +2211,11 @@ SINDI::Deserialize(StreamReader& reader) {
     }
     this->trim_deserialized_trailing_windows();
 
-    label_table_->Deserialize(reader_ref);
+    deserialize_labels(reader_ref);
     delete_count_.store(static_cast<int64_t>(label_table_->GetAllDeletedIds().size()),
                         std::memory_order_relaxed);
 
-    if (cur_element_count_ == 0) {
+    if (!slots_ && cur_element_count_ == 0) {
         this->cal_memory_usage();
         return;
     }
@@ -2117,14 +2224,18 @@ SINDI::Deserialize(StreamReader& reader) {
         CHECK_ARGUMENT(has_dmq_rerank_format || deserialize_without_footer_,
                        "serialized SINDI rerank payload is not DMQ format");
         rerank_flat_->Deserialize(reader_ref);
-    } else if (use_reorder_) {
+    } else if (use_reorder_ && !slots_) {
         has_datacell_rerank_format = has_datacell_rerank_format ||
                                      detect_datacell_rerank_flat(reader_ref, cur_element_count_);
         deserialize_rerank_flat(reader_ref, rerank_flat_, allocator_, has_datacell_rerank_format);
     }
 
     if (remap_term_ids_ && term_id_mapper_) {
-        term_id_mapper_->Deserialize(reader_ref);
+        if (slots_) {
+            term_id_mapper_->DeserializeSlots(reader_ref);
+        } else {
+            term_id_mapper_->Deserialize(reader_ref);
+        }
     }
 
     if (has_host_metadata) {
@@ -2133,6 +2244,9 @@ SINDI::Deserialize(StreamReader& reader) {
     } else if (has_time_metadata) {
         metadata_filter_.DeserializeTimeMetadata(reader_ref,
                                                  static_cast<uint64_t>(cur_element_count_.load()));
+    }
+    if (slots_) {
+        validate_slots();
     }
     this->cal_memory_usage();
 }
@@ -2166,11 +2280,11 @@ SINDI::GetMinAndMaxId() const {
     int64_t min_id = INT64_MAX;
     int64_t max_id = INT64_MIN;
     std::shared_lock<std::shared_mutex> lock(this->label_lookup_mutex_);
-    if (this->cur_element_count_ == 0) {
+    if (this->GetNumElements() == 0) {
         throw VsagException(ErrorType::INTERNAL_ERROR, "Label map size is zero");
     }
-    for (int i = 0; i < this->cur_element_count_; ++i) {
-        if (this->label_table_->IsRemoved(i)) {
+    for (InnerIdType i = 0; i < this->cur_element_count_; ++i) {
+        if ((slots_ && slots_->records[i].empty()) || this->label_table_->IsRemoved(i)) {
             continue;
         }
         auto label = this->label_table_->GetLabelById(i);
@@ -2185,6 +2299,12 @@ SINDI::EstimateMemory(uint64_t num_elements) const {
     uint64_t mem = 0;
     // size of label table
     mem += 2 * sizeof(int64_t) * num_elements;
+    if (slots_) {
+        mem += num_elements * (sizeof(Vector<uint8_t>) + 3 * sizeof(uint32_t));
+        if (!use_reorder_) {
+            mem += num_elements * (1 + 2ULL * avg_doc_term_length_);
+        }
+    }
 
     // size of term id + term data
     mem += avg_doc_term_length_ * num_elements *
@@ -2224,7 +2344,9 @@ SINDI::EstimateMemory(uint64_t num_elements) const {
 
             const auto block_size = Options::Instance().block_size_limit();
             const auto offset_bytes = num_elements * (sizeof(uint64_t) + sizeof(uint32_t));
-            mem += ((offset_bytes + block_size - 1) / block_size) * block_size;
+            if (!slots_) {
+                mem += ((offset_bytes + block_size - 1) / block_size) * block_size;
+            }
         }
     }
 
@@ -2248,7 +2370,7 @@ SINDI::GetSparseVectorByInnerId(InnerIdType inner_id,
                    "immutable SINDI runtime does not support GetSparseVectorByInnerId");
 
     if (use_reorder_) {
-        rerank_flat_->GetSparseVectorByInnerId(inner_id, data, specified_allocator);
+        read_rerank(inner_id, data, specified_allocator);
         return;
     }
 
@@ -2280,7 +2402,7 @@ SINDI::CalcDistanceById(const DatasetPtr& vector,
         auto* rerank_datacell = rerank_flat_.get();
         auto computer = rerank_datacell->FactoryComputer(vector->GetSparseVectors());
         float distance = 0.0F;
-        rerank_datacell->Query(&distance, computer, &inner_id, 1);
+        query_rerank(&distance, computer, &inner_id, 1);
         return distance;
     }
 
@@ -2364,7 +2486,7 @@ SINDI::CalcDistancesById(const DatasetPtr& query,
                     continue;
                 }
                 validity[validity_offset + static_cast<uint64_t>(index)] = true;
-                rerank_datacell->Query(row_distances + index, computer, &inner_id, 1);
+                query_rerank(row_distances + index, computer, &inner_id, 1);
             }
             continue;
         }
@@ -2428,6 +2550,7 @@ SINDI::CalcDistancesById(const DatasetPtr& query,
 
 void
 SINDI::SetImmutable() {
+    SindiSlots::SearchScope::CheckWrite(slots_.get());
     std::scoped_lock wlock(this->global_mutex_);
     this->immutable_.store(true, std::memory_order_release);
 }
@@ -2570,6 +2693,21 @@ SINDI::remap_sparse_vector_for_build(const SparseVector& input, Vector<uint32_t>
 }
 uint32_t
 SINDI::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
+    SindiSlots::SearchScope::CheckWrite(slots_.get());
+    std::unique_lock pin(slot_mutex_);
+    if (slots_) {
+        std::unique_lock lock(global_mutex_);
+        std::unique_lock labels(label_lookup_mutex_);
+        CHECK_ARGUMENT(!immutable_.load(), "immutable SINDI cannot remove vectors");
+        if (mode == RemoveMode::FORCE_REMOVE) {
+            return remove_slots(ids);
+        }
+        CHECK_ARGUMENT(mode == RemoveMode::MARK_REMOVE, "invalid SINDI remove mode");
+        const auto removed = label_table_->MarkRemove(ids);
+        delete_count_ += removed;
+        live_count_ -= removed;
+        return removed;
+    }
     if (mode != RemoveMode::MARK_REMOVE) {
         throw VsagException(ErrorType::INVALID_ARGUMENT, "SINDI only supports MARK_REMOVE");
     }

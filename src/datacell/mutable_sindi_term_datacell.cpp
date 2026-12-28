@@ -1016,6 +1016,7 @@ MutableSindiTermDataCell::SerializeWindow(StreamWriter& writer,
                 align_up(static_cast<int64_t>(window.term_datas_[i]->size()), sizeof(float)) /
                 sizeof(float);
             buffer_data.resize(buffer_size);
+            buffer_data.back() = 0.0F;  // don't serialize unused bytes from the previous list
             std::memcpy(buffer_data.data(),
                         window.term_datas_[i]->data(),
                         sizeof(uint8_t) * window.term_datas_[i]->size());
@@ -1042,6 +1043,11 @@ MutableSindiTermDataCell::DeserializeWindow(StreamReader& reader,
         StreamReader::ReadVector(reader, ids_buffer);
         StreamReader::ReadVector(reader, data_buffer);
         if (not ids_buffer.empty()) {
+            const auto bytes = ids_buffer.size() * GetTermValueCodeSize();
+            CHECK_ARGUMENT(data_buffer.size() == (bytes + sizeof(float) - 1) / sizeof(float),
+                           "invalid SINDI posting payload length");
+            CHECK_ARGUMENT(*std::max_element(ids_buffer.begin(), ids_buffer.end()) < window_size_,
+                           "invalid SINDI local document id");
             window.term_ids_[i] = std::make_unique<Vector<uint16_t>>(allocator_);
             window.term_datas_[i] =
                 std::make_unique<Vector<uint8_t>>(sizeof(float) * data_buffer.size(), allocator_);
@@ -1057,7 +1063,12 @@ MutableSindiTermDataCell::DeserializeWindow(StreamReader& reader,
         }
     }
     StreamReader::ReadVector(reader, window.term_sizes_);
+    CHECK_ARGUMENT(window.term_sizes_.size() == term_capacity, "invalid SINDI term sizes");
     for (uint64_t i = 0; i < window.term_ids_.size(); ++i) {
+        const bool valid_size =
+            window.term_sizes_[i] == 0 ||
+            (window.term_ids_[i] && window.term_sizes_[i] == window.term_ids_[i]->size());
+        CHECK_ARGUMENT(valid_size, "inconsistent SINDI posting count");
         if (i >= window.term_sizes_.size() || window.term_sizes_[i] == 0) {
             window.term_ids_[i].reset();
             window.term_datas_[i].reset();

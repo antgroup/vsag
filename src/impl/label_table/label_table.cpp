@@ -217,11 +217,20 @@ LabelTable::MarkRemove(const std::vector<LabelType>& labels) {
         }
     }
     uint32_t removed_count = 0;
-    for (const auto& id : ids) {
-        if (this->deleted_ids_.insert(id).second) {
-            active_padding_label_ids_.erase(id);
-            ++removed_count;
+    try {
+        for (auto id : ids) {
+            if (deleted_ids_.insert(id).second) {
+                ids[removed_count++] = id;
+            }
         }
+    } catch (...) {
+        for (uint32_t i = 0; i < removed_count; ++i) {
+            deleted_ids_.erase(ids[i]);
+        }
+        throw;
+    }
+    for (uint32_t i = 0; i < removed_count; ++i) {
+        active_padding_label_ids_.erase(ids[i]);
     }
     return removed_count;
 }
@@ -346,4 +355,88 @@ LabelTable::MergeOther(const LabelTablePtr& other, const IdMapFunction& id_map) 
     InvalidateIdentityMapping();
     total_count_ += static_cast<int64_t>(other_size_u);
 }
+void
+LabelTable::BindSlots(const Vector<std::pair<InnerIdType, LabelType>>& rows, uint64_t limit) {
+    std::unique_lock deleted(delete_ids_mutex_);
+    std::unique_lock storage(storage_mutex_);
+    const auto previous = label_table_.size();
+    label_table_.resize(limit);
+    uint64_t prepared = 0;
+    try {
+        for (const auto& [id, label] : rows) {
+            CHECK_ARGUMENT(id < limit, "slot id outside label table");
+            InnerIdType existing;
+            if (label_remap_.Find(label, existing)) {
+                const bool reusable = existing == id && deleted_ids_.count(id) != 0;
+                CHECK_ARGUMENT(reusable, "occupied label");
+            } else {
+                label_remap_.Emplace(label, id);
+            }
+            ++prepared;
+            if (label == -1) {
+                active_padding_label_ids_.insert(id);
+            }
+        }
+    } catch (...) {
+        for (uint64_t i = 0; i < prepared; ++i) {
+            const auto& [id, label] = rows[i];
+            if (deleted_ids_.count(id) == 0) {
+                label_remap_.Erase(label);
+            }
+            active_padding_label_ids_.erase(id);
+        }
+        label_table_.resize(previous);
+        throw;
+    }
+    InvalidateIdentityMapping();
+    for (const auto& [id, label] : rows) {
+        label_table_[id] = label;
+        deleted_ids_.erase(id);
+    }
+    total_count_.store(static_cast<int64_t>(limit));
+}
+
+void
+LabelTable::ReleaseSlots(const Vector<InnerIdType>& ids, uint64_t limit) {
+    std::unique_lock deleted(delete_ids_mutex_);
+    std::unique_lock storage(storage_mutex_);
+    InvalidateIdentityMapping();
+    for (auto id : ids) {
+        label_remap_.Erase(label_table_[id]);
+        label_table_[id] = 0;
+        active_padding_label_ids_.erase(id);
+        deleted_ids_.erase(id);
+    }
+    label_table_.resize(limit);
+    total_count_.store(static_cast<int64_t>(limit));
+}
+
+void
+LabelTable::RenameSlot(LabelType old_label, LabelType new_label) {
+    std::unique_lock deleted(delete_ids_mutex_);
+    std::unique_lock storage(storage_mutex_);
+    InnerIdType id;
+    InnerIdType other;
+    const bool active = label_remap_.Find(old_label, id) && deleted_ids_.count(id) == 0;
+    CHECK_ARGUMENT(active, "missing or removed source label");
+    CHECK_ARGUMENT(!label_remap_.Find(new_label, other), "destination label already bound");
+    if (new_label == -1) {
+        active_padding_label_ids_.insert(id);
+    }
+    try {
+        label_remap_.Emplace(new_label, id);
+    } catch (...) {
+        if (new_label == -1) {
+            active_padding_label_ids_.erase(id);
+        }
+        throw;
+    }
+    InvalidateIdentityMapping();
+    if (old_label == -1) {
+        active_padding_label_ids_.erase(id);
+    }
+    label_remap_.Erase(old_label);
+    label_table_[id] = new_label;
+}
+
 }  // namespace vsag

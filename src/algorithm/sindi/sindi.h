@@ -31,6 +31,7 @@
 namespace vsag {
 
 class ReasoningContext;
+class SindiSlots;
 struct SindiParallelState;
 
 /**
@@ -123,6 +124,27 @@ public:
         return nullptr;
     };
 
+    BinarySet
+    Serialize() const override;
+
+    void
+    SerializeStreaming(std::ostream& out_stream) const override;
+
+    DatasetPtr
+    GetVectorByIds(const int64_t* ids, int64_t count, Allocator* allocator) const override;
+
+    bool
+    CheckIdExist(int64_t id) const override;
+
+    DatasetPtr
+    ExportIDs() const override;
+
+    bool
+    UpdateId(int64_t old_id, int64_t new_id) override;
+
+    uint64_t
+    GetMemoryUsage() const override;
+
     void
     Serialize(StreamWriter& writer) const override;
 
@@ -141,6 +163,9 @@ public:
 
     int64_t
     GetNumElements() const override {
+        if (slots_) {
+            return live_count_.load();
+        }
         auto total = cur_element_count_.load();
         auto deleted = delete_count_.load();
         return total > deleted ? total - deleted : 0;
@@ -302,6 +327,49 @@ private:
                                   Vector<float>& tmp_vals) const;
 
 private:
+    // Pin slot identity across multi-step base-class operations (including the two
+    // passes of BinarySet serialization). Writers acquire this before global_mutex_.
+    mutable std::shared_mutex slot_mutex_;
+    std::shared_ptr<SindiSlots> slots_;
+    std::atomic<int64_t> live_count_{0};
+
+    std::vector<int64_t>
+    add_slots(const DatasetPtr& base, bool build);
+
+    uint32_t
+    remove_slots(const std::vector<int64_t>& labels);
+
+    void
+    serialize_labels(StreamWriter& writer) const;
+
+    void
+    deserialize_labels(StreamReader& reader);
+
+    void
+    validate_slots();
+
+    void
+    load_slots(StreamReader& reader, const MetadataPtr& metadata);
+
+    void
+    deserialize_in_place(StreamReader& reader);
+
+    void
+    read_streaming_in_place(StreamReader& reader, const MetadataPtr& metadata);
+
+    FilterPtr
+    slot_filter(const FilterPtr& user_filter) const;
+
+    void
+    query_rerank(float* results,
+                 const ComputerInterfacePtr& computer,
+                 const InnerIdType* ids,
+                 InnerIdType count,
+                 QueryContext* ctx = nullptr) const;
+
+    void
+    read_rerank(InnerIdType id, SparseVector* data, Allocator* allocator) const;
+
     mutable std::shared_mutex global_mutex_;  // protects structural mutations
 
     uint32_t term_id_limit_{0};  // max number of distinct terms per window

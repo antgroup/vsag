@@ -671,6 +671,17 @@ public:
         }
     }
 
+    // Sparse physical slots. The owner serializes structural writes and maintains
+    // the free list. GetTotalCount remains the exclusive upper bound for traversal.
+    void
+    BindSlots(const Vector<std::pair<InnerIdType, LabelType>>& rows, uint64_t limit);
+
+    void
+    ReleaseSlots(const Vector<InnerIdType>& ids, uint64_t limit);
+
+    void
+    RenameSlot(LabelType old_label, LabelType new_label);
+
     void
     ForceRemove(LabelType label, InnerIdType inner_id) {
         std::scoped_lock wlock(delete_ids_mutex_);
