@@ -41,6 +41,7 @@
 #include "index/index_impl.h"
 #include "storage/serialization.h"
 #include "unittest.h"
+#include "vsag/attribute.h"
 #include "vsag/bitset.h"
 #include "vsag/dataset.h"
 #include "vsag/factory.h"
@@ -537,6 +538,198 @@ TEST_CASE("HGraph companion MCI selects the KNNG build source", "[ut][hgraph][mc
     SECTION("dedicated ODescent") {
         verify_source(vsag::HGRAPH_MCI_KNNG_SOURCE_ODESCENT);
     }
+}
+
+TEST_CASE("PathSeer routing respects label mapping and existing strategies",
+          "[ut][hgraph][mci][pathseer]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 32;
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 8000);
+    std::vector<float> vectors(dim * count, 0);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    auto made = vsag::Factory::CreateIndex("hgraph", generate_hgraph_mci_params(dim));
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    REQUIRE(index->Build(make_dataset(ids, vectors, 0, count, dim)).has_value());
+    const std::string path = R"({"hgraph":{"ef_search":32,"use_mci":false}})";
+    auto query = make_dataset(ids, vectors, 0, 1, dim);
+    auto filter =
+        std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{8000, 8001, 8003, 8007});
+    auto check_route = [](const auto& result, const std::string& route) {
+        REQUIRE(result.has_value());
+        const auto stats = vsag::JsonType::Parse(result.value()->GetStatistics());
+        REQUIRE(stats["mci_hybrid_route"].GetString() == route);
+        return result.value();
+    };
+    auto result = check_route(index->KnnSearch(query, 2, path, filter), "pathseer");
+    REQUIRE(result->GetDim() == 2);
+    CHECK(result->GetIds()[0] == 8000);
+    CHECK(result->GetIds()[1] == 8001);
+    auto empty = std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{});
+    CHECK(check_route(index->KnnSearch(query, 2, path, empty), "pathseer")->GetDim() == 0);
+
+    auto check_filtered = [&](const std::string& settings, const std::string& route) {
+        check_route(index->KnnSearch(query, 2, settings, filter), route);
+    };
+    check_filtered(R"({"hgraph":{"ef_search":32}})", "pathseer");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_pathseer":true}})", "pathseer");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_pathseer":false}})", "hgraph");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_mci":false,"use_pathseer":false}})",
+                   "disabled");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_pathseer":true,"use_mci":true,)"
+                   R"("hgraph_valid_ratio_threshold":1.0}})",
+                   "mci");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_pathseer":true,)"
+                   R"("brute_force_threshold":1.0}})",
+                   "brute_force");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_pathseer":true,)"
+                   R"("use_hybrid_traversal":true}})",
+                   "hybrid");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_pathseer":true,"use_mci":false,)"
+                   R"("parallelism":2}})",
+                   "disabled");
+    check_route(index->RangeSearch(query, 4.0F, path, filter, 2), "disabled");
+
+    auto invalid = vsag::Bitset::Make();
+    invalid->Set(8000);
+    auto masked = check_route(index->KnnSearch(query, 2, path, invalid), "pathseer");
+    REQUIRE(masked->GetDim() == 2);
+    CHECK(masked->GetIds()[0] == 8001);
+    check_route(index->KnnSearch(query, 2, path, vsag::BitsetPtr{}), "disabled");
+
+    vsag::SearchRequest request;
+    request.query_ = query;
+    request.topk_ = 2;
+    request.params_str_ = path;
+    request.enable_bitset_filter_ = true;
+    check_route(index->SearchWithRequest(request), "disabled");
+    request.bitset_filter_ = invalid;
+    auto request_masked = check_route(index->SearchWithRequest(request), "pathseer");
+    REQUIRE(request_masked->GetDim() == 2);
+    CHECK(request_masked->GetIds()[0] == masked->GetIds()[0]);
+    CHECK(request_masked->GetIds()[1] == masked->GetIds()[1]);
+    request.enable_bitset_filter_ = false;
+    request.enable_attribute_filter_ = true;
+    request.attribute_filter_str_ = "allowed = 1";
+    auto unfiltered = check_route(index->SearchWithRequest(request), "disabled");
+    REQUIRE(unfiltered->GetDim() == 2);
+    CHECK(unfiltered->GetIds()[0] == 8000);
+}
+
+TEST_CASE("HGraph request filters respect flags and intersect external labels",
+          "[ut][hgraph][filter][mci]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 32;
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 8000);
+    std::vector<float> vectors(dim * count, 0);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    auto made = vsag::Factory::CreateIndex("hgraph", generate_hgraph_mci_params(dim));
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    REQUIRE(index->Build(make_dataset(ids, vectors, 0, count, dim)).has_value());
+    vsag::HGraphMCITestAccess::ConnectLine(index, count);
+
+    auto callback =
+        std::make_shared<CountingValidIdsFilter>(std::vector<int64_t>{8001, 8003, 8004, 8005});
+    vsag::SearchRequest req;
+    req.query_ = make_dataset(ids, vectors, 0, 1, dim);
+    req.filter_ = callback;
+    req.bitset_filter_ = vsag::Bitset::Make();
+    req.bitset_filter_->Set(8001);
+    req.topk_ = 2;
+    req.radius_ = 30.0F;
+    req.limited_size_ = 2;
+    auto check = [&](bool enable_callback, bool enable_mask, int64_t first, int64_t second) {
+        req.enable_filter_ = enable_callback;
+        req.enable_bitset_filter_ = enable_mask;
+        const auto calls = callback->CheckCount();
+        auto result = index->SearchWithRequest(req);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 2);
+        CHECK(result.value()->GetIds()[0] == first);
+        CHECK(result.value()->GetIds()[1] == second);
+        if (not enable_callback) {
+            CHECK(callback->CheckCount() == calls);
+        }
+    };
+    for (auto mode : {vsag::SearchMode::KNN_SEARCH, vsag::SearchMode::RANGE_SEARCH}) {
+        req.mode_ = mode;
+        for (const auto* settings :
+             {R"({"hgraph":{"ef_search":32,"skip_ratio":0}})",
+              R"({"hgraph":{"ef_search":32,"skip_ratio":0,"hgraph_valid_ratio_threshold":1.0}})",
+              R"({"hgraph":{"ef_search":32,"brute_force_threshold":1.0}})"}) {
+            req.params_str_ = settings;
+            CAPTURE(settings, mode);
+            check(false, false, 8000, 8001);
+            check(false, true, 8000, 8002);
+            check(true, false, 8001, 8003);
+            check(true, true, 8003, 8004);
+        }
+    }
+}
+
+TEST_CASE("HGraph brute force applies attributes before selecting neighbors",
+          "[ut][hgraph][filter]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 32;
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<float> vectors(dim * count, 0);
+    std::vector<vsag::AttributeValue<int32_t>> parity(count);
+    std::vector<vsag::AttributeSet> attrs(count);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+        parity[i].name_ = "parity";
+        parity[i].GetValue().push_back(static_cast<int32_t>(i % 2));
+        attrs[i].attrs_.push_back(&parity[i]);
+    }
+    auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+    config["index_param"]["graph_type"].SetString("nsw");
+    config["index_param"]["use_attribute_filter"].SetBool(true);
+    auto made = vsag::Factory::CreateIndex("hgraph", config.Dump());
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    auto base = make_dataset(ids, vectors, 0, count, dim);
+    base->AttributeSets(attrs.data());
+    REQUIRE(index->Build(base).has_value());
+
+    vsag::SearchRequest req;
+    req.query_ = make_dataset(ids, vectors, 0, 1, dim);
+    req.params_str_ = R"({"hgraph":{"ef_search":32,"brute_force_threshold":1.0}})";
+    req.topk_ = 2;
+    req.radius_ = 50.0F;
+    req.limited_size_ = count;
+    req.enable_attribute_filter_ = true;
+    req.attribute_filter_str_ = R"(multi_in(parity, "1", "|"))";
+    req.filter_ =
+        std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{2, 3, 4, 5, 6, 7, 8, 9});
+    req.bitset_filter_ = vsag::Bitset::Make();
+    req.bitset_filter_->Set(3);
+
+    auto check = [&](const std::vector<int64_t>& expected) {
+        auto result = index->SearchWithRequest(req);
+        REQUIRE(result.has_value());
+        auto data = result.value();
+        auto stats = vsag::JsonType::Parse(data->GetStatistics());
+        CHECK(stats["mci_hybrid_route"].GetString() == "brute_force");
+        REQUIRE(data->GetDim() == expected.size());
+        CHECK(std::vector<int64_t>(data->GetIds(), data->GetIds() + data->GetDim()) == expected);
+    };
+    check({1, 3});
+    req.enable_filter_ = true;
+    req.enable_bitset_filter_ = true;
+    check({5, 7});
+    req.mode_ = vsag::SearchMode::RANGE_SEARCH;
+    check({5, 7});
+    req.enable_filter_ = false;
+    req.enable_bitset_filter_ = false;
+    check({1, 3, 5, 7});
 }
 
 TEST_CASE("HGraph companion MCI selectively repairs under-covered members", "[ut][hgraph][mci]") {
@@ -1326,7 +1519,7 @@ TEST_CASE("HGraph MCI one-bit dispatch shares HGraph scoring and same-base reord
     build["rabitq_bits_per_dim_precise"].SetInt(7);
     build["base_io_type"].SetString("block_memory_io");
     build["use_reorder"].SetBool(configured_reorder);
-    // The 1.0 MCI builder needs pair distances, which RaBitQ alone does not implement.
+    // Keep raw vectors here to exercise the legacy precise MCI scoring path.
     build["store_raw_vector"].SetBool(true);
     auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
     REQUIRE(index->Build(make_dataset(ids, vectors, 0, total, dim)).has_value());
@@ -1431,6 +1624,153 @@ TEST_CASE("HGraph MCI one-bit dispatch shares HGraph scoring and same-base reord
     }
 }
 
+TEST_CASE("HGraph MCI can append split RaBitQ codes without raw vectors",
+          "[ut][hgraph][mci][mci_split_add][incremental_retirement]") {
+#ifdef HAVE_LIBAIO
+    const bool disk = GENERATE(false, true);
+#else
+    constexpr bool disk = false;
+#endif
+    CAPTURE(disk);
+    constexpr int64_t total = 12;
+    constexpr int64_t dim = 64;
+    std::vector<int64_t> labels(total);
+    std::iota(labels.begin(), labels.end(), 100);
+    // Distinct equidistant vectors form one maximal clique, with a unique nearest self-match.
+    std::vector<float> vectors(total * dim, 0.0F);
+    for (int64_t row = 0; row < total; ++row) {
+        vectors[row * dim + row] = 1.0F;
+    }
+    auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+    auto build = config["index_param"];
+    build["graph_type"].SetString("nsw");
+    build["max_degree"].SetInt(16);
+    build["ef_construction"].SetInt(32);
+    build["build_thread_count"].SetInt(1);
+    build["use_mci"].SetBool(true);
+    build["mci_mcs"].SetInt(16);
+    build["mci_alpha"].SetFloat(2.0F);
+    build["mci_clique_retirement_interval"].SetInt(1);
+    build["base_quantization_type"].SetString("rabitq");
+    build["precise_quantization_type"].SetString("rabitq");
+    build["rabitq_bits_per_dim_base"].SetInt(3);
+    build["rabitq_bits_per_dim_precise"].SetInt(5);
+    build["base_io_type"].SetString("block_memory_io");
+    build["store_raw_vector"].SetBool(false);
+    build["use_reorder"].SetBool(true);
+    if (disk) {
+        build["base_supplement_io_type"].SetString("async_io");
+        build["base_supplement_file_path"].SetString(
+            (std::filesystem::temp_directory_path() /
+             ("vsag-split-add-" +
+              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())))
+                .string());
+    }
+
+    SECTION("Bootstrap with more neighbors than fit in the candidate pool") {
+        const bool use_pca = GENERATE(false, true);
+        CAPTURE(use_pca);
+        if (use_pca) {
+            build["rabitq_pca_dim"].SetInt(32);
+        }
+        build["mci_mcs"].SetInt(4);
+        auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
+        REQUIRE(index->Train(make_dataset(labels, vectors, 0, total, dim)).has_value());
+        REQUIRE(index->Add(make_dataset(labels, vectors, 0, 1, dim)).has_value());
+        REQUIRE_FALSE(vsag::HGraphMCITestAccess::GetCliques(index)->HasCliqueIndex(1));
+        // Rebuild over all rows without source vectors. PCA forbids Decode on stored rows.
+        auto batch = index->Add(make_dataset(labels, vectors, 1, total - 1, dim));
+        REQUIRE(batch.has_value());
+        REQUIRE(batch.value().empty());
+        REQUIRE(index->GetNumElements() == total);
+        REQUIRE(vsag::HGraphMCITestAccess::GetCliques(index)->HasCliqueIndex(total));
+        REQUIRE(vsag::JsonType::Parse(index->GetStats())["mci_covered_nodes"].GetInt() == total);
+    }
+
+    SECTION("Single Add after reloading a partial index") {
+        const bool scalar = GENERATE(false, true);
+        CAPTURE(scalar);
+        build["mci_rabitq_scalar_cache"].SetBool(scalar);
+        const auto json = config.Dump();
+        auto index = vsag::Factory::CreateIndex("hgraph", json).value();
+        REQUIRE(index->Train(make_dataset(labels, vectors, 0, total, dim)).has_value());
+        REQUIRE(index->GetNumElements() == 0);
+        for (int64_t row = 0; row < total; ++row) {
+            CAPTURE(row);
+            auto added = index->Add(make_dataset(labels, vectors, row, 1, dim));
+            REQUIRE(added.has_value());
+            REQUIRE(added.value().empty());
+            if (row + 1 == total / 2) {
+                std::stringstream snapshot;
+                REQUIRE(index->Serialize(snapshot).has_value());
+                index.reset();
+                index = vsag::Factory::CreateIndex("hgraph", json).value();
+                REQUIRE(index->Deserialize(snapshot).has_value());
+                REQUIRE(index->GetNumElements() == row + 1);
+                const auto stats = vsag::JsonType::Parse(index->GetStats());
+                REQUIRE(stats["mci_add_candidate_reuse_count"].GetUint64() == 0);
+            }
+        }
+        const auto base = vsag::HGraphMCITestAccess::GetBaseCodes(index);
+        REQUIRE(vsag::HGraphMCITestAccess::GetPreciseCodes(index) == base);
+        REQUIRE(base->InMemory() == not disk);
+        const auto visible = visible_cliques(*vsag::HGraphMCITestAccess::GetCliques(index), total);
+        REQUIRE(visible.entrances == CliqueRows(total, {0}));
+
+        const std::vector<int64_t> valid{labels[0], labels[3], labels[8], labels.back()};
+        auto filter = std::make_shared<HalfRatioAllValidFilter>(valid);
+        auto result = index->KnnSearch(make_dataset(labels, vectors, total - 1, 1, dim),
+                                       valid.size(),
+                                       R"({"hgraph":{"ef_search":16,"use_mci":true,
+                                       "hgraph_valid_ratio_threshold":1.0,
+                                       "mci_seed_ratio":0.1,"mci_seed_coverage":0.0,
+                                       "mci_use_memory_quantization":true,
+                                       "rabitq_one_bit_search":true,"enable_reorder":true}})",
+                                       filter);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == valid.size());
+        const auto* ids = result.value()->GetIds();
+        REQUIRE(ids[0] == labels.back());
+        std::vector<int64_t> found(ids, ids + valid.size());
+        std::sort(found.begin(), found.end());
+        REQUIRE(found == valid);
+        const auto stats = vsag::JsonType::Parse(result.value()->GetStatistics());
+        REQUIRE(stats["mci_hybrid_route"].GetString() == "mci");
+        REQUIRE(stats["mci_seed_count"].GetInt() == 1);
+        REQUIRE(stats["hops"].GetInt() == 1);
+        REQUIRE(stats["rabitq_filter_count"].GetInt() > 0);
+        REQUIRE(stats["reorder_distance_count"].GetInt() > 0);
+        const auto index_stats = vsag::JsonType::Parse(index->GetStats());
+        const auto reused = index_stats["mci_add_candidate_reuse_count"].GetUint64();
+        if (disk) {
+            REQUIRE(reused == 0);
+        } else {
+            REQUIRE(reused > 0);
+            REQUIRE(reused <= total / 2);
+        }
+        const auto before_freeze = base->GetMemoryUsage();
+        REQUIRE(index->SetImmutable().has_value());
+        if (scalar and not disk) {
+            REQUIRE(base->GetMemoryUsage() < before_freeze);
+        } else {
+            REQUIRE(base->GetMemoryUsage() == before_freeze);
+        }
+    }
+
+    SECTION("Too small an insertion beam keeps the KNN fallback") {
+        build["mci_mcs"].SetInt(64);
+        build["mci_rabitq_scalar_cache"].SetBool(true);
+        auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
+        REQUIRE(index->Train(make_dataset(labels, vectors, 0, total, dim)).has_value());
+        for (int64_t row = 0; row < total; ++row) {
+            REQUIRE(index->Add(make_dataset(labels, vectors, row, 1, dim)).has_value());
+        }
+        const auto stats = vsag::JsonType::Parse(index->GetStats());
+        REQUIRE(stats["mci_add_candidate_reuse_count"].GetUint64() == 0);
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
+    }
+}
+
 #ifdef HAVE_LIBAIO
 TEST_CASE("HGraph and MCI scan the resident RaBitQ split filter and refine from disk",
           "[ut][hgraph][mci][mci_split_disk]") {
@@ -1506,11 +1846,13 @@ TEST_CASE("HGraph and MCI scan the resident RaBitQ split filter and refine from 
         "mci_use_memory_quantization":true,"mci_seed_coverage":0.0,"mci_seed_ratio":0.4,
         "rabitq_one_bit_search":true,"skip_strategy":"deterministic_accumulative"}})");
     auto params = search["hgraph"];
-    for (const std::string route : {"hgraph", "iterator", "hybrid", "mci_full", "mci_cliques"}) {
+    for (const std::string route :
+         {"hgraph", "pathseer", "iterator", "hybrid", "mci_full", "mci_cliques"}) {
         const bool mci = route == "mci_full" or route == "mci_cliques";
         const auto& filter = mci ? all_valid : even_ids;
         params["hgraph_valid_ratio_threshold"].SetFloat(mci ? 1.0F : 0.0F);
         params["mci_seed_coverage"].SetFloat(route == "mci_full" ? 1.0F : 0.0F);
+        params["use_pathseer"].SetBool(route != "hgraph");
         params["use_hybrid_traversal"].SetBool(route == "hybrid");
         for (bool reorder : {false, true}) {
             CAPTURE(filter_bits, route, reorder);
@@ -2424,7 +2766,7 @@ TEST_CASE("HGraph companion MCI incrementally updates cliques after Add", "[ut][
         R"("hgraph_valid_ratio_threshold":1.0}})",
         callback_filter);
     REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("disabled")");
+    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("pathseer")");
 
     auto invalid = vsag::Bitset::Make();
     for (int64_t i = 0; i < total; i += 2) {
@@ -2455,7 +2797,7 @@ TEST_CASE("HGraph companion MCI incrementally updates cliques after Add", "[ut][
         all_invalid);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 0);
-    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("hgraph")");
+    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("pathseer")");
 
     const std::vector<int64_t> mixed_ids{9000, ids[base_count + 1]};
     auto mixed_filter = std::make_shared<HalfRatioAllValidFilter>(mixed_ids);
@@ -2469,7 +2811,7 @@ TEST_CASE("HGraph companion MCI incrementally updates cliques after Add", "[ut][
     REQUIRE(result.value()->GetDim() == 1);
     REQUIRE(result.value()->GetIds()[0] == ids[base_count + 1]);
     REQUIRE(std::stoull(result.value()->GetStatistics({"mci_seed_count"})[0]) == 0);
-    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("hgraph")");
+    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("pathseer")");
 
     const std::vector<int64_t> stale_ids{9000, 9001, 9002};
     auto stale_filter = std::make_shared<CountingValidIdsFilter>(stale_ids);
@@ -2481,7 +2823,7 @@ TEST_CASE("HGraph companion MCI incrementally updates cliques after Add", "[ut][
         stale_filter);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 0);
-    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("hgraph")");
+    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("pathseer")");
     REQUIRE(stale_filter->CheckCount() > 0);
 }
 
@@ -3897,7 +4239,8 @@ TEST_CASE("HGraph dynamic neighbor traversal mixes sparse and clique neighbors",
     // Routing baseline: MCI is considered but rejected by the selectivity threshold,
     // so the plain sparse-graph traversal runs and reports the "hgraph" route.
     const std::string baseline_params =
-        R"({"hgraph":{"ef_search":64,"use_mci":true,"hgraph_valid_ratio_threshold":0.0}})";
+        R"({"hgraph":{"ef_search":64,"use_mci":true,"use_pathseer":false,)"
+        R"("hgraph_valid_ratio_threshold":0.0}})";
     auto baseline = index.value()->KnnSearch(query, 5, baseline_params, filter);
     REQUIRE(baseline.has_value());
     REQUIRE(baseline.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("hgraph")");
@@ -4162,6 +4505,7 @@ TEST_CASE("HGraph hybrid traversal preserves 1.0 fallback and reranking",
         REQUIRE(result.has_value());
         auto baseline_params = vsag::JsonType::Parse(params);
         baseline_params["hgraph"]["use_hybrid_traversal"].SetBool(false);
+        baseline_params["hgraph"]["use_pathseer"].SetBool(false);
         auto baseline = index.value()->KnnSearch(query, 3, baseline_params.Dump(), fallback_filter);
         REQUIRE(baseline.has_value());
         REQUIRE(result.value()->GetDim() == 3);

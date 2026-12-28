@@ -17,11 +17,14 @@
 
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <vector>
 
 #include "datacell/flatten_interface.h"
+#include "impl/filter/black_list_filter.h"
 #include "impl/filter/iterator_filter.h"
+#include "impl/reasoning/search_reasoning.h"
 #include "quantization/scalar_quantization/scalar_quantizer.h"
 #include "searcher_test.h"
 #include "unittest.h"
@@ -673,4 +676,124 @@ TEST_CASE("BasicSearcher encodes an unstored duplicate probe once",
     REQUIRE(result->Size() == 2);
     REQUIRE(param.duplicate_id < 0);
     REQUIRE(flatten->encodes == 1);
+}
+
+TEST_CASE("BasicSearcher PathSeer filters layer-zero neighbors", "[ut][BasicSearcher][pathseer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    IndexCommonParam common;
+    common.dim_ = 1;
+    common.allocator_ = allocator;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    BasicSearcher searcher(common);
+    InnerSearchParam param;
+    param.use_pathseer = true;
+    param.ep = 0;
+    SearchStatistics stats;
+    ReasoningContext reasoning(allocator.get());
+    QueryContext ctx{.alloc = allocator.get(), .stats = &stats, .reasoning_ctx = &reasoning};
+    auto search = [&](const std::vector<float>& points,
+                      const std::vector<std::vector<InnerIdType>>& neighbors,
+                      const std::set<LabelType>& allowed) {
+        auto graph = std::make_shared<MockGraphDataCell>(neighbors);
+        auto quantizer =
+            QuantizerParameter::GetQuantizerParameterByJson(JsonType::Parse(R"({"type":"fp32"})"));
+        auto io = IOParameter::GetIOParameterByJson(JsonType::Parse(R"({"type":"memory_io"})"));
+        auto flatten = std::make_shared<
+            FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, MemoryIO>>(
+            quantizer, io, common);
+        flatten->SetQuantizer(
+            std::make_shared<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>>(1, allocator.get()));
+        flatten->SetIO(std::make_unique<MemoryIO>(allocator.get()));
+        std::vector<InnerIdType> point_ids(points.size());
+        std::iota(point_ids.begin(), point_ids.end(), 0);
+        flatten->Train(points.data(), static_cast<int64_t>(points.size()));
+        flatten->BatchInsertVector(
+            points.data(), static_cast<int64_t>(points.size()), point_ids.data());
+        auto visited = std::make_shared<VisitedList>(points.size(), allocator.get());
+        param.is_inner_id_allowed = std::make_shared<BlackListFilter>(
+            [allowed](LabelType id) { return allowed.count(id) == 0; });
+        const float query = 0.0F;
+        auto result =
+            searcher.Search(graph, flatten, visited, &query, param, LabelTablePtr{}, &ctx);
+        std::set<InnerIdType> ids;
+        while (not result->Empty()) {
+            REQUIRE(ids.insert(result->Top().second).second);
+            result->Pop();
+        }
+        return ids;
+    };
+
+    SECTION("a skipped non-member remains reachable from a matching parent") {
+        // With the result heap already full, 1 -> 3 must be skipped. Visiting 3 through
+        // 2 -> 3 on the next hop is the only way to reach the nearest matching node 4.
+        param.ef = 1;
+        param.topk = 1;
+        Vector<int64_t> labels(allocator.get());
+        labels.push_back(3);
+        UnorderedMap<int64_t, InnerIdType> mapping(allocator.get());
+        mapping[3] = 3;
+        reasoning.InitializeExpectedTargets(labels, mapping);
+        const auto ids = search({5, 3, 4, 2, 1}, {{1, 2}, {3}, {3}, {4}, {}}, {0, 2, 4});
+        REQUIRE(ids == std::set<InnerIdType>{4});
+        REQUIRE(reasoning.expected_traces_.at(3).visited_at_hop == 3);
+    }
+
+    SECTION("the second-hop budget counts inspected slots including visited IDs") {
+        // Only expand 0. The first neighbor's list exhausts the two-slot budget with
+        // the already visited entry point and member 3. Closer member 4 must wait.
+        param.ef = 2;
+        param.topk = 2;
+        param.hops_limit = 2;
+        const auto ids = search({5, 3, 4, 2, 1}, {{1, 2}, {0, 3}, {4}, {}, {}}, {3, 4});
+        REQUIRE(ids == std::set<InnerIdType>{3});
+        REQUIRE(stats.dist_cmp.load() == 4);
+    }
+
+    SECTION("second-hop candidates are filtered and scored at most once") {
+        param.ef = 3;
+        param.topk = 3;
+        param.hops_limit = 2;
+        const auto ids = search({6, 5, 4, 3, 2, 1}, {{1, 2, 3}, {4}, {4}, {5}, {}, {}}, {4});
+        REQUIRE(ids == std::set<InnerIdType>{4});
+        REQUIRE(stats.dist_cmp.load() == 5);
+    }
+
+    SECTION("a partial bitmap falls back to the filter beyond the identity snapshot") {
+        param.ef = 4;
+        param.topk = 2;
+        param.hops_limit = 2;
+        // The two-hop budget covers 3 and 4. Only the prefix through 3 is a valid bitmap.
+        const std::vector<uint8_t> bitmap{0, 0, 0, 7, 0};
+        param.pathseer_bitmap = bitmap.data();
+        param.pathseer_bitmap_size = 4;
+        const auto ids = search({5, 4, 3, 2, 1}, {{1, 2}, {3, 4}, {}, {}, {}}, {3, 4});
+        REQUIRE(ids == std::set<InnerIdType>{3, 4});
+        REQUIRE(stats.dist_cmp.load() == 5);
+    }
+
+    SECTION("one-hop traversal crosses rejected bridges when fewer than k nodes match") {
+        param.ef = 8;
+        param.min_results = 4;
+        param.topk = 4;
+        const bool known_count = GENERATE(false, true);
+        CAPTURE(known_count);
+        if (known_count) {
+            param.pathseer_valid_count = 2;
+        }
+        // At 0 and 3, the list of node 1 spends the entire two-hop budget on visited
+        // nodes. Finding the other match requires following the rejected chain 2 -> 3 -> 4.
+        const auto ids = search({0, 1, 2, 3, 4, 5}, {{1, 2}, {0, 2}, {3}, {1, 4}, {5}, {}}, {0, 5});
+        REQUIRE(ids == std::set<InnerIdType>{0, 5});
+    }
+
+    SECTION("a known eligible count below ef allows distance termination") {
+        param.ef = 8;
+        param.topk = 2;
+        param.pathseer_valid_count = 2;
+        const auto ids =
+            search({0, 1, 2, 3, 4, 5, 6, 7}, {{1}, {2}, {3}, {4}, {5}, {6}, {7}, {}}, {0, 1});
+        REQUIRE(ids == std::set<InnerIdType>{0, 1});
+        REQUIRE(reasoning.termination_reason_ == ReasoningContext::kTerminationLowerBoundReached);
+        REQUIRE(stats.dist_cmp.load() == 3);
+    }
 }

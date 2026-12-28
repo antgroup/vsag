@@ -154,6 +154,7 @@ HGraph writes these streaming blocks in order:
 | Block | Contents | Required |
 | --- | --- | --- |
 | `label_table` | external labels, label remap, optional source id table | yes |
+| `hgraph_deleted_ids` | sorted internal IDs of rows marked for deletion | critical when marks exist |
 | `base_codes` | base flatten codes used by graph search | yes |
 | `bottom_graph` | bottom-layer graph over all vectors | yes |
 | `high_precision_codes` | precise reorder codes when reorder uses separate codes | conditional |

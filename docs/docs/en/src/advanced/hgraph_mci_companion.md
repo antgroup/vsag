@@ -95,6 +95,7 @@ can exceed the target.
 | Parameter | Default and range | Meaning |
 | --- | --- | --- |
 | `mci_single_add_degree` | Default `98`. | Target distinct neighbors for single-row Add. A positive integer selects a fixed target, and `0` selects the adaptive target. |
+| `mci_rabitq_scalar_cache` | Default `false`. | Cache unpacked integer codes for eligible in-memory Split RaBitQ single-row inserts. This changes insertion scoring and consumes extra memory while the index is mutable. |
 | `mci_clique_retirement_interval` | Nonnegative integer, default `0` (off). | Check for redundant whole cliques after a single-row Add brings the physical row count to a multiple of the interval. |
 | `mci_incremental_join_ratio_threshold` | Default `0.6`; range `[0, 1]`. | Overlap threshold for joining an existing clique during multi-row Add and deletion repair: the number of its live members present in the point's KNN candidates, divided by its live member count. For a 10-member clique with 6 members in the candidates, the ratio is `0.6`: threshold `0.6` qualifies, whereas `0.7` does not. The clique must also have room and add new neighbors. This ratio does not revalidate distance constraints against every member. Lowering the threshold relaxes joining; raising it is stricter and may leave more degree deficits for new-clique construction. Compare `0.5 / 0.6 / 0.7` while measuring recall, ADD time, and total memberships. |
 | `mci_incremental_degree_min` | Default `50`; positive integer. | Floor in the degree-target formula, still capped at `N-1`. At `N=10000, mcs=200`, the adaptive target is `50`; setting the floor to `70` makes the target `70`. At `N≈3m, mcs=200`, both floors produce target `100`. If many points have low degree, try a higher floor and verify recall; a lower floor can reduce maintenance needed to reach the target but may reduce search connectivity. First check whether the floor actually determines the target. |
@@ -241,6 +242,13 @@ ADD and deletion repair follow these steps.
    pruning. A point assigned only to the bottom layer starts this beam at the HGraph entry point.
    The same beam supplies HGraph's new bottom-layer edges, so enabling candidate reuse can also
    change those edges. Points assigned an upper layer follow the usual upper-layer descent.
+   Split RaBitQ also supports reuse for FP32 input and squared L2 when both stores are in memory,
+   the graph and MCI use the same full split codes, and there is no separate reorder store,
+   raw-vector storage or duplicate handling. It requires the same construction beam width and
+   preserves the normal upper-layer descent. The optional `mci_rabitq_scalar_cache` scores the
+   insertion beam with integer codes on both sides. See [Split RaBitQ](../quantization/rabitq_split.md).
+   `GetStats()` reports successful reuses for the current instance in
+   `mci_add_candidate_reuse_count`. A newly loaded instance starts at zero.
    MCI selects the closest eligible IDs, breaking distance ties by ID. If the heap is unavailable
    or has too few distinct eligible points, MCI obtains candidates with the usual
    HGraph search (`use_mci=false`).
@@ -409,6 +417,12 @@ the HGraph build threads.
 
 Prefer `Build()` when the initial data is available in bulk. To ingest a stream from an empty
 index, create the HGraph and call `Add()` with a one-row dataset for each vector.
+
+For [split RaBitQ](../quantization/rabitq_split.md), train the empty index on a
+representative sample with `Train(sample)` before the first single-row `Add()`.
+With `store_raw_vector: false`, MCI uses both points' full `x+y` codes to compute
+pairwise distances when building local cliques. This can read disk-backed supplements
+during insertion. With `store_raw_vector: true`, MCI keeps using raw vectors.
 
 For single-row Add, the initial number of new neighbors sought is the smallest of the remaining
 degree deficit, the number of uncovered candidates, and `mci_incremental_clique_max - 1`.
@@ -657,11 +671,9 @@ Seeds, complete-seed scans, and clique expansion then call the same
 scores its resident x-bit filter. Ordinary RaBitQ uses the same full-base
 fallback as HGraph. Merely enabling this option does not add split
 codes or a new one-bit representation to an existing ordinary RaBitQ index.
-For a 1.0 split-only RaBitQ MCI build, `store_raw_vector: true` supplies the
-pair distances required for clique construction. Opt-in queries still use the
-resident filter. With a disk-backed supplement, traversal also scores degenerate
-records from the filter. Only final reorder reads the y-bit supplement to
-compute the combined x+y distance.
+With a disk-backed supplement, low-bit MCI traversal scores even degenerate
+records from the resident filter. Only final reorder reads the y-bit supplement
+to compute the combined x+y distance.
 
 When reorder uses the same RaBitQ base, eligible lower-bound candidates are
 recovered through HGraph's existing reorder interface. This can refine more

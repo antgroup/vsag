@@ -334,6 +334,29 @@ TEST_CASE("LabelTable Edge Cases", "[ut][LabelTable]") {
 TEST_CASE("LabelTable Serialize and Deserialize preserves total count", "[ut][LabelTable]") {
     auto allocator = std::make_shared<DefaultAllocator>();
 
+    SECTION("logical rows retain tombstone lookups and live labels") {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        StreamWriter::WriteVector(writer, std::vector<LabelType>{0, 100, 100, 0, 0});
+        IOStreamReader reader(stream);
+        LabelTable table(allocator.get());
+        table.Deserialize(reader, 3);
+        REQUIRE(table.GetTotalCount() == 3);
+        table.RestoreDeletedIds(Vector<InnerIdType>({0, 2}, allocator.get()), 3);
+        REQUIRE_FALSE(table.CheckLabel(0));
+        REQUIRE(table.GetIdByLabel(0, true) == 0);
+        REQUIRE(table.GetIdByLabel(100) == 1);
+    }
+
+    SECTION("logical count cannot exceed label storage") {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        StreamWriter::WriteVector(writer, std::vector<LabelType>{0});
+        IOStreamReader reader(stream);
+        LabelTable table(allocator.get());
+        REQUIRE_THROWS_AS(table.Deserialize(reader, 2), VsagException);
+    }
+
     SECTION("Serialize and Deserialize preserves total count") {
         auto label_table = std::make_shared<LabelTable>(allocator.get(), true, true);
         label_table->Resize(3);

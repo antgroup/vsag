@@ -135,6 +135,7 @@ HGraph 按顺序写入以下 streaming blocks：
 | Block | 内容 | 是否必需 |
 | --- | --- | --- |
 | `label_table` | 外部 label、label remap、可选 source id table | 是 |
+| `hgraph_deleted_ids` | 已排序的软删除行内部 ID | 有软删除标记时为必需的关键块 |
 | `base_codes` | 图搜索使用的 base flatten codes | 是 |
 | `bottom_graph` | 覆盖全部向量的底层图 | 是 |
 | `high_precision_codes` | reorder 使用独立精排 codes 时的高精度 codes | 条件必需 |

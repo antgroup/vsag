@@ -1130,6 +1130,23 @@ RaBitQFloatThreeBitIPBatch4(const float* vector,
         vector, bits1, bits2, bits3, bits4, dim, reorder_bits, results);
 }
 
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim) {
+#if defined(ENABLE_SVE) && !defined(ENABLE_NEON)
+    const auto step = svcntw();
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < dim; i += step) {
+        const auto pg = svwhilelt_b32(i, dim);
+        const auto a = svld1ub_u32(pg, codes1 + i);
+        const auto b = svld1ub_u32(pg, codes2 + i);
+        sum += svaddv_u32(pg, svmul_u32_x(pg, a, b));
+    }
+    return sum;
+#else
+    return neon::RaBitQCodeCodeIP(codes1, codes2, dim);
+#endif
+}
+
 float
 RaBitQFloatSplitCodeIP(const float* vector,
                        const uint8_t* one_bit_code,

@@ -45,6 +45,10 @@ public:
     uint64_t ef{10};
     uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
     FilterPtr is_inner_id_allowed{nullptr};
+    bool use_pathseer{false};
+    uint64_t pathseer_valid_count{std::numeric_limits<uint64_t>::max()};
+    const uint8_t* pathseer_bitmap{nullptr};
+    uint64_t pathseer_bitmap_size{0};
     float skip_ratio{0.2F};
     FilterSearchSkipStrategyType skip_strategy_type{
         FilterSearchSkipStrategyType::DETERMINISTIC_ACCUMULATIVE};

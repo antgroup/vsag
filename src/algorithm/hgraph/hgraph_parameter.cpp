@@ -198,12 +198,15 @@ HGraphParameter::FromJson(const JsonType& json) {
                        "hgraph mci_clique_retirement_interval must be a nonnegative integer");
         this->mci_parameters.clique_retirement_interval = interval.GetUint64();
     }
+    this->mci_parameters.rabitq_scalar_cache = json.Contains(HGRAPH_MCI_RABITQ_SCALAR_CACHE) and
+                                               json[HGRAPH_MCI_RABITQ_SCALAR_CACHE].GetBool();
     const bool has_mci_parameter =
         json.Contains("mci_clique_activation_order") or json.Contains(HGRAPH_MCI_MCS) or
         json.Contains(HGRAPH_MCI_CLIQUE_MAX) or json.Contains(HGRAPH_MCI_ALPHA) or
         json.Contains(HGRAPH_MCI_KNNG_SOURCE) or json.Contains(HGRAPH_MCI_KNNG_PATH_KEY) or
         json.Contains(HGRAPH_MCI_INCREMENTAL_JOIN_RATIO_THRESHOLD_KEY) or
         json.Contains(HGRAPH_MCI_SINGLE_ADD_DEGREE_KEY) or
+        this->mci_parameters.rabitq_scalar_cache or
         this->mci_parameters.clique_retirement_interval != 0 or
         json.Contains(HGRAPH_MCI_INCREMENTAL_DEGREE_MIN_KEY) or
         json.Contains(HGRAPH_MCI_INCREMENTAL_DEGREE_N_DIVISOR_KEY) or
@@ -365,6 +368,9 @@ HGraphParameter::ToJson() const {
             this->mci_parameters.incremental_join_ratio_threshold);
         json[HGRAPH_MCI_SINGLE_ADD_DEGREE_KEY].SetInt(
             static_cast<int64_t>(this->mci_parameters.single_add_degree));
+        if (this->mci_parameters.rabitq_scalar_cache) {
+            json[HGRAPH_MCI_RABITQ_SCALAR_CACHE].SetBool(true);
+        }
         if (this->mci_parameters.clique_retirement_interval != 0) {
             json[HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL].SetUint64(
                 this->mci_parameters.clique_retirement_interval);
@@ -506,6 +512,7 @@ HGraphSearchParameters::FromJson(const std::string& json_string) {
             }
         }
     };
+    parse_bool("use_pathseer", obj.use_pathseer);
     parse_bool("search_no_lock", obj.search_no_lock);
     parse_bool("mci_packed_filter", obj.mci_packed_filter);
     parse_bool("mci_batch_distance", obj.mci_batch_distance);

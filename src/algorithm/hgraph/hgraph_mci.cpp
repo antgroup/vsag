@@ -27,7 +27,9 @@
 #include "../mci/mci_coverage.h"
 #include "../mci/mci_local_builder.h"
 #include "../mci/mci_seed_clique.h"
+#include "datacell/code_slot_flatten_adapter.h"
 #include "datacell/graph_interface.h"
+#include "datacell/rabitq_split_datacell.h"
 #include "datacell/sparse_graph_datacell_parameter.h"
 #include "hgraph.h"
 #include "hgraph_storage_state.h"
@@ -615,17 +617,17 @@ HGraph::MCIHybridSearchResult::MakeStatistics(const SearchStatistics& stats) con
 }
 
 HGraph::MCIHybridSearchResult
-HGraph::try_mci_search(const SearchRequest& request,
+HGraph::try_mci_search(const FilterPtr& user_filter,
                        const HGraphSearchParameters& params,
                        const FilterPtr& inner_filter,
                        const void* query,
                        const InnerSearchParam& search_param,
                        QueryContext* ctx) const {
     MCIHybridSearchResult result(params, inner_filter);
-    const bool bitset_seed_source = has_bitset_source(request.filter_);
+    const bool bitset_seed_source = has_bitset_source(user_filter);
     const bool can_use_mci = params.use_mci and this->mci_parameters_.enabled and
                              search_param.executors.empty() and
-                             (has_valid_id_source(request.filter_) or bitset_seed_source) and
+                             (has_valid_id_source(user_filter) or bitset_seed_source) and
                              this->mci_cliques_ != nullptr and
                              this->mci_cliques_->HasCliqueIndex(this->total_count_.load());
     if (not can_use_mci) {
@@ -633,7 +635,8 @@ HGraph::try_mci_search(const SearchRequest& request,
     }
 
     result.route = "hgraph";
-    if (request.mode_ == SearchMode::RANGE_SEARCH or result.valid_ratio >= result.threshold) {
+    if (search_param.search_mode == InnerSearchMode::RANGE_SEARCH or
+        result.valid_ratio >= result.threshold) {
         return result;
     }
 
@@ -656,7 +659,7 @@ HGraph::try_mci_search(const SearchRequest& request,
 
     bool exhaustive_seeds = false;
     auto seed_inner_ids = this->collect_hybrid_seeds(
-        request, inner_filter, params, total_count, nullptr, &exhaustive_seeds, ctx->alloc);
+        user_filter, inner_filter, params, total_count, nullptr, &exhaustive_seeds, ctx->alloc);
     MCIValidIdScratch valid_inner_ids;
     {
         // Both seed collection and GetValidBitmap() read the label table: seed collection maps valid
@@ -668,9 +671,9 @@ HGraph::try_mci_search(const SearchRequest& request,
         // A deletion CombinedFilter hides the user's bitmap. Obtain it through the label wrapper
         // directly, retaining its identity-mapping check; the pinned deletion filter below remains
         // an independent constraint. Extra-info filters do not use the label/inner-id bitmap space.
-        if (request.filter_ != nullptr and
+        if (user_filter != nullptr and
             not(params.use_extra_info_filter and this->extra_infos_ != nullptr)) {
-            InnerIdWrapperFilter bitmap_filter(request.filter_, *this->label_table_);
+            InnerIdWrapperFilter bitmap_filter(user_filter, *this->label_table_);
             uint64_t bitmap_size = 0;
             const auto* bitmap = bitmap_filter.GetValidBitmap(&bitmap_size);
             if (bitmap != nullptr and bitmap_size >= total_count) {
@@ -683,7 +686,7 @@ HGraph::try_mci_search(const SearchRequest& request,
     if (params.mci_packed_filter and not bitset_seed_source and not params.use_extra_info_filter and
         not exhaustive_seeds and not seed_inner_ids.empty() and params.mci_hops_limit > 1) {
         auto label_lock = make_search_read_lock(this->label_lookup_mutex_);
-        collect_mci_valid_inner_ids(request.filter_, this->label_table_, valid_inner_ids.ids);
+        collect_mci_valid_inner_ids(user_filter, this->label_table_, valid_inner_ids.ids);
         mci_param.valid_inner_ids = valid_inner_ids.ids.data();
         mci_param.valid_inner_count = valid_inner_ids.ids.size();
     }
@@ -720,10 +723,10 @@ HGraph::try_mci_search(const SearchRequest& request,
     auto query_filter = std::make_shared<CombinedFilter>();
     if (params.use_extra_info_filter and this->extra_infos_ != nullptr) {
         query_filter->AppendFilter(
-            std::make_shared<ExtraInfoWrapperFilter>(request.filter_, this->extra_infos_));
+            std::make_shared<ExtraInfoWrapperFilter>(user_filter, this->extra_infos_));
     } else {
         query_filter->AppendFilter(
-            std::make_shared<InnerIdWrapperFilter>(request.filter_, *this->label_table_));
+            std::make_shared<InnerIdWrapperFilter>(user_filter, *this->label_table_));
     }
     mci_param.deleted_ids_filter = this->label_table_->GetDeletedIdsReadView();
     query_filter->AppendFilter(mci_param.deleted_ids_filter);
@@ -767,7 +770,7 @@ HGraph::try_mci_search(const SearchRequest& request,
 }
 
 Vector<InnerIdType>
-HGraph::collect_hybrid_seeds(const SearchRequest& request,
+HGraph::collect_hybrid_seeds(const FilterPtr& user_filter,
                              const FilterPtr& inner_filter,
                              const HGraphSearchParameters& params,
                              uint64_t total_count,
@@ -801,11 +804,11 @@ HGraph::collect_hybrid_seeds(const SearchRequest& request,
     // example by InnerIdWrapperFilter) and would no longer cast to BlackListFilter. The
     // sampler below instead needs that wrapper, because it probes ids through CheckValid()
     // and therefore requires an inner-id-indexed view. try_mci_search splits them the same way.
-    const bool bitset_seed_source = has_bitset_source(request.filter_);
-    if (params.mci_seed_coverage > 0.0F and not bitset_seed_source and request.filter_ != nullptr) {
+    const bool bitset_seed_source = has_bitset_source(user_filter);
+    if (params.mci_seed_coverage > 0.0F and not bitset_seed_source and user_filter != nullptr) {
         const int64_t* valid_labels = nullptr;
         int64_t valid_label_count = 0;
-        request.filter_->GetValidIds(&valid_labels, valid_label_count);
+        user_filter->GetValidIds(&valid_labels, valid_label_count);
         if (valid_label_count > 0) {
             const auto covered = std::ceil(static_cast<double>(params.mci_seed_coverage) *
                                            static_cast<double>(valid_label_count));
@@ -836,7 +839,7 @@ HGraph::collect_hybrid_seeds(const SearchRequest& request,
         seeds = collect_bitset_seed_inner_ids(inner_filter, total_count, seed_budget, alloc);
     } else {
         seeds = collect_seed_inner_ids(
-            request.filter_, this->label_table_, seed_budget, alloc, seeds_are_exhaustive_out);
+            user_filter, this->label_table_, seed_budget, alloc, seeds_are_exhaustive_out);
     }
     return seeds;
 }
@@ -1069,7 +1072,12 @@ HGraph::build_mci_clique_index(const void* vectors) {
     Vector<Vector<float>> decoded_queries(this->allocator_);
     const float* contiguous_vectors = nullptr;
     uint64_t contiguous_stride = 0;
-    if (use_hgraph_knng) {
+    // Split rows can be scored directly by ID. In particular, PCA-reduced codes cannot
+    // reconstruct the original query when an Add has to rebuild MCI over earlier rows.
+    const bool use_split_pairs = use_hgraph_knng and vectors == nullptr and
+                                 dynamic_cast<const RaBitQSplitDataCellBase*>(
+                                     GetCodeSlotPhysicalFlatten(precise_codes).get()) != nullptr;
+    if (use_hgraph_knng and not use_split_pairs) {
         if (vectors == nullptr) {
             CHECK_ARGUMENT(this->data_type_ == DataTypes::DATA_TYPE_FLOAT,
                            "hgraph mci requires source vectors for non-float input");
@@ -1084,6 +1092,45 @@ HGraph::build_mci_clique_index(const void* vectors) {
         }
     }
     auto search_neighbors = [&](InnerIdType inner_id, uint64_t worker_id) {
+        if (use_split_pairs) {
+            Vector<InnerIdType> neighbors(this->allocator_);
+            if (total - 1 <= mci_parameters_.mcs) {
+                neighbors.reserve(total - 1);
+                for (InnerIdType id = 0; id < total; ++id) {
+                    if (id != inner_id and not label_table_->IsRemoved(id)) {
+                        neighbors.push_back(id);
+                    }
+                }
+                return neighbors;
+            }
+
+            // Start at the seed's graph representative. Bind the logical IDs so deduplicated
+            // storage still resolves both code slots, and reserve one result for the seed.
+            const auto view = RaBitQSplitDataCellBase::MakeStoredCodeView(precise_codes, inner_id);
+            const auto query_k = mci_parameters_.mcs + 1;
+            InnerSearchParam param;
+            param.ep = this->bottom_graph_->GetGroupId(inner_id);
+            param.topk = static_cast<int64_t>(query_k);
+            param.ef = std::max<uint64_t>(query_k, 100);
+            param.min_results = query_k;
+            param.consider_duplicate = this->support_duplicate_;
+            param.is_inner_id_allowed = this->label_table_->GetDeletedIdsFilter();
+            auto result = this->search_one_graph(
+                nullptr, this->bottom_graph_, view, param, VisitedListPtr{}, nullptr);
+            neighbors.reserve(result->Size());
+            while (not result->Empty()) {
+                const auto id = result->Top().second;
+                result->Pop();
+                if (id != inner_id) {
+                    neighbors.push_back(id);
+                }
+            }
+            std::reverse(neighbors.begin(), neighbors.end());
+            if (neighbors.size() > mci_parameters_.mcs) {
+                neighbors.resize(mci_parameters_.mcs);
+            }
+            return neighbors;
+        }
         const void* query = nullptr;
         if (vectors != nullptr) {
             if (this->data_type_ == DataTypes::DATA_TYPE_FLOAT) {

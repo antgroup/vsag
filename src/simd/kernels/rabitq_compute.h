@@ -409,4 +409,41 @@ RaBitQFloatSplitCodeIPImpl(const float* vector,
     return result;
 }
 
+// Even with 64-byte vectors a block sums to at most 128 * 64 * 255^2,
+// which fits in a signed 32-bit lane. Accumulate the block totals in 64 bits.
+template <typename T>
+inline uint64_t
+RaBitQScalarCodesIPImpl(const uint8_t* codes1,
+                        const uint8_t* codes2,
+                        uint64_t dim,
+                        uint64_t (*fallback)(const uint8_t*, const uint8_t*, uint64_t)) {
+    constexpr uint64_t kBytesPerIteration = T::ByteWidth;
+    constexpr uint64_t kIterationsPerBlock = 128;
+    const auto mask = T::set1_epi16(0xff);
+    uint64_t result = 0;
+    uint64_t i = 0;
+
+    while (i + kBytesPerIteration <= dim) {
+        auto sum = T::zero();
+        uint64_t iterations = 0;
+        for (; iterations < kIterationsPerBlock and i + kBytesPerIteration <= dim;
+             ++iterations, i += kBytesPerIteration) {
+            const auto code1 = T::loadu(codes1 + i);
+            const auto code2 = T::loadu(codes2 + i);
+            const auto code1_low = T::and_si(code1, mask);
+            const auto code1_high = T::srli_epi16(code1, 8);
+            const auto code2_low = T::and_si(code2, mask);
+            const auto code2_high = T::srli_epi16(code2, 8);
+            sum = T::add_epi32(sum, T::madd_epi16(code1_low, code2_low));
+            sum = T::add_epi32(sum, T::madd_epi16(code1_high, code2_high));
+        }
+        result += static_cast<uint64_t>(T::reduce_add_epi32(sum));
+    }
+
+    if (i < dim) {
+        result += fallback(codes1 + i, codes2 + i, dim - i);
+    }
+    return result;
+}
+
 }  // namespace vsag::simd

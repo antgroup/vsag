@@ -328,10 +328,11 @@ Search-time parameters live under the `hgraph` sub-object:
 |-----------|------|---------|-------------|
 | `ef_search` | int | — (required) | Size of the search frontier. Larger = higher recall, slower query. |
 | `hops_limit` | int | unlimited | Hard cap on the number of hops the beam search performs before returning the current frontier. |
-| `skip_ratio` | float | `0.2` | Performance tuning parameter for filtered search. Controls the ratio of invalid points to skip, in range `[0.0, 1.0]`. `skip_ratio=0.2` means skip 20% of invalid points and only check 80%. Higher values improve performance but may reduce recall. Only applies to searches with filters. See [Filter Skip Strategy](#filter-skip-strategy-skip_ratio-and-skip_strategy) below. |
-| `skip_strategy` | string | `"deterministic_accumulative"` | Strategy for filter skipping. Options: `"random"` (random skipping) or `"deterministic_accumulative"` (deterministic cumulative skipping). See [Filter Skip Strategy](#filter-skip-strategy-skip_ratio-and-skip_strategy) below. |
+| `skip_ratio` | float | `0.2` | Performance tuning parameter for filtered search. Controls the ratio of invalid points to skip, in range `[0.0, 1.0]`. `skip_ratio=0.2` means skip 20% of invalid points and only check 80%. Higher values improve performance but may reduce recall. [PathSeer](#pathseer) ignores this setting. See [Filter Skip Strategy](#filter-skip-strategy-skip_ratio-and-skip_strategy) below. |
+| `skip_strategy` | string | `"deterministic_accumulative"` | Filter skip strategy. [PathSeer](#pathseer) ignores this setting. Options: `"random"` (random skipping) or `"deterministic_accumulative"` (deterministic cumulative skipping). See [Filter Skip Strategy](#filter-skip-strategy-skip_ratio-and-skip_strategy) below. |
 | `max_duplicates_per_group` | int | `-1` | With `support_duplicate=true`, limits additional members per group during standard, parallel, and iterator KNN graph search. `-1` means unlimited; `0` disables expansion; positive values count members accepted by the filter, excluding the representative. Does not affect RangeSearch or brute-force fallback. |
 | `brute_force_threshold` | float | `0.0` | Selectivity-aware brute-force fallback. When `> 0` and the supplied filter's `ValidRatio()` is `≤ brute_force_threshold`, the search **bypasses the graph traversal entirely** and runs an exact scan over the valid ids using the best available flatten codes (see the section below). Must lie in `[0.0, 1.0]`; the default `0.0` disables the feature and preserves legacy behavior. |
+| `use_pathseer` | bool | `true` | Use [PathSeer](#pathseer) for eligible single-worker filtered KNN queries. Set to `false` to opt out. |
 | `rabitq_one_bit_search` | bool | `false` | Enables the RaBitQ filter/lower-bound path. On an x+y split index it uses all x filter bits; see [RaBitQ x+y Split](../quantization/rabitq_split.md). |
 | `rabitq_error_rate` | float | index default | Positive lower-bound error multiplier for this search. It can be tuned without rebuilding the split index. |
 
@@ -394,9 +395,49 @@ See
 [`322_feature_hgraph_brute_force_threshold.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/322_feature_hgraph_brute_force_threshold.cpp)
 for a runnable brute-force fallback example.
 
+### PathSeer
+
+HGraph uses [Weaviate's PathSeer traversal][pathseer] by default on the bottom layer
+for single-worker KNN queries with an active filter. Existing indexes need no rebuild.
+Brute-force scans and MCI take priority. Unfiltered queries, range searches, iterator KNN,
+parallel traversal, hybrid traversal and indexes built with `support_duplicate=true` keep
+their usual behavior.
+
+When PathSeer runs, `GetStatistics()` reports `"pathseer"` in `mci_hybrid_route`.
+PathSeer ignores `skip_ratio` and `skip_strategy`. To restore the previous graph traversal
+for a query, set `use_pathseer` to `false`. This leaves MCI and brute-force routing unchanged.
+
+```json
+{
+  "hgraph": {
+    "ef_search": 200,
+    "use_pathseer": false
+  }
+}
+```
+
+To test PathSeer in isolation, pass a filter, leave `use_pathseer` at its default and set
+`parallelism=1`, `use_mci=false` and `brute_force_threshold=0.0`.
+
+- While the result heap has fewer than `ef = max(ef_search, k)` matches, each expansion
+  also checks two-hop neighbors. If the bottom layer has maximum degree `M`, each expansion
+  inspects at most `M` two-hop entries. Only unvisited two-hop neighbors that pass the filter
+  qualify for distance computation.
+- Once the heap reaches `ef` or a smaller exact count of eligible IDs, the search skips
+  one-hop edges whose endpoints both fail the filter. A skipped neighbor stays unvisited
+  and can still be reached from a matching node. The distance-based stopping rule uses
+  the same threshold. An estimated pass rate alone cannot lower it.
+
+A highly selective filter can still require visiting most of the graph. Compare recall and
+latency with MCI and brute-force scans on your workload.
+
+[pathseer]: https://weaviate.io/blog/pathseer-filtered-vector-search
+
 ### Filter Skip Strategy (skip_ratio and skip_strategy)
 
-When searching with a filter, HGraph needs to frequently call Filter::CheckValid() during graph traversal to verify whether each candidate point is valid. This check can be expensive (especially for complex filter logic). skip_ratio and skip_strategy provide a probabilistic optimization: they skip some filter checks to speed up the search, but may reduce recall.
+For single-worker filtered KNN, set `use_pathseer=false` to use `skip_ratio` and
+`skip_strategy` during ordinary graph traversal. These parameters can reduce the cost of
+calling `Filter::CheckValid()` for complex filters, at the risk of lower recall.
 
 #### How It Works
 
@@ -415,18 +456,24 @@ The specific formula:
 #### Usage Examples
 
 ```cpp
-// Conservative setting: skip 10% of invalid candidate checks, suitable for high-recall
-// scenarios where latency is less critical
-auto params = R"({"hgraph": {"ef_search": 200, "skip_ratio": 0.1}})";
-auto result = index->KnnSearch(query, topk, params, my_filter).value();
+// Conservative skipping for higher recall
+auto conservative = R"({"hgraph": {
+    "ef_search": 200, "use_pathseer": false, "use_mci": false, "skip_ratio": 0.1
+}})";
+auto first = index->KnnSearch(query, topk, conservative, my_filter).value();
 
-// Use random strategy
-auto params = R"({"hgraph": {"ef_search": 200, "skip_ratio": 0.2, "skip_strategy": "random"}})";
-auto result = index->KnnSearch(query, topk, params, my_filter).value();
+// Random skipping
+auto randomized = R"({"hgraph": {
+    "ef_search": 200, "use_pathseer": false, "use_mci": false,
+    "skip_ratio": 0.2, "skip_strategy": "random"
+}})";
+auto second = index->KnnSearch(query, topk, randomized, my_filter).value();
 
-// Aggressive skipping: skip 50% of invalid candidate checks for lower latency
-auto params = R"({"hgraph": {"ef_search": 200, "skip_ratio": 0.5}})";
-auto result = index->KnnSearch(query, topk, params, my_filter).value();
+// Aggressive skipping for lower latency
+auto aggressive = R"({"hgraph": {
+    "ef_search": 200, "use_pathseer": false, "use_mci": false, "skip_ratio": 0.5
+}})";
+auto third = index->KnnSearch(query, topk, aggressive, my_filter).value();
 ```
 
 #### Choosing Values
