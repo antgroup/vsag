@@ -19,6 +19,8 @@
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <numeric>
+#include <random>
 
 #include "fixtures/test_dataset_pool.h"
 #include "fixtures/test_logger.h"
@@ -907,4 +909,87 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::DiskANNTestIndex,
     auto test_index = std::make_shared<DiskANNTestIndex>();
     auto resource = test_index->GetResource(false);
     TestDiskANNSearchUnrelatedParameter(test_index, resource);
+}
+
+TEST_CASE("DiskANN Vamana Parallel Build Entry Point Regression", "[ft][diskann][pr]") {
+    struct BuildThreadGuard {
+        uint64_t original;
+        BuildThreadGuard() : original(vsag::Options::Instance().num_threads_building()) {
+        }
+        ~BuildThreadGuard() {
+            vsag::Options::Instance().set_num_threads_building(original);
+        }
+    };
+
+    BuildThreadGuard guard;
+    vsag::Options::Instance().set_num_threads_building(4);
+
+    constexpr int64_t dim = 32;
+    const std::string index_param = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 32,
+        "diskann": {
+            "graph_type": "vamana",
+            "max_degree": 16,
+            "ef_construction": 64,
+            "pq_sample_rate": 0.5,
+            "pq_dims": 4
+        }
+    })";
+    const std::string search_param = R"({
+        "diskann": {
+            "ef_search": 64,
+            "beam_search": 4,
+            "io_limit": 200
+        }
+    })";
+
+    const std::vector<std::pair<int64_t, int>> cases = {
+        {2049, 5},
+        {4097, 2},
+        {6145, 2},
+    };
+
+    for (const auto& [num_elements, rounds] : cases) {
+        std::vector<int64_t> ids(static_cast<uint64_t>(num_elements));
+        std::iota(ids.begin(), ids.end(), 0);
+        std::vector<float> vectors(static_cast<uint64_t>(num_elements * dim));
+        std::mt19937 rng(47);
+        std::uniform_real_distribution<float> dist(0.0F, 1.0F);
+        for (auto& v : vectors) {
+            v = dist(rng);
+        }
+
+        auto base = vsag::Dataset::Make();
+        base->NumElements(num_elements)
+            ->Dim(dim)
+            ->Ids(ids.data())
+            ->Float32Vectors(vectors.data())
+            ->Owner(false);
+
+        for (int round = 0; round < rounds; ++round) {
+            auto idx_res = vsag::Factory::CreateIndex("diskann", index_param);
+            REQUIRE(idx_res.has_value());
+            auto index = idx_res.value();
+
+            auto build_res = index->Build(base);
+            REQUIRE(build_res.has_value());
+            REQUIRE(build_res.value().empty());
+            REQUIRE(index->GetNumElements() == num_elements);
+
+            for (int64_t qid : {int64_t{0}, num_elements / 2, num_elements - 1}) {
+                auto query = vsag::Dataset::Make();
+                query->NumElements(1)
+                    ->Dim(dim)
+                    ->Float32Vectors(vectors.data() + qid * dim)
+                    ->Owner(false);
+                auto search_res = index->KnnSearch(query, 1, search_param);
+                REQUIRE(search_res.has_value());
+                REQUIRE(search_res.value()->GetNumElements() == 1);
+                REQUIRE(search_res.value()->GetDim() == 1);
+                REQUIRE(search_res.value()->GetIds()[0] == qid);
+            }
+        }
+    }
 }
