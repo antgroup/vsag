@@ -35,6 +35,12 @@ public:
     void
     Insert(const AttributeSet& attr_set, InnerIdType inner_id, BucketIdType bucket_id) override;
 
+    // A fresh slot must have no postings if insertion or final publication fails.
+    void
+    Append(const AttributeSet& attributes,
+           InnerIdType id,
+           const std::function<void()>& publish) override;
+
     std::vector<const MultiBitsetManager*>
     GetBitsetsByAttr(const Attribute& attr) override;
 

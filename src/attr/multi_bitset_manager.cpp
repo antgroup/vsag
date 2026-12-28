@@ -15,6 +15,8 @@
 
 #include "multi_bitset_manager.h"
 
+#include <memory>
+
 namespace vsag {
 
 MultiBitsetManager::MultiBitsetManager(Allocator* allocator,
@@ -69,9 +71,11 @@ MultiBitsetManager::InsertValue(uint64_t id, uint64_t offset, bool value) {
     auto inner_id = bitset_map_[id];
     if (inner_id == -1) {
         inner_id = static_cast<int16_t>(bitsets_.size());
-        bitset_map_[id] = inner_id;
-        bitsets_.emplace_back(
+        std::unique_ptr<ComputableBitset> bitset(
             ComputableBitset::MakeRawInstance(this->bitset_type_, this->allocator_));
+        bitsets_.emplace_back(nullptr);
+        bitsets_.back() = bitset.release();
+        bitset_map_[id] = inner_id;
     }
     this->bitsets_[inner_id]->Set(static_cast<int64_t>(offset), value);
 }

@@ -35,6 +35,11 @@ public:
     SetTypeOfField(const std::string& field_name, AttrValueType type);
 
     void
+    RemoveField(const std::string& field_name) {
+        schema_.erase(field_name);
+    }
+
+    void
     Serialize(StreamWriter& writer);
 
     void

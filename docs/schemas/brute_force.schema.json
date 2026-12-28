@@ -26,7 +26,8 @@
             "pq",
             "pqfs",
             "rabitq",
-            "saq"
+            "saq",
+            "sparse"
           ],
           "default": "fp32",
           "description": "Flat-store vector quantizer ('fp32', 'fp16', and 'bf16' preserve exact training-free Add and RangeSearch).",
@@ -126,11 +127,28 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["dtype", "metric_type", "dim"],
+      "if": { "properties": { "dtype": { "const": "sparse" } } },
+      "then": {
+        "properties": {
+          "metric_type": { "const": "ip" },
+          "repr": { "const": "sparse" },
+          "index_param": { "properties": { "base_quantization_type": { "const": "sparse" } } }
+        }
+      },
+      "else": {
+        "properties": {
+          "repr": { "const": "dense" },
+          "index_param": { "properties": { "base_quantization_type": { "not": { "const": "sparse" } } } }
+        }
+      },
       "description": "CreateIndex('brute_force', ...) JSON configuration envelope ('index_param' is optional).",
       "x-vsag-tier": 2,
       "properties": {
         "dtype": {
-          "$ref": "common.schema.json#/$defs/dense_float_dtype"
+          "type": "string",
+          "enum": ["float32", "float16", "bfloat16", "sparse"],
+          "description": "Input type. Sparse vectors require inner product.",
+          "x-vsag-tier": 1
         },
         "metric_type": {
           "$ref": "common.schema.json#/$defs/metric_type"
@@ -140,8 +158,8 @@
         },
         "repr": {
           "type": "string",
-          "const": "dense",
-          "description": "Optional record layout ('dense' for BruteForce).",
+          "enum": ["dense", "sparse"],
+          "description": "Optional record layout (inferred from dtype).",
           "x-vsag-tier": 2
         },
         "extra_info_size": {

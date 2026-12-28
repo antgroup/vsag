@@ -60,8 +60,22 @@ public:
         // shared mode for its whole duration (RemoveListReadView) while still reading labels.
         std::scoped_lock wlock(delete_ids_mutex_);
         std::scoped_lock slock(storage_mutex_);
-        if (use_reverse_map_) {
-            label_remap_.InsertOrAssign(label, id);
+        // Stage the padding entry before publishing an appended label. Even with
+        // reserved vector storage this set and the reverse map can both allocate.
+        const bool append_padding = label == -1 && id == label_table_.size() &&
+                                    id < label_table_.capacity() && deleted_ids_.count(id) == 0;
+        if (append_padding) {
+            active_padding_label_ids_.insert(id);
+        }
+        try {
+            if (use_reverse_map_) {
+                label_remap_.InsertOrAssign(label, id);
+            }
+        } catch (...) {
+            if (append_padding) {
+                active_padding_label_ids_.erase(id);
+            }
+            throw;
         }
         // Preserve a verified identity prefix when appending its next identity label.
         // Inspect the cache before invalidating it, and publish the extended range only
@@ -77,7 +91,7 @@ public:
             label_table_.resize(id + 1);
         }
         label_table_[id] = label;
-        if (label == -1 && deleted_ids_.count(id) == 0) {
+        if (!append_padding && label == -1 && deleted_ids_.count(id) == 0) {
             active_padding_label_ids_.insert(id);
         } else if (was_padding_label) {
             active_padding_label_ids_.erase(id);

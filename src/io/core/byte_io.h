@@ -183,7 +183,14 @@ public:
 
     void
     Serialize(StreamWriter& writer) const {
-        const auto size = Size();
+        SerializePrefix(writer, Size());
+    }
+
+    void
+    SerializePrefix(StreamWriter& writer, uint64_t size) const {
+        if (size > Size()) {
+            throw VsagException(ErrorType::INVALID_ARGUMENT, "serialized prefix exceeds IO size");
+        }
         StreamWriter::WriteObj(writer, size);
         ByteBuffer buffer(SERIALIZE_BUFFER_SIZE, AllocatorPtr());
         uint64_t offset = 0;

@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include "attr/attr_type_schema.h"
@@ -50,6 +51,12 @@ public:
 
     virtual void
     Insert(const AttributeSet& attr_set, InnerIdType inner_id, BucketIdType bucket_id) = 0;
+
+    // A fresh slot must have no postings if insertion or final publication fails.
+    virtual void
+    Append(const AttributeSet& attributes,
+           InnerIdType id,
+           const std::function<void()>& publish) = 0;
 
     virtual std::vector<const MultiBitsetManager*>
     GetBitsetsByAttr(const Attribute& attr) = 0;
