@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/uhg.schema.json",
+  "title": "VSAG Unified Hybrid Graph Index Parameters",
+  "description": "Build and search parameters for the experimental UHG index.",
+  "x-vsag-tier": 3,
+  "$defs": {
+    "index_param": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Fixed alpha-cover graph construction parameters.",
+      "x-vsag-tier": 3,
+      "properties": {
+        "max_degree": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 64,
+          "description": "Maximum outgoing degree of the hybrid graph.",
+          "x-vsag-tier": 3
+        },
+        "neighbors_per_alpha": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 32,
+          "description": "Number of neighbors selected for each sampled weight.",
+          "x-vsag-tier": 3
+        },
+        "construction_candidates": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 200,
+          "description": "Candidates per guide, at least neighbors_per_alpha.",
+          "x-vsag-tier": 3
+        },
+        "alpha_intervals": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 10,
+          "description": "Equal intervals sampled between zero and one, including both endpoints.",
+          "x-vsag-tier": 3
+        },
+        "hgraph": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Options for the hgraph entry-point guide.",
+          "x-vsag-tier": 3,
+          "properties": {
+            "max_degree": {
+              "$ref": "hgraph.schema.json#/$defs/index_param/properties/max_degree"
+            },
+            "ef_construction": {
+              "$ref": "hgraph.schema.json#/$defs/index_param/properties/ef_construction"
+            },
+            "build_thread_count": {
+              "$ref": "hgraph.schema.json#/$defs/index_param/properties/build_thread_count"
+            },
+            "base_quantization_type": {
+              "type": "string",
+              "const": "fp32",
+              "description": "The dense guide requires FP32 vectors.",
+              "x-vsag-tier": 3
+            },
+            "use_reorder": {
+              "type": "boolean",
+              "const": false,
+              "description": "The guide uses exact component distances without reordering.",
+              "x-vsag-tier": 3
+            }
+          }
+        },
+        "sindi": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Options for the sindi entry-point guide.",
+          "x-vsag-tier": 3,
+          "properties": {
+            "term_id_limit": {
+              "$ref": "sindi.schema.json#/$defs/index_param/properties/term_id_limit"
+            },
+            "window_size": {
+              "$ref": "sindi.schema.json#/$defs/index_param/properties/window_size"
+            },
+            "remap_term_ids": {
+              "$ref": "sindi.schema.json#/$defs/index_param/properties/remap_term_ids"
+            },
+            "use_quantization": {
+              "type": "boolean",
+              "const": false,
+              "description": "Store sparse term weights at full precision.",
+              "x-vsag-tier": 3
+            },
+            "doc_prune_ratio": {
+              "type": "number",
+              "const": 0.0,
+              "description": "Keep all document terms.",
+              "x-vsag-tier": 3
+            },
+            "use_reorder": {
+              "type": "boolean",
+              "const": false,
+              "description": "The guide uses exact component distances without reordering.",
+              "x-vsag-tier": 3
+            }
+          }
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "CreateIndex configuration for paired dense and sparse vectors.",
+      "x-vsag-tier": 3,
+      "required": [
+        "dtype",
+        "metric_type",
+        "dim"
+      ],
+      "properties": {
+        "dtype": {
+          "type": "string",
+          "const": "float32",
+          "description": "Dense vector data type.",
+          "x-vsag-tier": 3
+        },
+        "metric_type": {
+          "type": "string",
+          "const": "ip",
+          "description": "Both components use inner product.",
+          "x-vsag-tier": 3
+        },
+        "dim": {
+          "$ref": "common.schema.json#/$defs/dim"
+        },
+        "repr": {
+          "type": "string",
+          "const": "dense",
+          "description": "The paired dataset uses the dense record layout.",
+          "x-vsag-tier": 3
+        },
+        "extra_info_size": {
+          "type": "integer",
+          "const": 0,
+          "description": "UHG does not store extra information.",
+          "x-vsag-tier": 3
+        },
+        "index_param": {
+          "$ref": "#/$defs/index_param"
+        }
+      }
+    },
+    "search_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "UHG KNN query options.",
+      "x-vsag-tier": 3,
+      "properties": {
+        "alpha": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5,
+          "description": "Dense weight. The sparse weight is one minus alpha.",
+          "x-vsag-tier": 3
+        },
+        "ef_search": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 100,
+          "description": "Hybrid search beam width, at least k.",
+          "x-vsag-tier": 3
+        },
+        "entry_points": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 8,
+          "description": "Maximum guide entries used to seed the graph search.",
+          "x-vsag-tier": 3
+        },
+        "guide_ef_search": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 100,
+          "description": "Candidate budget for the entry-point guide.",
+          "x-vsag-tier": 3
+        },
+        "use_pruning": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow pruning before computing sparse distances.",
+          "x-vsag-tier": 3
+        },
+        "pruning_scale": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 1.0,
+          "description": "Scale the sparse bound. Values below one can reduce recall.",
+          "x-vsag-tier": 3
+        }
+      }
+    },
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "KNN search configuration for UHG.",
+      "x-vsag-tier": 3,
+      "required": [
+        "uhg"
+      ],
+      "properties": {
+        "threshold": {
+          "$ref": "common.schema.json#/$defs/search_threshold"
+        },
+        "uhg": {
+          "$ref": "#/$defs/search_params"
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/build"
+}

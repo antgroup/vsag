@@ -40,6 +40,7 @@
   - [BruteForce](indexes/brute_force.md)
   - [WARP](indexes/warp.md)
   - [SINDI (Legacy)](indexes/sindi.md)
+  - [UHG (Experimental)](indexes/uhg.md)
   - [Adaptive Neighbor Pruning (Experimental)](indexes/adaptive_pruning.md)
   - [HGraph MCI Companion (Experimental)](indexes/hgraph_mci_companion.md)
   - [Graph Enhancement (Experimental)](indexes/enhance_graph.md)

@@ -27,6 +27,9 @@
     "brute_force": {
       "$ref": "brute_force.schema.json#/$defs/search_params"
     },
+    "uhg": {
+      "$ref": "uhg.schema.json#/$defs/search_params"
+    },
     "sindi": {
       "$ref": "sindi.schema.json#/$defs/search_params"
     },
@@ -58,6 +61,7 @@
     { "$ref": "sindi_v2.schema.json#/$defs/search" },
     { "$ref": "simq.schema.json#/$defs/search" },
     { "$ref": "pyramid.schema.json#/$defs/search" },
+    { "$ref": "uhg.schema.json#/$defs/search" },
     { "$ref": "sindi.schema.json#/$defs/search" },
     { "$ref": "brute_force.schema.json#/$defs/search" }
   ]
