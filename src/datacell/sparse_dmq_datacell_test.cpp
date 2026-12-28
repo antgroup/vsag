@@ -112,6 +112,37 @@ TEST_CASE("SparseDmqDataCell implements FlattenInterface", "[ut][SparseDmqDataCe
     }
 }
 
+TEST_CASE("SparseDmqDataCell preallocates batches and bounds prefetches",
+          "[ut][SparseDmqDataCell]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.metric_ = MetricType::METRIC_TYPE_IP;
+    common.dim_ = 1024;
+    constexpr uint32_t length = 128;
+    constexpr uint32_t count = 65;
+    std::vector<uint32_t> ids(length);
+    for (uint32_t i = 0; i < length; ++i) ids[i] = i;
+    std::vector<float> weights(length, 0.25F);
+    SparseVector doc{length, ids.data(), weights.data()};
+    std::vector<SparseVector> rows(count, doc);
+    rows[0] = {0, nullptr, nullptr};
+    SparseDmqDataCell cell(1024, common);
+    cell.BatchInsertVector(rows.data(), count);
+    SparseDmqDataCell restored(1024, common);
+    test_serializion(cell, restored);
+    // A fresh build should not retain a geometrically overallocated code buffer.
+    REQUIRE(cell.GetMemoryUsage() <= restored.GetMemoryUsage() + 4096);
+    SparseVector query{1, ids.data(), weights.data()};
+    auto computer = cell.FactoryComputer(&query);
+    std::vector<InnerIdType> order(count);
+    for (uint32_t i = 0; i < count; ++i) order[i] = count - 1 - i;
+    std::vector<float> distances(count);
+    cell.Query(distances.data(), computer, order.data(), count);
+    for (uint32_t i = 0; i < count; ++i) REQUIRE(distances[i] == (order[i] == 0 ? 1.0F : 0.9375F));
+    order.back() = count;
+    REQUIRE_THROWS_AS(cell.Query(distances.data(), computer, order.data(), count), VsagException);
+}
+
 TEST_CASE("SparseDmqDataCell serializes an empty model", "[ut][SparseDmqDataCell]") {
     IndexCommonParam common_param;
     common_param.allocator_ = SafeAllocator::FactoryDefaultAllocator();

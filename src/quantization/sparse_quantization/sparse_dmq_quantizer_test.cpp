@@ -248,6 +248,52 @@ TEST_CASE("SparseDmqQuantizer matches decoded scores across the byte lookup boun
     }
 }
 
+TEST_CASE("SparseDmqQuantizer resolves collisions in short queries", "[ut][SparseDmqQuantizer]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint32_t count = 3 * 4096 + 1;
+    std::vector<uint32_t> ids(count);
+    for (uint32_t i = 0; i < count; ++i) ids[i] = i * 2;
+    ids.back() = std::numeric_limits<uint32_t>::max();
+    std::vector<float> weights(count, 0.25F);
+    // These four compact IDs share one bucket. The third is absent from the query.
+    uint32_t terms[] = {ids[0], ids[4096], ids[8192], ids.back()};
+    float values[] = {0.125F, 0.25F, 0.5F, 0.875F};
+    SparseVector doc{4, terms, values};
+    SparseVector training[] = {{count, ids.data(), weights.data()}, doc};
+    for (uint32_t threshold : {1U, 2U}) {
+        SparseDmqQuantizer model(ids.back(), allocator.get(), threshold);
+        REQUIRE(model.TrainImpl(reinterpret_cast<const float*>(training), 2));
+        std::vector<uint8_t> codes(model.GetEncodedSize(doc));
+        REQUIRE(model.EncodeOne(reinterpret_cast<const float*>(&doc), codes.data()));
+        SparseDmqQuantizer restored(1, allocator.get());
+        test_serializion(model, restored);
+        SparseVector decoded{};
+        REQUIRE(restored.DecodeOne(codes.data(), reinterpret_cast<float*>(&decoded)));
+        REQUIRE(decoded.len_ == 4);
+        const float expected =
+            1.0F - (decoded.vals_[0] + 2 * decoded.vals_[1] + 3 * decoded.vals_[3]);
+        // Include misses in the dense and sparse maps. The small-query cutoff
+        // counts only matched terms, so the final case switches back to dense lookup.
+        for (uint32_t length : {3U, 64U, 65U}) {
+            CAPTURE(threshold, length);
+            std::vector<uint32_t> query_ids{1, terms[3], 1'000'001, terms[1], terms[0]};
+            std::vector<float> query_weights{10, 3, 10, 2, 1};
+            for (uint32_t i = 3; i < length; ++i) {
+                query_ids.push_back(ids[i]);
+                query_weights.push_back(0.125F);
+            }
+            SparseVector query{length + 2, query_ids.data(), query_weights.data()};
+            auto computer = restored.FactoryComputer();
+            computer->SetQuery(reinterpret_cast<const float*>(&query));
+            float distance = 0.0F;
+            computer->ComputeDist(codes.data(), &distance);
+            REQUIRE(std::abs(distance - expected) <= 1e-6F);
+        }
+        allocator->Deallocate(decoded.ids_);
+        allocator->Deallocate(decoded.vals_);
+    }
+}
+
 TEST_CASE("SparseDmqQuantizer serializes empty model metadata", "[ut][SparseDmqQuantizer]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     SparseDmqQuantizer empty(1024, allocator.get(), 7);

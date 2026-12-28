@@ -38,6 +38,9 @@ namespace {
 constexpr float K_MIN_DENOMINATOR = 1e-12F;
 constexpr uint64_t K_MAX_LOOKUP_VALUES = 1'000'000;
 constexpr uint32_t K_INVALID_INDEX = std::numeric_limits<uint32_t>::max();
+constexpr uint32_t K_SMALL_QUERY = 64;
+constexpr uint32_t K_QUERY_BUCKETS = 4096;
+constexpr uint8_t K_BYTE_MISS = std::numeric_limits<uint8_t>::max();
 
 uint32_t
 get_bits_for_value_limit(uint32_t value_limit) {
@@ -157,6 +160,8 @@ struct SparseDmqQuantizer::QueryData {
     Vector<uint8_t> byte_lookup;
     Vector<uint32_t> term_to_index;
     Vector<float> code_lut;
+    std::array<uint8_t, K_SMALL_QUERY> previous;
+    bool hashed{false};
 };
 
 SparseDmqQuantizer::SparseDmqQuantizer(uint32_t term_id_limit,
@@ -213,6 +218,9 @@ void
 SparseDmqQuantizer::RebuildCompactIdLookup() {
     compact_id_by_term_id_.clear();
     compact_id_lookup_.clear();
+    const auto high = std::lower_bound(term_ids_.begin(), term_ids_.end(), K_MAX_LOOKUP_VALUES);
+    if (high != term_ids_.begin())
+        compact_id_lookup_.reserve(static_cast<uint64_t>(*(high - 1)) + 1);
     for (uint32_t compact_id = 0; compact_id < term_ids_.size(); ++compact_id) {
         const auto [iterator, inserted] =
             compact_id_by_term_id_.emplace(term_ids_[compact_id], compact_id);
@@ -397,14 +405,15 @@ SparseDmqQuantizer::TrainImpl(const float* data, uint64_t count) {
         BuildCodebook(
             residuals.data() + offsets[bucket], bucket_counts[bucket], &codebooks_.back());
     }
+    term_ids_.reserve(term_ids.size());
+    codebook_index_by_compact_id_.reserve(term_ids.size());
     for (const uint32_t term_index : sorted_term_indexes) {
-        const auto compact_id = static_cast<uint32_t>(term_ids_.size());
         const uint32_t codebook_index = first_codebook_index + training_bucket_by_term[term_index];
         term_ids_.push_back(term_ids[term_index]);
         codebook_index_by_compact_id_.push_back(codebook_index);
-        compact_id_by_term_id_[term_ids[term_index]] = compact_id;
-        AddCompactIdLookup(term_ids[term_index], compact_id);
     }
+    if (!term_ids.empty())
+        RebuildCompactIdLookup();
     id_bits_ = get_bits_for_value_count(term_ids_.size());
     this->is_trained_ = true;
     return true;
@@ -562,20 +571,40 @@ SparseDmqQuantizer::ProcessQueryImpl(const float* query,
         converted.vals_ = converted_vals.data();
     }
     auto [ids, values] = sort_sparse_vector(converted, this->allocator_);
-    Vector<uint32_t> compact_ids(this->allocator_);
-    Vector<float> matched_values(this->allocator_);
-    compact_ids.reserve(ids.size());
-    matched_values.reserve(values.size());
+    uint32_t matched = 0;
     for (uint32_t index = 0; index < ids.size(); ++index) {
-        auto iterator = compact_id_by_term_id_.find(ids[index]);
-        if (iterator != compact_id_by_term_id_.end()) {
-            compact_ids.push_back(iterator->second);
-            matched_values.push_back(values[index]);
+        const auto term = ids[index];
+        uint32_t compact = K_INVALID_INDEX;
+        if (term < compact_id_lookup_.size()) {
+            compact = compact_id_lookup_[term];
+        } else if (term >= K_MAX_LOOKUP_VALUES) {
+            const auto it = compact_id_by_term_id_.find(term);
+            if (it != compact_id_by_term_id_.end())
+                compact = it->second;
         }
+        if (compact == K_INVALID_INDEX)
+            continue;
+        ids[matched] = compact;
+        values[matched++] = values[index];
     }
-    query_data->ids = std::move(compact_ids);
-    query_data->values = std::move(matched_values);
-    if (!query_data->ids.empty() && query_data->ids.back() < K_MAX_LOOKUP_VALUES) {
+    ids.resize(matched);
+    values.resize(matched);
+    query_data->ids = std::move(ids);
+    query_data->values = std::move(values);
+    if (matched != 0 && matched <= K_SMALL_QUERY && query_data->ids.back() >= K_QUERY_BUCKETS) {
+        // Keep the lookup cache resident even when a short query touches a large vocabulary.
+        // Chain collisions by query position and always compare the full compact ID.
+        query_data->hashed = true;
+        query_data->byte_lookup.assign(K_QUERY_BUCKETS, K_BYTE_MISS);
+        const bool merge_order = query_data->ids.back() >= K_MAX_LOOKUP_VALUES;
+        for (uint32_t i = 0; i < matched; ++i) {
+            // Preserve duplicate-query semantics of the previous dense and merge paths.
+            const auto index = merge_order ? matched - 1 - i : i;
+            auto& bucket = query_data->byte_lookup[query_data->ids[index] & (K_QUERY_BUCKETS - 1)];
+            query_data->previous[index] = bucket;
+            bucket = static_cast<uint8_t>(index);
+        }
+    } else if (matched != 0 && query_data->ids.back() < K_MAX_LOOKUP_VALUES) {
         // Reserve the largest index as a miss. A byte covers positions 0 through 254.
         auto fill_lookup = [&](auto& lookup, auto missing) {
             lookup.assign(query_data->ids.back() + 1, missing);
@@ -663,7 +692,19 @@ SparseDmqQuantizer::ComputeDistImpl(Computer<SparseDmqQuantizer>& computer,
             return true;
         });
     };
-    if (!query.byte_lookup.empty()) {
+    if (query.hashed) {
+        scan([&](uint32_t id, uint32_t j) {
+            auto index = query.byte_lookup[id & (K_QUERY_BUCKETS - 1)];
+            while (index != K_BYTE_MISS) {
+                if (query.ids[index] == id) {
+                    accumulate_match(index, value_codes[j]);
+                    break;
+                }
+                index = query.previous[index];
+            }
+            return true;
+        });
+    } else if (!query.byte_lookup.empty()) {
         scan_lookup(query.byte_lookup, std::numeric_limits<uint8_t>::max());
     } else if (!query.term_to_index.empty()) {
         scan_lookup(query.term_to_index, K_INVALID_INDEX);
