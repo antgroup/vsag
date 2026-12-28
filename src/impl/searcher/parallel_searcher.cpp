@@ -16,10 +16,14 @@
 #include "parallel_searcher.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <exception>
 #include <future>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -200,21 +204,44 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
     candidate_set->Push(traversal_priority(dist), ep);
     vl->Set(ep);
 
-    auto num_threads = inner_search_param.parallel_search_thread_count - 1;
+    const uint64_t num_threads =
+        (this->pool == nullptr or this->pool->IsCurrentThread())
+            ? uint64_t{0}
+            : static_cast<uint64_t>(inner_search_param.parallel_search_thread_count - 1);
 
     using SearchTask = std::tuple<float*, float*, InnerIdType*, uint64_t>;
     std::vector<SPSCQueue<SearchTask, 1024>> queues(num_threads);
+    auto worker_exited = std::make_unique<std::atomic<bool>[]>(num_threads);
+    for (uint64_t i = 0; i < num_threads; ++i) {
+        worker_exited[i].store(false, std::memory_order_relaxed);
+    }
+    std::atomic<bool> worker_failed{false};
+    std::atomic<bool> stop_workers{false};
 
     std::atomic<uint32_t> num_points{0};
 
     auto task = [&](uint64_t thread_id) {
+        struct WorkerExitScope {
+            std::atomic<bool>& exited;
+            std::atomic<bool>& failed;
+            bool completed_cleanly{false};
+
+            ~WorkerExitScope() noexcept {
+                if (not completed_cleanly) {
+                    failed.store(true, std::memory_order_release);
+                }
+                exited.store(true, std::memory_order_release);
+            }
+        } exit_scope{worker_exited[thread_id], worker_failed};
+
         auto worker_computer = flatten->FactoryComputer(query);
         RecordQueryComputerCreation(ctx == nullptr ? nullptr : ctx->stats);
         SearchTask item;
-        while (true) {
+        while (not stop_workers.load(std::memory_order_acquire)) {
             if (queues[thread_id].Pop(item)) {
                 auto [distances, lower_bounds, ids, count] = item;
                 if (distances == nullptr) {
+                    exit_scope.completed_cleanly = true;
                     break;
                 }
                 if (inner_search_param.enable_rabitq_one_bit_search) {
@@ -228,10 +255,83 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
                 CpuRelax();
             }
         }
+        exit_scope.completed_cleanly = true;
     };
 
     std::vector<std::future<void>> futures;
     futures.reserve(num_threads);
+    struct WorkerDrainGuard {
+        std::vector<SPSCQueue<SearchTask, 1024>>& worker_queues;
+        std::vector<std::future<void>>& worker_futures;
+        std::atomic<bool>* exited_flags;
+        std::atomic<bool>& stop_flag;
+
+        WorkerDrainGuard(std::vector<SPSCQueue<SearchTask, 1024>>& qs,
+                         std::vector<std::future<void>>& fs,
+                         std::atomic<bool>* exited,
+                         std::atomic<bool>& stop) noexcept
+            : worker_queues(qs), worker_futures(fs), exited_flags(exited), stop_flag(stop) {
+        }
+        WorkerDrainGuard(const WorkerDrainGuard&) = delete;
+        WorkerDrainGuard&
+        operator=(const WorkerDrainGuard&) = delete;
+
+        void
+        Finish() {
+            drain_impl(true, false);
+        }
+
+        void
+        AbortAndRethrow() {
+            drain_impl(true, true);
+        }
+
+        ~WorkerDrainGuard() noexcept {
+            try {
+                drain_impl(false, true);
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+            }
+        }
+
+    private:
+        void
+        drain_impl(bool rethrow_first, bool abort_workers) {
+            if (abort_workers or not rethrow_first) {
+                stop_flag.store(true, std::memory_order_release);
+            }
+            const bool aborting = abort_workers or not rethrow_first;
+            const uint64_t submitted = worker_futures.size();
+            for (uint64_t i = 0; i < submitted; ++i) {
+                while (not exited_flags[i].load(std::memory_order_acquire) and
+                       not worker_queues[i].Push({nullptr, nullptr, nullptr, 0}) and not aborting) {
+                    if (worker_futures[i].valid() and
+                        worker_futures[i].wait_for(std::chrono::seconds(0)) ==
+                            std::future_status::ready) {
+                        break;
+                    }
+                    CpuRelax();
+                }
+            }
+            std::exception_ptr first_error;
+            for (auto& future : worker_futures) {
+                if (not future.valid()) {
+                    continue;
+                }
+                try {
+                    future.get();
+                } catch (...) {
+                    if (first_error == nullptr) {
+                        first_error = std::current_exception();
+                    }
+                }
+            }
+            worker_futures.clear();
+            if (rethrow_first and first_error != nullptr) {
+                std::rethrow_exception(first_error);
+            }
+        }
+    } worker_drain_guard(queues, futures, worker_exited.get(), stop_workers);
+
     for (uint64_t i = 0; i < num_threads; i++) {
         futures.emplace_back(pool->GeneralEnqueue(task, i));
     }
@@ -279,27 +379,33 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
 
         uint64_t offset = 0;
         for (uint64_t i = 0; i < num_threads; ++i) {
+            const uint64_t assigned = point_per_thread + (i < hard_task_count ? 1 : 0);
+            if (assigned == 0) {
+                continue;
+            }
             auto* lower_bounds =
                 collect_rabitq_lower_bound ? lower_bound_dists.data() + offset : nullptr;
-            if (i < hard_task_count) {
-                queues[i].Push({line_dists.data() + offset,
-                                lower_bounds,
-                                to_be_visited_id.data() + offset,
-                                point_per_thread + 1});
-                offset += point_per_thread + 1;
-            } else {
-                queues[i].Push({line_dists.data() + offset,
-                                lower_bounds,
-                                to_be_visited_id.data() + offset,
-                                point_per_thread});
-                offset += point_per_thread;
+            // At most one task is enqueued per helper per hop, and the barrier below either
+            // observes its completion (emptying queues[i]) or aborts on worker_failed before
+            // the next hop can enqueue another item.
+            if (not queues[i].Push({line_dists.data() + offset,
+                                    lower_bounds,
+                                    to_be_visited_id.data() + offset,
+                                    assigned})) {
+                worker_drain_guard.AbortAndRethrow();
+                throw std::runtime_error("ParallelSearcher task queue overflow");
             }
+            offset += assigned;
         }
 
         // Pair with every worker completion release before consuming its distance writes.
         // A relaxed observation of the count does not publish those buffers on ARM.
         while (num_points.load(std::memory_order_acquire) < count_no_visited) {
             if (offset >= count_no_visited) {
+                if (worker_failed.load(std::memory_order_acquire)) {
+                    worker_drain_guard.AbortAndRethrow();
+                    throw std::runtime_error("ParallelSearcher helper exited unexpectedly");
+                }
                 CpuRelax();
                 continue;
             }
@@ -398,12 +504,7 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
     graph_search_detail::traverse<mode, true>(state, execute, score_bridges, stop, expand, consume);
     graph_search_detail::trim_results<mode>(inner_search_param, top_candidates.get());
 
-    for (uint64_t i = 0; i < num_threads; i++) {
-        queues[i].Push({nullptr, nullptr, nullptr, 0});
-    }
-    for (auto& future : futures) {
-        future.get();
-    }
+    worker_drain_guard.Finish();
 
     if (ctx != nullptr and ctx->stats != nullptr) {
         ctx->stats->dist_cmp.fetch_add(state.dist_cmp, std::memory_order_relaxed);

@@ -676,7 +676,10 @@ HGraph::search_one_graph(const void* query,
     const bool parallel_search_requested = inner_search_param.parallel_search_thread_count > 1;
     const bool has_parallel_search_executor =
         this->thread_pool_ != nullptr and static_cast<bool>(this->parallel_searcher_);
-    if (result == nullptr and parallel_search_requested and has_parallel_search_executor) {
+    const bool run_inline_on_current_pool =
+        has_parallel_search_executor and this->thread_pool_->IsCurrentThread();
+    if (result == nullptr and parallel_search_requested and has_parallel_search_executor and
+        not run_inline_on_current_pool) {
         result = this->parallel_searcher_->Search(
             graph,
             flatten,
@@ -687,7 +690,8 @@ HGraph::search_one_graph(const void* query,
             ctx,
             rabitq_candidates == nullptr ? nullptr : &rabitq_candidates->generic);
     } else if (result == nullptr) {
-        if (parallel_search_requested and ctx != nullptr and ctx->stats != nullptr) {
+        if (parallel_search_requested and not run_inline_on_current_pool and ctx != nullptr and
+            ctx->stats != nullptr) {
             ctx->stats->parallel_search_fallback_count.fetch_add(1, std::memory_order_relaxed);
         }
         result = this->searcher_->Search(

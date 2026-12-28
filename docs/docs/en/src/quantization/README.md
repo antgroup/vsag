@@ -94,7 +94,7 @@ Tier 3 covers experimental low-bit variants and specialized fused storage layout
 Two additional internal encodings are bound automatically to specific data representations rather than selected as general dense compression modes:
 
 - `"int8"` is selected automatically when `dtype: "int8"` on [HGraph](../indexes/hgraph.md), or passed as `quantization_type` / `base_quantization_type` on [SIMQ](../indexes/simq.md) and [WARP](../indexes/warp.md).
-- `"sparse"` and `"sparse_fp16"` back posting lists inside [SINDI_V2](../indexes/sindi_v2.md) and legacy [SINDI](../indexes/sindi.md).
+- `"sparse"` and `"sparse_fp16"` back posting lists inside [SINDI_V2](../indexes/sindi_v2.md) and legacy [SINDI](../indexes/sindi.md). For SINDI_V2 reranking with `"dmq8"`, keep `rerank_layout` at `0` and use `block_memory_io`.
 
 ## Choosing a quantizer
 

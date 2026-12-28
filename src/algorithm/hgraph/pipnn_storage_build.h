@@ -70,8 +70,11 @@ materialize_pipnn_storage(const Vector<InnerIdType>& inner_ids,
 
     // Capacity is fixed before workers write. Wait for every scheduled task before publishing
     // mappings or letting representative rows go out of scope, even if scheduling/encoding fails.
-    const uint64_t workers = std::min<uint64_t>(
-        representatives.size(), thread_pool != nullptr ? std::max<uint64_t>(1, thread_count) : 1);
+    const uint64_t workers =
+        std::min<uint64_t>(representatives.size(),
+                           (thread_pool != nullptr and not thread_pool->IsCurrentThread())
+                               ? std::max<uint64_t>(1, thread_count)
+                               : 1);
     std::vector<std::future<void>> futures;
     futures.reserve(workers);
     std::exception_ptr failure;

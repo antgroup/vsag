@@ -2099,8 +2099,9 @@ HGraph::refine_nodes_two_phase(
     const uint32_t effective_refine_ef = refine_ef == 0 ? this->ef_construct_ : refine_ef;
     CHECK_ARGUMENT(effective_refine_ef > 0, "refine ef must be greater than 0");
 
-    const bool use_parallel =
-        this->thread_pool_ != nullptr && this->build_thread_count_ > 1 && ids_to_refine.size() > 1;
+    const bool use_parallel = this->thread_pool_ != nullptr &&
+                              not this->thread_pool_->IsCurrentThread() &&
+                              this->build_thread_count_ > 1 && ids_to_refine.size() > 1;
 
     constexpr uint64_t block_size = cache_refine_block_size_;
     const size_t num_blocks =
@@ -2266,7 +2267,8 @@ HGraph::refine_nodes_two_phase(
             // Each node independently searches and writes back edges.
             // neighbors_mutex_ ensures correctness of concurrent writes.
             std::vector<std::future<void>> futures;
-            futures.reserve((ids_to_refine.size() + block_size - 1) / block_size);
+            HGraphBuildTaskGuard future_guard(futures,
+                                              (ids_to_refine.size() + block_size - 1) / block_size);
             for (size_t i = 0; i < ids_to_refine.size(); i += block_size) {
                 const auto end = std::min<uint64_t>(i + block_size, ids_to_refine.size());
                 futures.emplace_back(this->thread_pool_->GeneralEnqueue(
@@ -2401,8 +2403,9 @@ HGraph::cache_encode_codes_parallel(const DatasetPtr& data, BuildCachePlan& plan
     const auto* extra_infos = data->GetExtraInfos();
     const auto* attr_sets = data->GetAttributeSets();
     const auto prepare_encode_begin = build_cache_now_us();
-    const bool use_parallel_prepare =
-        this->thread_pool_ != nullptr && this->build_thread_count_ > 1;
+    const bool use_parallel_prepare = this->thread_pool_ != nullptr &&
+                                      not this->thread_pool_->IsCurrentThread() &&
+                                      this->build_thread_count_ > 1;
     auto& valid_indices = plan.valid_indices;
     auto& inner_ids = plan.inner_ids;
     if (use_parallel_prepare) {
@@ -2411,7 +2414,7 @@ HGraph::cache_encode_codes_parallel(const DatasetPtr& data, BuildCachePlan& plan
         const uint64_t block_size =
             std::max<uint64_t>(1, (total_jobs + num_threads - 1) / num_threads);
         std::vector<std::future<void>> futures;
-        futures.reserve(num_threads);
+        HGraphBuildTaskGuard future_guard(futures, num_threads);
         for (uint64_t lo = 0; lo < total_jobs; lo += block_size) {
             const uint64_t hi = std::min<uint64_t>(lo + block_size, total_jobs);
             futures.emplace_back(this->thread_pool_->GeneralEnqueue(
@@ -2585,11 +2588,11 @@ HGraph::cache_warm_start_and_classify(BuildCachePlan& plan) {
         }
     };
 
-    if (this->thread_pool_ == nullptr || num_blocks <= 1) {
+    if (this->thread_pool_ == nullptr || this->thread_pool_->IsCurrentThread() || num_blocks <= 1) {
         warm_start_worker(0, total_nodes);
     } else {
         std::vector<std::future<void>> warm_futures;
-        warm_futures.reserve(num_blocks);
+        HGraphBuildTaskGuard warm_guard(warm_futures, num_blocks);
         for (uint64_t b = 0; b < num_blocks; ++b) {
             const uint64_t lo = b * warm_start_block;
             const uint64_t hi = std::min(lo + warm_start_block, total_nodes);

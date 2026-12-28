@@ -27,10 +27,11 @@ Both `"sindi_v2"` and `"sindi"` group documents into fixed-size windows (`window
 | Postings layout | Term-first: stores only non-empty windows per term and reads only queried terms. | Window-first: serializes all term lists window by window in memory. |
 | Posting I/O (`term_io`) | In-memory (`memory_io`) or disk-backed (`buffer_io`, `mmap_io`, `async_io`, `reader_io`). | In-memory only (no disk-backed posting I/O). |
 | Rerank I/O (`rerank_io`) | In-memory (`block_memory_io`) or disk-backed (`buffer_io`, `mmap_io`, `async_io`, `reader_io`). | In-memory forward store only. |
+| Hybrid memory and disk storage | [Place postings and rerank vectors on different backends](../indexes/sindi_v2.md#hybrid-memory-and-disk-storage). | Both stay in memory. |
 | Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize`. | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize`. |
 | Extra Info payload | Supported (`extra_info_size > 0`). | Unsupported (`extra_info_size > 0` fails with `INVALID_ARGUMENT`). |
 
-Use `"sindi_v2"` for all new sparse indexes. Keep `"sindi"` only when loading existing `"sindi"` snapshots without re-indexing; persisted files are not interchangeable between `"sindi"` and `"sindi_v2"`.
+Use `"sindi_v2"` for new indexes. To migrate a `"sindi"` snapshot, rebuild from the original sparse vectors and review the [migration notes](../indexes/sindi_v2.md#migrating-from-sindi).
 
 ## Minimal working example
 
@@ -219,7 +220,7 @@ If you also move `rerank_io` to a file-backed backend and omit its `file_path`, 
 
 | Parameter | Type | Default | Effect and guidance |
 | --- | --- | --- | --- |
-| `term_id_limit` | int | `1000000` | Vocabulary upper bound in `(0, 50000000]`. Size above your largest term ID (`>= max_term_id + 1`). |
+| `term_id_limit` | int | `1000000` | Vocabulary upper bound in `(0, 50000000]`. Allow your largest term ID (`>= max_term_id`). |
 | `remap_term_ids` | bool | `false` | Compacts sparse or hashed 32-bit term IDs into dense internal IDs bounded by `term_id_limit`. |
 | `window_size` | int | `50000` | Documents per window (`[10000, 60000]`), sized to fit per-window distance scratch in CPU cache. |
 | `doc_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-weight document mass dropped from postings during build. |
@@ -244,7 +245,7 @@ If you also move `rerank_io` to a file-backed backend and omit its `file_path`, 
 ## Constraints and pitfalls
 
 - **Strictly `"dtype": "sparse"` and `"metric_type": "ip"`**: Both `sindi_v2` and `sindi` reject `l2`, `cosine`, and dense vector inputs. For BM25-style retrieval, store document-side term-frequency weights in base vectors and query-side IDF weights in query vectors.
-- **`dim` does not size the vocabulary**: Top-level `dim` is optional for sparse indexes (defaulting to `4096`) and does not bound term IDs. Always size `term_id_limit` to your vocabulary (`>= max_term_id + 1`), or enable `"remap_term_ids": true` when external term IDs have large gaps (keeping total distinct terms `<= term_id_limit`).
+- **`dim` does not size the vocabulary**: Top-level `dim` is optional for sparse indexes (defaulting to `4096`) and does not bound term IDs. Always size `term_id_limit` to your vocabulary (`>= max_term_id`), or enable `"remap_term_ids": true` when external term IDs have large gaps (keeping total distinct terms `<= term_id_limit`).
 - **Unique, non-empty, sorted term IDs**: Each `SparseVector` (or CSR row) must have `len_ >= 1` and unique term IDs. Empty vectors are skipped into `failed_ids` on `Build`/`Add` and rejected on search; duplicate term IDs within one vector corrupt merge-scan reranking. Sort `ids_` in ascending order before insertion to avoid per-vector sorting overhead.
 - **`term_io` backend names and snapshot incompatibility**: `term_io` accepts `"memory_io"`, `"reader_io"` (default), `"buffer_io"`, `"mmap_io"`, or `"async_io"` — passing `"block_memory_io"` to `term_io` fails validation (`"block_memory_io"` is valid on `rerank_io`). Snapshots written by `"sindi"` cannot be loaded into `"sindi_v2"`, and vice versa.
 - **Negative distances and single-query C++ calls**: Because distance is `1 - inner_product`, unnormalized weights with `inner_product > 1` return negative distances (more negative is closer), whereas `RangeSearch` requires `radius >= 0.0`. C++ `KnnSearch` and `RangeSearch` require `query->NumElements(1)`; `pyvsag` `knn_search` loops over multi-row CSR queries and pads unfilled slots with `id = -1` and `+inf` (see [Query Modes](query_modes.md)).
