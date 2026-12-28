@@ -82,9 +82,19 @@ TEST_CASE("RaBitQ Split per-center query and bounds", "[ut][RaBitQuantizer][mult
 
         auto point = centers;
         point[i * dim + 8] = 0.25F;
+        // Poison all destinations to verify the three reserved bytes after the center ID
+        // are cleared even when the caller reuses a dirty buffer.
+        std::fill(code.begin(), code.end(), 0xa5);
+        std::fill(filters[i].begin(), filters[i].end(), 0x5a);
+        std::fill(merged.begin(), merged.end(), 0xff);
         REQUIRE(multi.EncodeOne(point.data() + i * dim, code.data()));
         multi.SplitCode(code.data(), filter, supplement.data());
         multi.MergeSplitCode(filter, supplement.data(), merged.data());
+        for (uint64_t pad = 1; pad < sizeof(uint32_t); ++pad) {
+            REQUIRE(code[code.size() - pad] == 0);
+            REQUIRE(filters[i][filters[i].size() - pad] == 0);
+            REQUIRE(merged[merged.size() - pad] == 0);
+        }
         REQUIRE(merged == code);
         REQUIRE(multi.DecodeOne(merged.data(), decoded.data()));
         REQUIRE(std::abs(decoded[i] - 2.0F) < 0.01F);

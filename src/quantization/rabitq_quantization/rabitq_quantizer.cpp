@@ -646,7 +646,7 @@ RaBitQuantizer<metric>::EncodeExtendRaBitQ(const float* o_prime,
 // NormalizeWithCentroid substitutes norm 1 for tiny residuals. In a small
 // training set the vector can equal its center, so preserve the actual norm.
 static float
-NormalizeClusterResidual(const float* data, const float* center, float* out, uint64_t dim) {
+normalize_cluster_residual(const float* data, const float* center, float* out, uint64_t dim) {
     for (uint64_t i = 0; i < dim; ++i) {
         out[i] = data[i] - center[i];
     }
@@ -721,7 +721,7 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
         }
     }
     const norm_type norm =
-        IsMultiCenter() ? NormalizeClusterResidual(
+        IsMultiCenter() ? normalize_cluster_residual(
                               transformed_data.data(), center, normed_data.data(), this->dim_)
                         : NormalizeWithCentroid(
                               transformed_data.data(), center, normed_data.data(), this->dim_);
@@ -2152,10 +2152,10 @@ RaBitQuantizer<metric>::ProcessQueryImpl(const float* query,
             for (uint64_t i = 0; i < cluster_count_; ++i) {
                 auto* record = computer.buf_ + i * query_stride_;
                 auto* residual = reinterpret_cast<float*>(record);
-                const float norm = NormalizeClusterResidual(transformed_data.data(),
-                                                            centroid_.data() + i * this->dim_,
-                                                            residual,
-                                                            this->dim_);
+                const float norm = normalize_cluster_residual(transformed_data.data(),
+                                                              centroid_.data() + i * this->dim_,
+                                                              residual,
+                                                              this->dim_);
                 float sum = 0.0F;
                 for (uint64_t j = 0; j < this->dim_; ++j) {
                     sum += residual[j];

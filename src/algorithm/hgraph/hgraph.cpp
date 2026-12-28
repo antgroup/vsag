@@ -496,17 +496,22 @@ HGraph::is_rabitq_split() const {
 }
 
 void
-HGraph::validate_split_input(const DatasetPtr& data) const {
+HGraph::validate_split_input(const DatasetPtr& data, bool require_ids) const {
     if (not is_rabitq_split()) {
         return;
     }
-    CHECK_ARGUMENT(data != nullptr and data->GetDim() == dim_ and data->GetNumElements() >= 0,
-                   "invalid RaBitQ Split input shape");
+    CHECK_ARGUMENT(data != nullptr, "missing RaBitQ Split input");
+    CHECK_ARGUMENT(dim_ > 0, "invalid RaBitQ Split dimension");
+    CHECK_ARGUMENT(data->GetDim() == dim_, "RaBitQ Split dimension mismatch");
+    CHECK_ARGUMENT(data->GetNumElements() >= 0, "negative RaBitQ Split vector count");
+    if (require_ids) {
+        CHECK_ARGUMENT(data->GetIds() != nullptr, "missing Split IDs");
+    }
     const auto* values = data->GetFloat32Vectors();
     CHECK_ARGUMENT(values != nullptr, "missing RaBitQ Split vectors");
     // Reject invalid rows before reserving IDs, including rows outside the training sample.
     const auto count = static_cast<uint64_t>(data->GetNumElements());
-    CHECK_ARGUMENT(dim_ > 0 and count <= std::numeric_limits<size_t>::max() / sizeof(float) / dim_,
+    CHECK_ARGUMENT(count <= std::numeric_limits<size_t>::max() / sizeof(float) / dim_,
                    "invalid RaBitQ Split vector count");
     CHECK_ARGUMENT(std::all_of(values, values + count * dim_, IsFiniteFloatBits),
                    "non-finite RaBitQ Split vector");
@@ -519,7 +524,7 @@ HGraph::Fork(const IndexCommonParam& param) {
 
 HGraphParameterPtr
 HGraph::fork_parameters() const {
-    const auto config = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
+    auto config = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
     if (not is_rabitq_split()) {
         return config;
     }
@@ -633,9 +638,10 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
                 const auto label = other_index->label_table_->GetLabelById(i);
                 const auto [keep, mapped] = unit.id_map_func(label);
                 CHECK_ARGUMENT(keep, "Split merge requires a mapping for every row");
-                CHECK_ARGUMENT(
-                    not label_table_->CheckLabel(mapped) and pending.insert(mapped).second,
-                    "duplicate label in Split merge");
+                if (label_table_->CheckLabel(mapped) or not pending.insert(mapped).second) {
+                    throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                        "duplicate label in Split merge");
+                }
                 mapped_labels.push_back(mapped);
             }
         }

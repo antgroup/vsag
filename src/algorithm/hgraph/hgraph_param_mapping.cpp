@@ -774,9 +774,10 @@ HGraph::CheckAndMappingExternalParam(const JsonType& external_param,
     if (external_param.Contains(RABITQ_SPLIT_CLUSTER_COUNT) and
         external_param[RABITQ_SPLIT_CLUSTER_COUNT].IsNumberInteger() and
         external_param[RABITQ_SPLIT_CLUSTER_COUNT].GetInt() == 16) {
-        CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR and
-                           common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT,
-                       "multi-center RaBitQ Split requires float32 and L2");
+        CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                       "multi-center RaBitQ Split requires L2");
+        CHECK_ARGUMENT(common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT,
+                       "multi-center RaBitQ Split requires float32");
     }
     if (common_param.data_type_ == DataTypes::DATA_TYPE_SPARSE) {
         inner_json[BASE_CODES_KEY][CODES_TYPE_KEY].SetString(SPARSE_CODES);

@@ -121,20 +121,21 @@ connect_pipnn_components(GraphInterface& graph,
     if (count < 2) {
         return;
     }
-    auto link = [&](Id from, Id to) {
+    auto append_bridge = [&](Id from, Id to) {
         graph.GetNeighbors(from, neighbors);
         if (std::find(neighbors.begin(), neighbors.end(), to) != neighbors.end()) {
             return;
         }
-        if (neighbors.size() == limit) {
-            neighbors.pop_back();
+        if (neighbors.size() >= limit) {
+            throw VsagException(ErrorType::INTERNAL_ERROR, "PiPNN bridge exceeds the degree limit");
         }
         neighbors.push_back(to);
         graph.InsertNeighborsById(from, neighbors);
     };
 
-    // Use a shallow bidirectional tree when degree permits. A long chain of
-    // isolated clusters would otherwise require a large search budget.
+    // The first floor(count / 2) components are parents in the binary tree.
+    // Each needs at most three slots (its parent and two children), each leaf
+    // needs one. Never remove an existing edge to make room for a tree link.
     const auto parents = std::partition(
         components.begin(), components.end(), [](const component& c) { return c.spare >= 3; });
     if (static_cast<uint64_t>(parents - components.begin()) >= count / 2 and
@@ -143,8 +144,8 @@ connect_pipnn_components(GraphInterface& graph,
         })) {
         for (uint64_t i = 1; i < count; ++i) {
             const auto parent = components[(i - 1) / 2].source;
-            link(parent, components[i].source);
-            link(components[i].source, parent);
+            append_bridge(parent, components[i].source);
+            append_bridge(components[i].source, parent);
         }
         return;
     }
@@ -163,7 +164,19 @@ connect_pipnn_components(GraphInterface& graph,
         }
     }
     for (uint64_t i = 0; i < count; ++i) {
-        link(components[i].source, components[(i + 1) % count].entry);
+        const auto& c = components[i];
+        const auto to = components[(i + 1) % count].entry;
+        if (c.spare != 0) {
+            append_bridge(c.source, to);
+            continue;
+        }
+        // Only the cycle can replace an edge. The preceding bridge already
+        // targets the entry chosen for exactly this row's last neighbor.
+        graph.GetNeighbors(c.source, neighbors);
+        if (std::find(neighbors.begin(), neighbors.end(), to) == neighbors.end()) {
+            neighbors.back() = to;
+            graph.InsertNeighborsById(c.source, neighbors);
+        }
     }
 }
 

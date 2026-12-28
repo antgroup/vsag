@@ -389,7 +389,7 @@ private:
     is_rabitq_split() const;
 
     void
-    validate_split_input(const DatasetPtr& data) const;
+    validate_split_input(const DatasetPtr& data, bool require_ids = false) const;
 
     class AddImpl;
     class StorageState;

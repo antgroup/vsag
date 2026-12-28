@@ -294,8 +294,7 @@ HGraph::Train(const DatasetPtr& base) {
 
 std::vector<int64_t>
 HGraph::Add(const DatasetPtr& data) {
-    validate_split_input(data);
-    CHECK_ARGUMENT(not is_rabitq_split() or data->GetIds() != nullptr, "missing Split IDs");
+    validate_split_input(data, /*require_ids=*/true);
     return AddImpl(*this).Run(data);
 }
 
@@ -327,8 +326,7 @@ HGraph::AddImpl::train_codes_with_dataset(const DatasetPtr& train_data) {
 
 std::vector<int64_t>
 HGraph::Build(const DatasetPtr& data) {
-    validate_split_input(data);
-    CHECK_ARGUMENT(not is_rabitq_split() or data->GetIds() != nullptr, "missing Split IDs");
+    validate_split_input(data, /*require_ids=*/true);
     CHECK_ARGUMENT(GetNumElements() == 0, "index is not empty");
     this->build_cache_hit_rate_ = -1.0F;
     this->build_cache_hit_nodes_ = 0;

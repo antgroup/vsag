@@ -175,6 +175,72 @@ TEST_CASE("HGraph PiPNN reaches every isolated cluster from the routing layer",
     }
 }
 
+TEST_CASE("HGraph PiPNN preserves reachability through a full component",
+          "[ut][pipnn][hgraph][connectivity]") {
+    using namespace vsag;
+    auto common = MakePiPNNCommonParam(4);
+    auto* allocator = common.allocator_.get();
+    // 0->4 and 4->0 are the only edges between the two halves of this SCC.
+    // Two isolated vertices have room to be tree parents. At degree 3 the SCC
+    // has no free slot even as a leaf, so a cycle must compensate for the cut.
+    constexpr std::array<std::array<InnerIdType, 3>, 8> original{{
+        {1, 2, 4},
+        {0, 2, 3},
+        {0, 1, 3},
+        {0, 1, 2},
+        {5, 6, 0},
+        {4, 6, 7},
+        {4, 5, 7},
+        {4, 5, 6},
+    }};
+    constexpr uint32_t count = original.size() + 2;
+    const uint32_t degree = GENERATE(3, 4);
+    auto config = JsonType::Parse(R"({"io_params":{"type":"memory_io"}})");
+    config["init_capacity"].SetInt(count);
+    config["max_degree"].SetInt(degree);
+    auto params = GraphInterfaceParameter::GetGraphParameterByJson(
+        GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT, config);
+    auto graph = GraphInterface::MakeInstance(params, common);
+    graph->Resize(count);
+    Vector<InnerIdType> ids(allocator);
+    Vector<InnerIdType> row(allocator);
+    for (InnerIdType i = 0; i < count; ++i) {
+        ids.push_back(i);
+        row.clear();
+        if (i < original.size()) {
+            row.assign(original[i].begin(), original[i].end());
+        }
+        graph->InsertNeighborsById(i, row);
+    }
+    connect_pipnn_components(*graph, ids, count, allocator);
+    std::array<uint32_t, count> reach{};
+    for (auto i : ids) {
+        graph->GetNeighbors(i, row);
+        REQUIRE(row.size() <= degree);
+        reach[i] = 1U << i;
+        for (auto j : row) {
+            REQUIRE(j < count);
+            reach[i] |= 1U << j;
+        }
+        if (degree == 4 and i < original.size()) {
+            // With one spare slot, the SCC can be a leaf without losing any edge.
+            for (auto j : original[i]) {
+                REQUIRE((reach[i] & (1U << j)) != 0);
+            }
+        }
+    }
+    for (auto through : ids) {
+        for (auto& seen : reach) {
+            if ((seen & (1U << through)) != 0) {
+                seen |= reach[through];
+            }
+        }
+    }
+    for (auto seen : reach) {
+        REQUIRE(seen == (1U << count) - 1);
+    }
+}
+
 TEST_CASE("HGraph PiPNN bridges directed components within the degree bound",
           "[ut][pipnn][hgraph][connectivity]") {
     using namespace vsag;
