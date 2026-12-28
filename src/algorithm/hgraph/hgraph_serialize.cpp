@@ -43,13 +43,24 @@ namespace {
 
 constexpr uint64_t K_MCI_FORMAT_VERSION = 2;
 
-// Legacy snapshots may omit the logical count. Zero is a valid count for an empty graph.
+// Validate both fields before any reader uses them. Only unmarked legacy
+// snapshots may omit the logical count. Zero is a valid count for an empty graph.
 std::optional<uint64_t>
 serialized_label_count(const JsonType& basic_info) {
-    if (basic_info.Contains("total_count")) {
-        return basic_info["total_count"].GetUint64();
+    if (basic_info.Contains(K_HAS_DELETED_IDS) and not basic_info[K_HAS_DELETED_IDS].IsBool()) {
+        throw VsagException(ErrorType::INVALID_BINARY, "invalid HGraph has_deleted_ids flag");
     }
-    return std::nullopt;
+    if (not basic_info.Contains("total_count")) {
+        if (basic_info.Contains(K_HAS_DELETED_IDS) and basic_info[K_HAS_DELETED_IDS].GetBool()) {
+            throw VsagException(ErrorType::INVALID_BINARY,
+                                "HGraph marked deletions require total_count");
+        }
+        return std::nullopt;
+    }
+    if (not basic_info["total_count"].IsNumberUnsigned()) {
+        throw VsagException(ErrorType::INVALID_BINARY, "invalid HGraph total_count");
+    }
+    return basic_info["total_count"].GetUint64();
 }
 
 // Non-MCI graphs have no clique bitmap. Sort the IDs for deterministic snapshots.
@@ -1313,7 +1324,9 @@ HGraph::Deserialize(StreamReader& reader) {
         const auto serialized_total_count = this->apply_footer_metadata(metadata);
         const auto basic_info = metadata->Get(BASIC_INFO);
 
-        const auto label_count = serialized_label_count(basic_info);
+        const auto label_count = basic_info.Contains("total_count")
+                                     ? std::optional<uint64_t>(serialized_total_count)
+                                     : std::nullopt;
         this->deserialize_label_info(buffer_reader, label_count);
         if (this->using_dedup_storage()) {
             this->code_slot_map_->Deserialize(buffer_reader);
@@ -1425,17 +1438,13 @@ HGraph::apply_footer_metadata(const MetadataPtr& metadata) {
     // metadata should NOT be nullptr if footer is not nullptr
     auto basic_info = metadata->Get(BASIC_INFO);
     const auto has_serialized_index_param = basic_info.Contains(INDEX_PARAM);
-    const auto has_serialized_total_count = basic_info.Contains("total_count");
-    uint64_t serialized_total_count = 0;
-    if (has_serialized_total_count) {
-        serialized_total_count = basic_info["total_count"].GetUint64();
-    }
+    const auto label_count = serialized_label_count(basic_info);
     this->deserialize_basic_info(basic_info);
     if (not has_serialized_index_param && this->using_dedup_storage()) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             "HGraph deduplicate_storage requires serialized index parameter");
     }
-    if (not has_serialized_total_count && this->using_dedup_storage()) {
+    if (not label_count && this->using_dedup_storage()) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             "HGraph deduplicate_storage requires serialized total_count");
     }
@@ -1447,7 +1456,7 @@ HGraph::apply_footer_metadata(const MetadataPtr& metadata) {
     // runs on the orchestrating thread, before any parallel task may touch
     // the label table
     this->label_table_->is_legacy_duplicate_format_ = (dup_version == 0);
-    return serialized_total_count;
+    return label_count.value_or(0);
 }
 
 void

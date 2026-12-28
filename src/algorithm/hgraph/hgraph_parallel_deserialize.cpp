@@ -154,20 +154,17 @@ HGraph::ParallelDeserialize(DeserializeReader& reader) {
     auto metadata = footer->GetMetadata();
 
     const auto basic_info = metadata->Get(BASIC_INFO);
-    const bool has_deleted_ids =
-        basic_info.Contains(K_HAS_DELETED_IDS) and basic_info[K_HAS_DELETED_IDS].GetBool();
-    if (has_deleted_ids and (not basic_info.Contains("total_count") or
-                             not basic_info["total_count"].IsNumberUnsigned())) {
-        throw VsagException(ErrorType::INVALID_BINARY,
-                            "HGraph marked deletions require a valid total_count");
-    }
-    if (has_deleted_ids and not metadata->Get(CHUNKED_LAYOUT_KEY).IsObject()) {
+    if (basic_info.Contains(K_HAS_DELETED_IDS) and
+        not metadata->Get(CHUNKED_LAYOUT_KEY).IsObject()) {
         // A sequential snapshot has no independent frame for the deletion list.
         footer_reader.Seek(0);
         Deserialize(footer_reader);
         return;
     }
+    // Validate the label metadata before inspecting the flag or dispatching readers.
     const auto serialized_total_count = this->apply_footer_metadata(metadata);
+    const bool has_deleted_ids =
+        basic_info.Contains(K_HAS_DELETED_IDS) and basic_info[K_HAS_DELETED_IDS].GetBool();
 
     auto layout_json = metadata->Get(CHUNKED_LAYOUT_KEY);
     if (layout_json.IsObject()) {
