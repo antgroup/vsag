@@ -14,7 +14,6 @@ import warnings
 import weakref
 
 from .._lib import ffi, lib
-from ._oss import AppendConflict, InvalidOffset
 
 
 class AgentInputError(ValueError):
@@ -30,10 +29,7 @@ def encode(value):
 
 
 class _Host:
-    def __init__(self, store, worker_store):
-        # The native worker and foreground calls must not share an SDK session.
-        self.store = store
-        self.worker_store = worker_store
+    def __init__(self):
         self.local = threading.local()
         self.tags = itertools.count(1)
         self.waiters = {}
@@ -56,11 +52,9 @@ class _Host:
 def _callback(context, operation, key, offset, data, length, reply, target):
     host = ffi.from_handle(context)
     local = host.local
-    store = host.store if hasattr(local, "embed") else host.worker_store
     local.in_callback = True
     try:
         op = ffi.string(operation)
-        key = ffi.string(key).decode()
         if op == b"warning":
             message = ffi.buffer(data, length)[:].decode()
             try:
@@ -70,33 +64,11 @@ def _callback(context, operation, key, offset, data, length, reply, target):
         elif op == b"embed":
             vector = local.embed(ffi.buffer(data, length)[:].decode())
             reply(target, ffi.from_buffer(vector), vector.nbytes, 0)
-        elif op == b"size":
-            size = store.size(key)
-            if size is None:
-                return 1
-            reply(target, ffi.NULL, 0, size)
-        elif op in (b"get", b"tail"):
-            result = store.get(key, offset) if op == b"get" else store.tail(key, offset)
-            if result is None:
-                return 1
-            value, total = (result, 0) if op == b"get" else result
-            reply(target, ffi.from_buffer(value), len(value), total)
-        elif op == b"append":
-            store.append(key, offset, ffi.buffer(data, length)[:])
-        elif op == b"put":
-            store.put(key, ffi.buffer(data, length)[:])
-        elif op == b"delete":
-            store.delete(key)
         else:
             raise RuntimeError("Unknown native agent callback")
         return 0
-    except InvalidOffset:
-        return 2
-    except AppendConflict:
-        return 3
     except BaseException as exc:
-        # Never unwind through C. A lost append response can be recovered by a
-        # subsequent read, so propagate only if the whole operation failed.
+        # Keep Python exceptions on this side of the C boundary.
         reply(target, ffi.NULL, 0, host.record_failure(exc))
         return -1
     finally:
@@ -134,14 +106,16 @@ def _destroy(pid, agent, context, callback):
 
 
 class NativeAgent:
-    def __init__(self, store, worker_store, embed, options):
-        host = _Host(store, worker_store)
+    def __init__(self, embed, options):
+        host = _Host()
         context = ffi.new_handle(host)
         agent = ffi.new("vsag_agent_t**")
         try:
-            create = lib.vsag_agent_create
+            create = lib.vsag_agent_create_oss
         except AttributeError as exc:
-            raise ImportError("Rebuild libvsag_c with the native PersonAgent binding") from exc
+            raise ImportError(
+                "Install the matching libvsag_c with native PersonAgent OSS support"
+            ) from exc
         _check(create(encode(options), _callback, context, agent))
         self._agent = agent[0]
         self._host = host

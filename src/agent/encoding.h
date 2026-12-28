@@ -11,6 +11,11 @@ namespace vsag::agent {
 std::string
 sha256(std::string_view data);
 
+#ifdef __APPLE__
+std::string
+oss_md5(std::string_view data);
+#endif
+
 inline std::string
 hex_encode(std::string_view data) {
     constexpr char digits[] = "0123456789abcdef";

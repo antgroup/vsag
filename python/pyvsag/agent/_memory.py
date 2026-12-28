@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 import numpy as np
 
 from ._native import AgentInputError, NativeAgent, encode
-from ._oss import OSSConfig, OSSStore
+from ._oss import OSSConfig
 
 
 def _text(value, name):
@@ -130,6 +130,8 @@ class PersonAgent:
     ):
         if oss is None:
             raise AgentInputError("oss is required")
+        if not isinstance(oss, OSSConfig):
+            raise AgentInputError("oss must be an OSSConfig")
         if embed is not None and not callable(embed):
             raise AgentInputError("embed must be callable")
         for name, value in (
@@ -140,6 +142,7 @@ class PersonAgent:
             if type(value) is not int or value <= 0:
                 raise AgentInputError(f"{name} must be a positive integer")
         options = dict(
+            oss=dict(bucket=oss.bucket, region=oss.region, prefix=oss.prefix, endpoint=oss.endpoint),
             user_id=_text(user_id, "user_id"), agent_id=_text(agent_id, "agent_id"),
             model=_text(model, "model"), segment_bytes=min(segment_bytes, sys.maxsize),
             segment_events=min(segment_events, sys.maxsize),
@@ -148,7 +151,7 @@ class PersonAgent:
         )
         self._has_embed = embed is not None
         callback = (lambda text: _embed_vector(embed, text)) if self._has_embed else None
-        self._native = NativeAgent(OSSStore(oss), OSSStore(oss), callback, options)
+        self._native = NativeAgent(callback, options)
 
     def upsert(self, text: str, *, id: str | None = None, metadata: dict | None = None) -> dict:
         """Insert or replace a memory. Omit id to generate one. Omitted metadata resets to {}."""

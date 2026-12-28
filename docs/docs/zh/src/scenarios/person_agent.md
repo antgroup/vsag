@@ -9,11 +9,13 @@ languages: cpp, python
 
 配置阿里云 OSS 后，可以用 `pyvsag.agent.PersonAgent` 直接写入和检索已有向量。需要处理文本时，再提供嵌入函数或 HTTP 嵌入服务。VSAG 自动管理 ID、时间戳、向量、索引和重启恢复，适合小规模个人记忆，无需部署本地数据库或手动保存。
 
-Python 接口、HTTP 服务和原生 C++ 客户端共用 `vsag::PersonAgent`。Python 负责调用嵌入函数和 OSS SDK，C++ 负责写入确认、日志分段、快照发布、增量恢复和索引维护。批量写入时，连续的 FP32 向量矩阵和对应的各列数据通过一次调用传给 C++。
+Python 接口、HTTP 服务和原生 C++ 客户端共用 `vsag::PersonAgent`。原生 OSS 客户端直接签名并读写对象，只有文本嵌入和告警会回调 Python。C++ 负责写入确认、日志分段、快照发布、增量恢复和索引维护。批量写入时，连续的 FP32 向量矩阵和对应的各列数据通过一次调用传给 C++。
 
 ## 快速开始
 
-安装包含 `agent` 扩展的 wheel。若使用[源码构建](../guide/pyvsag.md#从源码构建)，先运行 `make pyvsag`，然后安装 `wheelhouse/` 中的 wheel 并启用 `[agent]` 扩展。
+直接使用 Python 接口只需安装 `pyvsag`。运行下方 HTTP 服务时，请安装 `pyvsag[agent]`。两者都无需安装阿里云 OSS Python SDK。
+
+macOS 使用系统提供的 libcurl 和 CommonCrypto。Linux 在打开 OSS 时会加载支持 TLS 的 libcurl 7.55 及以上版本（`libcurl.so.4`）和 OpenSSL（`libcrypto.so.3` 或 `libcrypto.so.1.1`）。如果使用精简镜像，请补齐运行库和 CA 证书。[源码构建](../guide/pyvsag.md#从源码构建)还需要相应的开发头文件。运行 `make pyvsag` 后，安装 `wheelhouse/` 中的 wheel。
 
 wheel 的 `libvsag_c` 已包含 C++ 实现。只有单独构建原生 C++ 客户端才需要开启 `ENABLE_PERSON_AGENT`。升级时请一起更新 wheel 和其中的动态库。如果设置了 `PYVSAG_LIBRARY`，请指向配套构建。原有 Python 调用方式不变，沿用相同的集合配置即可读取已有的 OSS 快照和分段日志，无需迁移。使用 `fork` 时，请在子进程中重新创建 `PersonAgent`。
 
@@ -26,7 +28,7 @@ export EMBEDDING_MODEL=my-embedding-model
 pyvsag agent --port 8000
 ```
 
-在进程环境中设置 `OSS_ACCESS_KEY_ID` 和 `OSS_ACCESS_KEY_SECRET`。使用 STS 临时凭证时还要设置 `OSS_SESSION_TOKEN`。选择支持 [AppendObject](https://help.aliyun.com/zh/oss/developer-reference/appendobject) 的私有存储空间，给专用前缀授予 `oss:GetObject` 和 `oss:PutObject` 权限。SDK 根据地域选择访问地址，也可以用 `OSS_ENDPOINT` 指定。清理已合并的旧段和旧快照还需要该前缀的 `oss:DeleteObject` 权限。
+在进程环境中设置 `OSS_ACCESS_KEY_ID` 和 `OSS_ACCESS_KEY_SECRET`。使用 STS 临时凭证时还要设置 `OSS_SESSION_TOKEN`。选择支持 [AppendObject](https://help.aliyun.com/zh/oss/developer-reference/appendobject) 的私有存储空间，给专用前缀授予 `oss:GetObject` 和 `oss:PutObject` 权限。原生客户端根据地域选择访问地址，也可以通过 Python 的 `OSSConfig.endpoint` 或命令行的 `OSS_ENDPOINT` 指定。远程访问使用 HTTPS，明文 HTTP 仅限 `localhost` 和 `127.0.0.1`。清理已合并的旧段和旧快照还需要该前缀的 `oss:DeleteObject` 权限。
 
 服务向 `EMBEDDING_URL` 发送 `{"model":"my-embedding-model","input":"文本"}`，从 JSON 响应的 `data[0].embedding` 读取向量。若嵌入服务需要 Bearer 令牌，设置 `EMBEDDING_API_KEY`。写入的原文和检索词会发送给该服务。凭证不会写入记忆数据。
 
@@ -104,7 +106,7 @@ curl -fsS http://127.0.0.1:8000/memories/batch \
 
 ## 使用原生 C++
 
-从 VSAG 源码目录启用 `ENABLE_PERSON_AGENT`，安装 libcurl 7.55+ 和 OpenSSL 的开发文件。该选项默认关闭。原生程序直接访问 OSS，运行时无需 Python 或本地 HTTP 服务。
+从 VSAG 源码目录启用 `ENABLE_PERSON_AGENT`，安装 libcurl 7.55 及以上版本的开发文件。Linux 还需要 OpenSSL 开发文件。该选项默认关闭。原生程序直接访问 OSS，运行时无需 Python 或本地 HTTP 服务。
 
 ```bash
 cmake -S . -B build-agent -DENABLE_PERSON_AGENT=ON -DENABLE_EXAMPLES=ON

@@ -1,11 +1,15 @@
 # Copyright 2026 the vsag project
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check raw CFFI requests that the public Python adapter rejects before dispatch."""
+"""Exercise the OSS and custom-store constructors at the C ABI boundary."""
+
+import json
+from unittest.mock import patch
 
 import pytest
 
 from pyvsag._lib import ffi, lib
+from pyvsag.agent import AgentInputError, OSSConfig, PersonAgent
 
 
 def check_error(error, code, tag=0):
@@ -30,6 +34,57 @@ def test_agent_invalid_configuration():
     check_error(lib.vsag_agent_create(b"{}", unused, ffi.NULL, ffi.NULL), lib.VSAG_INVALID_ARGUMENT)
     assert lib.vsag_agent_callback_tag(ffi.NULL) == 0
     lib.vsag_agent_destroy(ffi.NULL)
+
+
+def test_native_oss_constructor(monkeypatch):
+    monkeypatch.setenv("OSS_ACCESS_KEY_ID", "test-id")
+    monkeypatch.setenv("OSS_ACCESS_KEY_SECRET", "test-secret")
+    out = ffi.new("vsag_agent_t**")
+    location = {"bucket": "test-bucket", "region": "cn-hangzhou"}
+    for options in (
+        {}, {"oss": None}, {"oss": {}}, {"oss": {"region": "cn-hangzhou"}},
+        {"oss": dict(location, prefix=123)}, {"oss": dict(location, endpoint=[])},
+        {"oss": location, "embed": True},  # No embedding callback.
+    ):
+        error = lib.vsag_agent_create_oss(json.dumps(options).encode(), ffi.NULL, ffi.NULL, out)
+        check_error(error, lib.VSAG_INVALID_ARGUMENT)
+        assert out[0] == ffi.NULL
+
+    # A vector-only C client needs no host callback. Creation itself performs no network I/O.
+    for config in (location, dict(location, endpoint=None)):
+        options = json.dumps({"oss": config}).encode()
+        assert lib.vsag_agent_create_oss(options, ffi.NULL, ffi.NULL, out) == ffi.NULL
+        lib.vsag_agent_destroy(out[0])
+
+
+def test_python_hands_off_location_without_credentials(monkeypatch):
+    monkeypatch.setenv("OSS_ACCESS_KEY_ID", "test-id")
+    monkeypatch.setenv("OSS_ACCESS_KEY_SECRET", "test-secret")
+    monkeypatch.setenv("OSS_SESSION_TOKEN", "test-token")
+    location = OSSConfig("test-bucket", "cn-hangzhou", "个人/记录/", "https://oss.example")
+    with patch.object(lib, "vsag_agent_create_oss", wraps=lib.vsag_agent_create_oss) as create:
+        agent = PersonAgent(oss=location)
+        agent.wait_for_background()
+    assert create.call_count == 1
+    options = create.call_args.args[0]
+    assert json.loads(options)["oss"] == {
+        "bucket": "test-bucket", "region": "cn-hangzhou",
+        "prefix": "个人/记录", "endpoint": "https://oss.example",
+    }
+    assert all(value not in options for value in (b"test-id", b"test-secret", b"test-token"))
+
+
+def test_python_rejects_invalid_location_before_native_dispatch():
+    with patch.object(lib, "vsag_agent_create_oss") as create:
+        with pytest.raises(AgentInputError, match="OSSConfig"):
+            PersonAgent(oss={"bucket": "test-bucket", "region": "cn-hangzhou"})
+        create.assert_not_called()
+
+
+def test_python_reports_outdated_native_library():
+    with patch("pyvsag.agent._native.lib", object()):
+        with pytest.raises(ImportError, match="libvsag_c"):
+            PersonAgent(oss=OSSConfig("test-bucket", "cn-hangzhou"))
 
 
 def test_agent_invalid_requests_do_not_reach_storage():

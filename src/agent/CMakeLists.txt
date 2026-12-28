@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 find_package (Threads REQUIRED)
+find_package (CURL 7.55 REQUIRED)
 
-if (ENABLE_PERSON_AGENT)
+if (NOT APPLE)
     find_package (OpenSSL REQUIRED COMPONENTS Crypto)
 endif ()
 
-# Both frontends share the persistence engine. Only the standalone C++ client
-# needs libcurl and OSS signing. Python supplies its own AgentStore callbacks.
+# Both frontends share the same persistence engine.
 add_library (vsag_agent_core OBJECT encoding.cpp journal.cpp memory_index.cpp person_agent.cpp)
 set_target_properties (vsag_agent_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET default)
@@ -34,18 +34,27 @@ endif ()
 target_compile_options (vsag_agent_core PRIVATE -fno-fast-math)
 
 if (ENABLE_PYBINDS)
-    target_sources (vsag_c PRIVATE agent_c_api.cpp)
-    target_link_libraries (vsag_c PRIVATE vsag_agent_core)
+    # Load system transport libraries only when an OSS store is opened. The
+    # standalone C archive and the wheel also support hosts without OSS.
+    target_sources (vsag_c PRIVATE agent_c_api.cpp oss_store.cpp)
+    target_include_directories (vsag_c SYSTEM PRIVATE ${CURL_INCLUDE_DIRS})
+    if (NOT APPLE)
+        target_include_directories (vsag_c SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
+    endif ()
+    target_compile_definitions (vsag_c PRIVATE VSAG_OSS_LAZY_LOAD)
+    target_link_libraries (vsag_c PRIVATE vsag_agent_core ${CMAKE_DL_LIBS})
 endif ()
 
 if (NOT ENABLE_PERSON_AGENT)
     return ()
 endif ()
-find_package (CURL 7.55 REQUIRED)
 add_library (vsag_agent SHARED oss_store.cpp)
 add_library (vsag::agent ALIAS vsag_agent)
 set_target_properties (vsag_agent PROPERTIES EXPORT_NAME agent CXX_VISIBILITY_PRESET default)
 target_link_libraries (vsag_agent
     PUBLIC vsag
-    PRIVATE vsag_agent_core OpenSSL::Crypto CURL::libcurl coverage_config)
+    PRIVATE vsag_agent_core CURL::libcurl coverage_config)
+if (NOT APPLE)
+    target_link_libraries (vsag_agent PRIVATE OpenSSL::Crypto)
+endif ()
 target_compile_options (vsag_agent PRIVATE -fno-fast-math)

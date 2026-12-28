@@ -120,7 +120,7 @@ vsag_error_destroy(vsag_error_t* error);
 void
 vsag_string_destroy(char* str);
 
-/* Personal agent. The host supplies object storage and optional embeddings. */
+/* Personal agent. Use native OSS or host-provided object storage. */
 
 typedef struct VsagAgent vsag_agent_t;
 
@@ -165,6 +165,21 @@ vsag_agent_create(const char* options,
                   vsag_agent_callback_fn callback,
                   void* user_data,
                   vsag_agent_t** out_agent);
+
+/**
+ * Create an agent using the same OSS client as the C++ API. In addition to the options
+ * above, supply an "oss" object with bucket, region and optional prefix and endpoint.
+ * Credentials come from OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET and OSS_SESSION_TOKEN
+ * (optional) in the environment. Never put credentials in the options.
+ *
+ * Only embed and warning use the callback. It may be NULL when embed is false.
+ * Keep the callback and user_data alive until vsag_agent_destroy returns.
+ */
+vsag_error_t*
+vsag_agent_create_oss(const char* options,
+                      vsag_agent_callback_fn callback,
+                      void* user_data,
+                      vsag_agent_t** out_agent);
 
 /**
  * The JSON request selects op=add_batch, upsert, get, list, delete, search, search_vector,

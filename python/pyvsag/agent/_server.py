@@ -205,7 +205,7 @@ def main(argv=None, *, prog="pyvsag agent"):
         print(f"{prog} requires {exc.args[0]}", file=sys.stderr)
         return 2
     except Exception:
-        # SDK credential errors and HTTP configuration errors can include secrets.
+        # Keep credentials and HTTP configuration out of logs.
         print(f"{prog} received an invalid OSS, log or embedding configuration", file=sys.stderr)
         return 2
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)

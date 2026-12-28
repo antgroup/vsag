@@ -13,6 +13,7 @@ common_pkgs=(
     liblapacke-dev
     libomp-20-dev
     libopenblas-dev
+    libssl-dev
     liburing-dev
     make
     ninja-build

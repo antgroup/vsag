@@ -168,7 +168,7 @@ number(const Json& input, const char* key, uint64_t fallback) {
 }
 
 vsag::PersonAgentOptions
-options_from(const Json& input, const std::shared_ptr<HostStore>& store) {
+options_from(const Json& input, const std::shared_ptr<HostStore>& host) {
     vsag::PersonAgentOptions options;
     options.user_id = input.value("user_id", options.user_id);
     options.agent_id = input.value("agent_id", options.agent_id);
@@ -178,11 +178,28 @@ options_from(const Json& input, const std::shared_ptr<HostStore>& store) {
     options.compact_after_segments =
         number(input, "compact_after_segments", options.compact_after_segments);
     if (input.value("embed", false)) {
-        options.embed = [store](const std::string& text) { return store->Embed(text); };
+        if (!host) {
+            throw std::invalid_argument("Embedding requires a host callback");
+        }
+        options.embed = [host](const std::string& text) { return host->Embed(text); };
         options.defer_text_index = true;
     }
-    options.warning = [store](const std::string& message) { store->Warn(message); };
+    if (host) {
+        options.warning = [host](const std::string& message) { host->Warn(message); };
+    }
     return options;
+}
+
+vsag::OSSConfig
+oss_from(const Json& location) {
+    vsag::OSSConfig config;
+    config.bucket = location.at("bucket").get<std::string>();
+    config.region = location.at("region").get<std::string>();
+    config.prefix = location.value("prefix", config.prefix);
+    if (location.contains("endpoint") && !location.at("endpoint").is_null()) {
+        config.endpoint = location.at("endpoint").get<std::string>();
+    }
+    return config;
 }
 
 Json
@@ -299,6 +316,33 @@ execute(vsag::PersonAgent& agent,
     throw std::invalid_argument("Unknown agent operation");
 }
 
+vsag_error_t*
+create_agent(const char* options,
+             vsag_agent_callback_fn callback,
+             void* user_data,
+             vsag_agent_t** out_agent,
+             bool native_oss) {
+    return vsag::c_api::guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_agent != nullptr, "out_agent is NULL");
+        *out_agent = nullptr;
+        VSAG_REQUIRE(options != nullptr, "Missing agent options");
+        VSAG_REQUIRE(native_oss || callback != nullptr, "Missing storage callback");
+        try {
+            const auto input = Json::parse(options);
+            auto host = callback ? std::make_shared<HostStore>(callback, user_data) : nullptr;
+            auto config = options_from(input, host);
+            std::shared_ptr<vsag::AgentStore> store = host;
+            if (native_oss) {
+                store = vsag::CreateOSSStore(oss_from(input.at("oss")));
+            }
+            *out_agent = new VsagAgent{vsag::PersonAgent(std::move(store), std::move(config))};
+            return nullptr;
+        } catch (const Json::exception&) {
+            return vsag::c_api::invalid_argument("Invalid agent configuration");
+        }
+    });
+}
+
 }  // namespace
 
 vsag_error_t*
@@ -306,19 +350,15 @@ vsag_agent_create(const char* options,
                   vsag_agent_callback_fn callback,
                   void* user_data,
                   vsag_agent_t** out_agent) {
-    return vsag::c_api::guarded([&]() -> vsag_error_t* {
-        VSAG_REQUIRE(out_agent != nullptr, "out_agent is NULL");
-        *out_agent = nullptr;
-        VSAG_REQUIRE(options != nullptr && callback != nullptr, "Missing options or callback");
-        try {
-            auto store = std::make_shared<HostStore>(callback, user_data);
-            auto config = options_from(Json::parse(options), store);
-            *out_agent = new VsagAgent{vsag::PersonAgent(store, std::move(config))};
-            return nullptr;
-        } catch (const Json::exception&) {
-            return vsag::c_api::invalid_argument("Invalid agent configuration");
-        }
-    });
+    return create_agent(options, callback, user_data, out_agent, false);
+}
+
+vsag_error_t*
+vsag_agent_create_oss(const char* options,
+                      vsag_agent_callback_fn callback,
+                      void* user_data,
+                      vsag_agent_t** out_agent) {
+    return create_agent(options, callback, user_data, out_agent, true);
 }
 
 vsag_error_t*

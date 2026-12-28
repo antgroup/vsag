@@ -2,8 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <curl/curl.h>
+
+#ifdef VSAG_OSS_LAZY_LOAD
+#include <dlfcn.h>
+#endif
+
+#ifdef __APPLE__
+#include <CommonCrypto/CommonHMAC.h>
+#else
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -16,10 +25,99 @@
 #include <string_view>
 
 #include "encoding.h"
+#include "utils/util_functions.h"
 #include "vsag/person_agent.h"
 
 namespace vsag {
 namespace {
+
+#ifdef VSAG_OSS_LAZY_LOAD
+// Resolve the versioned system libraries lazily. Keep each handle for the
+// lifetime of its function table, including cleanup of thread-local clients.
+class Library {
+public:
+    explicit Library(const char* name, const char* fallback = nullptr)
+        : handle_(dlopen(name, RTLD_NOW | RTLD_LOCAL)) {
+        if (!handle_ && fallback != nullptr) {
+            handle_.reset(dlopen(fallback, RTLD_NOW | RTLD_LOCAL));
+        }
+        if (!handle_) {
+            const auto libraries =
+                fallback == nullptr ? std::string(name) : std::string(name) + " or " + fallback;
+            throw std::runtime_error("OSS requires " + libraries + ". Install the system library.");
+        }
+    }
+
+    template <typename Function>
+    Function
+    Lookup(const char* name) const {
+        auto* address = dlsym(handle_.get(), name);
+        if (address == nullptr) {
+            throw std::runtime_error(std::string("OSS library is missing ") + name);
+        }
+        return reinterpret_cast<Function>(address);
+    }
+
+private:
+    struct Close {
+        void
+        operator()(void* handle) const noexcept {
+            dlclose(handle);
+        }
+    };
+    std::unique_ptr<void, Close> handle_;
+};
+
+#define VSAG_OSS_API(symbol) library.Lookup<decltype(&(symbol))>(#symbol)
+#else
+#define VSAG_OSS_API(symbol) (&(symbol))
+#endif
+
+struct CurlApi {
+#ifdef VSAG_OSS_LAZY_LOAD
+#ifdef __APPLE__
+    Library library{"/usr/lib/libcurl.4.dylib"};
+#else
+    Library library{"libcurl.so.4"};
+#endif
+#endif
+    decltype(&curl_global_init) global_init = VSAG_OSS_API(curl_global_init);
+    decltype(&curl_version_info) version = VSAG_OSS_API(curl_version_info);
+    decltype(&curl_easy_init) init = VSAG_OSS_API(curl_easy_init);
+    decltype(&curl_easy_cleanup) cleanup = VSAG_OSS_API(curl_easy_cleanup);
+    decltype(&curl_easy_reset) reset = VSAG_OSS_API(curl_easy_reset);
+    decltype(&curl_slist_append) append = VSAG_OSS_API(curl_slist_append);
+    decltype(&curl_slist_free_all) free_list = VSAG_OSS_API(curl_slist_free_all);
+    decltype(&curl_easy_setopt) setopt = VSAG_OSS_API(curl_easy_setopt);
+    decltype(&curl_easy_perform) perform = VSAG_OSS_API(curl_easy_perform);
+    decltype(&curl_easy_getinfo) getinfo = VSAG_OSS_API(curl_easy_getinfo);
+    decltype(&curl_easy_strerror) error = VSAG_OSS_API(curl_easy_strerror);
+};
+
+const CurlApi&
+curl_api() {
+    static const CurlApi api;
+    return api;
+}
+
+#ifndef __APPLE__
+struct CryptoApi {
+#ifdef VSAG_OSS_LAZY_LOAD
+    Library library{"libcrypto.so.3", "libcrypto.so.1.1"};
+#endif
+    decltype(&HMAC) hmac = VSAG_OSS_API(HMAC);
+    decltype(&EVP_sha256) sha256 = VSAG_OSS_API(EVP_sha256);
+    decltype(&EVP_md5) md5 = VSAG_OSS_API(EVP_md5);
+    decltype(&EVP_Digest) digest = VSAG_OSS_API(EVP_Digest);
+};
+
+const CryptoApi&
+crypto_api() {
+    static const CryptoApi api;
+    return api;
+}
+#endif
+#undef VSAG_OSS_API
 
 std::string
 credential(const char* name, bool required = true) {
@@ -72,29 +170,44 @@ encode_path(std::string_view path) {
 std::string
 hmac_sha256(const std::string& key, const std::string& input) {
     std::string bytes(32, '\0');
-    if (HMAC(EVP_sha256(),
-             key.data(),
-             static_cast<int>(key.size()),
-             reinterpret_cast<const unsigned char*>(input.data()),
-             input.size(),
-             reinterpret_cast<unsigned char*>(bytes.data()),
-             nullptr) == nullptr) {
+#ifdef __APPLE__
+    CCHmac(kCCHmacAlgSHA256, key.data(), key.size(), input.data(), input.size(), bytes.data());
+#else
+    const auto& crypto = crypto_api();
+    if (key.size() > std::numeric_limits<int>::max() ||
+        crypto.hmac(crypto.sha256(),
+                    key.data(),
+                    static_cast<int>(key.size()),
+                    reinterpret_cast<const unsigned char*>(input.data()),
+                    input.size(),
+                    reinterpret_cast<unsigned char*>(bytes.data()),
+                    nullptr) == nullptr) {
         throw std::runtime_error("OSS signing failed");
     }
+#endif
     return bytes;
 }
 
 // OSS V4 requires UNSIGNED-PAYLOAD. Sign Content-MD5 so the service checks the bytes.
 std::string
 content_md5(const std::string& body) {
-    unsigned char digest[EVP_MAX_MD_SIZE];
+#ifdef __APPLE__
+    return base64_encode(agent::oss_md5(body));
+#else
+    const auto& crypto = crypto_api();
+    std::string digest(16, '\0');
     unsigned int length = 0;
-    unsigned char encoded[4 * EVP_MAX_MD_SIZE + 1];
-    if (EVP_Digest(body.data(), body.size(), digest, &length, EVP_md5(), nullptr) != 1 ||
-        EVP_EncodeBlock(encoded, digest, static_cast<int>(length)) != 24) {
+    if (crypto.digest(body.data(),
+                      body.size(),
+                      reinterpret_cast<unsigned char*>(digest.data()),
+                      &length,
+                      crypto.md5(),
+                      nullptr) != 1 ||
+        length != digest.size()) {
         throw std::runtime_error("OSS upload checksum failed");
     }
-    return {reinterpret_cast<const char*>(encoded), 24};
+    return base64_encode(digest);
+#endif
 }
 
 using Headers = std::map<std::string, std::string>;
@@ -202,8 +315,23 @@ receive_header(char* data, size_t size, size_t count, void* target) noexcept {
 void
 check_curl(CURLcode result) {
     if (result != CURLE_OK) {
-        throw std::runtime_error(std::string("OSS request failed: ") + curl_easy_strerror(result));
+        throw std::runtime_error(std::string("OSS request failed: ") + curl_api().error(result));
     }
+}
+
+void
+initialize_transport() {
+    const auto& curl = curl_api();
+    static const auto status = curl.global_init(CURL_GLOBAL_DEFAULT);
+    check_curl(status);
+    static const auto* version = curl.version(CURLVERSION_FIRST);
+    if (version == nullptr || version->version_num < 0x073700 ||
+        (version->features & CURL_VERSION_SSL) == 0) {
+        throw std::runtime_error("OSS requires libcurl 7.55 or later with TLS support");
+    }
+#ifndef __APPLE__
+    static_cast<void>(crypto_api());
+#endif
 }
 
 Response
@@ -213,18 +341,19 @@ send(const std::string& url,
      const std::string* body,
      bool loopback) {
     // Reuse connections on each thread without sharing a curl handle with the worker.
-    thread_local std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(),
-                                                                            curl_easy_cleanup);
+    const auto& curl = curl_api();
+    thread_local std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl.init(),
+                                                                            curl.cleanup);
     CURL* client = handle.get();
     if (client == nullptr) {
         throw std::runtime_error("OSS HTTP initialization failed");
     }
-    curl_easy_reset(client);
-    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> list(nullptr, curl_slist_free_all);
+    curl.reset(client);
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> list(nullptr, curl.free_list);
     for (const auto& [name, value] : headers) {
         std::string line = name;
         line.append(": ").append(value);
-        auto* next = curl_slist_append(list.get(), line.c_str());
+        auto* next = curl.append(list.get(), line.c_str());
         if (next == nullptr) {
             throw std::bad_alloc();
         }
@@ -233,29 +362,32 @@ send(const std::string& url,
         }
     }
     Response response;
-    check_curl(curl_easy_setopt(client, CURLOPT_URL, url.c_str()));
-    check_curl(curl_easy_setopt(client, CURLOPT_CUSTOMREQUEST, method.c_str()));
-    check_curl(curl_easy_setopt(client, CURLOPT_HTTPHEADER, list.get()));
-    check_curl(curl_easy_setopt(client, CURLOPT_NOSIGNAL, 1L));
-    check_curl(curl_easy_setopt(client, CURLOPT_CONNECTTIMEOUT, 10L));
-    check_curl(curl_easy_setopt(client, CURLOPT_TIMEOUT, 120L));
-    check_curl(curl_easy_setopt(client, CURLOPT_WRITEFUNCTION, receive_body));
-    check_curl(curl_easy_setopt(client, CURLOPT_WRITEDATA, &response));
-    check_curl(curl_easy_setopt(client, CURLOPT_HEADERFUNCTION, receive_header));
-    check_curl(curl_easy_setopt(client, CURLOPT_HEADERDATA, &response));
+    check_curl(curl.setopt(client, CURLOPT_URL, url.c_str()));
+    check_curl(curl.setopt(client, CURLOPT_CUSTOMREQUEST, method.c_str()));
+    check_curl(curl.setopt(client, CURLOPT_HTTPHEADER, list.get()));
+    check_curl(curl.setopt(client, CURLOPT_NOSIGNAL, 1L));
+    check_curl(curl.setopt(client, CURLOPT_SSL_VERIFYPEER, 1L));
+    check_curl(curl.setopt(client, CURLOPT_SSL_VERIFYHOST, 2L));
+    check_curl(curl.setopt(client, CURLOPT_FOLLOWLOCATION, 0L));
+    check_curl(curl.setopt(client, CURLOPT_CONNECTTIMEOUT, 10L));
+    check_curl(curl.setopt(client, CURLOPT_TIMEOUT, 120L));
+    check_curl(curl.setopt(client, CURLOPT_WRITEFUNCTION, receive_body));
+    check_curl(curl.setopt(client, CURLOPT_WRITEDATA, &response));
+    check_curl(curl.setopt(client, CURLOPT_HEADERFUNCTION, receive_header));
+    check_curl(curl.setopt(client, CURLOPT_HEADERDATA, &response));
     if (loopback) {
-        check_curl(curl_easy_setopt(client, CURLOPT_PROXY, ""));
+        check_curl(curl.setopt(client, CURLOPT_PROXY, ""));
     }
     if (method == "HEAD") {
-        check_curl(curl_easy_setopt(client, CURLOPT_NOBODY, 1L));
+        check_curl(curl.setopt(client, CURLOPT_NOBODY, 1L));
     } else if (body != nullptr) {
-        check_curl(curl_easy_setopt(
+        check_curl(curl.setopt(
             client, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body->size())));
-        check_curl(curl_easy_setopt(client, CURLOPT_POSTFIELDS, body->data()));
+        check_curl(curl.setopt(client, CURLOPT_POSTFIELDS, body->data()));
     }
-    check_curl(curl_easy_perform(client));
-    check_curl(curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &response.status));
-    check_curl(curl_easy_getinfo(client, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &response.length));
+    check_curl(curl.perform(client));
+    check_curl(curl.getinfo(client, CURLINFO_RESPONSE_CODE, &response.status));
+    check_curl(curl.getinfo(client, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &response.length));
     return response;
 }
 
@@ -290,8 +422,7 @@ public:
         }
         credential("OSS_ACCESS_KEY_ID");
         credential("OSS_ACCESS_KEY_SECRET");
-        static const auto status = curl_global_init(CURL_GLOBAL_DEFAULT);
-        check_curl(status);
+        initialize_transport();
     }
 
     std::optional<uint64_t>

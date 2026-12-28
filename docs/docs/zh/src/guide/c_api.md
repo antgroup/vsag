@@ -190,7 +190,7 @@ run_hgraph_demo(const float* vectors, const int64_t* ids, int64_t count, const f
 
 [个人 Agent 记忆](../scenarios/person_agent.md) 使用以下 C ABI。从旧版 v3 动态库升级时，请同步更新头文件和动态库。
 
-1. 调用 `vsag_agent_create(options, callback, user_data, &agent)`。JSON 参数指定集合标识、分段阈值及可选的 `embed` 开关。宿主通过 `vsag_agent_callback_fn` 提供对象存储操作和可选的文本嵌入。响应函数会同步复制传入的字节。回调可能在后台线程上执行，请勿在回调中再次调用同一个 Agent。
+1. 使用阿里云 OSS 时调用 `vsag_agent_create_oss(options, callback, user_data, &agent)`。最简配置为 `{"oss":{"bucket":"my-private-bucket","region":"cn-hangzhou"}}`，可在 `oss` 内指定 `prefix` 和 `endpoint`。按 [OSS 指南](../scenarios/person_agent.md) 设置凭据环境变量。原生客户端负责签名和所有对象操作，回调仅接收 `embed` 和 `warning`。关闭 `embed` 时可传入空回调。如果宿主自行提供存储，使用 `vsag_agent_create` 和头文件中声明的对象回调。两种构造方式共用集合和日志参数。响应函数会同步复制传入的字节。回调可能在后台线程上执行，请勿在回调中再次调用同一个 Agent。
 2. 调用 `vsag_agent_call(agent, request, vectors, rows, dim, &json)`。例如，`{"op":"add_batch","ids":["a","b"],"texts":["tea",null],"metadatas":["{}","{}"]}` 对应两行按行优先排列的 FP32 向量。缓冲区需保持有效直至调用返回。只有 `add_batch` 和 `search_vector` 需要向量缓冲区，其他操作传入 `NULL, 0, 0`。每条元数据和检索过滤条件 `where` 均使用 JSON 对象字符串。
 3. 使用 `vsag_string_destroy` 释放成功返回的 JSON 结果。若回调失败，可在 `vsag_error_destroy` 前调用 `vsag_agent_callback_tag` 读取宿主提供的错误标识。回调和上下文需保持有效，直至 `vsag_agent_destroy(agent)` 等待后台任务完成并返回。
 

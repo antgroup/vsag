@@ -1,18 +1,64 @@
 # Copyright 2026 The VSAG Authors. All Rights Reserved.
 # Licensed under the Apache License, Version 2.0.
 
-"""Exercise SDK signing, serialization and exception handling without cloud access."""
+"""Exercise native OSS signing, recovery and errors over real loopback HTTP."""
 
-import io
+import importlib.util
 import sys
-from email.utils import formatdate
+from pathlib import Path
 from threading import Event
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from pyvsag.agent._oss import AppendConflict, OSSConfig, OSSStore
+from pyvsag._lib import ffi, lib
+from pyvsag.agent import OSSConfig, PersonAgent, WriteConflict
+
+
+@pytest.fixture(scope="module")
+def stub():
+    path = Path(__file__).resolve().parents[1] / "agent" / "oss_stub.py"
+    spec = importlib.util.spec_from_file_location("oss_stub", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def credentials(monkeypatch):
+    monkeypatch.setenv("OSS_ACCESS_KEY_ID", "test-id")
+    monkeypatch.setenv("OSS_ACCESS_KEY_SECRET", "test-secret")
+    monkeypatch.setenv("OSS_SESSION_TOKEN", "test-token")
+    monkeypatch.setitem(sys.modules, "alibabacloud_oss_v2", None)
+
+
+@pytest.fixture
+def bucket(stub, credentials):
+    state = SimpleNamespace(intercept=None)
+
+    def intercept(request, key, data):
+        if state.intercept:
+            return state.intercept(request, key, data)
+
+    with stub.bucket("test-token", intercept=intercept) as (endpoint, objects, requests):
+        state.config = OSSConfig("test-bucket", "cn-hangzhou", "agents/茶 +%/", endpoint)
+        state.objects, state.requests = objects, requests
+        yield state
+
+
+@pytest.fixture
+def app_client(bucket):
+    pytest.importorskip("httpx")
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from pyvsag.agent import create_app
+
+    def start(embed, **kwargs):
+        return TestClient(create_app(PersonAgent(embed, bucket.config, **kwargs)))
+
+    return start
 
 
 @pytest.mark.parametrize("invalid", [
@@ -25,133 +71,85 @@ def test_invalid_location(invalid):
         OSSConfig(**{**args, **invalid})
 
 
-def test_missing_sdk(monkeypatch):
-    monkeypatch.setitem(sys.modules, "alibabacloud_oss_v2", None)
-    with pytest.raises(ImportError, match=r"pyvsag\[agent\]"):
-        OSSStore(OSSConfig("test-bucket", "cn-hangzhou"))
+def test_rejects_cleartext_outside_loopback(credentials):
+    with pytest.raises(ValueError):
+        PersonAgent(oss=OSSConfig("test-bucket", "cn-hangzhou", endpoint="http://oss.example"))
 
 
-@pytest.fixture
-def transport(monkeypatch):
-    pytest.importorskip("alibabacloud_oss_v2")
-    import requests
-
-    monkeypatch.setenv("OSS_ACCESS_KEY_ID", "test-id")
-    monkeypatch.setenv("OSS_ACCESS_KEY_SECRET", "test-secret")
-    monkeypatch.setenv("OSS_SESSION_TOKEN", "test-token")
-    send = Mock()
-    monkeypatch.setattr(requests.Session, "send", send)
-    return send
-
-
-@pytest.fixture
-def store(transport):
-    return OSSStore(OSSConfig("test-bucket", "cn-hangzhou", "agents/demo/", "https://oss.example"))
-
-
-def response(status, body=b"", **headers):
-    import requests
-
-    result = requests.Response()
-    result.status_code = status
-    result.raw = io.BytesIO(body)
-    result.headers["Date"] = formatdate(usegmt=True)
-    result.headers["Content-Length"] = str(len(body))
-    result.headers.update(headers)
-    return result
+def test_signer_matches_reference_signature(stub):
+    # Known answer from Alibaba Cloud OSS SDK V2 for b"a\0b" and the test credentials.
+    request = SimpleNamespace(
+        command="POST", path="/test-bucket/agents/%E8%8C%B6%20%2B%25/events?append&position=3",
+        headers={
+            "content-type": "application/octet-stream", "content-md5": "cDUPYCe843E/a3ZHMIQwmw==",
+            "x-oss-content-sha256": "UNSIGNED-PAYLOAD", "x-oss-date": "20250203T040506Z",
+            "x-oss-security-token": "test-token",
+            "Authorization": "OSS4-HMAC-SHA256 Credential=test-id/20250203/cn-hangzhou/oss/"
+                             "aliyun_v4_request,Signature="
+                             "6c5c0ca6568a5d41dba606aa96aec076382e8d9533bf90544bdc0219a5abf172",
+        },
+    )
+    key = "agents/茶 +%/events"
+    assert stub.signed(request, key)
+    assert not stub.signed(request, key + "x")
+    request.path = request.path.replace("position=3", "position=4")
+    assert not stub.signed(request, key)
 
 
-def error(status, code):
-    return response(status, f"<Error><Code>{code}</Code></Error>".encode())
+def test_oss_uses_native_transport_without_python_sdk(bucket):
+    callbacks, operations = [], []
+    create = lib.vsag_agent_create_oss
+
+    def observe(options, callback, context, out):
+        @ffi.callback("vsag_agent_callback_fn")
+        def trace(user_data, op, *args):
+            operations.append(ffi.string(op))
+            return callback(user_data, op, *args)
+
+        callbacks.append(trace)  # The native worker may invoke it after construction.
+        return create(options, trace, context, out)
+
+    def reject_cache(request, key, data):
+        if request.command == "PUT" and key.endswith("/index.vsag"):
+            return request.error(403, "AccessDenied")
+
+    with patch.object(lib, "vsag_agent_create_oss", side_effect=observe) as opened:
+        agent = PersonAgent(lambda text: [1, 0], bucket.config)
+        saved = agent.upsert("绿茶", id="tea")
+        assert agent.compact()
+        bucket.intercept = reject_cache
+        with pytest.warns(RuntimeWarning, match="VSAG snapshot"):
+            assert agent.search("tea") == [dict(saved, score=1.0)]
+            with pytest.raises(RuntimeError, match="VSAG snapshot"):
+                agent.wait_for_background(timeout=10)
+        assert PersonAgent(oss=bucket.config).list() == [saved]
+        assert opened.call_count == 2
+        assert operations == [b"embed", b"embed", b"warning"]
 
 
-@pytest.fixture
-def bucket(transport):
-    objects = {}
-    appendable = set()
-    reads = []
-
-    def send(request, **kwargs):
-        url = urlsplit(request.url)
-        key = url.path
-        if request.method == "DELETE":
-            objects.pop(key, None)
-            appendable.discard(key)
-            return response(204)
-        if request.method == "POST":
-            if key in objects and key not in appendable:
-                return error(409, "ObjectNotAppendable")
-            old = objects.get(key, b"")
-            if int(parse_qs(url.query)["position"][0]) != len(old):
-                return error(409, "PositionNotEqualToLength")
-            appendable.add(key)
-            objects[key] = old + request.body
-            return response(200, **{"x-oss-next-append-position": str(len(objects[key]))})
-        if request.method == "PUT":
-            # The SDK can stream a PUT through its CRC-checking iterator.
-            appendable.discard(key)
-            objects[key] = request.body if isinstance(request.body, bytes) else b"".join(request.body)
-            return response(200)
-        if request.method == "GET":
-            reads.append((key, request.headers.get("Range")))
-        if key not in objects:
-            return error(404, "NoSuchKey")
-        data = objects[key]
-        if request.method == "HEAD":
-            return response(200, **{"Content-Length": str(len(data))})
-        assert request.method == "GET"
-        if "Range" in request.headers:
-            start, suffix = request.headers["Range"].removeprefix("bytes=").split("-")
-            offset = int(start) if start else max(0, len(data) - int(suffix))
-            if offset >= len(data):
-                return error(416, "InvalidRange")
-            headers = {"Content-Range": f"bytes {offset}-{len(data) - 1}/{len(data)}"}
-            return response(206, data[offset:], **headers)
-        return response(200, data)
-
-    transport.side_effect = send
-    return objects, reads
-
-
-@pytest.fixture
-def app_client(bucket):
-    pytest.importorskip("httpx")
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-    from pyvsag.agent import PersonAgent, create_app
-
-    location = OSSConfig("test-bucket", "cn-hangzhou")
-
-    def start(embed, **kwargs):
-        return TestClient(create_app(PersonAgent(embed, location, **kwargs)))
-
-    return start
-
-
-def assert_index_loaded_once(transport):
-    methods = [call.args[0].method for call in transport.call_args_list
-               if urlsplit(call.args[0].url).path.endswith("/index.vsag")]
+def assert_index_loaded_once(bucket):
+    methods = [method for method, key, _ in bucket.requests if key.endswith("/index.vsag")]
     assert methods == ["GET"]  # A rebuild would schedule a PUT before shutdown.
 
 
-def test_http_recovery_with_sdk_and_native_index(app_client, transport):
-    """Start a second app with only the objects uploaded through the real SDK."""
+def test_http_recovery_with_native_index(app_client, bucket):
+    """Start a second app with only the objects uploaded by the first client."""
     embed = Mock(return_value=[1, 2])
     with app_client(embed) as client:
         saved = client.post("/memories", json={"text": "绿茶"}).json()
         assert client.post("/search", json={"query": "tea"}).json()[0]["id"] == saved["id"]
 
     embed.reset_mock()
-    transport.reset_mock()
+    bucket.requests.clear()
     with app_client(embed) as client:
         assert client.get("/memories").json() == [saved]
         assert client.post("/search", json={"query": "drink"}).json()[0]["text"] == "绿茶"
     embed.assert_called_once_with("drink")
-    assert_index_loaded_once(transport)
+    assert_index_loaded_once(bucket)
 
 
-def test_vector_only_http_builds_index_before_first_search(app_client, bucket, transport):
-    objects, _ = bucket
+def test_vector_only_http_builds_index_before_first_search(app_client, bucket):
+    objects = bucket.objects
     with app_client(None, segment_events=2, compact_after_segments=1) as client:
         first = client.post("/memories", json={"vector": [1, 0]}).raise_for_status().json()
         second = client.post("/memories", json={
@@ -163,18 +161,18 @@ def test_vector_only_http_builds_index_before_first_search(app_client, bucket, t
 
     # Neither a text embedding service nor a warmup search is needed for persistence.
     assert any(key.endswith("/index.vsag") for key in objects)
-    transport.reset_mock()
+    bucket.requests.clear()
     with app_client(None) as client:
         assert client.get("/memories").json() == [second, first]
         query = {"vector": [1, 0], "k": 1}
         assert client.post("/search", json=query).json() == [dict(first, score=1.0)]
         query["where"] = {"kind": "tea"}
         assert client.post("/search", json=query).json() == [dict(second, score=0.0)]
-    assert_index_loaded_once(transport)
+    assert_index_loaded_once(bucket)
 
 
-def test_http_batch_saves_requests_and_survives_retry(app_client, transport):
-    """Count signed SDK requests after shutdown drains background index writes."""
+def test_http_batch_saves_requests_and_survives_retry(app_client, bucket):
+    """Count signed OSS requests after shutdown drains background index writes."""
     embed = Mock(side_effect=AssertionError("unexpected embedding"))
     path = "/memories/batch"
     body = {
@@ -189,36 +187,35 @@ def test_http_batch_saves_requests_and_survives_retry(app_client, transport):
         assert [row["text"] for row in saved] == body["texts"]
         assert [row["metadata"] for row in saved] == [item or {} for item in body["metadatas"]]
 
-    batch = [call.args[0] for call in transport.call_args_list]
-    append, = (request for request in batch if request.method == "POST")
-    assert urlsplit(append.url).path.endswith("/events")
-    assert "append" in parse_qs(urlsplit(append.url).query, keep_blank_values=True)
-    assert not any(request.method == "HEAD" for request in batch)
-    assert sum(request.method == "PUT" for request in batch) == 1
+    batch = bucket.requests.copy()
+    append, = (key for method, key, _ in batch if method == "POST")
+    assert append.endswith("/events")
+    assert not any(method == "HEAD" for method, _, _ in batch)
+    assert sum(method == "PUT" for method, _, _ in batch) == 1
 
-    transport.reset_mock()
+    bucket.requests.clear()
     with app_client(None) as restarted:
         assert restarted.get("/memories").json() == saved[::-1]
         assert restarted.post(path, json=body).json() == saved
         query = {"vector": [0, 1], "k": 1, "where": {"kind": "drink"}}
         assert restarted.post("/search", json=query).json() == [dict(saved[1], score=1.0)]
-    assert all(call.args[0].method in ("HEAD", "GET") for call in transport.call_args_list)
+    assert all(method in ("HEAD", "GET") for method, _, _ in bucket.requests)
 
-    transport.reset_mock()
+    bucket.requests.clear()
     with app_client(embed, agent_id="individual") as client:
         for i, vector in enumerate(body["vectors"]):
             client.post("/memories", json={
                 "vector": vector, "id": body["ids"][i],
                 "text": body["texts"][i], "metadata": body["metadatas"][i],
             }).raise_for_status()
-    singles = [call.args[0] for call in transport.call_args_list]
-    assert sum(request.method == "POST" for request in singles) == len(saved)
-    assert sum(request.method == "HEAD" for request in singles) == len(saved) - 1
+    singles = [method for method, _, _ in bucket.requests]
+    assert singles.count("POST") == len(saved)
+    assert singles.count("HEAD") == len(saved) - 1
     assert len(batch) < len(singles)
     embed.assert_not_called()
 
 
-def test_http_rejects_entire_invalid_batch_before_append(app_client, transport):
+def test_http_rejects_entire_invalid_batch_before_append(app_client, bucket):
     with app_client(None) as client:
         for invalid in (
             {"vectors": []}, {"vectors": [[1, 0], []]}, {"vectors": [[1, 0], [0, 1, 2]]},
@@ -229,11 +226,11 @@ def test_http_rejects_entire_invalid_batch_before_append(app_client, transport):
             result = client.post("/memories/batch", json=body)
             assert result.status_code == 422 and "private" not in result.text
         assert client.get("/memories").json() == []
-    assert all(call.args[0].method in ("HEAD", "GET") for call in transport.call_args_list)
+    assert all(method in ("HEAD", "GET") for method, _, _ in bucket.requests)
 
 
 def test_http_recovery_after_two_compactions(app_client, bucket):
-    objects, reads = bucket
+    objects = bucket.objects
     vectors = {"绿茶": [1, 0], "coffee": [0, 1], "milk": [-1, 0], "tea": [1, 0]}
     with app_client(vectors.__getitem__, segment_events=1, compact_after_segments=2) as client:
         def save(memory_id, text):
@@ -256,28 +253,27 @@ def test_http_recovery_after_two_compactions(app_client, bucket):
     segments = {key for key in objects if "/segments/" in key}
     assert len(objects[manifest]) == 2 * 65
     assert len(segments) == 2  # One sealed segment and its empty successor.
-    reads.clear()
+    bucket.requests.clear()
     embed = Mock(side_effect=vectors.__getitem__)
     with app_client(embed) as client:
         assert client.get("/memories").json() == [third, second, first]
+        reads = [(key, span) for method, key, span in bucket.requests if method == "GET"]
         assert reads[:2] == [(manifest, "bytes=-65"), (latest, None)]
         assert len(reads) == 4 and {key for key, _ in reads[2:]} == segments
         assert client.post("/search", json={"query": "tea", "k": 1}).json()[0]["id"] == "keep"
     embed.assert_called_once_with("tea")
 
 
-def test_http_writes_continue_during_manifest_publish(app_client, transport):
+def test_http_writes_continue_during_manifest_publish(app_client, bucket):
     started, release, expired = Event(), Event(), Event()
-    send = transport.side_effect
 
-    def stall_manifest(request, **kwargs):
-        if request.method == "POST" and urlsplit(request.url).path.endswith("/manifest"):
+    def stall_manifest(request, key, data):
+        if request.command == "POST" and key.endswith("/manifest"):
             started.set()
             if not release.wait(10):
                 expired.set()
-        return send(request, **kwargs)
 
-    transport.side_effect = stall_manifest
+    bucket.intercept = stall_manifest
     embed = Mock(return_value=[1, 0])
     with app_client(embed, segment_events=1, compact_after_segments=1) as client:
         try:
@@ -297,24 +293,20 @@ def test_http_writes_continue_during_manifest_publish(app_client, transport):
     assert embed.call_count == 2
 
 
-def test_first_segment_retired_between_head_and_range(bucket, transport):
-    from pyvsag.agent import PersonAgent
-
-    config = OSSConfig("test-bucket", "cn-hangzhou")
-    a, b = (PersonAgent(lambda text: [1, 0], config) for _ in range(2))
+def test_first_segment_retired_between_head_and_range(bucket):
+    a, b = (PersonAgent(lambda text: [1, 0], bucket.config) for _ in range(2))
     a.upsert("one", id="one")
     assert b.get("one")
     a.upsert("two", id="two")
-    send = transport.side_effect
 
-    def race(request, **kwargs):
-        if request.method == "GET" and "Range" in request.headers:
-            transport.side_effect = send
+    def race(request, key, data):
+        if request.command == "GET" and key.endswith("/events") and "Range" in request.headers:
+            bucket.intercept = None
             assert a.compact()
-        return send(request, **kwargs)
 
-    transport.side_effect = race
+    bucket.intercept = race
     assert [row["id"] for row in b.list()] == ["two", "one"]
+    assert bucket.intercept is None
 
 
 def test_writer_to_retired_first_segment_gets_conflict(app_client):
@@ -329,135 +321,204 @@ def test_writer_to_retired_first_segment_gets_conflict(app_client):
             assert [row["text"] for row in delayed.get("/memories").json()] == ["winner"]
 
 
-def test_default_location_and_credentials(transport, monkeypatch):
-    import alibabacloud_oss_v2 as oss
-
+def test_default_location_and_credentials(stub, credentials, monkeypatch):
     monkeypatch.delenv("OSS_SESSION_TOKEN")
-    config = OSSConfig("test-bucket", "cn-hangzhou")
-    transport.return_value = error(404, "NoSuchKey")
-    assert OSSStore(config).get("events") is None
-    req = transport.call_args.args[0]
-    assert req.url == "https://test-bucket.oss-cn-hangzhou.aliyuncs.com/vsag-person-agent/events"
-    assert "x-oss-security-token" not in req.headers
+    with stub.bucket() as (endpoint, _, requests):
+        config = OSSConfig("test-bucket", "cn-hangzhou", endpoint=endpoint)
+        assert PersonAgent(oss=config).list() == []
+        assert all(key.startswith("vsag-person-agent/") for _, key, _ in requests)
+        assert [key.split("/")[-1] for _, key, _ in requests] == ["manifest", "events"]
     monkeypatch.delenv("OSS_ACCESS_KEY_SECRET")
-    with pytest.raises(oss.exceptions.CredentialsEmptyError):
-        OSSStore(config)
+    with pytest.raises(ValueError, match="OSS_ACCESS_KEY_SECRET"):
+        PersonAgent(oss=OSSConfig("test-bucket", "cn-hangzhou"))
 
 
-def test_reads_and_writes(store, transport):
-    transport.side_effect = [
-        response(200),
-        response(200, **{"x-oss-next-append-position": "6"}),
-        response(200, **{"Content-Length": "6"}),
-        response(200, b"abcdef"),
-        response(206, b"def", **{"Content-Range": "bytes 3-5/6"}),
-    ]
-    store.put("cache", b"index")
-    store.append("log", 3, b"def")
-    assert store.size("log") == 6
-    assert store.get("log") == b"abcdef"
-    assert store.get("log", 3) == b"def"
-    put, append, head, full, tail = [call.args[0] for call in transport.call_args_list]
-    assert put.method == "PUT" and put.url == "https://test-bucket.oss.example/agents/demo/cache"
-    assert put.headers["x-oss-security-token"] == "test-token"
-    assert "Credential=test-id/" in put.headers["Authorization"]
-    assert append.method == "POST" and append.body == b"def"
-    assert urlsplit(append.url).path == "/agents/demo/log"
-    assert parse_qs(urlsplit(append.url).query, keep_blank_values=True) == {
-        "append": [""], "position": ["3"]
-    }
-    assert head.method == "HEAD"
-    assert full.method == "GET" and "Range" not in full.headers
-    assert tail.headers["Range"] == "bytes=3-"
-    assert tail.headers["x-oss-range-behavior"] == "standard"
+def test_reads_and_writes(bucket):
+    uploads = []
+
+    def inspect(request, key, data):
+        assert request.path.startswith("/test-bucket/agents/%E8%8C%B6%20%2B%25/")
+        if request.command in ("POST", "PUT"):
+            assert request.headers["Content-MD5"]
+            assert request.headers["Content-Type"] == "application/octet-stream"
+            uploads.append((key, parse_qs(urlsplit(request.path).query, keep_blank_values=True), data))
+
+    bucket.intercept = inspect
+    writer = PersonAgent(lambda text: [1, 0], bucket.config)
+    first = writer.upsert("tea", id="one")
+    reader = PersonAgent(oss=bucket.config)
+    assert reader.list() == [first]
+    events, query, body = uploads[0]
+    assert events.endswith("/events") and query == {"append": [""], "position": ["0"]}
+    second = writer.upsert("coffee", id="two")
+    assert uploads[1][1] == {"append": [""], "position": [str(len(body))]}
+    bucket.requests.clear()
+    assert reader.list() == [second, first]
+    assert bucket.requests == [("HEAD", events, None), ("GET", events, f"bytes={len(body)}-")]
+    assert reader.search_vector([1, 0])
+    reader.wait_for_background(timeout=10)
+    assert uploads[-1][0].endswith("/index.vsag")
 
 
-def test_only_missing_keys_are_empty(store, transport):
-    import alibabacloud_oss_v2 as oss
+@pytest.mark.parametrize("status, code", [(404, "NoSuchBucket"), (404, None), (403, "AccessDenied")])
+def test_only_missing_keys_are_empty(bucket, status, code):
+    assert PersonAgent(oss=bucket.config).list() == []
+    writer = PersonAgent(lambda text: [1, 0], bucket.config)
+    writer.upsert("tea", id="one")
 
-    transport.side_effect = [
-        response(404), error(404, "NoSuchKey"),
-        response(404), error(404, "NoSuchBucket"),
-        response(403),
-    ]
-    assert store.size("log") is None
-    with pytest.raises(oss.exceptions.OperationError, match="NoSuchBucket"):
-        store.size("log")
-    with pytest.raises(oss.exceptions.OperationError):
-        store.size("log")
+    def error(request, key, data):
+        if key.endswith("/events"):
+            return request.error(status, code) if code else request.reply(status)
 
-
-def test_position_and_type_changes_are_conflicts(store, transport):
-    import alibabacloud_oss_v2 as oss
-
-    transport.side_effect = [
-        error(409, "PositionNotEqualToLength"), error(409, "ObjectNotAppendable"),
-        error(409, "FileImmutable"), response(200, **{"x-oss-next-append-position": "2"}),
-    ]
-    with pytest.raises(AppendConflict):
-        store.append("log", 0, b"abc")
-    with pytest.raises(AppendConflict):
-        store.append("log", 0, b"abc")
-    with pytest.raises(oss.exceptions.OperationError, match="FileImmutable"):
-        store.append("log", 0, b"abc")
-    with pytest.raises(OSError, match="append position"):
-        store.append("log", 0, b"abc")
+    bucket.intercept = error
+    bucket.requests.clear()
+    with pytest.raises(RuntimeError, match=str(status)):
+        writer.list()
+    methods = [method for method, _, _ in bucket.requests]
+    assert methods == (["HEAD", "GET"] if status == 404 else ["HEAD"])
+    with pytest.raises(RuntimeError, match=str(status)):
+        PersonAgent(oss=bucket.config).list()
 
 
-@pytest.mark.parametrize("status, headers", [
-    (200, {}), (206, {"Content-Range": "bytes 1-3/4"}),
-    (206, {"Content-Range": "bytes 3-5/7"}), (206, {"Content-Length": "4"}),
+@pytest.mark.parametrize("code", ["PositionNotEqualToLength", "ObjectNotAppendable", "FileImmutable"])
+def test_position_and_type_changes_are_conflicts(bucket, code):
+    def conflict(request, key, data):
+        if request.command == "POST":
+            return request.error(409, code)
+
+    bucket.intercept = conflict
+    agent = PersonAgent(oss=bucket.config)
+    with pytest.raises(RuntimeError) as exc:
+        agent.add([1, 0], id="tea")
+    if code == "FileImmutable":
+        assert not isinstance(exc.value, WriteConflict)
+        assert "409" in str(exc.value)
+    else:
+        assert isinstance(exc.value, WriteConflict)
+    assert not bucket.objects
+
+
+@pytest.mark.parametrize("ack", ["missing", "wrong", "duplicate"])
+@pytest.mark.parametrize("committed", [True, False])
+def test_batch_ack_failure_requires_confirmation_of_entire_append(bucket, ack, committed):
+    agent = PersonAgent(lambda text: [1, 0], bucket.config)
+    first = agent.upsert("first", id="one")
+    events, = bucket.objects
+    before = bucket.objects[events]
+
+    def bad_ack(request, key, data):
+        if request.command == "POST" and key == events:
+            assert data.count(b"\n") == 2
+            if committed:
+                bucket.objects[key] += data
+            headers = {}
+            if ack != "missing":
+                headers["x-oss-next-append-position"] = "0"
+            if ack == "duplicate":
+                headers["X-Oss-Next-Append-Position"] = str(len(before) + len(data))
+            return request.reply(200, **headers)
+
+    bucket.intercept = bad_ack
+    batch = [[0, 1], [1, 0]]
+    ids = ["two", "three"]
+    if committed:
+        second, third = agent.add_batch(batch, ids)
+        agent.wait_for_background(timeout=10)
+        expected = [third, second, first]
+    else:
+        with pytest.raises(RuntimeError, match="OSS"):
+            agent.add_batch(batch, ids)
+        expected = [first]
+    assert ("GET", events, f"bytes={len(before)}-") in bucket.requests
+    assert PersonAgent(oss=bucket.config).list() == expected
+
+
+@pytest.mark.parametrize("defect", ["ignored", "wrong-start", "wrong-total", "truncated"])
+def test_rejects_ignored_or_incomplete_range(bucket, defect):
+    writer = PersonAgent(lambda text: [1, 0], bucket.config)
+    first = writer.upsert("first", id="one")
+    reader = PersonAgent(oss=bucket.config)
+    assert reader.list() == [first]
+    events, = bucket.objects
+    offset = len(bucket.objects[events])
+    second = writer.upsert("second", id="two")
+    payload = bucket.objects[events][offset:]
+    total = offset + len(payload)
+
+    def broken_range(request, key, data):
+        if request.command == "GET" and key == events:
+            assert request.headers["Range"] == f"bytes={offset}-"
+            start = offset + int(defect == "wrong-start")
+            size = total + int(defect == "wrong-total")
+            return request.reply(200 if defect == "ignored" else 206, payload, **{
+                "Content-Range": f"bytes {start}-{total - 1}/{size}",
+                "Content-Length": len(payload) + int(defect == "truncated"),
+            })
+
+    bucket.intercept = broken_range
+    with pytest.raises(RuntimeError, match="OSS"):
+        reader.list()
+    bucket.intercept = None
+    assert reader.list() == [second, first]
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_tail_returns_latest_manifest_entry_in_one_get(bucket, count):
+    agent = PersonAgent(lambda text: [1, 0], bucket.config)
+    for i in range(count):
+        agent.upsert("tea", id=str(i))
+        assert agent.compact()
+    manifest, = (key for key in bucket.objects if key.endswith("/manifest"))
+    assert len(bucket.objects[manifest]) == 65 * count
+    bucket.requests.clear()
+    assert len(PersonAgent(oss=bucket.config).list()) == count
+    assert bucket.requests[0] == ("GET", manifest, "bytes=-65")
+    assert sum(key == manifest for _, key, _ in bucket.requests) == 1
+
+
+@pytest.mark.parametrize("status, length, headers", [
+    (200, 65, {}),
+    (206, 65, {}),
+    (206, 64, {"Content-Range": "bytes 0-63/64"}),
+    (206, 65, {"Content-Range": "bytes 1-65/67"}),
+    (206, 65, {"Content-Range": "bytes 1-66/67"}),
+    (206, 64, {"Content-Range": "bytes 0-64/65", "Content-Length": "65"}),
+    (404, 0, {}),
 ])
-def test_rejects_ignored_or_incomplete_range(store, transport, status, headers):
-    transport.return_value = response(status, b"def", **headers)
-    with pytest.raises(OSError):
-        store.get("log", 3)
+def test_rejects_invalid_suffix(bucket, status, length, headers):
+    def broken_suffix(request, key, data):
+        assert request.headers["Range"] == "bytes=-65"
+        if status == 404:
+            return request.error(status, "NoSuchBucket")
+        return request.reply(status, b"a" * (length - 1) + b"\n", **headers)
+
+    bucket.intercept = broken_suffix
+    with pytest.raises(RuntimeError, match="OSS (HTTP|content|request|response)"):
+        PersonAgent(oss=bucket.config).list()
+    assert len(bucket.requests) == 1
 
 
-def test_tail_returns_suffix_and_size_in_one_get(store, transport):
-    import alibabacloud_oss_v2 as oss
+@pytest.mark.parametrize("missing", [True, False])
+def test_delete_is_idempotent_and_reports_permission_errors(bucket, missing):
+    agent = PersonAgent(lambda text: [1, 0], bucket.config)
+    first = agent.upsert("tea", id="one")
+    assert agent.compact()
+    old, = (key for key in bucket.objects if "/snapshots/" in key)
+    second = agent.upsert("coffee", id="two")
 
-    transport.side_effect = [
-        response(206, b"def", **{"Content-Range": "bytes 3-5/6"}),
-        response(206, b"abc", **{"Content-Range": "bytes 0-2/3"}),
-        error(404, "NoSuchKey"),
-        error(404, "NoSuchBucket"),
-    ]
-    assert store.tail("manifest", 3) == (b"def", 6)
-    assert transport.call_count == 1
-    req = transport.call_args.args[0]
-    assert req.method == "GET" and urlsplit(req.url).path == "/agents/demo/manifest"
-    assert req.headers["Range"] == "bytes=-3"
-    assert req.headers["x-oss-range-behavior"] == "standard"
-    assert store.tail("manifest", 3) == (b"abc", 3)
-    assert store.tail("manifest", 3) is None
-    with pytest.raises(oss.exceptions.OperationError, match="NoSuchBucket"):
-        store.tail("manifest", 3)
-    with pytest.raises(ValueError):
-        store.tail("manifest", 0)
+    def race(request, key, data):
+        if request.command == "DELETE" and key == old:
+            if missing:
+                bucket.objects.pop(key)
+            else:
+                return request.error(403, "AccessDenied")
 
-
-@pytest.mark.parametrize("status, body, headers", [
-    (200, b"abc", {}),
-    (206, b"abc", {}),
-    (206, b"ab", {"Content-Range": "bytes 0-1/2"}),
-    (206, b"abc", {"Content-Range": "bytes 2-4/6"}),
-    (206, b"abc", {"Content-Range": "bytes 2-5/6"}),
-    (206, b"ab", {"Content-Range": "bytes 3-5/6", "Content-Length": "3"}),
-])
-def test_rejects_invalid_suffix(store, transport, status, body, headers):
-    transport.return_value = response(status, body, **headers)
-    with pytest.raises(OSError):
-        store.tail("manifest", 3)
-
-
-def test_delete_is_idempotent_and_reports_permission_errors(store, transport):
-    import alibabacloud_oss_v2 as oss
-
-    transport.side_effect = [response(204), error(404, "NoSuchKey"), error(403, "AccessDenied")]
-    store.delete("old")
-    req = transport.call_args.args[0]
-    assert req.method == "DELETE" and urlsplit(req.url).path == "/agents/demo/old"
-    store.delete("old")
-    with pytest.raises(oss.exceptions.OperationError, match="AccessDenied"):
-        store.delete("old")
+    bucket.intercept = race
+    if missing:
+        assert agent.compact()
+    else:
+        with pytest.warns(RuntimeWarning, match="retire"):
+            assert agent.compact()
+    assert ("DELETE", old, None) in bucket.requests
+    assert (old not in bucket.objects) is missing
+    assert PersonAgent(oss=bucket.config).list() == [second, first]

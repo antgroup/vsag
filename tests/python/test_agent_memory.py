@@ -1,7 +1,7 @@
 # Copyright 2026 The VSAG Authors. All Rights Reserved.
 # Licensed under the Apache License, Version 2.0.
 
-"""Use real VSAG indexes. Replace only the remote object store and embedding service."""
+"""Inject a faultable in-memory store via the custom-store C ABI for journal tests."""
 
 import json
 import multiprocessing
@@ -16,9 +16,62 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-from pyvsag._lib import lib
+from pyvsag._lib import ffi, lib
 from pyvsag.agent import AgentInputError, OSSConfig, PersonAgent, WriteConflict
-from pyvsag.agent._oss import AppendConflict
+from pyvsag.agent import _native
+
+
+class AppendConflict(Exception):
+    pass
+
+
+@contextmanager
+def host_store(store):
+    """Use the C ABI for host-provided storage only in these fault-injection tests."""
+    forward = _native._callback
+
+    @ffi.callback("vsag_agent_callback_fn", error=-1)
+    def callback(context, operation, key, offset, data, length, reply, target):
+        op = ffi.string(operation)
+        if op in (b"embed", b"warning"):
+            return forward(context, operation, key, offset, data, length, reply, target)
+        key = ffi.string(key).decode()
+        host = ffi.from_handle(context)
+        host.local.in_callback = True
+        try:
+            if op == b"size":
+                size = store.size(key)
+                if size is None:
+                    return 1
+                reply(target, ffi.NULL, 0, size)
+            elif op in (b"get", b"tail"):
+                result = store.get(key, offset) if op == b"get" else store.tail(key, offset)
+                if result is None:
+                    return 1
+                value, total = (result, 0) if op == b"get" else result
+                reply(target, ffi.from_buffer(value), len(value), total)
+            elif op == b"append":
+                store.append(key, offset, ffi.buffer(data, length)[:])
+            elif op == b"put":
+                store.put(key, ffi.buffer(data, length)[:])
+            elif op == b"delete":
+                store.delete(key)
+            else:
+                raise AssertionError(op)
+            return 0
+        except AppendConflict:
+            return 3
+        except BaseException as exc:
+            reply(target, ffi.NULL, 0, host.record_failure(exc))
+            return -1
+        finally:
+            del host.local.in_callback
+
+    with (
+        patch.object(_native, "_callback", callback),
+        patch.object(lib, "vsag_agent_create_oss", lib.vsag_agent_create),
+    ):
+        yield
 
 
 class Store:
@@ -58,10 +111,9 @@ class Store:
 @pytest.fixture
 def store(monkeypatch):
     store = Store()
-    monkeypatch.setattr("pyvsag.agent._memory.OSSStore", lambda config: store)
     factory = create
     # Drain even short-lived clients before pytest restores patched methods.
-    with ExitStack() as pending:
+    with host_store(store), ExitStack() as pending:
         def tracked_create(*args, **kwargs):
             agent = factory(*args, **kwargs)
             pending.callback(agent.wait_for_background, timeout=10)
@@ -130,7 +182,7 @@ def _write_until_killed(objects, published, ready):
         Event().wait()
 
     store.append = stall_manifest
-    with patch("pyvsag.agent._memory.OSSStore", return_value=store):
+    with host_store(store):
         writer = create(segment_events=4, compact_after_segments=1)
         writer.upsert("milk", id="one")
         writer.add([0, 1], id="obsolete")
@@ -157,7 +209,7 @@ def _blocked_shutdown():
         print("index uploaded", flush=True)
 
     store.put = upload
-    with patch("pyvsag.agent._memory.OSSStore", return_value=store):
+    with host_store(store):
         writer = create(vector_only=True)
         writer.add([1, 0], id="one")
         assert blocked.wait(timeout=10)
@@ -630,7 +682,7 @@ def test_python_calls_native_agent_for_writes_recovery_and_search(store):
     # Spy on the ABI itself. Each method must enter C++ even when the process
     # has already seen the same collection through a different client.
     with (
-        patch.object(lib, "vsag_agent_create", wraps=lib.vsag_agent_create) as opened,
+        patch.object(lib, "vsag_agent_create_oss", wraps=lib.vsag_agent_create_oss) as opened,
         patch.object(lib, "vsag_agent_call", wraps=lib.vsag_agent_call) as dispatched,
     ):
         def native(method, *args, **kwargs):

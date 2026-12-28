@@ -9,11 +9,13 @@ languages: cpp, python
 
 Use `pyvsag.agent.PersonAgent` to store and search a small personal collection in Alibaba Cloud OSS. Add precomputed vectors directly or supply a Python embedding function or an HTTP endpoint for text. VSAG manages IDs, timestamps, vectors, the index and restart recovery. You do not need a local database or an explicit save step.
 
-The Python API and HTTP server use the same C++ `vsag::PersonAgent` as the native client. Python handles your embedding callback and the OSS SDK. The C++ engine confirms writes, rotates segments, publishes snapshots, replays changes and maintains the index. A batch crosses the binding once as a contiguous FP32 matrix with its aligned columns.
+The Python API and HTTP server use the same C++ `vsag::PersonAgent` as the native client. The native OSS client signs requests and reads and writes objects directly. Only embeddings and warnings call back into Python. The C++ engine confirms writes, rotates segments, publishes snapshots, replays changes and maintains the index. A batch crosses the binding once as a contiguous FP32 matrix with its aligned columns.
 
 ## Quick start
 
-Install a wheel that includes the `agent` extra. For a [source build](../guide/pyvsag.md#build-from-source), run `make pyvsag` first and install the wheel from `wheelhouse/` with the extra.
+Install `pyvsag` for the Python API. Use `pyvsag[agent]` for the HTTP service shown below. Neither requires the Alibaba Cloud Python SDK.
+
+On macOS the client uses system libcurl and CommonCrypto. On Linux it loads libcurl 7.55+ with TLS (`libcurl.so.4`) and OpenSSL (`libcrypto.so.3` or `libcrypto.so.1.1`) when opening OSS. Install the corresponding runtime libraries and CA certificates if your image lacks them. A [source build](../guide/pyvsag.md#build-from-source) needs the development headers. Run `make pyvsag` and install the wheel from `wheelhouse/`.
 
 The wheel includes the engine in `libvsag_c`. The `ENABLE_PERSON_AGENT` option is only needed to build the standalone C++ client. When upgrading, install the wheel and its bundled library together. If you set `PYVSAG_LIBRARY`, point it at the matching build. Existing Python calls and segmented OSS data work without conversion. Keep the same collection settings. Create a new `PersonAgent` in each child process after a fork.
 
@@ -26,7 +28,7 @@ export EMBEDDING_MODEL=my-embedding-model
 pyvsag agent --port 8000
 ```
 
-Set `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET` in the process environment. Include `OSS_SESSION_TOKEN` for STS credentials. Use a private prefix with `oss:GetObject` and `oss:PutObject` permissions and support for [AppendObject](https://help.aliyun.com/en/oss/developer-reference/appendobject). The SDK derives the endpoint from the region. Override it with `OSS_ENDPOINT` when needed. Grant `oss:DeleteObject` on this prefix for cleanup of retired segments and snapshots.
+Set `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET` in the process environment. Include `OSS_SESSION_TOKEN` for STS credentials. Use a private prefix with `oss:GetObject` and `oss:PutObject` permissions and support for [AppendObject](https://help.aliyun.com/en/oss/developer-reference/appendobject). The native client derives the endpoint from the region. To override it, use `OSSConfig.endpoint` in Python or `OSS_ENDPOINT` for the CLI. Use HTTPS for remote endpoints. Plain HTTP is limited to `localhost` and `127.0.0.1`. Grant `oss:DeleteObject` on this prefix for cleanup of retired segments and snapshots.
 
 The service sends `{"model":"my-embedding-model","input":"text"}` to the configured URL and reads `data[0].embedding` from the JSON response. Set `EMBEDDING_API_KEY` if the endpoint requires a bearer token. The service sends text and queries to that endpoint. Credentials stay outside the persisted data.
 
@@ -104,7 +106,7 @@ curl -fsS http://127.0.0.1:8000/memories/batch \
 
 ## Native C++ API
 
-Install the development files for libcurl 7.55+ and OpenSSL. Enable the optional `ENABLE_PERSON_AGENT` build from the VSAG source directory. The native client connects directly to OSS and runs without Python or a local HTTP service.
+Install the development files for libcurl 7.55+ and, on Linux, OpenSSL. Enable the optional `ENABLE_PERSON_AGENT` build from the VSAG source directory. The native client connects directly to OSS and runs without Python or a local HTTP service.
 
 ```bash
 cmake -S . -B build-agent -DENABLE_PERSON_AGENT=ON -DENABLE_EXAMPLES=ON

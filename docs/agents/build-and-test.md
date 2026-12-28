@@ -32,18 +32,23 @@ Prefer these targets over invoking `cmake` directly so behavior matches CI.
 `make pyvsag` writes the wheel to `wheelhouse/`; install it into a clean virtual environment before
 running `tests/python`. See the [pyvsag guide](../docs/en/src/guide/pyvsag.md).
 
-For OSS agent changes, install the built wheel with the `[agent]` extra to exercise the
-SDK and HTTP tests. Run `python -m pytest tests/python/test_agent_*.py`. No cloud credentials are needed.
-The wheel links the shared PersonAgent implementation into `libvsag_c` with
-`ENABLE_PYBINDS=ON`. It uses the Python SDK for OSS requests. The standalone
-`ENABLE_PERSON_AGENT` target is optional. The Linux C ABI build uses a pinned
+For OSS agent changes, run `python -m pytest tests/python/test_agent_*.py` with the
+installed wheel and the `[agent]` HTTP dependencies. The base wheel includes the
+native OSS client. No Python OSS SDK or cloud credentials are needed. Loopback tests
+verify signed requests, ranges, acknowledgement handling and concurrent publication.
+
+With `ENABLE_PYBINDS=ON`, the wheel and C archive build the native client into
+`libvsag_c`. Install libcurl 7.55+ development files and, on Linux, OpenSSL development
+files before building. The Linux client loads `libcurl.so.4` and `libcrypto.so.3`
+or `libcrypto.so.1.1` when opening an OSS agent. macOS supplies both HTTP and signing
+through system libraries. The Linux C ABI build uses a pinned
 `lonesha256` archive for checksums. An offline build can set
 `VSAG_THIRDPARTY_LONESHA256` to its local `file://` URL.
 The suite includes raw CFFI validation, recovery of Python-generated snapshots
 and process termination during pending maintenance.
 
-To validate the optional native agent, install the libcurl and OpenSSL development files.
-Use a Python environment with the built `pyvsag[agent]` wheel for the loopback tests.
+To validate the optional standalone C++ agent, use a Python environment with the built
+`pyvsag` wheel for the loopback tests.
 The interoperability test exits the C++ writer without flushing, then alternates
 Python and C++ checkpoints and verifies recovery in both directions.
 
