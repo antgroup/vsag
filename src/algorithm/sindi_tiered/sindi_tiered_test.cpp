@@ -788,8 +788,8 @@ TEST_CASE("Tiered reranks in memory using the full query", "[ut][SindiTiered]") 
     const auto coarse =
         index->KnnSearch(q, 1, R"({"query_prune_ratio":0.5,"rerank_candidates":0})").value();
     REQUIRE(coarse->GetIds()[0] == 17);
-    const auto full =
-        index->KnnSearch(q, 1, R"({"query_prune_ratio":0.5,"n_candidate":2})").value();
+    const std::string pruned = R"({"query_prune_ratio":0.5,"n_candidate":2})";
+    const auto full = index->KnnSearch(q, 1, pruned).value();
     REQUIRE(full->GetIds()[0] == labels[1]);
     REQUIRE(std::abs(full->GetDistances()[0] + 0.75F) < 0.01F);
     // The winning document only clears the threshold with the unpruned query.
@@ -825,6 +825,14 @@ TEST_CASE("Tiered reranks in memory using the full query", "[ut][SindiTiered]") 
         auto plain = make_tiered({{"adaptive", true}}).value();
         REQUIRE(!plain->Deserialize(binary).has_value());
         REQUIRE(plain->GetNumElements() == 0);
+        REQUIRE(plain->Build(base).has_value());
+        // Identical JSON must resolve the default rerank depth for each index.
+        REQUIRE(index->KnnSearch(q, 1, pruned).value()->GetIds()[0] == labels[1]);
+        REQUIRE(plain->KnnSearch(q, 1, pruned).value()->GetIds()[0] == labels[0]);
+        REQUIRE(index->KnnSearch(q, 1, pruned).value()->GetIds()[0] == labels[1]);
+        const std::string explicit_depth = R"({"rerank_candidates":2})";
+        REQUIRE(index->KnnSearch(q, 1, explicit_depth).has_value());
+        REQUIRE_FALSE(plain->KnnSearch(q, 1, explicit_depth).has_value());
         opts["memory_budget"] = 16;
         auto small = make_tiered(opts).value();
         REQUIRE(!small->Build(base).has_value());
@@ -1317,6 +1325,32 @@ TEST_CASE("Tiered scores duplicate hits once across a full and a partial window"
     REQUIRE(filter->calls == width + 1);
     REQUIRE(limited->GetDim() == width);
     REQUIRE(std::equal(labels.begin() + 1, labels.begin() + width + 1, limited->GetIds()));
+}
+
+TEST_CASE("Tiered sparse windows reset head and middle scores", "[ut][SindiTiered]") {
+    const uint32_t width = GENERATE(4096U, 8192U);
+    auto index = make_tiered({{"window_size", width}, {"head_size", 1}, {"middle_end", 3}}).value();
+    std::vector<SparseVector> docs(8 * width + 2);
+    std::vector<int64_t> labels(docs.size());
+    std::iota(labels.begin(), labels.end(), 0);
+    uint32_t terms[] = {7, 9, 11};
+    float weights[] = {1.0F, 0.25F, 2.0F, 0.75F, 0.5F};
+    // Local row zero is reused by two heads. Local row one is middle-only
+    // in the first window and receives a head and a middle in the last.
+    docs[0] = {1, terms, weights};
+    docs[1] = {1, terms, weights + 1};
+    docs[width] = {1, terms + 2, weights + 2};
+    docs.back() = {2, terms, weights + 3};
+    REQUIRE(index->Build(dataset(docs.data(), docs.size(), labels.data())).has_value());
+    float values[] = {1.0F, 1.0F, 1.0F};
+    SparseVector query{3, terms, values};
+    const auto hits = index->KnnSearch(dataset(&query), 4, "{}").value();
+    REQUIRE(hits->GetDim() == 3);
+    REQUIRE(hits->GetIds()[0] == labels[width]);
+    REQUIRE(hits->GetIds()[1] == labels.back());
+    REQUIRE(hits->GetIds()[2] == labels[0]);
+    REQUIRE(std::abs(hits->GetDistances()[0] + 1.0F) < 1e-5F);
+    REQUIRE(std::abs(hits->GetDistances()[1] + 0.25F) < 1e-5F);
 }
 
 TEST_CASE("Tiered adaptive windows are explicit or selected per block", "[ut][SindiTiered]") {

@@ -181,6 +181,7 @@ struct Run {
     const uint16_t* lengths;
     float scale;
     float bias;
+    std::array<float, 16> weights{};
 };
 
 // All search state belongs to one call. Only the terms present in the query
@@ -500,12 +501,27 @@ private:
         // the next stage will replace all scores and needs no tail table.
         const bool late = work.has_tail;
         const auto budget = late ? std::max(k, candidates) : k;
+        // Middle codes use at most four bits. Decode once per query term.
+        bool sparse = windows_ > 8;
+        for (auto& run : work.runs) {
+            for (unsigned c = 0; c < (1U << (16 - bits)); ++c) {
+                run.weights[c] = run.bias + c * run.scale;
+                sparse &= std::isfinite(run.weights[c]);
+            }
+        }
+        hits.reserve(std::min<uint64_t>(2ULL * budget, 2048));
         uint64_t calls = 0;
         float cutoff = 0;
         // Each nonzero head contribution is positive, so zero marks a new row.
         // One extra slot absorbs duplicate writes after a full window.
         alignas(64) std::array<float, width> scores;
         alignas(64) std::array<uint16_t, width + 1> active;
+        // Unseen rows stay at -infinity under finite middle contributions.
+        // Reset only active rows instead of writing 16/32 KiB per sparse window.
+        constexpr float unseen = -std::numeric_limits<float>::infinity();
+        if (sparse) {
+            scores.fill(unseen);
+        }
         for (uint32_t window = 0; window < windows_ && calls < limit; ++window) {
             if ((window & 31U) == 0) {
                 work.CheckDeadline();
@@ -517,7 +533,7 @@ private:
                     if (cursor.next == cursor.end || *cursor.next >= end) {
                         continue;
                     }
-                    if (used == 0) {
+                    if (!sparse && used == 0) {
                         scores.fill(0.0F);
                     }
                     while (cursor.next != cursor.end && *cursor.next < end) {
@@ -525,8 +541,14 @@ private:
                         const auto local = (entry >> head_bits) & mask;
                         auto add = [&](float contribution) {
                             active[used] = static_cast<uint16_t>(local);
-                            used += BitCast<uint32_t>(scores[local]) == 0;
-                            scores[local] += contribution;
+                            const auto prev = scores[local];
+                            if (sparse) {
+                                used += prev == unseen;
+                                scores[local] = std::max(0.0F, prev) + contribution;
+                            } else {
+                                used += BitCast<uint32_t>(prev) == 0;
+                                scores[local] += contribution;
+                            }
                         };
                         if constexpr (exceptional) {
                             if ((entry & head_mask) == 0) {
@@ -560,12 +582,15 @@ private:
                 }
                 for (uint32_t j = 0; j < size; ++j) {
                     const auto token = data[j];
-                    scores[token & mask] += run.bias + (token >> bits) * run.scale;
+                    scores[token & mask] += run.weights[token >> bits];
                 }
             }
             for (uint32_t j = 0; j < used && calls < limit; ++j) {
                 const auto local = active[j];
                 const auto score = scores[local];
+                if (sparse) {
+                    scores[local] = unseen;
+                }
                 if (score < cutoff || (work.finite_only && !std::isfinite(score))) {
                     continue;
                 }
@@ -588,9 +613,18 @@ private:
                         hits.push_back(hit);
                         std::push_heap(hits.begin(), hits.end());
                     } else if (hit < hits.front()) {
-                        std::pop_heap(hits.begin(), hits.end());
-                        hits.back() = hit;
-                        std::push_heap(hits.begin(), hits.end());
+                        // Replace the worst row in a single downward pass.
+                        size_t i = 0;
+                        while (2 * i + 1 < hits.size()) {
+                            size_t child = 2 * i + 1;
+                            if (child + 1 < hits.size() && hits[child] < hits[child + 1])
+                                ++child;
+                            if (!(hit < hits[child]))
+                                break;
+                            hits[i] = hits[child];
+                            i = child;
+                        }
+                        hits[i] = hit;
                     }
                     if (hits.size() == k) {
                         cutoff = hits.front().score;
@@ -648,20 +682,38 @@ private:
         work.heads.clear();
         work.outliers.clear();
         work.runs.clear();
+        const auto reserve = std::min<uint32_t>(query.len_, 64);
+        work.heads.reserve(reserve);
+        work.runs.reserve(reserve);
         work.hits.clear();
         // One lookup table per block. Tail tags and code widths are block-local.
         work.has_tail = false;
         work.lookup.clear();
+        if (keys_.size() <= 1)
+            return;
+        // Interleave four predecessor searches to overlap independent key loads.
+        // The last key is a sentinel. A term below the first key fails the
+        // equality test below, just like a missing term between two keys.
+        constexpr uint32_t lanes = 4;
+        std::array<const Key*, lanes> found;
         for (uint32_t j = 0; j < query.len_; ++j) {
+            if (j % lanes == 0) {
+                found.fill(keys_.data());
+                std::array<uint32_t, lanes> ids{};
+                std::copy_n(query.ids_ + j, std::min(lanes, query.len_ - j), ids.begin());
+                for (auto n = keys_.size() - 1; n > 1; n -= n / 2) {
+                    for (uint32_t i = 0; i < lanes; ++i) {
+                        const auto* mid = found[i] + n / 2;
+                        found[i] = mid->term <= ids[i] ? mid : found[i];
+                    }
+                }
+            }
             const float w = query.vals_[j];
             if (w == 0) {
                 continue;
             }
-            auto it = std::lower_bound(
-                keys_.begin(), keys_.end() - 1, query.ids_[j], [](const Key& key, uint32_t id) {
-                    return key.term < id;
-                });
-            if (it == keys_.end() - 1 || it->term != query.ids_[j]) {
+            const auto* it = found[j % lanes];
+            if (it->term != query.ids_[j]) {
                 continue;
             }
             const auto gain = it->scale * w;

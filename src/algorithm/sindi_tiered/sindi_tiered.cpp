@@ -217,6 +217,64 @@ read_weight(const JsonType& json, const char* key, float fallback, float upper =
     return value;
 }
 
+struct QueryOptions {
+    std::optional<float> threshold;
+    uint32_t candidates;
+    uint32_t rerank;
+    uint32_t callback_limit;
+    float prune;
+};
+
+QueryOptions
+read_query_options(const std::string& parameters, bool reorder, tiered::Scratch& work) {
+    // A query batch often repeats one parameter string. Keep only its validated
+    // options, never any query data or index-owned references. Default rerank
+    // depth and validation depend on use_reorder, even for identical JSON.
+    struct Cache {
+        std::string key;
+        QueryOptions options{};
+        bool reorder{false};
+        bool valid{false};
+    };
+    thread_local Cache cache;
+    if (cache.valid && cache.reorder == reorder && cache.key == parameters) {
+        return cache.options;
+    }
+    auto json = JsonType::Parse(parameters.empty() ? "{}" : parameters);
+    require_argument(json.IsObject(), "expected a search object");
+    const auto threshold = ParseSearchThresholdFromJson(json);
+    if (threshold) {
+        json.Erase(SEARCH_THRESHOLD);
+    }
+    const auto search = json.Contains(SindiTiered::NAME) ? json[SindiTiered::NAME] : json;
+    require_argument(search.IsObject(), "expected sindi_tiered search object");
+    check_keys(search,
+               {SPARSE_N_CANDIDATE,
+                SPARSE_FILTER_CALLBACK_LIMIT,
+                "rerank_candidates",
+                SPARSE_QUERY_PRUNE_RATIO,
+                SEARCH_MAX_TIME_COST_MS});
+    QueryOptions result;
+    result.threshold = threshold;
+    if (search.Contains(SEARCH_MAX_TIME_COST_MS)) {
+        const auto value = search[SEARCH_MAX_TIME_COST_MS];
+        require_argument(value.IsNumber(), "timeout_ms must be numeric");
+        const double ms = value.GetInnerJson()->get<double>();
+        require_argument(std::isfinite(ms) && ms >= 0, "invalid timeout_ms");
+        work.timer.emplace().SetThreshold(ms);
+    }
+    result.prune = read_weight(search, SPARSE_QUERY_PRUNE_RATIO, 0, 1.0F);
+    result.candidates = read_count(search, SPARSE_N_CANDIDATE, 1800);
+    require_argument(result.candidates > 0, "n_candidate must be positive");
+    result.callback_limit = read_count(search, SPARSE_FILTER_CALLBACK_LIMIT, 0);
+    result.rerank = read_count(search, "rerank_candidates", reorder ? result.candidates : 0);
+    require_argument(result.rerank == 0 || reorder, "rerank_candidates requires use_reorder");
+    if (parameters.size() <= 512 && !work.timer) {
+        cache = {parameters, result, reorder, true};
+    }
+    return result;
+}
+
 void
 check_row(const SparseVector& v, std::vector<uint32_t>& tmp, float max_weight) {
     if (v.len_ == 0) {
@@ -642,33 +700,14 @@ SindiTiered::KnnSearch(const DatasetPtr& query,
     const auto& v = query->GetSparseVectors()[0];
     std::vector<uint32_t> tmp;
     check_row(v, tmp, std::numeric_limits<float>::max());
-    auto json = JsonType::Parse(parameters.empty() ? "{}" : parameters);
-    require_argument(json.IsObject(), "expected a search object");
-    const auto threshold = ParseSearchThresholdFromJson(json);
-    if (threshold) {
-        json.Erase(SEARCH_THRESHOLD);
-    }
-    const auto search = json.Contains(NAME) ? json[NAME] : json;
-    require_argument(search.IsObject(), "expected sindi_tiered search object");
-    check_keys(search,
-               {SPARSE_N_CANDIDATE,
-                SPARSE_FILTER_CALLBACK_LIMIT,
-                "rerank_candidates",
-                SPARSE_QUERY_PRUNE_RATIO,
-                SEARCH_MAX_TIME_COST_MS});
     tiered::Scratch work;
+    const auto options = read_query_options(parameters, params_->use_reorder, work);
+    const auto threshold = options.threshold;
     work.finite_only = threshold.has_value();
-    if (search.Contains(SEARCH_MAX_TIME_COST_MS)) {
-        const auto value = search[SEARCH_MAX_TIME_COST_MS];
-        require_argument(value.IsNumber(), "timeout_ms must be numeric");
-        const double ms = value.GetInnerJson()->get<double>();
-        require_argument(std::isfinite(ms) && ms >= 0, "invalid timeout_ms");
-        work.timer.emplace().SetThreshold(ms);
-    }
     // Only the in-memory tiers see the pruned query. Reranking uses the original query.
     auto coarse = v;
     std::vector<float> weights;
-    const auto prune = read_weight(search, SPARSE_QUERY_PRUNE_RATIO, 0, 1.0F);
+    const auto prune = options.prune;
     if (prune > 0 && v.len_ > 1) {
         Vector<std::pair<uint32_t, float>> ranked(allocator_);
         sort_sparse_vector(v, ranked);
@@ -682,15 +721,12 @@ SindiTiered::KnnSearch(const DatasetPtr& query,
         }
         coarse = {count, tmp.data(), weights.data()};
     }
-    const auto candidates = read_count(search, SPARSE_N_CANDIDATE, 1800);
-    require_argument(candidates > 0, "n_candidate must be positive");
-    uint64_t limit = read_count(search, SPARSE_FILTER_CALLBACK_LIMIT, 0);
+    const auto candidates = options.candidates;
+    uint64_t limit = options.callback_limit;
     if (!filter || limit == 0) {
         limit = std::numeric_limits<uint64_t>::max();
     }
-    const auto rerank =
-        read_count(search, "rerank_candidates", params_->use_reorder ? candidates : 0);
-    require_argument(rerank == 0 || params_->use_reorder, "rerank_candidates requires use_reorder");
+    const auto rerank = options.rerank;
     const auto count = static_cast<uint32_t>(std::min(k, GetNumElements()));
     const uint32_t depth =
         std::min(std::max(count, rerank), static_cast<uint32_t>(data_->labels.size()));
