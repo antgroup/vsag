@@ -27,10 +27,11 @@ languages: cpp, python
 | 倒排组织方式 | 按词项（term-first）聚合非空窗口，查询只读取命中词项的倒排链。 | 按窗口（window-first）组织并序列化全部词项列表。 |
 | 倒排 I/O（`term_io`） | 支持内存（`memory_io`）与磁盘读取（`buffer_io`、`mmap_io`、`async_io`、`reader_io`）。 | 仅支持常驻内存，不支持磁盘按词项按需读取。 |
 | 重排 I/O（`rerank_io`） | 支持内存（`block_memory_io`）与磁盘后端（`buffer_io`、`mmap_io`、`async_io`、`reader_io`）。 | 正排重排表仅常驻内存。 |
+| 内存与磁盘混合存储 | 支持[内存倒排与磁盘重排，或磁盘倒排与内存重排](../indexes/sindi_v2.md#内存与磁盘混合存储)。 | 倒排表和重排向量均常驻内存。 |
 | 序列化接口 | 同时支持 `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`。 | 同时支持 `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`。 |
 | Extra Info 负载 | 支持（`extra_info_size > 0`）。 | 不支持（设置 `extra_info_size > 0` 会返回 `INVALID_ARGUMENT`）。 |
 
-所有新接入业务均应选择 `"sindi_v2"`。`"sindi"` 仅用于在不重建索引的前提下加载历史存量快照；两者的持久化文件格式互不兼容，不能交叉加载。
+新建索引推荐使用 `"sindi_v2"`。迁移已有的 `"sindi"` 快照需要用原始稀疏向量重建索引，详见[迁移说明](../indexes/sindi_v2.md#从-sindi-迁移)。
 
 ## 最小可运行示例
 
@@ -219,7 +220,7 @@ main() {
 
 | 参数 | 类型 | 默认值 | 作用与调优建议 |
 | --- | --- | --- | --- |
-| `term_id_limit` | int | `1000000` | 词表 ID 上界，范围 `(0, 50000000]`；需大于最大词项 ID（`>= max_term_id + 1`）。 |
+| `term_id_limit` | int | `1000000` | 词表 ID 上界，范围 `(0, 50000000]`；应不小于最大词项 ID（`>= max_term_id`）。 |
 | `remap_term_ids` | bool | `false` | 将分布稀疏或哈希生成的 32 位外部词项 ID 紧凑重映射至 `term_id_limit` 以内。 |
 | `window_size` | int | `50000` | 单窗口文档数（`[10000, 60000]`），使窗口距离累加数组尽量驻留于 CPU 缓存。 |
 | `doc_prune_ratio` | float | `0.0` | 构建时按文档总权重裁掉尾部低权词项的比例（`[0.0, 1.0)`）。 |
@@ -244,7 +245,7 @@ main() {
 ## 常见约束
 
 - **严格要求 `"dtype": "sparse"` 与 `"metric_type": "ip"`**：`sindi_v2` 与 `sindi` 均拒绝 `l2`、`cosine` 以及稠密向量输入。用于 BM25 检索时，将文档侧 TF 权重写入底库向量、查询侧 IDF 权重写入查询向量即可。
-- **`dim` 不代表词表大小**：顶层 `dim` 在稀疏索引中可省略（默认 `4096`），不会限制词项 ID 上界。必须按实际词表设置 `term_id_limit >= max_term_id + 1`；若外部词项 ID 跨度大或来自哈希分词，请开启 `"remap_term_ids": true` 并确保去重后总词数不超过 `term_id_limit`。
+- **`dim` 不代表词表大小**：顶层 `dim` 在稀疏索引中可省略（默认 `4096`），不会限制词项 ID 上界。必须按实际词表设置 `term_id_limit >= max_term_id`；若外部词项 ID 跨度大或来自哈希分词，请开启 `"remap_term_ids": true` 并确保去重后总词数不超过 `term_id_limit`。
 - **词项 ID 必须非空、无重复且建议升序**：每条 `SparseVector`（或 CSR 行）需满足 `len_ >= 1` 且词项 ID 互不重复。空向量在 `Build`/`Add` 时会被记入 `failed_ids`，在查询时会直接报错；同一向量内的重复词项 ID 会破坏归并重排打分。写入前按 `ids_` 升序排列可省去编码阶段的逐向量排序开销。
 - **`term_io` 后端类型与快照隔离**：`term_io` 仅接受 `"memory_io"`、`"reader_io"`（默认）、`"buffer_io"`、`"mmap_io"` 或 `"async_io"`，传入 `"block_memory_io"` 会校验失败（`"block_memory_io"` 仅用于 `rerank_io`）。`"sindi"` 与 `"sindi_v2"` 的持久化文件格式互不通用。
 - **负距离与单查询契约**：由于返回距离为 `1 - inner_product`，未归一化权重在 `inner_product > 1` 时会产生负距离（越负越相似），但 `RangeSearch` 仍要求 `radius >= 0.0`。C++ `KnnSearch` 与 `RangeSearch` 要求单次传入单条查询（`query->NumElements(1)`）；`pyvsag` 的 `knn_search` 内部逐行执行批量 CSR 查询，并用 `id = -1` 与 `+inf` 补齐不足 `k` 的槽位（详见[查询模式](query_modes.md)）。
