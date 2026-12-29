@@ -1051,8 +1051,7 @@ vsag_error_t*
 vsag_index_build(vsag_index_t* index, const vsag_dataset_t* base) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view =
-            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
+        auto view = make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
         return to_error(index->index->Build(view.dataset));
     });
 }
@@ -1080,8 +1079,7 @@ vsag_index_build_with_failed_ids(vsag_index_t* index,
         VSAG_REQUIRE(out_failed_ids != nullptr, "out_failed_ids is NULL");
         *out_failed_ids = nullptr;
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view =
-            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
+        auto view = make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
         auto result = index->index->Build(view.dataset);
         if (not result.has_value()) {
             return make_error(result.error());
@@ -1099,8 +1097,7 @@ vsag_index_add_with_failed_ids(vsag_index_t* index,
         VSAG_REQUIRE(out_failed_ids != nullptr, "out_failed_ids is NULL");
         *out_failed_ids = nullptr;
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view =
-            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
+        auto view = make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
         auto result = index->index->Add(view.dataset);
         if (not result.has_value()) {
             return make_error(result.error());
@@ -1123,8 +1120,7 @@ vsag_error_t*
 vsag_index_add(vsag_index_t* index, const vsag_dataset_t* base, uint64_t* out_failed_count) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view =
-            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
+        auto view = make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
         auto added = index->index->Add(view.dataset);
         if (not added.has_value()) {
             return make_error(added.error());
@@ -1387,8 +1383,7 @@ vsag_index_calc_distances_by_ids(const vsag_index_t* index,
         VSAG_REQUIRE(index != nullptr, "index is NULL");
         VSAG_REQUIRE((ids != nullptr and out_distances != nullptr) or count == 0,
                      "ids or out_distances is NULL");
-        auto view =
-            make_view(query, true, false, false, is_multi_vector_index(index->index.get()));
+        auto view = make_view(query, true, false, false, is_multi_vector_index(index->index.get()));
         auto calculated =
             index->index->CalcDistancesById(view.dataset, ids, static_cast<int64_t>(count));
         if (not calculated.has_value()) {

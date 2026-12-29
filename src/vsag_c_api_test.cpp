@@ -2016,10 +2016,7 @@ TEST_CASE("vsag_c_api simq multi-vector parity and lifecycle", "[vsag_c_api][ut]
 
     // C API SIMQ index with identical data and parameters.
     auto c_index = make_index("simq", build_param.c_str());
-    auto make_mv = [&](int64_t n,
-                       const int64_t* ids,
-                       const uint64_t* offsets,
-                       const float* vecs) {
+    auto make_mv = [&](int64_t n, const int64_t* ids, const uint64_t* offsets, const float* vecs) {
         vsag_dataset_t* raw = nullptr;
         REQUIRE_OK(vsag_dataset_create(&raw));
         DatasetPtr ds(raw);
@@ -2050,8 +2047,8 @@ TEST_CASE("vsag_c_api simq multi-vector parity and lifecycle", "[vsag_c_api][ut]
 
     auto c_query = make_mv(1, nullptr, query_offsets.data(), query_tokens.data());
     vsag_search_result_t* c_res = nullptr;
-    REQUIRE_OK(vsag_index_knn_search(
-        c_index.get(), c_query.get(), 5, search_param, nullptr, &c_res));
+    REQUIRE_OK(
+        vsag_index_knn_search(c_index.get(), c_query.get(), 5, search_param, nullptr, &c_res));
     ResultPtr c_res_guard(c_res);
 
     REQUIRE(vsag_search_result_count(c_res) == cpp_res.value()->GetDim());
@@ -2068,8 +2065,8 @@ TEST_CASE("vsag_c_api simq multi-vector parity and lifecycle", "[vsag_c_api][ut]
     auto loaded = make_index("simq", build_param.c_str());
     REQUIRE_OK(vsag_index_deserialize_file(loaded.get(), path.c_str()));
     vsag_search_result_t* loaded_res = nullptr;
-    REQUIRE_OK(vsag_index_knn_search(
-        loaded.get(), c_query.get(), 5, search_param, nullptr, &loaded_res));
+    REQUIRE_OK(
+        vsag_index_knn_search(loaded.get(), c_query.get(), 5, search_param, nullptr, &loaded_res));
     ResultPtr loaded_guard(loaded_res);
     REQUIRE(vsag_search_result_count(loaded_res) == vsag_search_result_count(c_res));
     for (int64_t i = 0; i < vsag_search_result_count(loaded_res); ++i) {
@@ -2242,9 +2239,12 @@ TEST_CASE("vsag_c_api multi-vector validation and float16", "[vsag_c_api][ut]") 
     REQUIRE_OK(vsag_dataset_set_float16_multi_vectors(
         fp16_query.get(), fp16_query_offsets.data(), fp16_query_tokens.data()));
     vsag_search_result_t* res = nullptr;
-    REQUIRE_OK(vsag_index_knn_search(
-        fp16_index.get(), fp16_query.get(), 2, R"({"simq": {"coarse_k": 8, "rerank_k": 16}})",
-        nullptr, &res));
+    REQUIRE_OK(vsag_index_knn_search(fp16_index.get(),
+                                     fp16_query.get(),
+                                     2,
+                                     R"({"simq": {"coarse_k": 8, "rerank_k": 16}})",
+                                     nullptr,
+                                     &res));
     ResultPtr guard(res);
     REQUIRE(vsag_search_result_count(res) == 2);
     REQUIRE(vsag_search_result_ids(res)[0] == 1);
@@ -2258,9 +2258,12 @@ TEST_CASE("vsag_c_api multi-vector validation and float16", "[vsag_c_api][ut]") 
     REQUIRE(calc_dists[0] < calc_dists[1]);
 
     char* simq_analysis_raw = nullptr;
-    REQUIRE_OK(vsag_index_analyze_by_search(
-        fp16_index.get(), fp16_query.get(), 2, R"({"simq": {"coarse_k": 8, "rerank_k": 16}})",
-        nullptr, &simq_analysis_raw));
+    REQUIRE_OK(vsag_index_analyze_by_search(fp16_index.get(),
+                                            fp16_query.get(),
+                                            2,
+                                            R"({"simq": {"coarse_k": 8, "rerank_k": 16}})",
+                                            nullptr,
+                                            &simq_analysis_raw));
     auto simq_analysis = take_json(simq_analysis_raw);
     REQUIRE(simq_analysis["_analysis"]["index_type"].GetString() == "simq");
     REQUIRE(simq_analysis["result_count"].GetInt() == 2);
@@ -2334,9 +2337,12 @@ TEST_CASE("vsag_c_api multi-vector validation and float16", "[vsag_c_api][ut]") 
 
     // Original SIMQ index remains intact and searchable after rejected calls.
     vsag_search_result_t* post_res = nullptr;
-    REQUIRE_OK(vsag_index_knn_search(
-        fp16_index.get(), fp16_query.get(), 2, R"({"simq": {"coarse_k": 8, "rerank_k": 16}})",
-        nullptr, &post_res));
+    REQUIRE_OK(vsag_index_knn_search(fp16_index.get(),
+                                     fp16_query.get(),
+                                     2,
+                                     R"({"simq": {"coarse_k": 8, "rerank_k": 16}})",
+                                     nullptr,
+                                     &post_res));
     ResultPtr post_guard(post_res);
     REQUIRE(vsag_search_result_count(post_res) == 2);
     REQUIRE(vsag_search_result_ids(post_res)[0] == 1);
@@ -2346,9 +2352,8 @@ TEST_CASE("vsag_c_api multi-vector validation and float16", "[vsag_c_api][ut]") 
     auto sindi_index = make_index(
         "sindi",
         R"({"dtype": "sparse", "metric_type": "ip", "index_param": {"use_reorder": false}})");
-    auto hgraph_index = make_index(
-        "hgraph",
-        R"({"dtype": "float32", "metric_type": "l2", "dim": 8,
+    auto hgraph_index = make_index("hgraph",
+                                   R"({"dtype": "float32", "metric_type": "l2", "dim": 8,
             "index_param": {"max_degree": 16, "ef_construction": 32}})");
     std::vector<float> bad_tokens(2 * mv_dim, 1.0F);
     std::vector<uint64_t> bad_offsets{0, 2};
@@ -2371,9 +2376,12 @@ TEST_CASE("vsag_c_api multi-vector validation and float16", "[vsag_c_api][ut]") 
     vsag_error_destroy(err);
 
     vsag_search_result_t* bad_res = nullptr;
-    err = vsag_index_knn_search(
-        sindi_index.get(), bad_mv_ds.get(), 1, R"({"sindi": {"query_prune_ratio": 0}})",
-        nullptr, &bad_res);
+    err = vsag_index_knn_search(sindi_index.get(),
+                                bad_mv_ds.get(),
+                                1,
+                                R"({"sindi": {"query_prune_ratio": 0}})",
+                                nullptr,
+                                &bad_res);
     REQUIRE(err != nullptr);
     REQUIRE(vsag_error_code(err) == VSAG_INVALID_ARGUMENT);
     REQUIRE(bad_res == nullptr);

@@ -151,8 +151,7 @@ make_view(const vsag_dataset_t* handle,
     }
     const bool is_multi_vector = handle->multi_vector_kind != 0;
     if (is_multi_vector and not allow_multi_vector) {
-        throw std::invalid_argument(
-            "multi-vector dataset is only supported by SIMQ indexes");
+        throw std::invalid_argument("multi-vector dataset is only supported by SIMQ indexes");
     }
     if (handle->num_elements == 0) {
         if (handle->dim < 0) {
@@ -294,18 +293,18 @@ make_view(const vsag_dataset_t* handle,
                 }
                 auto& row = view.float16_multi_vectors[i];
                 row.len_ = static_cast<uint32_t>(len);
-                row.vectors_ = len == 0 ? nullptr
-                                        : const_cast<uint16_t*>(handle->float16_multi_vectors) +
-                                              begin * dim;
+                row.vectors_ =
+                    len == 0 ? nullptr
+                             : const_cast<uint16_t*>(handle->float16_multi_vectors) + begin * dim;
             } else {
                 if (len > 0 and handle->float32_multi_vectors == nullptr) {
                     throw std::invalid_argument("multi-vector token buffer must not be NULL");
                 }
                 auto& row = view.multi_vectors[i];
                 row.len_ = static_cast<uint32_t>(len);
-                row.vectors_ = len == 0 ? nullptr
-                                        : const_cast<float*>(handle->float32_multi_vectors) +
-                                              begin * dim;
+                row.vectors_ =
+                    len == 0 ? nullptr
+                             : const_cast<float*>(handle->float32_multi_vectors) + begin * dim;
             }
         }
         view.dataset->MultiVectorDim(handle->dim);
