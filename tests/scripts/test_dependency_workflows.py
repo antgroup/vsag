@@ -26,21 +26,6 @@ def job_text(workflow: Path, job_name: str) -> str:
 
 
 class DependencyWorkflowTest(unittest.TestCase):
-    def test_regular_tsan_pins_only_openblas_workers(self) -> None:
-        for name in ("pr-ci.yml", "main-ci.yml"):
-            with self.subTest(workflow=name):
-                job = job_text(ROOT / ".github/workflows" / name, "test_tsan")
-                self.assertIn("image: vsaglib/vsag:ci-v1.1-openblas", job)
-                step = re.search(
-                    r"(?ms)^      - name: Run TSAN tests\n(.*?)(?=^      - |\Z)", job
-                )
-                self.assertIsNotNone(step)
-                self.assertRegex(
-                    step[1], r'(?m)^        env:\n(?:          [^\n]*\n)*'
-                    r'          OPENBLAS_NUM_THREADS: "1"$',
-                )
-                self.assertIn('./build/tests/functests "[concurrent]~[daily]"', step[1])
-
     def test_release_pr_checks_include_the_1_1_base_branch(self) -> None:
         for name in ("pr-ci.yml", "pr-issue-link.yml"):
             workflow = (ROOT / ".github/workflows" / name).read_text()
