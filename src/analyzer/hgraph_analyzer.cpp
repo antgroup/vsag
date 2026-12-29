@@ -673,10 +673,9 @@ HGraphAnalyzer::ensure_graph_structure() {
     }
     if (not remaining.empty()) {
         const uint64_t rem_count = remaining.size();
-        const uint64_t workers =
-            (hgraph_->bottom_graph_->InMemory() and rem_count >= 4096)
-                ? get_parallel_worker_count(rem_count, 1024)
-                : 1;
+        const uint64_t workers = (hgraph_->bottom_graph_->InMemory() and rem_count >= 4096)
+                                     ? get_parallel_worker_count(rem_count, 1024)
+                                     : 1;
         if (workers <= 1) {
             for (const auto node : remaining) {
                 neighbors.clear();
@@ -727,10 +726,9 @@ HGraphAnalyzer::ensure_graph_structure() {
             valid_id_count++;
         }
     }
-    cached_average_degree_ = valid_id_count == 0
-                                 ? 0.0F
-                                 : static_cast<float>(total_degree) /
-                                       static_cast<float>(valid_id_count);
+    cached_average_degree_ =
+        valid_id_count == 0 ? 0.0F
+                            : static_cast<float>(total_degree) / static_cast<float>(valid_id_count);
     graph_structure_cached_ = true;
 }
 
@@ -891,11 +889,10 @@ HGraphAnalyzer::GetNeighborRecall() {
         }
         ordered.assign(groundtruth->GetData(), groundtruth->GetData() + groundtruth->Size());
         if (neighbor_count < ordered.size()) {
-            std::nth_element(
-                ordered.begin(),
-                ordered.begin() + static_cast<std::ptrdiff_t>(neighbor_count),
-                ordered.end(),
-                nearest_cmp);
+            std::nth_element(ordered.begin(),
+                             ordered.begin() + static_cast<std::ptrdiff_t>(neighbor_count),
+                             ordered.end(),
+                             nearest_cmp);
         }
         std::unordered_set<InnerIdType> gt_set;
         gt_set.reserve(neighbor_count);

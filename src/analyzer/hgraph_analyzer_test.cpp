@@ -2034,7 +2034,6 @@ TEST_CASE("HGraph missed-recall analysis reads causes from the bottom-layer pool
     }
 }
 
-
 TEST_CASE("HGraph GetStats preserves structural parity across single and multi-thread execution",
           "[ut][analyzer][hgraph]") {
     constexpr int64_t dim = 16;
@@ -2113,10 +2112,8 @@ TEST_CASE("HGraph GetStats preserves structural parity across single and multi-t
         REQUIRE(index_mt->Remove(i * 5).has_value());
     }
     const auto extra_vec = make_uniform_vectors(4, dim, 202);
-    std::vector<int64_t> extra_ids = {total_count + 100,
-                                      total_count + 101,
-                                      total_count + 102,
-                                      total_count + 103};
+    std::vector<int64_t> extra_ids = {
+        total_count + 100, total_count + 101, total_count + 102, total_count + 103};
     auto extra_ds = vsag::Dataset::Make();
     extra_ds->NumElements(4)
         ->Dim(dim)
@@ -2186,10 +2183,8 @@ TEST_CASE("HGraph GetStats handles support_duplicate with overlapping deletions 
     REQUIRE(stats_mt["duplicate_ratio"].get<float>() > 0.0F);
 }
 
-
-TEST_CASE(
-    "HGraph parallel groundtruth selects nearest neighbors and breaks ties deterministically",
-    "[ut][analyzer][hgraph]") {
+TEST_CASE("HGraph parallel groundtruth selects nearest neighbors and breaks ties deterministically",
+          "[ut][analyzer][hgraph]") {
     constexpr int64_t dim = 4;
     constexpr int64_t count = 16500;
     constexpr int64_t topk = 16;
@@ -2251,14 +2246,14 @@ TEST_CASE(
     req_st.query_ = query_ds;
     req_st.mode_ = vsag::SearchMode::KNN_SEARCH;
     req_st.topk_ = topk;
-    req_st.params_str_ = fmt::format(
-        R"({{"hgraph":{{"ef_search":64}},"analyze":{{"save_groundtruth_path":"{}"}}}})",
-        gt_st_file.Path());
+    req_st.params_str_ =
+        fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{"save_groundtruth_path":"{}"}}}})",
+                    gt_st_file.Path());
 
     vsag::SearchRequest req_mt = req_st;
-    req_mt.params_str_ = fmt::format(
-        R"({{"hgraph":{{"ef_search":64}},"analyze":{{"save_groundtruth_path":"{}"}}}})",
-        gt_mt_file.Path());
+    req_mt.params_str_ =
+        fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{"save_groundtruth_path":"{}"}}}})",
+                    gt_mt_file.Path());
 
     REQUIRE_FALSE(index_st->AnalyzeIndexBySearch(req_st).empty());
     REQUIRE_FALSE(index_mt->AnalyzeIndexBySearch(req_mt).empty());
@@ -2315,8 +2310,14 @@ TEST_CASE("HGraph parallel groundtruth excludes NaN candidates and empty NaN row
     // Query 0 matches row 4097 (distance 0) right after the leading NaN at block start 4096.
     // Query 1 contains NaN so every candidate distance is NaN and its groundtruth row is empty.
     std::vector<float> queries = {
-        10.0F, 10.0F, 10.0F, 10.0F,
-        nan_val, 0.0F, 0.0F, 0.0F,
+        10.0F,
+        10.0F,
+        10.0F,
+        10.0F,
+        nan_val,
+        0.0F,
+        0.0F,
+        0.0F,
     };
     auto query_ds = vsag::Dataset::Make()
                         ->NumElements(2)
@@ -2329,11 +2330,10 @@ TEST_CASE("HGraph parallel groundtruth excludes NaN candidates and empty NaN row
     req.query_ = query_ds;
     req.mode_ = vsag::SearchMode::KNN_SEARCH;
     req.topk_ = 1;
-    req.params_str_ = fmt::format(
-        R"({{"hgraph":{{"ef_search":64}},"analyze":{{)"
-        R"("base_path":"{}","save_groundtruth_path":"{}"}}}})",
-        base_file.Path(),
-        gt_file.Path());
+    req.params_str_ = fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{)"
+                                  R"("base_path":"{}","save_groundtruth_path":"{}"}}}})",
+                                  base_file.Path(),
+                                  gt_file.Path());
 
     const auto analysis = index->AnalyzeIndexBySearch(req);
     const auto stats = nlohmann::json::parse(analysis);

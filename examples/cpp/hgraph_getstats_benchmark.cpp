@@ -137,7 +137,7 @@ now_ms() {
 
 double
 proc_cpu_ms() {
-    struct rusage ru {};
+    struct rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
     const double user_ms = ru.ru_utime.tv_sec * 1000.0 + ru.ru_utime.tv_usec / 1000.0;
     const double sys_ms = ru.ru_stime.tv_sec * 1000.0 + ru.ru_stime.tv_usec / 1000.0;
@@ -194,8 +194,8 @@ void
 run_scenario(const Scenario& sc) {
     std::cout << "\n=== Scenario: " << sc.label << " (N=" << sc.n << ", D=" << sc.dim
               << ", quant=" << sc.quant << ", reorder=" << (sc.use_reorder ? "true" : "false")
-              << ", support_dup=" << (sc.support_dup ? "true" : "false")
-              << ", dup=" << sc.dup_count << ", del=" << sc.del_count << ") ===" << std::endl;
+              << ", support_dup=" << (sc.support_dup ? "true" : "false") << ", dup=" << sc.dup_count
+              << ", del=" << sc.del_count << ") ===" << std::endl;
 
     auto vectors = make_vectors(sc.n, sc.dim, 42, sc.dup_count);
     std::vector<int64_t> ids(sc.n);
@@ -225,8 +225,8 @@ run_scenario(const Scenario& sc) {
 
     auto parsed = vsag::JsonType::Parse(params.dump());
     auto tracker_sp = std::shared_ptr<vsag::Allocator>(&tracker, [](vsag::Allocator*) {});
-    auto pool = std::make_shared<vsag::SafeThreadPool>(
-        new vsag::DefaultThreadPool(sc.build_threads), true);
+    auto pool =
+        std::make_shared<vsag::SafeThreadPool>(new vsag::DefaultThreadPool(sc.build_threads), true);
     auto resource = std::make_shared<vsag::Resource>(tracker_sp, pool);
     auto common_param = vsag::IndexCommonParam::CheckAndCreate(parsed, resource);
     auto hgraph_param =
@@ -332,8 +332,8 @@ run_scenario(const Scenario& sc) {
               << " | repeat P50=" << (rep_wall.empty() ? wall_ms[0] : percentile(rep_wall, 0.50))
               << " ms | avg_cpu="
               << (std::accumulate(cpu_ms.begin(), cpu_ms.end(), 0.0) / cpu_ms.size()) << " ms"
-              << " | peak_temp_mem="
-              << (static_cast<double>(max_temp_bytes) / (1024.0 * 1024.0)) << " MiB" << std::endl;
+              << " | peak_temp_mem=" << (static_cast<double>(max_temp_bytes) / (1024.0 * 1024.0))
+              << " MiB" << std::endl;
 
     auto j = nlohmann::json::parse(last_json);
     std::cout << "Stats summary: total=" << j.value("total_count", 0)
@@ -369,7 +369,17 @@ main(int argc, char** argv) {
     std::vector<Scenario> scenarios = {
         {"small_fp32", 20000, 128, "fp32", false, false, 0, 0, 5, threads, true, "nsw"},
         {"small_sq8_reorder", 20000, 128, "sq8", true, false, 0, 0, 5, threads, true, "pipnn"},
-        {"del_dup_nosupport", 50000, 128, "sq8", true, false, 2500, 2500, 5, threads, true,
+        {"del_dup_nosupport",
+         50000,
+         128,
+         "sq8",
+         true,
+         false,
+         2500,
+         2500,
+         5,
+         threads,
+         true,
          "pipnn"},
         {"del_dup_support", 50000, 128, "fp16", true, true, 2500, 2500, 5, threads, true, "nsw"},
     };
@@ -381,9 +391,18 @@ main(int argc, char** argv) {
     } else if (run_1m) {
         scenarios.push_back(
             {"1M_sq8_reorder", 1000000, 128, "sq8", true, false, 0, 0, 5, threads, true, "pipnn"});
-        scenarios.push_back(
-            {"1M_fp32_del_dup", 1000000, 128, "fp32", false, false, 10000, 10000, 5, threads, true,
-             "pipnn"});
+        scenarios.push_back({"1M_fp32_del_dup",
+                             1000000,
+                             128,
+                             "fp32",
+                             false,
+                             false,
+                             10000,
+                             10000,
+                             5,
+                             threads,
+                             true,
+                             "pipnn"});
     }
     for (const auto& sc : scenarios) {
         run_scenario(sc);
