@@ -96,6 +96,39 @@ GetRaBitQFloatThreeBitCenteredIPBatch4() {
 RaBitQFloatThreeBitCenteredBatch4Type RaBitQFloatThreeBitCenteredIPBatch4 =
     GetRaBitQFloatThreeBitCenteredIPBatch4();
 
+static RaBitQFloatFourBitCenteredType
+GetRaBitQFloatFourBitCenteredIP() {
+    if (SimdStatus::SupportAVX512()) {
+#if defined(ENABLE_AVX512)
+        return avx512::RaBitQFloatFourBitCenteredIP;
+#endif
+    }
+    if (SimdStatus::SupportAVX2()) {
+#if defined(ENABLE_AVX2)
+        return avx2::RaBitQFloatFourBitCenteredIP;
+#endif
+    }
+    return generic::RaBitQFloatFourBitCenteredIP;
+}
+RaBitQFloatFourBitCenteredType RaBitQFloatFourBitCenteredIP = GetRaBitQFloatFourBitCenteredIP();
+
+static RaBitQFloatFourBitCenteredBatch4Type
+GetRaBitQFloatFourBitCenteredIPBatch4() {
+    if (SimdStatus::SupportAVX512()) {
+#if defined(ENABLE_AVX512)
+        return avx512::RaBitQFloatFourBitCenteredIPBatch4;
+#endif
+    }
+    if (SimdStatus::SupportAVX2()) {
+#if defined(ENABLE_AVX2)
+        return avx2::RaBitQFloatFourBitCenteredIPBatch4;
+#endif
+    }
+    return generic::RaBitQFloatFourBitCenteredIPBatch4;
+}
+RaBitQFloatFourBitCenteredBatch4Type RaBitQFloatFourBitCenteredIPBatch4 =
+    GetRaBitQFloatFourBitCenteredIPBatch4();
+
 static RaBitQFloatThreeBitByLookupType
 GetRaBitQFloatThreeBitIPByLookup() {
     if (SimdStatus::SupportAVX512()) {

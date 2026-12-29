@@ -97,7 +97,9 @@ TEST_CASE("HGraph checks all Split models before merging any records",
             "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
             "rabitq_bits_per_dim_base":3,"rabitq_bits_per_dim_precise":5,
             "build_thread_count":1,"use_reorder":true,"store_raw_vector":)";
-    const auto params = prefix + (store_raw ? "true" : "false") + "}}";
+    const int centers = GENERATE(1, 16);
+    const auto params = prefix + (store_raw ? "true" : "false") +
+                        R"(,"rabitq_split_cluster_count":)" + std::to_string(centers) + "}}";
     std::vector<int64_t> ids(count);
     std::iota(ids.begin(), ids.end(), 100);
     std::vector<float> rows(count * dim, 0.0F);
@@ -127,6 +129,13 @@ TEST_CASE("HGraph checks all Split models before merging any records",
     REQUIRE_FALSE(missing_map.has_value());
     REQUIRE(missing_map.error().type == vsag::ErrorType::INVALID_ARGUMENT);
     REQUIRE(destination->GetNumElements() == 0);
+
+    // An invalid mapping must not publish a partial first shard.
+    auto drop_last = [&](int64_t id) { return std::make_tuple(id != ids.back(), id); };
+    REQUIRE_FALSE(destination->Merge({{source, drop_last}}).has_value());
+    REQUIRE_FALSE(destination->Merge({first, first}).has_value());
+    REQUIRE(destination->GetNumElements() == 0);
+    REQUIRE_FALSE(destination->CheckIdExist(ids.front()));
 
     auto shifted = rows;
     for (int64_t i = 0; i < count; ++i) {
@@ -163,7 +172,14 @@ TEST_CASE("HGraph checks all Split models before merging any records",
     REQUIRE(removed->CheckIdExist(other_ids.back()));
     REQUIRE_FALSE(removed->CheckIdExist(ids.front()));
 
-    REQUIRE(destination->Merge({first}).has_value());
+    int64_t calls = 0;
+    auto map_once = [&](int64_t id) {
+        ++calls;
+        return std::make_tuple(true, id);
+    };
+    REQUIRE(destination->Merge({{source, map_once}}).has_value());
+    REQUIRE(calls == count);
+    REQUIRE_FALSE(destination->Merge({first}).has_value());
     REQUIRE(destination->GetNumElements() == count);
     auto query = MakeBuildDataset(ids, rows, 1, dim);
     auto hit = destination->KnnSearch(query, 1, R"({"hgraph":{"ef_search":64,"skip_ratio":0}})");

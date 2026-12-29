@@ -34,6 +34,176 @@ using namespace vsag;
 const auto dims = fixtures::get_common_used_dims(6, 129);
 const auto counts = {100};
 
+TEST_CASE("RaBitQ Split per-center query and bounds", "[ut][RaBitQuantizer][multicenter]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    const auto bits = GENERATE(1, 2, 3, 4);
+    const auto fht = GENERATE(true, false);
+    const auto fast = GENERATE(true, false);
+    RaBitQuantizer<> multi(dim,
+                           dim,
+                           32,
+                           8,
+                           fht,
+                           false,
+                           allocator.get(),
+                           "split",
+                           1.9F,
+                           bits,
+                           fast,
+                           DEFAULT_CAQ_ROUNDS,
+                           16);
+    RaBitQuantizer<> single(dim, dim, 32, 8, fht, false, allocator.get(), "split", 1.9F, bits);
+    REQUIRE(multi.GetSupplementCodeSize() == single.GetSupplementCodeSize());
+    REQUIRE(multi.GetOneBitCodeSize() == single.GetOneBitCodeSize() + 4);
+    REQUIRE(multi.GetQueryCodeSize() == 16 * (dim + 2) * sizeof(float));
+
+    // Four distinct training points exercise k < 16 and repeated centers.
+    std::vector<float> centers(4 * dim, 0.0F);
+    for (int i = 0; i < 4; ++i) {
+        centers[i * dim + i] = 2.0F;
+    }
+    REQUIRE(multi.Train(centers.data(), 4));
+    REQUIRE(single.Train(centers.data(), 4));
+    REQUIRE_FALSE(multi.CanMergeSplitCodes(single));
+    auto computer = multi.FactoryComputer();
+    computer->SetQuery(centers.data());
+    std::vector<uint8_t> code(multi.GetCodeSize()), merged(code.size());
+    std::vector<uint8_t> supplement(multi.GetSupplementCodeSize());
+    std::vector<std::vector<uint8_t>> filters(4, std::vector<uint8_t>(multi.GetOneBitCodeSize()));
+    std::vector<uint8_t> origin(code.size());
+    REQUIRE(multi.EncodeOne(centers.data(), origin.data()));
+    std::vector<float> decoded(dim);
+    float distances[4], bounds[4];
+    for (int i = 0; i < 4; ++i) {
+        auto* filter = filters[i].data();
+        REQUIRE(multi.EncodeOne(centers.data() + i * dim, code.data()));
+        REQUIRE(std::abs(multi.ComputeDist(*computer, code.data()) - (i == 0 ? 0 : 8)) < 1e-4F);
+
+        auto point = centers;
+        point[i * dim + 8] = 0.25F;
+        // Poison all destinations to verify the three reserved bytes after the center ID
+        // are cleared even when the caller reuses a dirty buffer.
+        std::fill(code.begin(), code.end(), 0xa5);
+        std::fill(filters[i].begin(), filters[i].end(), 0x5a);
+        std::fill(merged.begin(), merged.end(), 0xff);
+        REQUIRE(multi.EncodeOne(point.data() + i * dim, code.data()));
+        multi.SplitCode(code.data(), filter, supplement.data());
+        multi.MergeSplitCode(filter, supplement.data(), merged.data());
+        for (uint64_t pad = 1; pad < sizeof(uint32_t); ++pad) {
+            REQUIRE(code[code.size() - pad] == 0);
+            REQUIRE(filters[i][filters[i].size() - pad] == 0);
+            REQUIRE(merged[merged.size() - pad] == 0);
+        }
+        REQUIRE(merged == code);
+        REQUIRE(multi.DecodeOne(merged.data(), decoded.data()));
+        REQUIRE(std::abs(decoded[i] - 2.0F) < 0.01F);
+        REQUIRE(std::abs(decoded[8] - 0.25F) < 0.01F);
+        REQUIRE(std::abs(multi.Compute(origin.data(), merged.data()) -
+                         (i == 0 ? 0.0625F : 8.0625F)) < 0.03F);
+        REQUIRE(
+            multi.ComputeDistWithOneBitLowerBound(*computer, filter, &distances[i], &bounds[i]));
+        REQUIRE(bounds[i] <= distances[i]);
+        float full = 0;
+        REQUIRE(multi.ComputeDistWithSplitCode(*computer, filter, supplement.data(), &full));
+        REQUIRE(std::abs(full - multi.ComputeDist(*computer, code.data())) < 1e-4F);
+        REQUIRE(std::abs(full - (i == 0 ? 0.0625F : 8.0625F)) < 0.03F);
+        if (bits == 2 or bits == 3) {
+            // A query exactly on its center cannot recover the IP from a zero norm.
+            float hinted = 0;
+            const bool used = multi.ComputeDistWithSplitCodeAndFilterDist(
+                *computer, filter, supplement.data(), distances[i], &hinted);
+            REQUIRE(used == (i != 0));
+            if (used) {
+                REQUIRE(std::abs(full - hinted) < 1e-4F);
+            }
+        }
+    }
+    for (bool mixed : {true, false}) {
+        float dist[4], lower[4];
+        bool ok[4];
+        multi.ComputeDistsWithOneBitLowerBoundBatch4(*computer,
+                                                     filters[mixed ? 0 : 3].data(),
+                                                     filters[mixed ? 1 : 3].data(),
+                                                     filters[mixed ? 2 : 3].data(),
+                                                     filters[3].data(),
+                                                     dist[0],
+                                                     dist[1],
+                                                     dist[2],
+                                                     dist[3],
+                                                     &lower[0],
+                                                     &lower[1],
+                                                     &lower[2],
+                                                     &lower[3],
+                                                     ok[0],
+                                                     ok[1],
+                                                     ok[2],
+                                                     ok[3]);
+        for (int i = 0; i < 4; ++i) {
+            REQUIRE(ok[i]);
+            REQUIRE(std::abs(dist[i] - distances[mixed ? i : 3]) < 1e-4F);
+            REQUIRE(std::abs(lower[i] - bounds[mixed ? i : 3]) < 1e-4F);
+        }
+    }
+    code[code.size() - 4] = 16;
+    REQUIRE_THROWS(multi.ComputeDist(*computer, code.data()));
+    REQUIRE_THROWS(multi.DecodeOne(code.data(), decoded.data()));
+    REQUIRE_THROWS(multi.Compute(origin.data(), code.data()));
+    filters[0][filters[0].size() - 4] = 16;
+    REQUIRE_THROWS(
+        multi.ComputeDistWithOneBitLowerBound(*computer, filters[0].data(), distances, bounds));
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    multi.Serialize(writer);
+    IOStreamReader reader(stream);
+    REQUIRE_THROWS(single.Deserialize(reader));
+}
+
+TEST_CASE("RaBitQ multi-center scalar build cache compares absolute vectors",
+          "[ut][RaBitQuantizer][rabitq_pair][multicenter]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 65;
+    RaBitQuantizer<> quantizer(dim,
+                               dim,
+                               32,
+                               8,
+                               true,
+                               false,
+                               allocator.get(),
+                               "split",
+                               1.9F,
+                               4,
+                               true,
+                               DEFAULT_CAQ_ROUNDS,
+                               16);
+    std::vector<float> data(2 * dim, 0.0F);
+    data[0] = 2.0F;
+    data[dim] = -3.0F;
+    REQUIRE(quantizer.Train(data.data(), 2));
+    data[4] = 0.125F;
+    data[dim + 3] = -0.25F;
+    std::vector<uint8_t> a(quantizer.GetCodeSize()), b(a.size());
+    REQUIRE(quantizer.EncodeOne(data.data(), a.data()));
+    REQUIRE(quantizer.EncodeOne(data.data() + dim, b.data()));
+    std::vector<float> x(dim), y(dim);
+    REQUIRE(quantizer.DecodeOne(a.data(), x.data()));
+    REQUIRE(quantizer.DecodeOne(b.data(), y.data()));
+    double decoded = 0.0;
+    for (uint64_t i = 0; i < dim; ++i) {
+        const double delta = x[i] - y[i];
+        decoded += delta * delta;
+    }
+    std::vector<uint8_t> left(quantizer.GetScalarCodeSize()), right(left.size());
+    const auto sum1 = quantizer.UnpackScalarCode(a.data(), left.data());
+    const auto sum2 = quantizer.UnpackScalarCode(b.data(), right.data());
+    const float cached =
+        quantizer.ComputeScalarCodesDistance(left.data(), sum1, right.data(), sum2);
+    REQUIRE(cached == Catch::Approx(decoded).epsilon(1e-5));
+    REQUIRE(cached == quantizer.Compute(a.data(), b.data()));
+    REQUIRE(quantizer.Compute(b.data(), a.data()) == Catch::Approx(cached).epsilon(1e-5));
+    REQUIRE(quantizer.Compute(a.data(), a.data()) == Catch::Approx(0.0F).margin(1e-6));
+}
+
 TEST_CASE("RaBitQ Basic Test", "[ut][RaBitQuantizer]") {
     bool use_fht = GENERATE(true, false);
     auto num_bits_per_dim_query = GENERATE(4, 32);

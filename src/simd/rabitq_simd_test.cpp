@@ -477,6 +477,46 @@ TEST_CASE("RaBitQ FP32 two-bit centered SIMD Batch4 Compute Codes", "[ut][simd]"
     }
 }
 
+TEST_CASE("RaBitQ FP32 four-bit centered inner products", "[ut][simd][rabitq4]") {
+    for (uint64_t dim : {0, 1, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 127, 960, 961}) {
+        CAPTURE(dim);
+        const uint64_t stride = (dim + 7) / 8;
+        std::vector<float> query(dim);
+        std::vector<uint8_t> planes(1 + 16 * stride, 0);
+        const uint8_t* codes[4];
+        float expected[4] = {};
+        for (uint64_t i = 0; i < 4; ++i) {
+            // Deliberately unaligned. Pack the oracle's nibbles most significant plane first.
+            auto* code = planes.data() + 1 + i * 4 * stride;
+            codes[i] = code;
+            for (uint64_t d = 0; d < dim; ++d) {
+                query[d] = (static_cast<int>(d % 31) - 13) * 0.03125F;
+                const auto value = (5 * d + 3 * i + d / 16) % 16;
+                expected[i] += query[d] * (static_cast<float>(value) - 7.5F);
+                for (uint64_t bit = 0; bit < 4; ++bit) {
+                    code[bit * stride + d / 8] |= ((value >> (3 - bit)) & 1U) << (d % 8);
+                }
+            }
+        }
+        auto check = [&](auto single, auto batch) {
+            float results[4];
+            batch(query.data(), codes[0], codes[1], codes[2], codes[3], dim, results);
+            for (uint64_t i = 0; i < 4; ++i) {
+                REQUIRE(single(query.data(), codes[i], dim) == expected[i]);
+                REQUIRE(results[i] == expected[i]);
+            }
+        };
+        check(generic::RaBitQFloatFourBitCenteredIP, generic::RaBitQFloatFourBitCenteredIPBatch4);
+        check(RaBitQFloatFourBitCenteredIP, RaBitQFloatFourBitCenteredIPBatch4);
+        if (SimdStatus::SupportAVX2()) {
+            check(avx2::RaBitQFloatFourBitCenteredIP, avx2::RaBitQFloatFourBitCenteredIPBatch4);
+        }
+        if (SimdStatus::SupportAVX512()) {
+            check(avx512::RaBitQFloatFourBitCenteredIP, avx512::RaBitQFloatFourBitCenteredIPBatch4);
+        }
+    }
+}
+
 TEST_CASE("RaBitQ FP32 three-bit centered SIMD Batch4 Compute Codes", "[ut][simd]") {
     const std::vector<uint64_t> dims = {0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 960};
 

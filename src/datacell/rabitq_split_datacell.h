@@ -651,7 +651,11 @@ public:
     [[nodiscard]] const uint8_t*
     GetCodesById(InnerIdType id, bool& need_release) const override {
         auto* codes = static_cast<uint8_t*>(allocator_->Allocate(this->code_size_));
-        this->GetCodesById(id, codes);
+        if (not this->GetCodesById(id, codes)) {
+            allocator_->Deallocate(codes);
+            need_release = false;
+            return nullptr;
+        }
         need_release = true;
         return codes;
     }
@@ -702,6 +706,9 @@ public:
     Deserialize(lvalue_or_rvalue<StreamReader> reader) override {
         this->ReleaseScalarBuildCache();
         FlattenInterface::Deserialize(reader);
+        if (this->code_size_ != quantizer_->GetCodeSize()) {
+            throw VsagException(ErrorType::INVALID_BINARY, "incompatible RaBitQ Split record size");
+        }
         this->DeserializeSupplementIOType(reader);
         this->x_bit_cell_->Deserialize(reader);
         this->supplement_cell_->Deserialize(reader);
@@ -748,8 +755,10 @@ public:
         auto write_lock = this->lock_scalar_build_write(to);
         ByteBuffer one_bit(one_bit_code_size_, allocator_);
         ByteBuffer supplement(supplement_code_size_, allocator_);
-        this->x_bit_cell_->Read(from, one_bit.data);
-        this->supplement_cell_->Read(from, supplement.data);
+        if (not this->x_bit_cell_->Read(from, one_bit.data) or
+            not this->supplement_cell_->Read(from, supplement.data)) {
+            throw VsagException(ErrorType::READ_ERROR, "failed to move RaBitQ Split record");
+        }
         this->x_bit_cell_->Write(one_bit.data, to);
         this->supplement_cell_->Write(supplement.data, to);
     }
