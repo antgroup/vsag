@@ -184,7 +184,7 @@ int main() {
    - `"hgraph"`, `"lazy_hgraph"`, and `"pyramid"` require `ef_search >= k` (always pass `"hgraph": {"ef_search": ...}` on `"lazy_hgraph"` so post-promotion queries succeed). In `pyvsag`, dense vectors are zero-copy and must be C-contiguous with exact dtype (`np.float32`, `np.float16`, or `np.uint16` raw bits for `"bfloat16"`) and 1D `np.int64` `ids`.
 
 8. **Train before `Add` on lossy quantizers & disk IO path safety**:
-   - Trained quantizers (`sq8*`, `sq4*`, `pq`, `pqfs`, `rabitq`, `saq`) and `"ivf"` cannot call `Add` from empty until `Train(sample)` (`>= 512` vectors) or `Build(base)` runs (`pyvsag` has no standalone `train()` — call `build()` on an initial batch before `add()`). When building directly with disk-backed `precise_io_type`, set `"build_by_base": true` and unique `*_file_path` paths (never share default `"./default_file_path"`).
+   - Trained quantizers (`sq8*`, `sq4*`, `pq`, `pqfs`, `rabitq`, `saq`) and `"ivf"` cannot call `Add` from empty until `Train(sample)` (`>= 512` vectors) or `Build(base)` runs (in `pyvsag`, call `train(sample)` or `build(...)`). For `ivf_train_type="precomputed"`, first call `train(centers)` with the shared float32 matrix of shape `[buckets_count, dim]`. When building directly with disk-backed `precise_io_type`, set `"build_by_base": true` and unique `*_file_path` paths (never share default `"./default_file_path"`).
 
 ## 4. Validated JSON Recipes, Schemas & Online Docs
 

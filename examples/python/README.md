@@ -43,6 +43,7 @@ across languages. Use the numbered examples for new code.
 | [`333_feature_eval_api.py`](333_feature_eval_api.py) | HGraph / BruteForce | `pyvsag.eval` Python API: `EvalDataset.from_arrays`, `evaluate_build` / `evaluate_search`, `num_threads_building`, table / JSON export. |
 | [`334_feature_eval_job.py`](334_feature_eval_job.py) | HGraph | `pyvsag.eval` HDF5 dataset + YAML job (`run_job`) and the `pyvsag-eval` CLI. Needs `pip install "pyvsag[eval]"`. |
 | [`410_person_agent_recovery.py`](410_person_agent_recovery.py) | PersonAgent | Batch-write vectors to OSS, let the worker publish a snapshot and recover the snapshot and log in a new process. |
+| [`411_ivf_oss_centroids.py`](411_ivf_oss_centroids.py) | IVF | Train global centroids across OSS vector shards and load them into a worker index. |
 
 ### Recover personal memories from OSS
 
@@ -70,6 +71,20 @@ Use `write` for a normal exit. Both languages use the same IDs and model, so you
 also run `recover` with the [C++ example](../cpp/410_person_agent_recovery.cpp).
 Use a fresh prefix to repeat the full demo. Identical writes to existing IDs are
 idempotent.
+
+### Share IVF centroids across OSS shards
+
+Use the OSS variables above and set `OSS_PREFIX` to the directory containing the
+shards. All keys are relative to that prefix. Use a new output key for each run.
+The [IVF guide](../../docs/docs/en/src/indexes/ivf.md) describes the binary formats
+and sampling. For many shards, pass `@shards.txt` with one relative key per line.
+
+```bash
+python examples/python/411_ivf_oss_centroids.py --dim 128 --buckets 256 \
+    --format fbin --output models/v1.fbin part-00.fbin part-01.fbin
+python examples/python/411_ivf_oss_centroids.py --dim 128 --buckets 256 \
+    --output models/v1.fbin --load-only
+```
 
 ## Where to go next
 

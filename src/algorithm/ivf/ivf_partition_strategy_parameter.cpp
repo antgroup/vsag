@@ -76,6 +76,11 @@ IVFPartitionStrategyParameters::FromJson(const JsonType& json) {
         this->partition_train_type = IVFNearestPartitionTrainerType::EMeansTrainer;
     } else if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_KMEDOIDS) {
         this->partition_train_type = IVFNearestPartitionTrainerType::KMedoidsTrainer;
+    } else if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_PRECOMPUTED) {
+        CHECK_ARGUMENT(json[IVF_PARTITION_STRATEGY_TYPE_KEY].GetString() ==
+                           IVF_PARTITION_STRATEGY_TYPE_NEAREST,
+                       "ivf_train_type precomputed requires partition_strategy_type ivf");
+        this->partition_train_type = IVFNearestPartitionTrainerType::Precomputed;
     }
 
     if (json[IVF_PARTITION_STRATEGY_TYPE_KEY].GetString() == IVF_PARTITION_STRATEGY_TYPE_NEAREST) {
@@ -164,6 +169,8 @@ IVFPartitionStrategyParameters::ToJson() const {
         json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_E_MEANS);
     } else if (this->partition_train_type == IVFNearestPartitionTrainerType::KMedoidsTrainer) {
         json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_KMEDOIDS);
+    } else if (this->partition_train_type == IVFNearestPartitionTrainerType::Precomputed) {
+        json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_PRECOMPUTED);
     }
 
     if (this->partition_strategy_type == IVFPartitionStrategyType::IVF) {

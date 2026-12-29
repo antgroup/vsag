@@ -6,7 +6,10 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
+#include "agent/oss_range.h"
+#include "vsag/oss_ivf.h"
 #include "vsag/person_agent.h"
 
 namespace {
@@ -27,6 +30,72 @@ expect_error(Operation op) {
         return;
     }
     throw std::runtime_error("Expected operation to fail");
+}
+
+void
+exercise_ranges(const vsag::OSSConfig& config, vsag::AgentStore& store) {
+    vsag::agent::OSSRangeReader reader(config);
+    expect_error<std::logic_error>([&] { (void)reader.Read(0, 1); });
+    const std::string data("a\0bcdefg", 8);
+    store.Put("shard", data);
+    check(reader.Open("shard") == data.size(), "Shard size");
+    check(reader.Read(0, 3) == data.substr(0, 3), "First range");
+    check(reader.Read(2, 4) == "bcde", "Interior range");
+    check(reader.Read(7, 1) == "g", "Last byte");
+    check(reader.Read(8, 0).empty(), "Empty range at EOF");
+    expect_error<std::invalid_argument>([&] { (void)reader.Read(9, 0); });
+    expect_error<std::invalid_argument>(
+        [&] { (void)reader.Read(1, std::numeric_limits<uint64_t>::max()); });
+
+    auto original = reader;
+    store.Put("shard", "replaced");
+    expect_error([&] { (void)reader.Read(0, 8); });
+    check(reader.Open("shard") == 8 && reader.Read(0, 8) == "replaced", "Reopen shard");
+    expect_error([&] { (void)original.Read(0, 8); });
+    expect_error([&] { reader.Open("missing"); });
+    expect_error<std::logic_error>([&] { (void)reader.Read(0, 1); });
+    store.Put("missing-etag", data);
+    expect_error([&] { reader.Open("missing-etag"); });
+    for (const auto* key : {"ignored-range", "wrong-range", "wrong-etag", "short-range"}) {
+        store.Put(key, data);
+        reader.Open(key);
+        expect_error([&] { (void)reader.Read(0, 3); });
+    }
+
+    reader.Put("output", data);
+    expect_error([&] { reader.Put("output", "second"); });
+    check(store.Get("output") == data, "Existing output preserved");
+    expect_error([&] { reader.Put("raced-output", data); });
+    check(store.Get("raced-output") == "winner", "Concurrent output preserved");
+}
+
+void
+exercise_centroids(const vsag::OSSConfig& config) {
+    // The loopback fixture supplies one row in small.fbin and three in large.fbin.
+    // A mean of shard means would incorrectly produce (4, 8).
+    vsag::OSSIVFOptions options;
+    options.dim = 2;
+    options.buckets_count = 1;
+    options.block_bytes = 9;  // Enough for one row or the fbin header.
+    options.iterations = 2;
+    const auto trained = vsag::TrainIVFCentroidsFromOSS(
+        config, {"ivf/small.fbin", "ivf/large.fbin"}, "ivf/centroids.fbin", options);
+    check(trained.total_rows == 4 && trained.sampled_rows == 4, "Rows across shards");
+    check(trained.values == std::vector<float>{6, 12}, "Row-weighted global centroid");
+    check(vsag::LoadIVFCentroidsFromOSS(config, "ivf/centroids.fbin", 2, 1) == trained.values,
+          "Reload centroids");
+    // Equal payload size, different matrix shape.
+    expect_error<std::invalid_argument>(
+        [&] { vsag::LoadIVFCentroidsFromOSS(config, "ivf/centroids.fbin", 1, 2); });
+
+    expect_error<std::invalid_argument>([&] {
+        vsag::TrainIVFCentroidsFromOSS(
+            config, {"ivf/small.fbin", "ivf/bad.fbin"}, "ivf/unpublished.fbin", options);
+    });
+    for (const auto* key : {"ivf/corrupt.fbin", "ivf/truncated.fbin", "ivf/short-range"}) {
+        expect_error(
+            [&] { vsag::TrainIVFCentroidsFromOSS(config, {"ivf/small.fbin"}, key, options); });
+    }
 }
 
 void
@@ -90,6 +159,8 @@ exercise(const std::string& endpoint) {
     store->Delete("snapshot");
     store->Delete("snapshot");
     check(!store->Get("snapshot"), "Deletion");
+    exercise_ranges(config, *store);
+    exercise_centroids(config);
 }
 
 }  // namespace

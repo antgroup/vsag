@@ -127,6 +127,7 @@ for neighbor_id, distance in zip(result_ids, result_dists):
 | --- | --- | --- |
 | `Index(name, parameters)` | `Index` | 创建索引，对应 `vsag::Factory::CreateIndex`；索引名未知或参数非法时抛出 `RuntimeError`。 |
 | `Index.from_file(path, build_parameter=None)` | `Index` | 类方法，从文件 footer 元信息直接重新打开 `hgraph` 快照；非 HGraph 文件抛出 `RuntimeError`。 |
+| `train(vectors, ids=None)` | `None` | 使用连续的二维稠密矩阵训练，训练行不写入索引。k-medoids 训练需要提供 ID。 |
 | `build(vectors, ids, num_elements, dim)` | `list[int]` | 构建稠密索引，返回插入失败的 ID 列表（全部成功时返回 `[]`）。 |
 | `build(index_pointers, indices, values, ids)` | `list[int]` | 从 CSR 数组构建稀疏索引，返回插入失败的 ID 列表。 |
 | `add(vectors, ids, num_elements, dim)` | `list[int]` | 向索引增量写入稠密向量，返回插入失败的 ID 列表。 |
@@ -151,7 +152,7 @@ for neighbor_id, distance in zip(result_ids, result_dists):
 
 接口使用边界：
 
-- **不提供单独的 `train()` 方法：** `pyvsag.Index` 在 `build(...)` 内一次性完成训练与建库。如需先独立 `Train` 再分批 `Add`，请使用 [C++ API](../api/) 或 [C API](c_api.md) 中的 `vsag_index_train`。
+- 可先用 `train(sample)` 训练，再用 `add(...)` 分批写入。使用 [IVF 共享中心](../indexes/ivf.md) 时，设置 `ivf_train_type="precomputed"`，先将 `[buckets_count, dim]` 的 FP32 中心矩阵传给 `train`，再调用 `add` 或 `build`。
 - **尚未在 `pyvsag` 暴露的能力：** ID/属性过滤器、附加信息（Extra Info）、迭代式搜索、原地更新 ID/向量，以及多向量检索（`simq` / `warp`）目前仅在 C++ 接口提供（数据型与回调型 ID 过滤器亦可通过 [C API](c_api.md) 调用）。
 - **`calc_distances_by_id` 的输入转换：** 与 `build` / `knn_search` 不同，`calc_distances_by_id` 会按逻辑顺序将带步长的一维 NumPy 视图自动转换为连续的 `float32` / `int64` 数组。空查询或维度不匹配会抛出 `VsagError`，缺失或已删除的候选 ID 则产出 `NaN`（用 `np.isnan` 检测）。
 

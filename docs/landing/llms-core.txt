@@ -762,7 +762,7 @@ See `examples/cpp/103_index_hgraph.cpp` and `examples/python/103_index_hgraph.py
 
 ## Large-scale partitioned search (IVF)
 
-[IVF](../indexes/ivf.md) clusters vectors into `buckets_count` inverted lists (a common starting range is `sqrt(N)` to `4 * sqrt(N)`) using `ivf_train_type` (`"kmeans"` by default, or `"e_means"`, `"kmedoids"`, `"random"`). For hundred-million-scale corpora, setting `"partition_strategy_type": "gno_imi"` replaces single-level centroids with a two-level product partition (`first_order_buckets_count` x `second_order_buckets_count`; see `examples/cpp/108_index_gno_imi.cpp`). At query time, tune recall and throughput with `"scan_buckets_count"` (probed buckets) and `"factor"` (coarse candidate multiplier before reranking).
+[IVF](../indexes/ivf.md) clusters vectors into `buckets_count` inverted lists (a common starting range is `sqrt(N)` to `4 * sqrt(N)`) using `ivf_train_type` (`"kmeans"` by default, or `"e_means"`, `"kmedoids"`, `"random"`, `"precomputed"`). For hundred-million-scale corpora, setting `"partition_strategy_type": "gno_imi"` replaces single-level centroids with a two-level product partition (`first_order_buckets_count` x `second_order_buckets_count`; see `examples/cpp/108_index_gno_imi.cpp`). At query time, tune recall and throughput with `"scan_buckets_count"` (probed buckets) and `"factor"` (coarse candidate multiplier before reranking).
 
 ### Python (`pyvsag`)
 
@@ -4326,7 +4326,7 @@ IVF (Inverted File) is VSAG's centroid-partitioned index for large-scale dense v
 | --- | --- |
 | Factory name | `"ivf"` |
 | Tier / Status | Tier 1 — Recommended default (partitioned dense search) |
-| Supported `dtype` | `float32`, `float16`, `bfloat16` (`kmedoids` training requires `float32`; `int8` unsupported) |
+| Supported `dtype` | `float32`, `float16`, `bfloat16` (`kmedoids` and `precomputed` training require `float32`; `int8` unsupported) |
 | Supported `metric_type` | `l2`, `ip`, `cosine` |
 | Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `pq`, `pqfs`, `rabitq`, `saq` |
 | Operations | `Build`, `Train`, `Add` (except `pqfs`), `UpdateId`, `UpdateAttribute`, `Remove` (`MARK_REMOVE`), `Merge`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone`, `ExportModel` |
@@ -4439,6 +4439,70 @@ hit_ids, hit_dists = index.knn_search(
 print(hit_ids, hit_dists)
 ```
 
+### Shared IVF centroids on OSS
+
+Train once for all shards, then load the same model on every worker. Set
+`OSS_BUCKET`, `OSS_REGION`, `OSS_PREFIX`, `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET`.
+Temporary credentials also need `OSS_SESSION_TOKEN`. The [native OSS client](../scenarios/person_agent.md)
+supports an optional `OSS_ENDPOINT`. No Python OSS SDK is required.
+
+Pass an ordered list of distinct, immutable object keys relative to the same prefix.
+Use one little-endian FP32 format and dimension per job.
+
+| Format | Layout |
+| --- | --- |
+| `raw` | Consecutive rows of `dim` floats |
+| `fbin` | Two uint32 values (rows, dim), followed by raw rows |
+| `fvecs` | A uint32 dimension before each row |
+
+The trainer makes one sequential pass over every shard using ETag-checked range
+reads (`block_bytes` defaults to 8 MiB). It validates every row and uniformly samples
+up to `sample_rows` rows across the entire stream. A larger shard contributes
+proportionally more rows on average. Both the sample limit and the input row count
+must be at least `buckets_count`. L2 K-means uses K-means++ initialization, a
+default seed of 42 and up to 25 iterations. The sample alone needs about
+`4 * sample_rows * dim` bytes when full, in addition to read buffers and K-means workspace.
+Ordered summation reserves one partial centroid matrix per 1,024 sampled rows.
+For large bucket counts, budget for these matrices when choosing the sample size.
+
+```python
+import json
+import os
+import pyvsag
+from pyvsag.agent import OSSConfig
+from pyvsag.oss_ivf import load_centroids, train_centroids
+
+oss = OSSConfig(os.environ["OSS_BUCKET"], os.environ["OSS_REGION"],
+                os.environ["OSS_PREFIX"], os.getenv("OSS_ENDPOINT"))
+dim, k = 128, 256
+key = "models/v1.fbin"
+result = train_centroids(oss, ["part-00.fbin", "part-01.fbin"], key,
+                         dim=dim, buckets_count=k, format="fbin", sample_rows=65536)
+print(result.total_rows, result.sampled_rows, result.centroids.shape)
+
+# On each worker
+centers = load_centroids(oss, key, dim=dim, buckets_count=k)
+index = pyvsag.Index("ivf", json.dumps({
+    "dtype": "float32", "metric_type": "l2", "dim": dim,
+    "index_param": {"ivf_train_type": "precomputed", "buckets_count": k,
+                    "base_quantization_type": "fp32", "use_route_graph": False},
+}))
+index.train(centers)
+# index.add(local_vectors, local_ids, len(local_ids), dim)
+```
+
+Use a **new output key** with read and write access. Publication uses a single
+create-only PUT of a `[k, dim]` fbin matrix and verifies it by reading it back.
+If verification fails after the PUT, check that key before retrying. Keep the
+model immutable. It contains only centroids. Each worker must still add its own
+vectors and IDs. With `ivf_train_type="precomputed"`, call `Train` before `Add`
+or `Build`. Row `i` defines bucket `i`. Use single-level IVF, float32 inputs and
+`fp32`, `fp16` or `bf16` storage. Disable the route graph for exhaustive centroid routing.
+
+C++ uses `<vsag/oss_ivf.h>`, `TrainIVFCentroidsFromOSS` and `LoadIVFCentroidsFromOSS`.
+Build with `-DENABLE_PERSON_AGENT=ON` and link `vsag::agent`. See
+`examples/cpp/411_ivf_oss_centroids.cpp` and `examples/python/411_ivf_oss_centroids.py`.
+
 ### Runnable examples
 
 - Single-level IVF build and search: `examples/cpp/106_index_ivf.cpp` and `examples/python/106_index_ivf.py`.
@@ -4459,7 +4523,7 @@ Place IVF build options inside `index_param`. Top-level common fields (`dtype`, 
 | `first_order_buckets_count` | int | `10` | First-level centroid count when `partition_strategy_type: "gno_imi"`. |
 | `second_order_buckets_count` | int | `10` | Second-level residual centroid count when `partition_strategy_type: "gno_imi"`. |
 | `buckets_per_data` | int | `1` | Number of nearest buckets each vector joins (`1` required for `"bucket"` precise layout or RaBitQ split). |
-| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"kmedoids"` (`"ivf"` + `float32` only), or `"random"`. |
+| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"kmedoids"` (`"ivf"` + `float32` only), `"random"`, or `"precomputed"` (supply the centers to `Train` before adding vectors). |
 | `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | Positive iteration count for `"kmeans"` centroid clustering. |
 | `e_means_epochs` | int | `3` | Positive passes over the training sample when `ivf_train_type: "e_means"`. |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | Vectors sampled for centroid and quantizer training (`>= 512` when set explicitly). |
@@ -6990,7 +7054,7 @@ Centroid-partitioned inverted-file index for batch throughput and tight-RAM dens
 | --- | --- | --- | --- | --- |
 | `partition_strategy_type` | build | string | `"ivf"` | `"ivf"` (single-level centroids) or `"gno_imi"` (two-level product centroids). |
 | `buckets_count` | build | int | `10` | Total inverted-list buckets under `"ivf"` (typically `sqrt(N)` to `4 * sqrt(N)`). |
-| `ivf_train_type` | build | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"`, `"kmedoids"` (`float32`), or `"random"`. |
+| `ivf_train_type` | build | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"`, `"kmedoids"` (`float32`), `"random"`, or `"precomputed"` (supply the centers to `Train` before adding vectors). |
 | `use_residual` | build | bool | `false` | Encode vectors as centroid residuals (`x - c`). |
 | `precise_codes_layout` | build | string | `"flat"` | Precise store layout: `"flat"` or bucket-colocated `"bucket"` (`buckets_per_data: 1`). |
 | `thread_count` | build | int | `1` | Internal worker thread pool size for IVF build tasks. |
@@ -9245,6 +9309,7 @@ All `parameters` arguments on `Index` methods accept either a JSON `str` or a JS
 | --- | --- | --- |
 | `Index(name, parameters)` | `Index` | Creates an index matching `vsag::Factory::CreateIndex`. Raises `RuntimeError` on unknown index names or invalid parameters. |
 | `Index.from_file(path, build_parameter=None)` | `Index` | Class method that reopens a saved `hgraph` snapshot from its file footer; raises `RuntimeError` for non-HGraph files. |
+| `train(vectors, ids=None)` | `None` | Trains on a contiguous 2D dense matrix without inserting rows. Supply IDs for k-medoids. |
 | `build(vectors, ids, num_elements, dim)` | `list[int]` | Builds a dense index and returns any rejected IDs (`[]` when all vectors succeed). |
 | `build(index_pointers, indices, values, ids)` | `list[int]` | Builds a sparse index from CSR arrays and returns any rejected IDs. |
 | `add(vectors, ids, num_elements, dim)` | `list[int]` | Appends dense vectors to an index and returns any rejected IDs. |
@@ -9269,7 +9334,7 @@ All `parameters` arguments on `Index` methods accept either a JSON `str` or a JS
 
 Operation notes:
 
-- **No separate `train()` method:** `pyvsag.Index` trains and inserts vectors together inside `build(...)`. Callers that need standalone `Train` followed by incremental `Add` batches should use the [C++ API](../api/) or `vsag_index_train` in the [C API](c_api.md).
+- Call `train(sample)` then `add(...)` to train once and insert batches. For [shared IVF centroids](../indexes/ivf.md), set `ivf_train_type="precomputed"` and pass the `[buckets_count, dim]` FP32 centers to `train` before `add` or `build`.
 - **Capabilities outside `pyvsag`:** ID/attribute filter objects, extra-info payloads, iterator search, in-place ID/vector updates, and multi-vector datasets (`simq` / `warp`) are currently exposed only in C++ (with data/callback ID filters also available in the [C API](c_api.md)).
 - **`calc_distances_by_id` input handling:** Unlike `build` and `knn_search`, `calc_distances_by_id` automatically converts strided 1D NumPy views to contiguous `float32` / `int64` arrays in logical order. Empty or wrong-dimension queries raise `VsagError`, while missing IDs yield `NaN` (check with `np.isnan`).
 

@@ -949,6 +949,21 @@ class Index:
     _DENSE_WRITE = ("vectors", "ids", "num_elements", "dim")
     _SPARSE_WRITE = ("index_pointers", "indices", "values", "ids")
 
+    def train(self, vectors, ids=None):
+        """Train on a dense matrix without adding documents.
+
+        For IVF with ivf_train_type="precomputed", pass exactly one float32
+        centroid per bucket in bucket ID order, before calling add or build.
+        """
+        matrix = np.asarray(vectors)
+        if matrix.ndim != 2 or not all(matrix.shape):
+            raise ValueError("vectors must be a nonempty 2-dimensional matrix")
+        rows, dim = matrix.shape
+        matrix = self._dense_array(matrix, "train", "vectors", matrix.size, self._dim)
+        labels = None if ids is None else _int64_ids(ids, rows)
+        data = _Dataset(rows, dim, labels, "train").dense(matrix)
+        _check(lib.vsag_index_train(self._handle, data.handle), "train")
+
     def build(self, *args, **kwargs):
         """Build the index from dense vectors or from sparse vectors in CSR format.
 

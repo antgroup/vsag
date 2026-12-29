@@ -13,7 +13,7 @@ IVF（Inverted File，倒排文件索引）是 VSAG 面向大规模稠密向量�
 | --- | --- |
 | 工厂名称 | `"ivf"` |
 | 层级 / 状态 | Tier 1 — 推荐默认索引（分桶稠密检索） |
-| 支持的 `dtype` | `float32`、`float16`、`bfloat16`（`kmedoids` 训练仅支持 `float32`；不支持 `int8`） |
+| 支持的 `dtype` | `float32`、`float16`、`bfloat16`（`kmedoids` 与 `precomputed` 训练仅支持 `float32`；不支持 `int8`） |
 | 支持的 `metric_type` | `l2`、`ip`、`cosine` |
 | 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`pq`、`pqfs`、`rabitq`、`saq` |
 | 支持的操作 | `Build`、`Train`、`Add`（`pqfs` 除外）、`UpdateId`、`UpdateAttribute`、`Remove`（`MARK_REMOVE`）、`Merge`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`Clone`、`ExportModel` |
@@ -126,6 +126,66 @@ hit_ids, hit_dists = index.knn_search(
 print(hit_ids, hit_dists)
 ```
 
+### 在 OSS 上训练并共享 IVF 聚类中心
+
+对所有分片统一训练一次，再由各分片加载同一份中心。设置环境变量
+`OSS_BUCKET`、`OSS_REGION`、`OSS_PREFIX`、`OSS_ACCESS_KEY_ID` 和 `OSS_ACCESS_KEY_SECRET`。
+临时凭据还需要 `OSS_SESSION_TOKEN`。可用 `OSS_ENDPOINT` 指定自定义端点。
+Python 复用[原生 OSS 客户端](../scenarios/person_agent.md)，无需安装 Python OSS SDK。
+
+按顺序传入同一前缀下互不重复的相对对象键。训练期间保持所有分片不变。
+一次任务使用相同维度和格式，所有字段均为小端序，向量元素为 FP32。
+
+| 格式 | 布局 |
+| --- | --- |
+| `raw` | 每行连续存放 `dim` 个浮点数 |
+| `fbin` | 文件头为两个 uint32（行数、维度），随后是连续的向量行 |
+| `fvecs` | 每行向量前都有一个 uint32 维度 |
+
+训练程序用带 ETag 校验的 Range 请求顺序扫描全部分片一次，`block_bytes` 默认 8 MiB。
+所有行均参与格式校验。对全局向量流做均匀蓄水池抽样，最多保留 `sample_rows` 行，
+每片的预期样本数与其行数成正比。样本上限和实际总行数都必须至少为 `buckets_count`。
+L2 K-means 使用 K-means++ 初始化，默认种子为 42，最多迭代 25 轮。
+样本存满时约需 `4 * sample_rows * dim` 字节，另需分块缓冲区和聚类计算空间。
+按固定顺序求和时，每 1,024 行样本还需要一份局部中心矩阵。桶数较大时，设置样本上限要计入这部分开销。
+
+```python
+import json
+import os
+import pyvsag
+from pyvsag.agent import OSSConfig
+from pyvsag.oss_ivf import load_centroids, train_centroids
+
+oss = OSSConfig(os.environ["OSS_BUCKET"], os.environ["OSS_REGION"],
+                os.environ["OSS_PREFIX"], os.getenv("OSS_ENDPOINT"))
+dim, k = 128, 256
+key = "models/v1.fbin"
+result = train_centroids(oss, ["part-00.fbin", "part-01.fbin"], key,
+                         dim=dim, buckets_count=k, format="fbin", sample_rows=65536)
+print(result.total_rows, result.sampled_rows, result.centroids.shape)
+
+# 各分片独立执行
+centers = load_centroids(oss, key, dim=dim, buckets_count=k)
+index = pyvsag.Index("ivf", json.dumps({
+    "dtype": "float32", "metric_type": "l2", "dim": dim,
+    "index_param": {"ivf_train_type": "precomputed", "buckets_count": k,
+                    "base_quantization_type": "fp32", "use_route_graph": False},
+}))
+index.train(centers)
+# index.add(local_vectors, local_ids, len(local_ids), dim)
+```
+
+输出必须是有读写权限的**新对象键**。程序通过一次禁止覆盖的 PUT 写入形状为
+`[k, dim]` 的 fbin 文件，并回读校验。如果 PUT 成功后校验失败，请先检查该键再重试。
+保持中心文件不可变。文件仅保存中心，各分片仍需添加自己的向量和 ID。
+`ivf_train_type="precomputed"` 要求先调用 `Train`，再调用 `Add` 或 `Build`。
+中心第 `i` 行对应桶 `i`。使用单层 IVF、float32 输入以及 `fp32`、`fp16` 或 `bf16` 存储。
+关闭路由图可对全部中心做精确路由。
+
+C++ 开启 `-DENABLE_PERSON_AGENT=ON` 并链接 `vsag::agent`，通过 `<vsag/oss_ivf.h>` 中的
+`TrainIVFCentroidsFromOSS` 和 `LoadIVFCentroidsFromOSS` 调用。
+完整示例见 `examples/cpp/411_ivf_oss_centroids.cpp` 和 `examples/python/411_ivf_oss_centroids.py`。
+
 ### 可运行示例
 
 - 单层 IVF 构建与检索：`examples/cpp/106_index_ivf.cpp` 与 `examples/python/106_index_ivf.py`。
@@ -146,7 +206,7 @@ print(hit_ids, hit_dists)
 | `first_order_buckets_count` | int | `10` | `partition_strategy_type: "gno_imi"` 时的一级质心数。 |
 | `second_order_buckets_count` | int | `10` | `partition_strategy_type: "gno_imi"` 时的二级残差质心数。 |
 | `buckets_per_data` | int | `1` | 每条向量写入的最近分桶数（使用 `"bucket"` 精排布局或 RaBitQ 拆分时须为 `1`）。 |
-| `ivf_train_type` | string | `"kmeans"` | 质心训练算法：`"kmeans"`、`"e_means"`（仅 `"ivf"`）、`"kmedoids"`（仅 `"ivf"` + `float32`）或 `"random"`。 |
+| `ivf_train_type` | string | `"kmeans"` | 质心训练算法：`"kmeans"`、`"e_means"`（仅 `"ivf"`）、`"kmedoids"`（仅 `"ivf"` + `float32`）、`"random"` 或 `"precomputed"`（先用 `Train` 导入中心，再写入向量）。 |
 | `kmeans_iter_count` | int | `25`（`ivf`）、`30`（`gno_imi`） | `"kmeans"` 质心聚类的正整数迭代轮数。 |
 | `e_means_epochs` | int | `3` | `ivf_train_type: "e_means"` 时遍历训练样本的正整数轮数。 |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | 质心与量化器训练采样上限（显式设置时须 `>= 512`）。 |

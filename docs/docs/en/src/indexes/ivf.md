@@ -13,7 +13,7 @@ IVF (Inverted File) is VSAG's centroid-partitioned index for large-scale dense v
 | --- | --- |
 | Factory name | `"ivf"` |
 | Tier / Status | Tier 1 — Recommended default (partitioned dense search) |
-| Supported `dtype` | `float32`, `float16`, `bfloat16` (`kmedoids` training requires `float32`; `int8` unsupported) |
+| Supported `dtype` | `float32`, `float16`, `bfloat16` (`kmedoids` and `precomputed` training require `float32`; `int8` unsupported) |
 | Supported `metric_type` | `l2`, `ip`, `cosine` |
 | Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `pq`, `pqfs`, `rabitq`, `saq` |
 | Operations | `Build`, `Train`, `Add` (except `pqfs`), `UpdateId`, `UpdateAttribute`, `Remove` (`MARK_REMOVE`), `Merge`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone`, `ExportModel` |
@@ -126,6 +126,70 @@ hit_ids, hit_dists = index.knn_search(
 print(hit_ids, hit_dists)
 ```
 
+### Shared IVF centroids on OSS
+
+Train once for all shards, then load the same model on every worker. Set
+`OSS_BUCKET`, `OSS_REGION`, `OSS_PREFIX`, `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET`.
+Temporary credentials also need `OSS_SESSION_TOKEN`. The [native OSS client](../scenarios/person_agent.md)
+supports an optional `OSS_ENDPOINT`. No Python OSS SDK is required.
+
+Pass an ordered list of distinct, immutable object keys relative to the same prefix.
+Use one little-endian FP32 format and dimension per job.
+
+| Format | Layout |
+| --- | --- |
+| `raw` | Consecutive rows of `dim` floats |
+| `fbin` | Two uint32 values (rows, dim), followed by raw rows |
+| `fvecs` | A uint32 dimension before each row |
+
+The trainer makes one sequential pass over every shard using ETag-checked range
+reads (`block_bytes` defaults to 8 MiB). It validates every row and uniformly samples
+up to `sample_rows` rows across the entire stream. A larger shard contributes
+proportionally more rows on average. Both the sample limit and the input row count
+must be at least `buckets_count`. L2 K-means uses K-means++ initialization, a
+default seed of 42 and up to 25 iterations. The sample alone needs about
+`4 * sample_rows * dim` bytes when full, in addition to read buffers and K-means workspace.
+Ordered summation reserves one partial centroid matrix per 1,024 sampled rows.
+For large bucket counts, budget for these matrices when choosing the sample size.
+
+```python
+import json
+import os
+import pyvsag
+from pyvsag.agent import OSSConfig
+from pyvsag.oss_ivf import load_centroids, train_centroids
+
+oss = OSSConfig(os.environ["OSS_BUCKET"], os.environ["OSS_REGION"],
+                os.environ["OSS_PREFIX"], os.getenv("OSS_ENDPOINT"))
+dim, k = 128, 256
+key = "models/v1.fbin"
+result = train_centroids(oss, ["part-00.fbin", "part-01.fbin"], key,
+                         dim=dim, buckets_count=k, format="fbin", sample_rows=65536)
+print(result.total_rows, result.sampled_rows, result.centroids.shape)
+
+# On each worker
+centers = load_centroids(oss, key, dim=dim, buckets_count=k)
+index = pyvsag.Index("ivf", json.dumps({
+    "dtype": "float32", "metric_type": "l2", "dim": dim,
+    "index_param": {"ivf_train_type": "precomputed", "buckets_count": k,
+                    "base_quantization_type": "fp32", "use_route_graph": False},
+}))
+index.train(centers)
+# index.add(local_vectors, local_ids, len(local_ids), dim)
+```
+
+Use a **new output key** with read and write access. Publication uses a single
+create-only PUT of a `[k, dim]` fbin matrix and verifies it by reading it back.
+If verification fails after the PUT, check that key before retrying. Keep the
+model immutable. It contains only centroids. Each worker must still add its own
+vectors and IDs. With `ivf_train_type="precomputed"`, call `Train` before `Add`
+or `Build`. Row `i` defines bucket `i`. Use single-level IVF, float32 inputs and
+`fp32`, `fp16` or `bf16` storage. Disable the route graph for exhaustive centroid routing.
+
+C++ uses `<vsag/oss_ivf.h>`, `TrainIVFCentroidsFromOSS` and `LoadIVFCentroidsFromOSS`.
+Build with `-DENABLE_PERSON_AGENT=ON` and link `vsag::agent`. See
+`examples/cpp/411_ivf_oss_centroids.cpp` and `examples/python/411_ivf_oss_centroids.py`.
+
 ### Runnable examples
 
 - Single-level IVF build and search: `examples/cpp/106_index_ivf.cpp` and `examples/python/106_index_ivf.py`.
@@ -146,7 +210,7 @@ Place IVF build options inside `index_param`. Top-level common fields (`dtype`, 
 | `first_order_buckets_count` | int | `10` | First-level centroid count when `partition_strategy_type: "gno_imi"`. |
 | `second_order_buckets_count` | int | `10` | Second-level residual centroid count when `partition_strategy_type: "gno_imi"`. |
 | `buckets_per_data` | int | `1` | Number of nearest buckets each vector joins (`1` required for `"bucket"` precise layout or RaBitQ split). |
-| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"kmedoids"` (`"ivf"` + `float32` only), or `"random"`. |
+| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"kmedoids"` (`"ivf"` + `float32` only), `"random"`, or `"precomputed"` (supply the centers to `Train` before adding vectors). |
 | `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | Positive iteration count for `"kmeans"` centroid clustering. |
 | `e_means_epochs` | int | `3` | Positive passes over the training sample when `ivf_train_type: "e_means"`. |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | Vectors sampled for centroid and quantizer training (`>= 512` when set explicitly). |

@@ -9,7 +9,7 @@ if (NOT APPLE)
 endif ()
 
 # Both frontends share the same persistence engine.
-add_library (vsag_agent_core OBJECT encoding.cpp journal.cpp memory_index.cpp person_agent.cpp)
+add_library (vsag_agent_core OBJECT encoding.cpp journal.cpp memory_index.cpp person_agent.cpp oss_ivf.cpp)
 set_target_properties (vsag_agent_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET default)
 target_link_libraries (vsag_agent_core PRIVATE vsag_src_common Threads::Threads coverage_config)

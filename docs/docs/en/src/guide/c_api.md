@@ -186,6 +186,16 @@ Destroy every filter handle with `vsag_filter_destroy(filter)`.
 - **File persistence:** `vsag_index_serialize_file(index, file_path)` and `vsag_index_deserialize_file(index, file_path)` write and read standard VSAG single-file streams.
 - **Custom host storage:** `vsag_index_serialize_writer(index, write_fn, user_data)` streams chunks to `write_fn(user_data, offset, size, data)`, while `vsag_index_deserialize_reader(index, read_fn, size_fn, user_data)` reads from `read_fn(user_data, offset, size, dest)` and `size_fn(user_data)`. Both `read_fn` and `size_fn` are required because deserialization reads footer metadata from the end of the stream. Return `0` from `write_fn` / `read_fn` on success; non-zero aborts with `VSAG_INTERNAL_ERROR` (write) or `VSAG_READ_ERROR` (read).
 
+## Shared IVF centroids on OSS
+
+Allocate a buffer of `buckets_count * dim` floats. Pass its element count and both
+row-count pointers to `vsag_oss_ivf_train_centroids`. The JSON options contain
+`oss` (bucket, region, prefix and optional endpoint), `dim`, `buckets_count`,
+`shards` (an ordered array of relative keys), `format` and a fresh output `key`.
+Use `vsag_oss_ivf_load_centroids` with `oss`, `key`, `dim` and `buckets_count`
+on each worker. Wrap the matrix in a float32 dataset and call `vsag_index_train`
+with [precomputed IVF](../indexes/ivf.md) before adding local rows.
+
 ## Personal agent callbacks
 
 [Personal agent memory](../scenarios/person_agent.md) uses the following C ABI. Build the header and shared library together when upgrading an older v3 library.

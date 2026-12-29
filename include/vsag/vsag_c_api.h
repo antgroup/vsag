@@ -204,6 +204,26 @@ vsag_agent_callback_tag(const vsag_error_t* error);
 void
 vsag_agent_destroy(vsag_agent_t* agent);
 
+/**
+ * Train one shared L2 IVF centroid matrix and publish it as fbin on OSS.
+ * JSON options require oss (as for vsag_agent_create_oss), key (a new output key),
+ * shards (ordered array of relative keys), dim and buckets_count. Optional fields
+ * are format ("fbin", "fvecs" or "raw"), sample_rows, iterations, seed and block_bytes.
+ * The caller owns the output buffer of exactly buckets_count * dim floats.
+ * Both row counts are required. Outputs are valid only on success.
+ */
+vsag_error_t*
+vsag_oss_ivf_train_centroids(const char* options,
+                             float* out_centroids,
+                             uint64_t value_count,
+                             uint64_t* out_total_rows,
+                             uint32_t* out_sampled_rows);
+
+/** Read an fbin matrix. JSON options require oss, key, dim and buckets_count.
+ * Supply a caller-owned output buffer of exactly buckets_count * dim floats. */
+vsag_error_t*
+vsag_oss_ivf_load_centroids(const char* options, float* out_centroids, uint64_t value_count);
+
 /* ---------------------------------------------------------------------------------------------
  * Logging (host extension point)
  * ------------------------------------------------------------------------------------------ */

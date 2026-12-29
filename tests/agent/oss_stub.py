@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import os
+import struct
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -123,6 +124,15 @@ def bucket(expected_token=None, *, intercept=None):
                 self.wfile.write(b"incomplete")
                 return
             if method == "PUT":
+                if key.endswith("/raced-output"):
+                    objects[key] = b"winner"
+                if key in objects and self.headers.get("x-oss-forbid-overwrite") == "true":
+                    return self.error(409, "FileAlreadyExists")
+                if key.endswith("/ivf/corrupt.fbin"):
+                    # Change a payload byte after PUT validation. Size and subsequent ETags agree.
+                    data = data[:-1] + bytes([data[-1] ^ 1])
+                if key.endswith("/ivf/truncated.fbin"):
+                    data = data[:-1]
                 objects[key] = data
                 appendable.discard(key)
                 return self.reply(200)
@@ -149,17 +159,28 @@ def bucket(expected_token=None, *, intercept=None):
             if key not in objects:
                 return self.error(404, "NoSuchKey")
             value = objects[key]
+            tag = '"' + hashlib.md5(value).hexdigest() + '"'
+            if self.headers.get("If-Match", tag) != tag:
+                return self.error(412, "PreconditionFailed")
+            headers = {} if key.endswith("/missing-etag") else {"ETag": tag}
             if not span or key.endswith("/ignored-range"):
-                return self.reply(200, value)
+                return self.reply(200, value, **headers)
             if self.headers.get("x-oss-range-behavior") != "standard":
                 return self.error(400, "InvalidArgument")
             start, end = span[len("bytes="):].split("-")
             offset = int(start) if start else max(0, len(value) - int(end))
-            if offset >= len(value):
+            stop = min(len(value), int(end) + 1) if start and end else len(value)
+            if offset >= stop:
                 return self.error(416, "InvalidRange")
+            if key.endswith("/shard") and "If-Match" not in self.headers:
+                return self.error(400, "MissingPrecondition")
             total = len(value) + int(key.endswith("/wrong-range"))
-            content_range = f"bytes {offset}-{len(value) - 1}/{total}"
-            return self.reply(206, value[offset:], **{"Content-Range": content_range})
+            headers["Content-Range"] = f"bytes {offset}-{stop - 1}/{total}"
+            if key.endswith("/wrong-etag"):
+                headers["ETag"] = '"other"'
+            if key.endswith("/short-range"):
+                stop -= 1
+            return self.reply(206, value[offset:stop], **headers)
 
         do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = serve
 
@@ -179,6 +200,19 @@ if __name__ == "__main__":
     env = dict(os.environ, OSS_ACCESS_KEY_ID="test-id", OSS_ACCESS_KEY_SECRET="test-secret",
                OSS_SESSION_TOKEN="test-token")
     with bucket("test-token") as (endpoint, objects, requests):
+        prefix = "agents/茶 +%/ivf/"
+        objects[prefix + "small.fbin"] = struct.pack("<II2f", 1, 2, 0, 0)
+        objects[prefix + "large.fbin"] = struct.pack("<II6f", 3, 2, 4, 8, 8, 16, 12, 24)
+        objects[prefix + "bad.fbin"] = struct.pack("<II2f", 2, 2, 0, 0)  # One row missing.
         subprocess.run([sys.argv[1], endpoint], env=env, check=True, timeout=30)
         assert ("GET", "agents/茶 +%/events", "bytes=-3") in requests
         assert sum(method == "POST" and key.endswith("/events") for method, key, _ in requests) == 3
+        assert objects[prefix + "centroids.fbin"] == struct.pack("<II2f", 1, 2, 6, 12)
+        reads = [span for method, key, span in requests
+                 if method == "GET" and key == prefix + "large.fbin"]
+        assert reads == ["bytes=0-7", "bytes=8-15", "bytes=16-23", "bytes=24-31"]
+        assert ("PUT", prefix + "unpublished.fbin", None) not in requests
+        assert prefix + "unpublished.fbin" not in objects
+        assert len(objects[prefix + "truncated.fbin"]) == 15
+        for key in ("corrupt.fbin", "short-range"):
+            assert any(method == "GET" and name == prefix + key for method, name, _ in requests)

@@ -1,10 +1,12 @@
 // Copyright 2026 the vsag project
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <nlohmann/json.hpp>
 
+#include "vsag/oss_ivf.h"
 #include "vsag/person_agent.h"
 #include "vsag_c_api_internal.h"
 
@@ -200,6 +202,38 @@ oss_from(const Json& location) {
         config.endpoint = location.at("endpoint").get<std::string>();
     }
     return config;
+}
+
+uint32_t
+ivf_uint32(const Json& input, const char* key, uint32_t fallback) {
+    const auto value = number(input, key, fallback);
+    if (value > UINT32_MAX) {
+        throw std::invalid_argument(std::string(key) + " exceeds uint32 range");
+    }
+    return static_cast<uint32_t>(value);
+}
+
+template <typename Operation>
+vsag_error_t*
+with_centroids(const char* options, float* output, uint64_t count, Operation operation) {
+    return vsag::c_api::guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(options != nullptr, "Missing OSS IVF options");
+        VSAG_REQUIRE(output != nullptr, "Missing centroid buffer");
+        try {
+            const auto input = Json::parse(options);
+            const auto oss = oss_from(input.at("oss"));
+            const auto key = input.at("key").get<std::string>();
+            const auto dim = ivf_uint32(input, "dim", 0);
+            const auto buckets = ivf_uint32(input, "buckets_count", 0);
+            VSAG_REQUIRE(count == static_cast<uint64_t>(dim) * buckets,
+                         "Invalid centroid buffer size");
+            const auto values = operation(oss, key, dim, buckets, input);
+            std::copy(values.begin(), values.end(), output);
+            return nullptr;
+        } catch (const Json::exception&) {
+            return vsag::c_api::invalid_argument("Invalid OSS IVF options");
+        }
+    });
 }
 
 Json
@@ -399,4 +433,51 @@ vsag_agent_callback_tag(const vsag_error_t* error) {
 void
 vsag_agent_destroy(vsag_agent_t* agent) {
     delete agent;
+}
+
+vsag_error_t*
+vsag_oss_ivf_train_centroids(const char* options,
+                             float* out_centroids,
+                             uint64_t value_count,
+                             uint64_t* out_total_rows,
+                             uint32_t* out_sampled_rows) {
+    return with_centroids(
+        options,
+        out_centroids,
+        value_count,
+        [&](const vsag::OSSConfig& oss,
+            const std::string& key,
+            uint32_t dim,
+            uint32_t buckets,
+            const Json& input) {
+            if (out_total_rows == nullptr || out_sampled_rows == nullptr) {
+                throw std::invalid_argument("Missing OSS IVF row counts");
+            }
+            vsag::OSSIVFOptions config;
+            config.dim = dim;
+            config.buckets_count = buckets;
+            config.format = input.value("format", config.format);
+            config.sample_rows = ivf_uint32(input, "sample_rows", config.sample_rows);
+            config.iterations = ivf_uint32(input, "iterations", config.iterations);
+            config.seed = ivf_uint32(input, "seed", config.seed);
+            config.block_bytes = number(input, "block_bytes", config.block_bytes);
+            const auto shards = input.at("shards").get<std::vector<std::string>>();
+            auto result = vsag::TrainIVFCentroidsFromOSS(oss, shards, key, config);
+            *out_total_rows = result.total_rows;
+            *out_sampled_rows = result.sampled_rows;
+            return std::move(result.values);
+        });
+}
+
+vsag_error_t*
+vsag_oss_ivf_load_centroids(const char* options, float* out_centroids, uint64_t value_count) {
+    return with_centroids(
+        options,
+        out_centroids,
+        value_count,
+        [](const vsag::OSSConfig& oss,
+           const std::string& key,
+           uint32_t dim,
+           uint32_t buckets,
+           const Json&) { return vsag::LoadIVFCentroidsFromOSS(oss, key, dim, buckets); });
 }

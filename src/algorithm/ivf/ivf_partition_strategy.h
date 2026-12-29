@@ -71,6 +71,7 @@ public:
         bool supports_typed_rows{false};
         bool gpu_enabled{false};
         BucketIdType minimum_samples{0};
+        bool precomputed_centroids{false};
     };
 
     virtual TrainingCapabilities

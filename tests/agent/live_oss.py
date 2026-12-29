@@ -33,7 +33,8 @@ def location():
 class Objects:
     """Use ossutil as an independent observer. Limit cleanup to this run's generated keys."""
 
-    def __init__(self):
+    def __init__(self, *, object_pattern=OBJECT):
+        self.object_pattern = object_pattern
         self.oss = location()
         if self.oss.endpoint and self.oss.endpoint.startswith("http://"):
             raise ValueError("Use an HTTPS endpoint for live OSS")
@@ -63,7 +64,7 @@ class Objects:
         for item in entries:
             key = item["Key"]
             name = key.removeprefix(self.prefix)
-            if not key.startswith(self.prefix) or not OBJECT.fullmatch(name):
+            if not key.startswith(self.prefix) or not self.object_pattern.fullmatch(name):
                 raise RuntimeError("Unexpected key in isolated test collection")
             objects[name] = (int(item["Size"]), item["ETag"])
         if len(objects) != int(page["KeyCount"]):

@@ -13,16 +13,9 @@
 #include <utility>
 #include <vector>
 
-namespace vsag {
+#include "vsag/oss.h"
 
-/** OSS credentials are read from OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET and
- * optionally OSS_SESSION_TOKEN. Leave endpoint empty for the regional endpoint. */
-struct OSSConfig {
-    std::string bucket;
-    std::string region;
-    std::string prefix{"vsag-person-agent"};
-    std::string endpoint;
-};
+namespace vsag {
 
 /** A concurrent compactor may retire an object between Size and Get. */
 class AgentInvalidOffset : public std::runtime_error {

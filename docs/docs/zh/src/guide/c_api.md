@@ -186,6 +186,14 @@ run_hgraph_demo(const float* vectors, const int64_t* ids, int64_t count, const f
 - **本地文件持久化：** `vsag_index_serialize_file(index, file_path)` 与 `vsag_index_deserialize_file(index, file_path)` 读写标准 VSAG 单文件二进制流。
 - **宿主自定义存储：** `vsag_index_serialize_writer(index, write_fn, user_data)` 将字节块同步推送给 `write_fn(user_data, offset, size, data)`；`vsag_index_deserialize_reader(index, read_fn, size_fn, user_data)` 通过 `read_fn(user_data, offset, size, dest)` 与 `size_fn(user_data)` 按偏移量读取。由于反序列化需要定位流末尾的 footer 元信息，`read_fn` 与 `size_fn` 缺一不可。回调返回 `0` 表示成功；返回非零会中止操作并分别上报 `VSAG_INTERNAL_ERROR`（写失败）或 `VSAG_READ_ERROR`（读失败）。
 
+## OSS 共享 IVF 中心
+
+分配容纳 `buckets_count * dim` 个 float 的缓冲区，调用 `vsag_oss_ivf_train_centroids`，
+传入元素数和两个接收行数的指针。JSON 参数包括 `oss`（bucket、region、prefix 和可选的 endpoint）、
+`dim`、`buckets_count`、`shards`（有序的相对键数组）、`format` 和全新的输出键 `key`。
+各分片用 `oss`、`key`、`dim` 和 `buckets_count` 调用 `vsag_oss_ivf_load_centroids`。
+将矩阵包装为 float32 数据集，用 `vsag_index_train` 导入 [IVF 预计算中心](../indexes/ivf.md)，再写入本地行。
+
 ## 个人 Agent 回调
 
 [个人 Agent 记忆](../scenarios/person_agent.md) 使用以下 C ABI。从旧版 v3 动态库升级时，请同步更新头文件和动态库。

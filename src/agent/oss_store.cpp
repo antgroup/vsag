@@ -28,6 +28,7 @@
 #include <string_view>
 
 #include "encoding.h"
+#include "oss_range.h"
 #include "utils/util_functions.h"
 #include "vsag/person_agent.h"
 
@@ -345,6 +346,8 @@ struct Response {
     std::string body;
     std::string range;
     std::string next;
+    std::string etag;
+    uint64_t limit{std::numeric_limits<uint64_t>::max()};
 
     [[nodiscard]] bool
     Missing() const {
@@ -362,7 +365,12 @@ struct Response {
 size_t
 receive_body(char* data, size_t size, size_t count, void* target) noexcept {
     try {
-        static_cast<Response*>(target)->body.append(data, size * count);
+        auto& response = *static_cast<Response*>(target);
+        // Enforce the budget even for chunked replies or servers that ignore Range.
+        if (size != 0 && count > (response.limit - response.body.size()) / size) {
+            return 0;
+        }
+        response.body.append(data, size * count);
         return size * count;
     } catch (...) {
         return 0;
@@ -380,8 +388,10 @@ receive_header(char* data, size_t size, size_t count, void* target) noexcept {
             std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
-            if (name == "content-range" || name == "x-oss-next-append-position") {
-                auto& value = name == "content-range" ? response.range : response.next;
+            if (name == "content-range" || name == "x-oss-next-append-position" || name == "etag") {
+                auto& value = name == "content-range" ? response.range
+                              : name == "etag"        ? response.etag
+                                                      : response.next;
                 const auto start = line.find_first_not_of(" \t\r\n", colon + 1);
                 if (!value.empty() || start == std::string_view::npos) {
                     return 0;
@@ -422,7 +432,8 @@ send(const std::string& url,
      const std::string& method,
      const Headers& headers,
      const std::string* body,
-     bool loopback) {
+     bool loopback,
+     uint64_t response_limit) {
     // Reuse connections on each thread without sharing a curl handle with the worker.
     const auto& curl = curl_api();
     thread_local std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl.init(),
@@ -445,6 +456,7 @@ send(const std::string& url,
         }
     }
     Response response;
+    response.limit = response_limit;
     check_curl(curl.setopt(client, CURLOPT_URL, url.c_str()));
     check_curl(curl.setopt(client, CURLOPT_CUSTOMREQUEST, method.c_str()));
     check_curl(curl.setopt(client, CURLOPT_HTTPHEADER, list.get()));
@@ -468,12 +480,29 @@ send(const std::string& url,
             client, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body->size())));
         check_curl(curl.setopt(client, CURLOPT_POSTFIELDS, body->data()));
     }
-    check_curl(curl.perform(client));
+    const auto result = curl.perform(client);
     check_curl(curl.getinfo(client, CURLINFO_RESPONSE_CODE, &response.status));
+    // An error body may be longer than a small requested range. Report a failed
+    // condition even if the body callback stopped that response early.
+    if (response.status == 412 && headers.contains("If-Match")) {
+        throw std::runtime_error("OSS shard ETag changed during read (HTTP 412)");
+    }
+    check_curl(result);
     check_curl(curl.getinfo(client, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &response.length));
     return response;
 }
 
+struct RequestOptions {
+    std::optional<uint64_t> append_position;
+    const std::string* body{nullptr};
+    std::string range;
+    std::string if_match;
+    uint64_t response_limit{std::numeric_limits<uint64_t>::max()};
+    bool create_only{false};
+};
+}  // namespace
+
+namespace agent {
 class OSSStore final : public AgentStore {
 public:
     explicit OSSStore(const OSSConfig& config) : bucket_(config.bucket), region_(config.region) {
@@ -528,8 +557,11 @@ public:
 
     std::optional<std::string>
     Get(const std::string& key, uint64_t offset) override {
-        auto response = request(
-            "GET", key, {}, nullptr, offset != 0 ? "bytes=" + std::to_string(offset) + "-" : "");
+        RequestOptions options;
+        if (offset != 0) {
+            options.range = "bytes=" + std::to_string(offset) + "-";
+        }
+        auto response = request("GET", key, options);
         if (response.Missing()) {
             return std::nullopt;
         }
@@ -549,7 +581,9 @@ public:
         if (length == 0) {
             throw std::invalid_argument("OSS suffix length must be positive");
         }
-        auto response = request("GET", key, {}, nullptr, "bytes=-" + std::to_string(length));
+        RequestOptions options;
+        options.range = "bytes=-" + std::to_string(length);
+        auto response = request("GET", key, options);
         if (response.Missing()) {
             return std::nullopt;
         }
@@ -562,7 +596,10 @@ public:
         if (data.size() > std::numeric_limits<uint64_t>::max() - position) {
             throw std::invalid_argument("OSS append would overflow position");
         }
-        const auto response = request("POST", key, position, &data);
+        RequestOptions options;
+        options.append_position = position;
+        options.body = &data;
+        const auto response = request("POST", key, options);
         if (response.status == 409 &&
             (response.body.find("<Code>PositionNotEqualToLength</Code>") != std::string::npos ||
              response.body.find("<Code>ObjectNotAppendable</Code>") != std::string::npos)) {
@@ -576,7 +613,9 @@ public:
 
     void
     Put(const std::string& key, const std::string& data) override {
-        request("PUT", key, {}, &data).Require(200);
+        RequestOptions options;
+        options.body = &data;
+        request("PUT", key, options).Require(200);
     }
 
     void
@@ -588,6 +627,8 @@ public:
     }
 
 private:
+    friend class OSSRangeReader;
+
     static uint64_t
     verify_range(const Response& response, uint64_t offset, uint64_t suffix) {
         response.Require(206);
@@ -602,12 +643,10 @@ private:
         return total;
     }
 
-    Response
+    [[nodiscard]] Response
     request(const std::string& method,
             const std::string& key,
-            std::optional<uint64_t> append_position = std::nullopt,
-            const std::string* body = nullptr,
-            const std::string& range = {}) const {
+            const RequestOptions& options = {}) const {
         check_path(key);
         const auto path = encode_path(prefix_ + key);
         Headers headers;
@@ -615,27 +654,39 @@ private:
         if (!token.empty()) {
             headers["x-oss-security-token"] = token;
         }
-        if (body != nullptr) {
+        if (options.body != nullptr) {
             headers["content-type"] = "application/octet-stream";
-            headers["content-md5"] = content_md5(*body);
+            headers["content-md5"] = content_md5(*options.body);
         }
-        if (!range.empty()) {
+        if (!options.range.empty()) {
             headers["x-oss-range-behavior"] = "standard";
+        }
+        if (options.create_only) {
+            headers["x-oss-forbid-overwrite"] = "true";
         }
         // The only query we send is AppendObject. Both "append" and "position"
         // are signed V1 subresources, already in canonical order.
-        const auto query =
-            append_position ? "append&position=" + std::to_string(*append_position) : "";
+        const auto query = options.append_position
+                               ? "append&position=" + std::to_string(*options.append_position)
+                               : "";
         const auto suffix = query.empty() ? "" : "?" + query;
         if (version_ == Signature::V1) {
             sign_v1(headers, method, "/" + bucket_ + prefix_ + key + suffix);
         } else {
             sign_v4(headers, region_, method + "\n/" + bucket_ + path + "\n" + query + "\n");
         }
-        if (!range.empty()) {
-            headers["Range"] = range;
+        if (!options.range.empty()) {
+            headers["Range"] = options.range;
         }
-        return send(base_ + path + suffix, method, headers, body, loopback_);
+        if (!options.if_match.empty()) {
+            headers["If-Match"] = options.if_match;
+        }
+        return send(base_ + path + suffix,
+                    method,
+                    headers,
+                    options.body,
+                    loopback_,
+                    options.response_limit);
     }
 
     const Signature version_{signature_version()};
@@ -646,11 +697,73 @@ private:
     bool loopback_;
 };
 
-}  // namespace
+OSSRangeReader::OSSRangeReader(const OSSConfig& config)
+    : store_(std::make_shared<OSSStore>(config)) {
+}
+
+uint64_t
+OSSRangeReader::Open(const std::string& key) {
+    // A failed Open must not leave the previous shard readable.
+    etag_.clear();
+    auto response = store_->request("HEAD", key);
+    response.Require(200);
+    const auto& tag = response.etag;
+    if (response.length < 0 || tag.size() < 3 || tag.front() != '"' || tag.back() != '"' ||
+        std::any_of(
+            tag.begin() + 1,
+            tag.end() - 1,
+            [](unsigned char c) { return c <= 0x20 || c == '"' || c == 0x7f; })) {
+        throw std::runtime_error("Missing OSS shard size or invalid ETag");
+    }
+    key_ = key;
+    etag_ = std::move(response.etag);
+    size_ = static_cast<uint64_t>(response.length);
+    return size_;
+}
+
+std::string
+OSSRangeReader::Read(uint64_t offset, uint64_t length) const {
+    if (etag_.empty()) {
+        throw std::logic_error("Open an OSS shard before reading");
+    }
+    if (offset > size_ || length > size_ - offset) {
+        throw std::invalid_argument("OSS read exceeds shard size");
+    }
+    if (length == 0) {
+        return {};
+    }
+    const auto span = std::to_string(offset) + "-" + std::to_string(offset + length - 1);
+    RequestOptions options;
+    options.range = "bytes=" + span;
+    options.if_match = etag_;
+    options.response_limit = length;
+    auto response = store_->request("GET", key_, options);
+    response.Require(206);
+    if (response.etag != etag_ || response.body.size() != length ||
+        response.range != "bytes " + span + "/" + std::to_string(size_)) {
+        throw std::runtime_error("Invalid OSS shard range or changed ETag");
+    }
+    return std::move(response.body);
+}
+
+void
+OSSRangeReader::Put(const std::string& key, const std::string& data) const {
+    const auto previous = store_->request("HEAD", key);
+    if (previous.status == 200) {
+        throw std::runtime_error("OSS output key already exists");
+    }
+    previous.Require(404);
+    RequestOptions options;
+    options.body = &data;
+    options.create_only = true;
+    store_->request("PUT", key, options).Require(200);
+}
+
+}  // namespace agent
 
 std::shared_ptr<AgentStore>
 CreateOSSStore(const OSSConfig& config) {
-    return std::make_shared<OSSStore>(config);
+    return std::make_shared<agent::OSSStore>(config);
 }
 
 PersonAgent::PersonAgent(const OSSConfig& oss, PersonAgentOptions options)

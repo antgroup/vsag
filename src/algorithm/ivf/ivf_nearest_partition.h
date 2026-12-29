@@ -42,7 +42,11 @@ public:
 
     TrainingCapabilities
     GetTrainingCapabilities() const override {
-        return {true, ivf_partition_strategy_param_->enable_gpu_build, bucket_count_};
+        return {true,
+                ivf_partition_strategy_param_->enable_gpu_build,
+                bucket_count_,
+                ivf_partition_strategy_param_->partition_train_type ==
+                    IVFNearestPartitionTrainerType::Precomputed};
     }
 
     Vector<BucketIdType>

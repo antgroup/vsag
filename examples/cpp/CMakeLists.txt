@@ -25,6 +25,8 @@ if (TARGET vsag_agent)
     target_link_libraries (409_person_agent PRIVATE vsag::agent)
     add_executable (410_person_agent_recovery 410_person_agent_recovery.cpp)
     target_link_libraries (410_person_agent_recovery PRIVATE vsag::agent)
+    add_executable (411_ivf_oss_centroids 411_ivf_oss_centroids.cpp)
+    target_link_libraries (411_ivf_oss_centroids PRIVATE vsag::agent nlohmann_json::nlohmann_json)
 endif ()
 
 add_executable (106_index_ivf 106_index_ivf.cpp)

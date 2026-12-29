@@ -87,6 +87,27 @@ IVFParameter::FromJson(const JsonType& json) {
         this->ivf_partition_strategy_parameter->FromJson(json[IVF_PARTITION_STRATEGY_PARAMS_KEY]);
     }
 
+    if (ivf_partition_strategy_parameter->partition_train_type ==
+        IVFNearestPartitionTrainerType::Precomputed) {
+        const bool valid_count =
+            bucket_param->buckets_count > 0 &&
+            bucket_param->buckets_count <= std::numeric_limits<BucketIdType>::max();
+        CHECK_ARGUMENT(valid_count,
+                       "precomputed centroids require buckets_count in [1, INT32_MAX]");
+        // A centroid matrix cannot calibrate a quantizer for the underlying corpus.
+        const auto fixed_format = [](const QuantizerParamPtr& quantizer) {
+            const auto& name = quantizer->GetTypeName();
+            return name == QUANTIZATION_TYPE_VALUE_FP32 || name == QUANTIZATION_TYPE_VALUE_FP16 ||
+                   name == QUANTIZATION_TYPE_VALUE_BF16;
+        };
+        CHECK_ARGUMENT(fixed_format(bucket_param->quantizer_parameter),
+                       "precomputed centroids require fp32, fp16 or bf16 base storage");
+        if (precise_codes_param) {
+            CHECK_ARGUMENT(fixed_format(precise_codes_param->quantizer_parameter),
+                           "precomputed centroids require fp32, fp16 or bf16 precise storage");
+        }
+    }
+
     if (this->ivf_partition_strategy_parameter->partition_strategy_type ==
         IVFPartitionStrategyType::GNO_IMI) {
         this->bucket_param->buckets_count =

@@ -132,6 +132,7 @@ together when the directory is listed:
 | [`408_feature_reader_prefetch.cpp`](408_feature_reader_prefetch.cpp) | Optional `ReaderPrefetcher` implementation, public load parameter activation, and observable search-time hints. |
 | [`409_person_agent.cpp`](409_person_agent.cpp) | Batch-add vectors with text and metadata to OSS and run a filtered search. |
 | [`410_person_agent_recovery.cpp`](410_person_agent_recovery.cpp) | Recover an automatic snapshot and a later log entry in a separate process. |
+| [`411_ivf_oss_centroids.cpp`](411_ivf_oss_centroids.cpp) | Train one global IVF centroid matrix from OSS shards, then initialize a worker index from it. |
 
 The two [PersonAgent examples](../../docs/docs/en/src/scenarios/person_agent.md) require
 `-DENABLE_PERSON_AGENT=ON` and `-DENABLE_EXAMPLES=ON`. For `410`, set `OSS_BUCKET`,
@@ -145,6 +146,16 @@ cmake -S . -B build-agent -DENABLE_EXAMPLES=ON -DENABLE_PERSON_AGENT=ON
 cmake --build build-agent --target 410_person_agent_recovery --parallel 4
 ./build-agent/examples/cpp/410_person_agent_recovery crash
 ./build-agent/examples/cpp/410_person_agent_recovery recover
+```
+
+For [shared IVF centroids](../../docs/docs/en/src/indexes/ivf.md), use the same build
+flags and OSS environment. Set `OSS_PREFIX` to the directory containing the input
+shards. Choose a new output key for each run. The positional arguments are dimension,
+bucket count, format (`raw`, `fbin` or `fvecs`), output key and input keys.
+
+```bash
+cmake --build build-agent --target 411_ivf_oss_centroids --parallel 4
+./build-agent/examples/cpp/411_ivf_oss_centroids 128 256 fbin models/v1.fbin part-00.fbin part-01.fbin
 ```
 
 ### Quantization (`5xx`)
