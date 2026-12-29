@@ -301,16 +301,17 @@ main() {
         const double on_mb = static_cast<double>(cfg.n * 16ULL) / (1024.0 * 1024.0);
         std::cout << "N=" << cfg.n << " D=" << cfg.dim << " K=" << cfg.k
                   << " | FP32: " << s_fp32.mean << "+-" << s_fp32.stddev << "s (MSE=" << err_fp32
-                  << ", input=" << input_fp32_mb << "MiB, alloc_peak="
-                  << (static_cast<double>(peak_fp32) / (1024.0 * 1024.0)) << "MiB)"
+                  << ", input=" << input_fp32_mb
+                  << "MiB, alloc_peak=" << (static_cast<double>(peak_fp32) / (1024.0 * 1024.0))
+                  << "MiB)"
                   << " | DecFP32: " << s_dec.mean << "+-" << s_dec.stddev << "s (MSE=" << err_dec
                   << ")"
-                  << " | RunFP16: " << s_fp16.mean << "+-" << s_fp16.stddev
-                  << "s (MSE=" << err_fp16 << ", max_c_diff=" << max_c_diff
-                  << ", input=" << input_fp16_mb << "MiB, scratch="
+                  << " | RunFP16: " << s_fp16.mean << "+-" << s_fp16.stddev << "s (MSE=" << err_fp16
+                  << ", max_c_diff=" << max_c_diff << ", input=" << input_fp16_mb << "MiB, scratch="
                   << (static_cast<double>(ws.total_scratch_bytes) / (1024.0 * 1024.0))
-                  << "MiB, O(N)_meta=" << on_mb << "MiB, alloc_peak="
-                  << (static_cast<double>(peak_fp16) / (1024.0 * 1024.0)) << "MiB)\n";
+                  << "MiB, O(N)_meta=" << on_mb
+                  << "MiB, alloc_peak=" << (static_cast<double>(peak_fp16) / (1024.0 * 1024.0))
+                  << "MiB)\n";
     }
 
     std::cout << "\n=== 2. Fixed Workspace Budget (64 MiB) Scaling With N (D=128, K=512) ===\n";
@@ -327,8 +328,7 @@ main() {
         const double peak_mb = static_cast<double>(tr.PeakBytes()) / (1024.0 * 1024.0);
         const double non_on_mb = peak_mb - on_mb;
         std::cout << "N=" << n << " | time=" << std::chrono::duration<double>(t1 - t0).count()
-                  << "s | chunk_rows=" << ws.chunk_rows
-                  << " | planned_scratch="
+                  << "s | chunk_rows=" << ws.chunk_rows << " | planned_scratch="
                   << (static_cast<double>(ws.total_scratch_bytes) / (1024.0 * 1024.0))
                   << "MiB | O(N)_order+labels=" << on_mb << "MiB | alloc_peak=" << peak_mb
                   << "MiB | non_O(N)_peak=" << non_on_mb << "MiB\n";

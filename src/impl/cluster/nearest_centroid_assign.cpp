@@ -181,8 +181,8 @@ ComputeCentroidSquaredNorms(const float* centroids,
                             uint64_t dim,
                             const SafeThreadPoolPtr& thread_pool,
                             float* y_sqr) {
-    if (centroids == nullptr || y_sqr == nullptr || thread_pool == nullptr ||
-        centroid_count == 0 || dim == 0) {
+    if (centroids == nullptr || y_sqr == nullptr || thread_pool == nullptr || centroid_count == 0 ||
+        dim == 0) {
         throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid centroid norm input");
     }
     std::vector<std::future<void>> futures;
@@ -253,8 +253,7 @@ NearestCentroidAssignChunk(const float* centroids,
                            uint64_t logical_query_count) {
     if (centroids == nullptr || y_sqr == nullptr || queries == nullptr || distances == nullptr ||
         labels == nullptr || thread_pool == nullptr || centroid_count == 0 || query_count == 0 ||
-        dim == 0 ||
-        centroid_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+        dim == 0 || centroid_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
         query_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
         dim > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
@@ -265,8 +264,8 @@ NearestCentroidAssignChunk(const float* centroids,
     constexpr uint64_t amx_bf16_min_n = 16;
     const uint64_t amx_n = logical_query_count == 0 ? query_count : logical_query_count;
     bool used_amx = false;
-    if (dim >= amx_bf16_min_dim && centroid_count >= amx_bf16_min_m &&
-        amx_n >= amx_bf16_min_n && SimdStatus::SupportAMXBF16()) {
+    if (dim >= amx_bf16_min_dim && centroid_count >= amx_bf16_min_m && amx_n >= amx_bf16_min_n &&
+        SimdStatus::SupportAMXBF16()) {
         used_amx = amx::SgemmBF16IPColMajorOut(static_cast<int64_t>(centroid_count),
                                                static_cast<int64_t>(query_count),
                                                static_cast<int64_t>(dim),

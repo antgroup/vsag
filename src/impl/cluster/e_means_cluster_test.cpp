@@ -497,14 +497,12 @@ TEST_CASE("EMeans RunFP16 scratch memory stays bounded as N grows", "[ut][EMeans
             REQUIRE(tracker.MaxSingleAllocBytes() <=
                     std::max(count * sizeof(uint64_t), fixed_budget));
         }
-        non_on_overhead.push_back(tracker.PeakBytes() > known_on_bytes
-                                      ? tracker.PeakBytes() - known_on_bytes
-                                      : 0ULL);
+        non_on_overhead.push_back(
+            tracker.PeakBytes() > known_on_bytes ? tracker.PeakBytes() - known_on_bytes : 0ULL);
     }
     // Scratch overhead (beyond O(N) order/labels) must not grow linearly with N (16x growth).
     REQUIRE(non_on_overhead[2] <= non_on_overhead[0] + (128ULL << 10));
 }
-
 
 TEST_CASE("EMeansCluster Contiguous FP32 TrainingRows Honors Budget And Retrains Safely",
           "[ut][EMeansCluster][TypedEMeans]") {
@@ -525,8 +523,12 @@ TEST_CASE("EMeansCluster Contiguous FP32 TrainingRows Honors Budget And Retrains
     }
 
     vsag::EMeansCluster cluster(dim, &tracker, pool);
-    const vsag::TrainingRows rows(data.data(), count, dim, vsag::DataTypes::DATA_TYPE_FLOAT,
-                                  static_cast<uint64_t>(dim) * sizeof(float), count * static_cast<uint64_t>(dim) * sizeof(float));
+    const vsag::TrainingRows rows(data.data(),
+                                  count,
+                                  dim,
+                                  vsag::DataTypes::DATA_TYPE_FLOAT,
+                                  static_cast<uint64_t>(dim) * sizeof(float),
+                                  count * static_cast<uint64_t>(dim) * sizeof(float));
     constexpr uint64_t budget = 64ULL * 1024ULL;
     auto labels = cluster.Run(k1, rows, 5, nullptr, 42U, 1024, 0.25, budget);
     REQUIRE(labels.size() == count);
@@ -535,16 +537,18 @@ TEST_CASE("EMeansCluster Contiguous FP32 TrainingRows Honors Budget And Retrains
     REQUIRE(tracker.MaxSingleAllocBytes() <= budget + 32ULL * 1024ULL);
 
     // Retraining over borrowed k_centroids_ must keep previous centroids alive until commit.
-    const vsag::TrainingRows borrowed(cluster.k_centroids_, k1, dim,
+    const vsag::TrainingRows borrowed(cluster.k_centroids_,
+                                      k1,
+                                      dim,
                                       vsag::DataTypes::DATA_TYPE_FLOAT,
-                                      static_cast<uint64_t>(dim) * sizeof(float), static_cast<uint64_t>(k1) * dim * sizeof(float));
+                                      static_cast<uint64_t>(dim) * sizeof(float),
+                                      static_cast<uint64_t>(k1) * dim * sizeof(float));
     auto retrained = cluster.Run(k2, borrowed, 4, nullptr, 7U, k1, 0.25, budget);
     REQUIRE(retrained.size() == k1);
     for (uint64_t i = 0; i < static_cast<uint64_t>(k2) * dim; ++i) {
         REQUIRE(std::isfinite(cluster.k_centroids_[i]));
     }
 }
-
 
 TEST_CASE("NearestCentroidAssignChunk preserves logical precision across 16/17-row boundary",
           "[ut][EMeansCluster][TypedEMeans]") {
@@ -573,19 +577,40 @@ TEST_CASE("NearestCentroidAssignChunk preserves logical precision across 16/17-r
     // Reference: single logical 17-row assignment.
     std::vector<float> ref_dists(total_q * k, 0.0F);
     std::vector<int32_t> ref_labels(total_q, -1);
-    vsag::NearestCentroidAssignChunk(
-        centroids.data(), y_sqr.data(), k, queries.data(), total_q, dim, pool,
-        ref_dists.data(), ref_labels.data(), total_q);
+    vsag::NearestCentroidAssignChunk(centroids.data(),
+                                     y_sqr.data(),
+                                     k,
+                                     queries.data(),
+                                     total_q,
+                                     dim,
+                                     pool,
+                                     ref_dists.data(),
+                                     ref_labels.data(),
+                                     total_q);
 
     // Chunked: 16 rows + 1-row tail, passing logical_query_count = total_q.
     std::vector<float> chunk_dists(16 * k, 0.0F);
     std::vector<int32_t> chunk_labels(total_q, -1);
-    vsag::NearestCentroidAssignChunk(
-        centroids.data(), y_sqr.data(), k, queries.data(), 16, dim, pool,
-        chunk_dists.data(), chunk_labels.data(), total_q);
-    vsag::NearestCentroidAssignChunk(
-        centroids.data(), y_sqr.data(), k, queries.data() + 16 * dim, 1, dim, pool,
-        chunk_dists.data(), chunk_labels.data() + 16, total_q);
+    vsag::NearestCentroidAssignChunk(centroids.data(),
+                                     y_sqr.data(),
+                                     k,
+                                     queries.data(),
+                                     16,
+                                     dim,
+                                     pool,
+                                     chunk_dists.data(),
+                                     chunk_labels.data(),
+                                     total_q);
+    vsag::NearestCentroidAssignChunk(centroids.data(),
+                                     y_sqr.data(),
+                                     k,
+                                     queries.data() + 16 * dim,
+                                     1,
+                                     dim,
+                                     pool,
+                                     chunk_dists.data(),
+                                     chunk_labels.data() + 16,
+                                     total_q);
 
     // Every identical query (including the 1-row tail) must receive the same label as row 0
     // and match the unchunked logical assignment.
@@ -671,9 +696,12 @@ TEST_CASE("EMeansCluster preserves previous centroids when final centroid alloca
     }
 
     vsag::EMeansCluster cluster(dim, &alloc, pool);
-    const vsag::TrainingRows rows(
-        data.data(), count, dim, vsag::DataTypes::DATA_TYPE_FLOAT,
-        static_cast<uint64_t>(dim) * sizeof(float), count * dim * sizeof(float));
+    const vsag::TrainingRows rows(data.data(),
+                                  count,
+                                  dim,
+                                  vsag::DataTypes::DATA_TYPE_FLOAT,
+                                  static_cast<uint64_t>(dim) * sizeof(float),
+                                  count * dim * sizeof(float));
     cluster.Run(k1, rows, 3, nullptr, 11U);
     REQUIRE(cluster.k_centroids_ != nullptr);
     const float* prev_ptr = cluster.k_centroids_;

@@ -424,9 +424,8 @@ run_bounded_mixed_precision(uint32_t k,
             const uint64_t* ids = order.data() + b * batch_size;
             const uint64_t cur_size = std::min(batch_size, count - b * batch_size);
 
-            const double cosine =
-                0.5 * (1.0 + std::cos(std::numbers::pi * static_cast<double>(t) /
-                                      static_cast<double>(total_updates)));
+            const double cosine = 0.5 * (1.0 + std::cos(std::numbers::pi * static_cast<double>(t) /
+                                                        static_cast<double>(total_updates)));
             const double alpha =
                 std::min(peak_step * (STEP_FLOOR_RATIO + (1.0 - STEP_FLOOR_RATIO) * cosine),
                          1.0 - MIN_GAMMA);
