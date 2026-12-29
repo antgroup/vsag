@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -32,7 +33,7 @@
 namespace vsag {
 
 inline constexpr char PIPNN_PARAMETER_CNG_REVERSE[] = "pipnn_cng_reverse";
-inline constexpr char PIPNN_PARAMETER_LEAN128[] = "pipnn_lean128";
+inline constexpr char PIPNN_PARAMETER_GRAPH_MODE[] = "pipnn_graph_mode";
 
 struct PiPNNIncrementalState;
 struct PiPNNProjectionState;
@@ -59,7 +60,7 @@ struct PiPNNGraphBuilderParameter {
     // Supplied by the owning index, not by the PiPNN tuning JSON.
     float duplicate_distance_threshold{0.0F};
     bool cng_reverse{false};
-    bool lean128{false};
+    bool inreach{false};
     bool adaptive_pruning{false};
     float adaptive_pruning_adjust_step{0.06F};
     std::string build_quantization_type{QUANTIZATION_TYPE_VALUE_FP32};
@@ -107,6 +108,12 @@ public:
 
     void
     SetBuildCodes(const FlattenInterface& codes);
+
+    // InReach repairs connectivity from this HGraph ID, or the first row if absent.
+    void
+    SetEntryPoint(InnerIdType entry_point) {
+        entry_point_ = entry_point;
+    }
 
     static uint64_t
     ObservationWindowRows(uint64_t count, uint64_t dim) {
@@ -179,6 +186,7 @@ private:
                 const std::function<void(uint64_t, const float*)>& observe_row = {}) const;
 
     const RaBitQBuildRows* build_codes_{nullptr};
+    InnerIdType entry_point_{std::numeric_limits<InnerIdType>::max()};
     PiPNNGraphBuilderParameter parameter_;
     uint64_t dimensions_;
     MetricType metric_;

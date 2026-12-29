@@ -277,7 +277,7 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
                    key == PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT or
                    key == PIPNN_PARAMETER_HASH_PLANE_COUNT or
                    key == PIPNN_PARAMETER_RESERVOIR_SIZE or key == PIPNN_PARAMETER_CNG_REVERSE or
-                   key == PIPNN_PARAMETER_LEAN128 or key == PIPNN_PARAMETER_ADAPTIVE_PRUNING or
+                   key == PIPNN_PARAMETER_GRAPH_MODE or key == PIPNN_PARAMETER_ADAPTIVE_PRUNING or
                    key == PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP or
                    key == PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE) {
             inner_json[GRAPH_KEY][key].SetJson(value);

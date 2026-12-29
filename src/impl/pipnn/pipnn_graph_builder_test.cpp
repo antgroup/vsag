@@ -1455,6 +1455,59 @@ TEST_CASE("PiPNN half Build rejects unsupported dtype before graph validation",
     REQUIRE(threw);
 }
 
+TEST_CASE("PiPNN InReach reuses reservoirs and reconnects from a remapped sparse entry",
+          "[ut][pipnn_cache][pipnn_inreach]") {
+    constexpr uint32_t count = 192;
+    constexpr uint32_t dimensions = 8;
+    constexpr uint32_t capacity = count * 2;
+    auto common = MakeCommonParam(dimensions);
+    auto* allocator = common.allocator_.get();
+    const auto vectors = MakeVectors(capacity, dimensions);
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    std::vector<std::string> sources;
+    for (uint32_t i = 0; i < count; ++i) {
+        ids.push_back(capacity - 1 - 2 * i);
+        sources.push_back(std::to_string(i));
+    }
+    const auto rows = MakeRows(vectors, ids, dimensions, allocator);
+    vsag::PiPNNGraphBuilderParameter parameter;
+    parameter.inreach = true;
+    vsag::PiPNNGraphBuilder builder(parameter, dimensions, common.metric_, allocator);
+    // With degree one, the connectivity pass must build a path from the selected entry.
+    auto cold = MakeGraph(common, capacity, 1);
+    std::shared_ptr<vsag::PiPNNBuildCache> snapshot;
+    builder.Build(cold, ids, rows, &sources, nullptr, &snapshot);
+    REQUIRE(snapshot != nullptr);
+    REQUIRE_FALSE(snapshot->targets.empty());
+    REQUIRE(snapshot->graph_targets.empty());
+    auto check_path = [&](const auto& graph, vsag::InnerIdType entry) {
+        std::set<vsag::InnerIdType> unseen(ids.begin(), ids.end());
+        vsag::Vector<vsag::InnerIdType> neighbors(allocator);
+        for (uint32_t i = 0; i < count; ++i) {
+            REQUIRE(unseen.erase(entry) == 1);
+            graph->GetNeighbors(entry, neighbors);
+            REQUIRE(neighbors.size() == 1);
+            entry = neighbors.front();
+        }
+    };
+    check_path(cold, ids.front());
+
+    // Keep the same source rows but move the graph from odd IDs to even IDs.
+    for (auto& id : ids) {
+        --id;
+    }
+    const auto entry = ids[17];
+    builder.SetEntryPoint(entry);
+    auto warm = MakeGraph(common, capacity, 1);
+    std::shared_ptr<vsag::PiPNNBuildCache> result;
+    builder.Build(warm, ids, rows, &sources, snapshot.get(), &result);
+    REQUIRE(result != nullptr);
+    REQUIRE(result->reused_rows == count);
+    REQUIRE(result->reused_graph_rows == 0);
+    REQUIRE(result->graph_targets.empty());
+    check_path(warm, entry);
+}
+
 TEST_CASE("PiPNN final graph reuse matches full pruning with stable graph IDs",
           "[ut][pipnn_cache]") {
     const auto mode = GENERATE(0, 1, 2, 3);

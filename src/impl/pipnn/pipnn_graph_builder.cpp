@@ -55,6 +55,7 @@
 #include "pipnn_build_cache.h"
 #include "pipnn_cng_pruning.h"
 #include "pipnn_incremental.h"
+#include "pipnn_inreach_builder.h"
 #include "simd/basic_func.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp32_simd.h"
@@ -651,7 +652,7 @@ public:
     }
 
     void
-    Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* duplicates);
+    Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* duplicates, InnerIdType entry);
     void
     Increment(PiPNNIncrementalState& state, size_t old_count);
     void
@@ -850,6 +851,9 @@ private:
     cng_distance(uint32_t lhs, uint32_t rhs) const;
 
     void
+    build_inreach(InnerIdType entry);
+
+    void
     prune_cng_rows(CngRows& rows, std::span<const uint32_t> representatives);
 
     void
@@ -1035,7 +1039,9 @@ private:
 };
 
 void
-PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* duplicates) {
+PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence,
+                     DuplicatePairs* duplicates,
+                     InnerIdType entry) {
     using Clock = std::chrono::steady_clock;
     PiPNNBuildCache::PhaseTimes phase_seconds{};
     auto start = Clock::now();
@@ -1074,7 +1080,20 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
         }
     });
     finish_phase(3);
-    if (parameter_.cng_reverse) {
+    if (parameter_.inreach) {
+        leaves.clear();
+        leaves.shrink_to_fit();
+        spinlocks_.Reset();
+        build_sketches_.Reset();
+        sketches_u16_.Reset();
+        build_norms_.Reset();
+        q_data_u8_.Reset();
+        q_meta_.Reset();
+        // InReach consumes the reservoirs and releases them before final graph construction.
+        capture_cache();
+        finish_phase(5);
+        build_inreach(entry);
+    } else if (parameter_.cng_reverse) {
         CngRows rows(allocator_);
         prune_cng_rows(rows, representatives);
         finish_phase(6);
@@ -1085,8 +1104,10 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
         write_graph(representatives);
     }
     finish_phase(4);
-    capture_cache();
-    finish_phase(5);
+    if (not parameter_.inreach) {
+        capture_cache();
+        finish_phase(5);
+    }
     if (exported_cache_ != nullptr and *exported_cache_ != nullptr) {
         (*exported_cache_)->phase_seconds = phase_seconds;
     }
@@ -1201,8 +1222,9 @@ PiPNNPipeline::restore_cache() {
     clean_graph_rows_.assign(ids_.size(), 0);
     reused_graph_rows_.assign(ids_.size(), 0);
     certificate_rows_.assign(ids_.size(), 0);
-    // CNG consumes the restored reservoirs and rebuilds both passes in local ID space.
-    reuse_graph_ = cache.reuse_final_graph and not parameter_.cng_reverse;
+    // Both CNG and InReach rebuild the entire graph from the restored reservoirs.
+    const bool rebuild_graph = parameter_.cng_reverse or parameter_.inreach;
+    reuse_graph_ = cache.reuse_final_graph and not rebuild_graph;
     for (uint64_t old = 0; old < old_to_new_.size(); ++old) {
         const auto source = old_to_new_[old];
         if (source == missing) {
@@ -1213,7 +1235,7 @@ PiPNNPipeline::restore_cache() {
             continue;
         }
         seeded_rows_[source] = 0;
-        if (parameter_.cng_reverse) {
+        if (rebuild_graph) {
             seed_cached_row(source);
             continue;
         }
@@ -1305,9 +1327,10 @@ PiPNNPipeline::capture_cache() {
     snapshot->offsets.push_back(0);
     snapshot->graph_offsets.push_back(0);
     UnorderedMap<InnerIdType, uint32_t> local_ids(allocator_);
-    // Reverse edges can be absent from a destination reservoir. Keep the v2 offset
-    // layout, but omit adjacency payloads for CNG, which always re-prunes on reuse.
-    if (not parameter_.cng_reverse) {
+    // Reverse edges may lie outside the destination reservoir. Retain the offset
+    // layout but omit adjacency payloads for policies that rebuild the whole graph.
+    const bool cache_graph = not parameter_.cng_reverse and not parameter_.inreach;
+    if (cache_graph) {
         local_ids.reserve(ids_.size());
         for (uint64_t source = 0; source < ids_.size(); ++source) {
             local_ids.emplace(ids_[source], static_cast<uint32_t>(source));
@@ -1346,7 +1369,7 @@ PiPNNPipeline::capture_cache() {
             snapshot->hashes.push_back(entry.hash);
         }
         snapshot->offsets.push_back(snapshot->targets.size());
-        if (not parameter_.cng_reverse) {
+        if (cache_graph) {
             graph_->GetNeighbors(ids_[source], adjacency);
         }
         for (const auto neighbor : adjacency) {
@@ -4388,6 +4411,41 @@ PiPNNPipeline::cng_distance(uint32_t lhs, uint32_t rhs) const {
 }
 
 void
+PiPNNPipeline::build_inreach(InnerIdType entry) {
+    const auto count = static_cast<uint32_t>(ids_.size());
+    const auto degree = std::min<uint32_t>(graph_->MaximumDegree(), count - 1);
+    const auto pos = std::find(ids_.begin(), ids_.end(), entry);
+    const auto local_entry = pos == ids_.end() ? 0U : static_cast<uint32_t>(pos - ids_.begin());
+    PiPNNInReachBuilder builder(
+        count,
+        graph_->MaximumDegree(),
+        local_entry,
+        allocator_,
+        [this](uint64_t total, uint64_t block_size, const auto& task) {
+            parallel_for(total, block_size, task);
+        },
+        [this](uint32_t lhs, uint32_t rhs) { return cng_distance(lhs, rhs); });
+    const auto edges = builder.Build(
+        [this](uint32_t source) -> std::span<const uint32_t> {
+            return {res_neighbors_row(source), reservoir_states_[source].size};
+        },
+        [this]() {
+            res_storage_.Reset();
+            reservoir_states_.clear();
+            reservoir_states_.shrink_to_fit();
+        });
+    parallel_for(count, 64, [&](uint64_t begin, uint64_t end) {
+        Vector<InnerIdType> neighbors(degree, allocator_);
+        for (uint64_t i = begin; i < end; ++i) {
+            for (uint32_t j = 0; j < degree; ++j) {
+                neighbors[j] = ids_[edges[i * degree + j]];
+            }
+            graph_->InsertNeighborsById(ids_[i], neighbors);
+        }
+    });
+}
+
+void
 PiPNNPipeline::prune_cng_rows(CngRows& rows, std::span<const uint32_t> representatives) {
     rows.resize(ids_.size(), PiPNNCNGPruner::Row(allocator_));
     const auto limit = graph_->MaximumDegree();
@@ -4590,12 +4648,20 @@ PiPNNGraphBuilderParameter::FromJson(const JsonType& json) {
                          "pipnn_cng_reverse must be a boolean");
         cng_reverse = json[PIPNN_PARAMETER_CNG_REVERSE].GetBool();
     }
-    fanout = {10, cng_reverse ? 3U : 2U};
-    lean128 = false;
-    if (json.Contains(PIPNN_PARAMETER_LEAN128)) {
-        require_argument(json[PIPNN_PARAMETER_LEAN128].IsBool(), "pipnn_lean128 must be a boolean");
-        lean128 = json[PIPNN_PARAMETER_LEAN128].GetBool();
+    inreach = false;
+    if (json.Contains(PIPNN_PARAMETER_GRAPH_MODE)) {
+        const auto value = json[PIPNN_PARAMETER_GRAPH_MODE];
+        require_argument(value.IsString(), "pipnn_graph_mode must be a string");
+        const auto mode = value.GetString();
+        require_argument(mode == "default" or mode == "alpha_cng" or mode == "inreach",
+                         "pipnn_graph_mode must be default, alpha_cng or inreach");
+        const bool alpha_cng = mode == "alpha_cng";
+        require_argument(not json.Contains(PIPNN_PARAMETER_CNG_REVERSE) or cng_reverse == alpha_cng,
+                         "pipnn_graph_mode conflicts with pipnn_cng_reverse");
+        cng_reverse = alpha_cng;
+        inreach = mode == "inreach";
     }
+    fanout = {10, (cng_reverse or inreach) ? 3U : 2U};
     adaptive_pruning = json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING)
                            ? json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].GetBool()
                            : false;
@@ -4657,8 +4723,8 @@ PiPNNGraphBuilderParameter::ToJson() const {
     if (cng_reverse) {
         json[PIPNN_PARAMETER_CNG_REVERSE].SetBool(true);
     }
-    if (lean128) {
-        json[PIPNN_PARAMETER_LEAN128].SetBool(true);
+    if (inreach) {
+        json[PIPNN_PARAMETER_GRAPH_MODE].SetString("inreach");
     }
     if (add_use_codes) {
         json["pipnn_add_use_codes"].SetBool(true);
@@ -4739,8 +4805,15 @@ PiPNNGraphBuilderParameter::Validate(uint64_t max_degree) const {
     require_argument(reservoir_size > 0, "PiPNN reservoir_size must be positive");
     require_argument(std::isfinite(alpha) and alpha >= 1.0F,
                      "PiPNN alpha must be finite and at least 1");
-    require_argument(not lean128 or (cng_reverse and max_degree <= 64),
-                     "pipnn_lean128 requires pipnn_cng_reverse and max_degree <= 64");
+    if (inreach) {
+        require_argument(not cng_reverse, "PiPNN InReach conflicts with pipnn_cng_reverse");
+        require_argument(max_degree <= 64, "PiPNN InReach requires max_degree <= 64");
+        require_argument(build_quantization_type == QUANTIZATION_TYPE_VALUE_FP32,
+                         "PiPNN InReach requires pipnn_build_quantization_type=fp32");
+        require_argument(not incremental_add, "PiPNN InReach requires a batch build");
+        require_argument(not adaptive_pruning,
+                         "PiPNN InReach conflicts with pipnn_adaptive_pruning");
+    }
     require_argument(not cng_reverse or not incremental_add,
                      "pipnn_cng_reverse requires a batch build without pipnn_incremental_add");
     require_argument(
@@ -4787,6 +4860,8 @@ PiPNNGraphBuilder::PiPNNGraphBuilder(PiPNNGraphBuilderParameter parameter,
                          metric_ == MetricType::METRIC_TYPE_COSINE,
                      "PiPNN metric is not supported");
     require_argument(allocator_ != nullptr, "PiPNN allocator must not be null");
+    require_argument(not parameter_.inreach or metric_ == MetricType::METRIC_TYPE_L2SQR,
+                     "PiPNN InReach requires L2");
     require_argument(not parameter_.cng_reverse or metric_ == MetricType::METRIC_TYPE_L2SQR,
                      "PiPNN Alpha-CNG reverse insertion requires L2");
     require_argument(not parameter_.adaptive_pruning or metric_ == MetricType::METRIC_TYPE_L2SQR,
@@ -4845,6 +4920,7 @@ PiPNNGraphBuilder::update(const GraphInterfacePtr& graph,
                           std::span<const float* const> rows_by_id,
                           FlattenInterface* codes,
                           const PiPNNProjectionState* shared) const {
+    require_argument(not parameter_.inreach, "PiPNN InReach requires a batch build");
     require_argument(parameter_.build_quantization_type == QUANTIZATION_TYPE_VALUE_FP32,
                      "PiPNN quantized build does not support incremental Update");
     require_argument((shared != nullptr) ? input.empty() : ids.size() == input.size(),
@@ -4998,6 +5074,9 @@ PiPNNGraphBuilder::build_typed(
     const std::function<void(uint64_t, const float*)>& observe_row) const {
     require_argument(graph != nullptr, "PiPNN graph must not be null");
     parameter_.Validate(graph->MaximumDegree());
+    require_argument(not parameter_.inreach or (data_type == DataTypes::DATA_TYPE_FLOAT and
+                                                !graph->GetDuplicateTracker()),
+                     "PiPNN InReach requires FP32 input without duplicate grouping");
     require_argument(not observe_row or (graph->GetDuplicateTracker() == nullptr and
                                          source_ids == nullptr and imported_cache == nullptr),
                      "ordered PiPNN row observation requires a cold non-deduplicated build");
@@ -5019,7 +5098,7 @@ PiPNNGraphBuilder::build_typed(
                 pipeline.ConfigureCache(source_ids, imported_cache, exported_cache);
             }
             pipeline.ObserveRows(observe_row);
-            pipeline.Build(ids, near_duplicates);
+            pipeline.Build(ids, near_duplicates, entry_point_);
         } else {
             PiPNNPipeline pipeline(parameter_,
                                    dimensions_,
@@ -5031,7 +5110,7 @@ PiPNNGraphBuilder::build_typed(
                                    input_rows,
                                    data_type);
             pipeline.SetBuildRows(build_codes_);
-            pipeline.Build(ids, near_duplicates);
+            pipeline.Build(ids, near_duplicates, entry_point_);
         }
     };
     if (graph->GetDuplicateTracker() == nullptr) {

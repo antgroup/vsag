@@ -39,7 +39,6 @@
 #include "impl/heap/standard_heap.h"
 #include "impl/logger/logger.h"
 #include "impl/odescent/odescent_graph_builder.h"
-#include "impl/pipnn/lean128.h"
 #include "impl/pipnn/pipnn_graph_builder.h"
 #include "impl/pruning_strategy.h"
 #include "impl/searcher/basic_searcher.h"
@@ -640,6 +639,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                                         this->allocator_,
                                         this->thread_pool_.get(),
                                         this->build_thread_count_);
+        pipnn_builder.SetEntryPoint(entry_point_id_);
         if (pipnn_parameter.UsesRaBitQ()) {
             pipnn_builder.SetBuildCodes(*basic_flatten_codes_);
         }
@@ -696,19 +696,6 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                                             : static_cast<float>(build_cache_hit_nodes_) /
                                                   static_cast<float>(inner_ids.size());
             }
-        }
-        if (pipnn_parameter.lean128 and not inner_ids.empty()) {
-            const auto entry =
-                entry_point_id_ == INVALID_ENTRY_POINT ? inner_ids.front() : entry_point_id_;
-            lean128::refine(*bottom_graph_,
-                            neighbors_mutex_,
-                            inner_ids,
-                            pipnn_f32_vectors,
-                            dim_,
-                            entry,
-                            allocator_,
-                            thread_pool_.get(),
-                            build_thread_count_);
         }
         if (this->using_dedup_storage() and not defer_persistent_codes) {
             materialize_storage();

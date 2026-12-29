@@ -14,11 +14,8 @@
 
 
 set (PIPNN_SRC
-    lean128.cpp
-    lean128_connect.cpp
-    lean128_cross.cpp
-    lean128_local.cpp
-    lean128.h
+    pipnn_inreach_builder.cpp
+    pipnn_inreach_builder.h
     pipnn_build_cache.h
     pipnn_incremental.cpp
     pipnn_adaptive_pruning.cpp

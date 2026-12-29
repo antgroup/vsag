@@ -610,16 +610,17 @@
           "description": "[Experimental] Candidate-generation precision for CPU PiPNN builds.",
           "x-vsag-tier": 3
         },
-        "pipnn_lean128": {
-          "type": "boolean",
-          "default": false,
-          "description": "[Experimental] Refine a batch Alpha-CNG graph by exchanging edges within rows using 128 training neighbors. Requires FP32 L2 input, max_degree <= 64 and no duplicate grouping.",
+        "pipnn_graph_mode": {
+          "type": "string",
+          "enum": ["default", "alpha_cng", "inreach"],
+          "default": "default",
+          "description": "[Experimental] PiPNN batch graph construction mode. InReach builds incoming paths from training neighbors and requires dense FP32 L2 input, FP32 candidate generation, max_degree <= 64 and no duplicate grouping.",
           "x-vsag-tier": 3
         },
         "pipnn_cng_reverse": {
           "type": "boolean",
           "default": false,
-          "description": "[Experimental] Enable L2-only Alpha-CNG pruning and reverse insertion in PiPNN.",
+          "description": "[Experimental] Legacy switch for Alpha-CNG. If specified together with pipnn_graph_mode, the settings must agree.",
           "x-vsag-tier": 3
         },
         "pipnn_incremental_add": {

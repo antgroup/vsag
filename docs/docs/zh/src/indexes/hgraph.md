@@ -281,7 +281,7 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 
 ### PiPNN 批量构图
 
-**[Experimental]** 在 `index_param` 中设置 `graph_type: "pipnn"` 可改用基于分区的批量候选生成算法构建底层图。PiPNN 仅接收稠密 `float32`、`float16` 或 `bfloat16` 输入（不支持 `int8`、稀疏向量以及开启存储去重时的缓存导入构建）；`ef_construction` 在该模式下不生效，最终剪枝由 `alpha >= 1.0` 控制。
+**[Experimental]** 在 `index_param` 中设置 `graph_type: "pipnn"` 可改用基于分区的批量候选生成算法构建底层图。PiPNN 仅接收稠密 `float32`、`float16` 或 `bfloat16` 输入（不支持 `int8`、稀疏向量以及开启存储去重时的缓存导入构建）；`ef_construction` 在该模式下不生效，默认模式与 Alpha-CNG 模式的最终剪枝由 `alpha >= 1.0` 控制。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -293,16 +293,27 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 | `pipnn_hash_plane_count` | int | `12` | 方向哈希位数（范围 `[1, 15]`，要求 `max_degree <= 2^pipnn_hash_plane_count`）。 |
 | `pipnn_reservoir_size` | int | `64` | 最终剪枝前每节点保留的候选池容量（实际下限不低于 `max_degree`）。 |
 | `pipnn_build_quantization_type` | string | `"fp32"` | 候选生成精度：`"fp32"`、`"sq8_local"` 或 `"rabitq"`（量化模式要求 `dim <= 65535` 且关闭 `pipnn_incremental_add`）。 |
-| `pipnn_cng_reverse` | bool | `false` | 启用仅限 L2 的 Alpha-CNG 剪枝与反向插边（不可与 `pipnn_adaptive_pruning` 或 `pipnn_incremental_add` 同开）。 |
-| `pipnn_lean128` | bool | `false` | 在 Alpha-CNG 剪枝后改善入向覆盖。要求 `pipnn_cng_reverse: true`、稠密 `float32` 输入、L2 距离、`max_degree <= 64` 和 `support_duplicate: false`。 |
+| `pipnn_graph_mode` | string | `"default"` | 可选 `"default"`、`"alpha_cng"` 或 `"inreach"`。后两种模式默认使用 `pipnn_fanout: [10, 3]`，要求 L2 距离，并关闭增量添加和自适应剪枝。 |
+| `pipnn_cng_reverse` | bool | `false` | 兼容旧配置的 Alpha-CNG 剪枝与反向插边开关。如与 `pipnn_graph_mode` 同时指定，两者须一致。 |
 | `pipnn_incremental_add` | bool | `false` | 保存 PiPNN 分区状态以支持 `float32` 增量 `Add`（不支持流式序列化、MCI、fused RaBitQ 与物理删除）。 |
 | `pipnn_add_use_codes` | bool | `false` | 增量 PiPNN `Add` 改用已存储的对称量化码计算距离，释放历史 `float32` 副本。 |
 | `pipnn_adaptive_pruning` | bool | `false` | 在首次 PiPNN 批量构图的最终剪枝中启用仅限 L2 的逐点动态 `alpha`。 |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | `pipnn_adaptive_pruning` 的 `alpha` 调整步长（`>= 0` 且 `alpha - 2 * step > 0`）。 |
 
-**Lean128** 只用批量输入的向量和底层图为每个点找出 128 个近似近邻。先用最近的 32 个近邻改善局部可达性，再寻找从邻域外到达该点的两跳路径。每次在同一源点的邻接表中删一条边、加一条边，已满的邻接表也能换边，每个点的出度保持不变。最后尝试连接从入口不可达的分量。若找不到符合条件的可替换边，分量仍可能不可达。
+**InReach** 直接使用 PiPNN 的候选池构建底层图。对于稠密 `float32` 输入和 L2 距离，在 `index_param` 中配置以下字段。
 
-仅当首次构图接收的有效点超过 128 个时才执行上述优化。候选扩展、反向邻接表和路径评分都会增加构图时间和临时内存开销。仅两份候选表同时存在时就需约 2 KiB/点。加载快照时请沿用构图时的 `pipnn_lean128` 设置，并在实际数据上比较不同 `ef_search` 下的召回率和吞吐量。
+```json
+{
+  "graph_type": "pipnn",
+  "pipnn_graph_mode": "inreach",
+  "max_degree": 32,
+  "support_duplicate": false
+}
+```
+
+InReach 为每个目标点选出最多 128 个近邻，优先让其中距离较近、尚不能直接到达目标或经距离严格递减的两跳路径到达目标的点获得路径。每个源点保留一部分方向多样的出边，其余位置用于接收入向请求和连通分量。例如度数为 32 时，保留 24 条出边，最多接收 7 个请求，预留 1 个位置连接从入口不可达的点，未使用的位置由候选近邻补齐。首次批量构图后，从入口可达全部点，且每行有 `min(max_degree, N - 1)` 个不同的近邻，其中 `N` 为点数。整个过程无需查询轨迹或真实近邻标签。
+
+要求 `max_degree <= 64`、`pipnn_build_quantization_type: "fp32"` 和 `support_duplicate: false`。InReach 跳过 Alpha-CNG，选边时不使用 `alpha`。仅临时近邻表就需要约 1 KiB/点。加载快照时请沿用构图时的图模式。
 
 ### 实验性自适应剪枝
 
