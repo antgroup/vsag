@@ -99,6 +99,7 @@ Full build and environment details: [`docs/agents/build-and-test.md`](docs/agent
 | Branching, fork-first PR pushes, commits, DCO, `Assisted-by`, PR labels, doc sync | [`docs/agents/contribution-workflow.md`](docs/agents/contribution-workflow.md) |
 | Drafting & submitting GitHub issues (`/create-issue`) | [`docs/agents/filing-issues.md`](docs/agents/filing-issues.md) |
 | Community/team CI routing, activation, rollback | [`docs/agents/ci-routing.md`](docs/agents/ci-routing.md) |
+| Nightly regression budget, weekly rotation, installed-wheel matrix | [`docs/agents/daily-regression.md`](docs/agents/daily-regression.md) |
 | Repository / docs map | [`docs/agents/docs-map.md`](docs/agents/docs-map.md) |
 | User-facing docs style, tiering, metadata, page templates | [`docs/agents/docs-style-guide.md`](docs/agents/docs-style-guide.md) |
 
@@ -106,14 +107,13 @@ Full build and environment details: [`docs/agents/build-and-test.md`](docs/agent
 
 Before making non-trivial changes, consult the project documentation:
 
-- Official documentation site: <https://vsag.io/docs> (English and Chinese;
-  index parameters, best practices, performance references, and the
-  `eval_performance` tool guide all live there).
+- Official documentation site: <https://vsag.io/docs/en/> (English) and
+  <https://vsag.io/docs/zh/> (Chinese) — index parameters, best practices,
+  performance references, and the `eval_performance` tool guide all live there.
 - In-repo sources mirror the site under `docs/docs/{en,zh}/src/`; this is
-  the canonical location for user-facing documentation. Top-level `docs/*.md`
-  files, when present, are historical design notes rather than preferred user
-  docs. Consult [`docs/agents/docs-map.md`](docs/agents/docs-map.md) for the
-  full layout.
+  the canonical location for user-facing documentation. Do not add top-level
+  `docs/*.md` design notes (`docs/README.md` is only a local index). Consult
+  [`docs/agents/docs-map.md`](docs/agents/docs-map.md) for the full layout.
 
 When updating user-facing behavior, update the website docs under
 `docs/docs/{en,zh}/src/`. Tool-level READMEs should stay as local pointers to

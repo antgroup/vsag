@@ -10,7 +10,7 @@ languages: cpp, python
 SINDI（**S**parse **IN**verted **D**ense **I**ndex）是 VSAG 早期的纯内存、按窗口优先组织的稀疏向量倒排索引（固定 `dtype: "sparse"`、`metric_type: "ip"`）。所有新建稀疏检索业务请直接使用 **[SINDI_V2](sindi_v2.md)**（`"sindi_v2"`）；`"sindi"` 仅保留用于兼容存量持久化快照。
 
 > [!IMPORTANT]
-> **`[Legacy]` — 新建稀疏索引请一律使用 [SINDI_V2](sindi_v2.md)（`"sindi_v2"`）。** 无论人工开发还是 AI 编程助手，默认均应选用 `"sindi_v2"`：它采用按词项优先的倒排布局，支持磁盘 `term_io` 与 `rerank_io` 分级存储，并支持 `extra_info_size > 0`。仅在不重新建库、直接加载既有窗口优先 `"sindi"` 快照时保留使用 `"sindi"`；`"sindi"` 与 `"sindi_v2"` 的序列化文件格式互不兼容。
+> **`[Legacy]`** 使用 SINDI 加载已有的 `"sindi"` 快照。新建索引请参考 [SINDI_V2 主要功能](sindi_v2.md#主要功能)。
 
 | 能力项 | 取值 |
 | --- | --- |
@@ -86,7 +86,7 @@ int main() {
 }
 ```
 
-### Python (`pyvsag`)
+### Python（`pyvsag`）
 
 ```python
 import json
@@ -133,11 +133,11 @@ print(hit_ids, hit_dists)
 
 ## 构建参数
 
-构建参数位于 `index_param` 内。顶层 `dtype` 必须为 `"sparse"`，`metric_type` 必须为 `"ip"`。顶层 `dim` 可省略（默认 `4096`），它不限制词项 ID 范围，请始终按词表规模显式配置 `term_id_limit`（`>= 最大词项 ID + 1`）。
+构建参数位于 `index_param` 内。顶层 `dtype` 必须为 `"sparse"`，`metric_type` 必须为 `"ip"`。顶层 `dim` 可省略（默认 `4096`），它不限制词项 ID 范围。未开启重映射时，`term_id_limit` 应不小于最大词项 ID。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `term_id_limit` | int | `1000000` | 词项 ID 上界，范围 `(0, 50000000]`，必须满足 `>= 最大词项 ID + 1`。 |
+| `term_id_limit` | int | `1000000` | 允许的最大词项 ID，含上界，取值 `[1, 50000000]`。开启重映射后限制去重后的词项数。 |
 | `window_size` | int | `50000` | 单个倒排窗口容纳的文档数，范围 `[10000, 60000]`。 |
 | `doc_prune_ratio` | float | `0.0` | 构建时每篇文档按权重丢弃尾部低权词项的比例，范围 `[0.0, 1.0)`。 |
 | `term_prune_ratio` | float | `0.0` | `Build` 时每窗口内各词项永久裁剪低权重倒排项的比例，范围 `[0.0, 1.0)`。 |
@@ -211,18 +211,44 @@ void attach_publish_time(const vsag::DatasetPtr& base,
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
+| `algorithm` | string | `"sindi"` | `"sindi"` 使用原有的稀疏内积检索，`"maxscore"` 使用窗口级 MaxScore 执行弱与（Weak AND）检索。 |
 | `n_candidate` | int | `0` | 粗排候选堆容量预算，实际生效值为 `N = max(n_candidate, topk)`（`0` 即取 `topk`）。 |
-| `query_prune_ratio` | float | `0.0` | 扫描倒排链前跳过查询向量中最低权重词项的比例，范围 `[0.0, 1.0)`。 |
-| `term_prune_ratio` | float | `0.0` | 查询时跳过每条倒排链尾部低权重倒排项的比例，范围 `[0.0, 1.0)`。 |
-| `term_retain_threshold` | uint64 | `0` | 单词项跨所有窗口最多扫描的倒排项总数（`0` 关闭；非空窗口至少扫描 1 条）。 |
+| `query_prune_ratio` | float | `0.0` | 扫描倒排链前跳过查询向量中最低权重词项的比例，范围 `[0.0, 1.0)`。 MaxScore 只接受 `0`。 |
+| `term_prune_ratio` | float | `0.0` | 查询时跳过每条倒排链尾部低权重倒排项的比例，范围 `[0.0, 1.0)`。 MaxScore 只接受 `0`。 |
+| `term_retain_threshold` | uint64 | `0` | 单词项跨所有窗口最多扫描的倒排项总数（`0` 关闭；非空窗口至少扫描 1 条）。 MaxScore 只接受 `0`。 |
 | `filter_callback_limit` | uint64 | `0` | 单次过滤检索调用用户 `Filter::CheckValid` 的上限（`0` 不限；触达后提前返回已匹配候选）。 |
-| `window_parallelism` | int | `1` | 含调用线程的执行槽位上限（`[1, 16]`）；`> 1` 启用 `immutable: true` 内存索引的近似并行 KNN。 |
+| `window_parallelism` | int | `1` | 含调用线程的执行槽位上限（`[1, 16]`）；`> 1` 启用 `immutable: true` 内存索引的近似并行 KNN。 MaxScore 只接受 `1`。 |
 | `parallel_n_candidate_ratio` | double | `2.0` | 并行分区局部堆总容量倍率（`>= 1.0`），总容量为 `ceil(ratio * max(n_candidate, topk))`。 |
 | `profile_cpu` | bool | `false` | 在检索统计中采集调用线程与后台工作线程的 CPU 微秒耗时（`sindi_search_cpu_us` 等）。 |
-| `timeout_ms` | int | 不限 | 窗口扫描阶段的毫秒级软超时预算。 |
+| `timeout_ms` | int | 不限 | 窗口扫描阶段的毫秒级软超时预算。 MaxScore 在每个窗口结束后检查超时，可能返回部分结果。 |
 
 - **只读并行 KNN 要求**：`window_parallelism > 1` 仅支持 `immutable: true` 的内存 KNN 查询，且宿主需以 `vsag::SearchResource`（声明于 `include/vsag/search_resource.h`）初始化 `vsag::Engine`，否则自动回退至串行 `window_parallelism = 1`。带过滤的并行查询还要求 `Filter` 实现 `vsag::ConcurrentFilterProvider`（`include/vsag/concurrent_filter.h`）；详见[运行时集成与资源管理](../tuning/runtime_integration.md)。
 - **继承键与废弃键处理**：`parallelism`、`factor`、`enable_reorder` 与 `use_term_lists_heap_insert` 会被忽略（是否精排由构建期 `use_reorder` 决定）；`worker_n_candidate`、`filter_callback_limit_weight` 与 `window_scheduler` 会直接报错拒绝。
+
+### 用 MaxScore 检索预计算的 BM25 分数
+
+在已有 SINDI 索引上执行弱与检索时，将下方搜索参数传给 `KnnSearch`。文档的 `SparseVector::ids_` 保存词项 ID，
+`vals_` 保存每个词项对该文档的 BM25 分数。每篇文档内的词项 ID 必须唯一，文档分数与查询权重必须为非负有限数。
+MaxScore 要求查询权重使用 FP32（`dtype` 为 `sparse` 或 `float32`）。即使启用 `remap_term_ids`，也不接受按 FP16 或 BF16 紧密排列的查询权重。
+倒排表的存储精度可独立配置，支持 FP16 和 SQ8 量化。
+如果文档分数已包含 IDF 和长度归一化，查询权重填 1 即可。也可以把 IDF 放在查询端，只计入一次。
+
+```json
+{
+    "sindi": {
+        "algorithm": "maxscore"
+    }
+}
+```
+
+文档只需命中部分词项。MaxScore 返回正分文档，得分为 `sum(query_weight * document_value)`，距离为 `1 - score`。
+VSAG 不在查询时计算词频、文档长度或 IDF。两种算法读取相同的 value，无法在这一个字段里同时存储两套独立权重。
+
+MaxScore 直接取每个窗口中按 value 降序排列的倒排表首项计算得分上界。上界之和达不到当前入堆门槛的词项只为已有候选补分。
+候选和上界仅在查询期间存在，无需新增索引字段或重建已有索引。倒排表按 value 排序，补分时仍可能扫描整条文档 ID 列表。
+
+- 适用于 mutable 和 immutable SINDI 的串行 KNN。保持 `window_parallelism = 1`，查询时的 `query_prune_ratio`、`term_prune_ratio`、`term_retain_threshold` 均为 0。不支持范围检索或 `expected_labels` 诊断。
+- 要保留原始 BM25 分数，使用 FP32，关闭构建裁剪和重排。构建裁剪会永久删除部分词项，FP16 使用舍入后的权重，SQ8 与默认路径一样使用量化码粗排。启用重排时，仍对候选集执行原有重排。超时或达到过滤回调上限可能只返回部分结果。
 
 ## 工作原理
 
@@ -233,7 +259,7 @@ SINDI 将文档按固定 `window_size` 划分为多个窗口，在每个窗口�
 ## 约束与常见问题
 
 - **仅支持稀疏内积**：`dtype` 必须为 `"sparse"`，`metric_type` 必须为 `"ip"`。当未归一化权重的 `inner_product > 1` 时，返回距离 `1 - inner_product` 为负数（越小越相似）；但 `RangeSearch` 要求 `radius >= 0.0`。
-- **区分 `dim` 与 `term_id_limit`**：对于 `{0: 0.1, 2: 0.5, 177: 0.8}`，非零项数为 `3`，但 `term_id_limit` 至少须设为 `178`。外部词表 ID 存在大段空洞时请开启 `remap_term_ids: true`。
+- **区分 `dim` 与 `term_id_limit`**：对于 `{0: 0.1, 2: 0.5, 177: 0.8}`，非零项数为 `3`，未开启重映射时 `term_id_limit` 至少须设为 `177`。外部词表 ID 存在大段空洞时请开启 `remap_term_ids: true`。
 - **不支持 `extra_info`**：以 `extra_info_size > 0` 创建 `"sindi"` 会返回 `INVALID_ARGUMENT`；需要定长附加字节载荷时请改用 [SINDI_V2](sindi_v2.md)。
 - **增删改限制**：`Remove` 仅支持 `RemoveMode::MARK_REMOVE`（调用 `FORCE_REMOVE` 会报错，已标记删除的槽位在重建前不会释放内存）；开启 `immutable: true` 或 `rerank_type: "dmq8"` 后不支持增量 `Add` 与 `UpdateVector`。
 - **快照格式边界**：`"sindi"` 与 `"sindi_v2"` 快照互不兼容；加载时 `immutable` 配置必须与写出端一致；启用了 `"fp16"` 权重或 v2 发布时间元数据的快照无法被早于该格式引入的旧版 VSAG 读取。

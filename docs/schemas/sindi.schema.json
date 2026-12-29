@@ -188,6 +188,13 @@
       "description": "[Legacy] Runtime search parameters nested under 'sindi'.",
       "x-vsag-tier": 3,
       "properties": {
+        "algorithm": {
+          "type": "string",
+          "enum": ["sindi", "maxscore"],
+          "default": "sindi",
+          "description": "Select maxscore for serial KNN with nonnegative weights and no search-time pruning.",
+          "x-vsag-tier": 3
+        },
         "n_candidate": {
           "type": "integer",
           "minimum": 0,

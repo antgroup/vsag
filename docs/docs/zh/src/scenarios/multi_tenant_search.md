@@ -12,7 +12,7 @@ languages: cpp
 | 速览项 | 说明 |
 | --- | --- |
 | 推荐索引 | [Pyramid](../indexes/pyramid.md)（`"pyramid"`，Tier 2 — 专用索引） |
-| 支持的 `dtype` | `float32`、`float16`、`bfloat16`、`int8`（`int8` 需搭配 `int8` 或 `pq` 基础量化且不支持 PiPNN） |
+| 支持的 `dtype` | `float32`、`float16`、`bfloat16` |
 | 距离度量 | `l2`（欧氏距离平方）、`ip`（`1 - dot`）、`cosine`（`1 - cosine_similarity`） |
 | 语言支持 | C++17+（通过 `include/vsag/dataset.h` 的 `Dataset::Paths` 传路径；`pyvsag` 与 C API 暂未暴露 `Paths`） |
 | 相关文档 | [Pyramid](../indexes/pyramid.md)、[过滤与混合搜索](../advanced/filtered_search.md)、[稠密向量检索](dense_search.md) |

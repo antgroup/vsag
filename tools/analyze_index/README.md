@@ -18,5 +18,5 @@ website source tree.
 
 - Local English docs: [docs/docs/en/src/tuning/diagnostics.md](../../docs/docs/en/src/tuning/diagnostics.md#index-diagnosis)
 - Local Chinese docs: [docs/docs/zh/src/tuning/diagnostics.md](../../docs/docs/zh/src/tuning/diagnostics.md#索引诊断)
-- Website: <https://vsag.io/docs/tuning/diagnostics.html#index-diagnosis>
+- English website: <https://vsag.io/docs/en/tuning/diagnostics.html#index-diagnosis>
 - Chinese website: <https://vsag.io/docs/zh/tuning/diagnostics.html#索引诊断>

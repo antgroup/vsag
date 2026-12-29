@@ -4,10 +4,16 @@ language = "en"
 src = "src"
 title = "VSAG Documentation"
 
+[output.html]
+site-url = "/docs/en/"
+git-repository-url = "https://github.com/antgroup/vsag"
+edit-url-template = "https://github.com/antgroup/vsag/edit/main/docs/docs/en/{path}"
+
 [output.html.redirect]
 "/guide/create_index.html" = "quickstart.html"
 "/guide/knn_search.html" = "quickstart.html"
 "/advanced/attribute_filter.html" = "filtered_search.html"
+"/advanced/hybrid_index.html" = "filtered_search.html"
 "/resources/metric_semantics.html" = "../guide/core_concepts.html#metric-semantics"
 "/advanced/range_search.html" = "../scenarios/query_modes.html#range-search"
 "/advanced/iterator_search.html" = "../scenarios/query_modes.html#iterator-search"

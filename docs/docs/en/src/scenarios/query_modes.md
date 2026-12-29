@@ -273,7 +273,7 @@ CalcDistancesById(const DatasetPtr& query, const int64_t* ids, int64_t count,
 | --- | --- | --- |
 | Dense `"float32"` (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) | `const float*` or 1-row `DatasetPtr` (`Float32Vectors`) | `DatasetPtr` with `Float32Vectors` |
 | Dense `"float16"`, `"bfloat16"`, `"int8"` | 1-row `DatasetPtr` (`Float16Vectors` or `Int8Vectors`) | `DatasetPtr` (`Float16Vectors` or `Int8Vectors`) |
-| Sparse `"sparse"` (`sindi_v2`, `sindi`, sparse `hgraph`) | 1-row `DatasetPtr` (`SparseVectors`) | `DatasetPtr` with `SparseVectors` |
+| Sparse `"sparse"` (`sindi_v2`, `sindi`) | 1-row `DatasetPtr` (`SparseVectors`) | `DatasetPtr` with `SparseVectors` |
 | Multi-vector (`simq`, `warp`) | 1-row `DatasetPtr` (`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`) | `DatasetPtr` (`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`) |
 
 - **Missing or removed IDs (no `-1` sentinel)**: VSAG never uses `-1` to signal missing IDs (negative distances are valid under `"ip"` when `dot > 1`). Single-ID `CalcDistanceById` returns `tl::unexpected` (`ErrorType::INVALID_ARGUMENT`). Batch `CalcDistancesById` marks each output slot in `const bool* result->GetValids()` (`nullptr` only when `count == 0`): missing IDs have `GetValids()[i] == false` and `GetDistances()[i]` set to `quiet_NaN()`.

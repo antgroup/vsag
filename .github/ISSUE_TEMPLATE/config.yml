@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: VSAG Documentation
-    url: https://vsag.io/docs
+    url: https://vsag.io/docs/en/
     about: Index parameters, best practices, performance references, and tool guides.
   - name: VSAG Bot slash commands
     url: https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#vsag-bot-slash-commands

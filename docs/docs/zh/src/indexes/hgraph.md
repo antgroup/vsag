@@ -82,7 +82,7 @@ int main() {
 }
 ```
 
-### Python (`pyvsag`)
+### Python（`pyvsag`）
 
 ```python
 import json
@@ -356,3 +356,23 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 | `mci_seed_ratio` | float | `0.1` | 乘以 `sqrt(N)` 决定 MCI 基础种子采样预算的非负系数。 |
 | `mci_seed_coverage` | float | `1.0` | 当目标不超过 `mci_seed_max_count` 时，将 MCI 种子预算提升至覆盖有效集的比例。 |
 | `mci_seed_max_count` | int64 | `32768` | 允许应用 `mci_seed_coverage` 的有效集最大规模（`0` 表示不限）。 |
+
+### D²Graph（实验性，仅静态内存索引）
+
+在 PiPNN 的 `index_param` 中加入 `"use_d2graph": true`，按采样近邻覆盖率自动选择 PCA 导航维度。额外编码会增加常驻内存。默认不启用；早期 Draft 的 `d2_dim` 仍可单独启用并指定维度，不能与 `use_d2graph: false` 同用。
+
+训练样本少于 1024 条时，自动选维保留原始维度。D²Graph 复用底层图和已有编码精排（融合 RaBitQ 使用完整的分段编码），不额外保存邻接表或残差编码。量化索引返回的距离精度取决于已有量化器。
+
+检索示例：`{"hgraph":{"ef_search":64,"d2_rerank":64}}`。`ef_search` 是节点扩展预算，`d2_rerank` 不小于 K，返回近似平方 L2 距离。省略 `d2_rerank` 仍走普通 HGraph。
+
+首次 Build 或 PiPNN Add 期间拒绝 MARK_REMOVE 等修改。数据行尚不可见时搜索可能返回空结果；数据行可见但快照尚未就绪时，`d2_rerank` 报 `D2Graph build in progress`。请在构建成功后重试，不会自动回退到普通搜索。
+
+输入批次不能为空，必须提供非空 ID 数组且外部标签唯一。D²Graph 不展开代表节点的分组成员，要求 `support_duplicate: false`（默认值）；需要重复向量分组时请使用普通 HGraph。非法标签和不支持的分组配置会在发布数据行前被拒绝。非有限坐标、有限值范数过大及量化溢出有不同错误提示。
+
+D²Graph 要求训练向量与查询向量均为有限值。为 FP32 协方差和距离计算预留余量，训练行平方范数不得超过 `FLT_MAX / (16 * min(80000, row_count))`，中心化查询平方范数不得超过 `FLT_MAX / 8`。非法输入或投影溢出返回 `INVALID_ARGUMENT`。
+
+自动模式对至少 1024 条训练样本、原始维度不低于 384 且采样范数近似恒定的数据使用 384 槽 INT4 记录，其他情况和显式 `d2_dim` 使用 INT8。记录的前 8 字节保存缩放系数和原空间范数，因此有效维度比槽位数少 16（INT4）或 8（INT8）。投影矩阵使用 INT8。紧凑模式下，低预算查询可能只读取 256 槽前缀，Top10 还可按距离间隔提前停止。`ef_search` 是上限而非保证扩展次数；请在目标查询集上验证召回。
+
+设置 `d2_rerank` 后，`hgraph` 内只允许同时指定 `ef_search`、`search_no_lock` 和 `use_conjugate_graph_search: false`。启用共轭图的索引必须显式关闭共轭搜索。不支持外置补充码和普通 HGraph 调优参数。结果按返回顺序携带已存储的附加信息。
+
+仅支持 FP32、L2、64 的倍数维度（64–2048）、出度不超过 64、唯一标签、最多一千万条、无构建缓存、单查询无过滤 KNN。训练后仅支持静态索引。序列化不保存 D²Graph 编码；加载后要使用 `d2_rerank`，须用原始向量重新建库。

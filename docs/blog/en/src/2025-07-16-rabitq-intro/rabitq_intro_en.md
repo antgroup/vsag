@@ -164,6 +164,8 @@ MRQ gains speed because each distance calculation processes fewer bits. Dimensio
 
 ## 4. Using RaBitQ in VSAG
 
+> **Current documentation:** For up-to-date build and search parameters, `x+y` split storage, and disk-backed reranking recipes in current VSAG releases, see the [RaBitQ Quantization reference](https://vsag.io/docs/en/quantization/rabitq.html).
+
 ### Example configuration
 
 This HGraph configuration enables RaBitQ and uses FP32 vectors on disk for reranking.

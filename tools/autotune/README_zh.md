@@ -9,7 +9,7 @@ typed C++ API 是实验性接口，只在构建目录中提供，不会随 VSAG 
   [docs/docs/zh/src/tuning/autotune_and_eval.md](../../docs/docs/zh/src/tuning/autotune_and_eval.md#autotune)
 - V1 CLI JSON 输入输出契约：
   [AutoTune V1 API](../../docs/docs/zh/src/resources/autotune_api_v1.md)
-- 网站：<https://vsag.io/docs/tuning/autotune_and_eval.html#autotune>
+- 英文网站：<https://vsag.io/docs/en/tuning/autotune_and_eval.html#autotune>
 - 中文网站：<https://vsag.io/docs/zh/tuning/autotune_and_eval.html#autotune>
 - 示例请求：
   [examples/sift_hgraph_autotune_request.json](examples/sift_hgraph_autotune_request.json)

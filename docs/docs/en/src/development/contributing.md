@@ -6,7 +6,7 @@ status: specialized
 
 # Contributing to VSAG
 
-Thank you for contributing to VSAG. This page covers how to report issues, open pull requests, and pass the review and merge gates. If this is your first open-source contribution, start with the [First Contributions](https://github.com/firstcontributions/first-contributions) tutorial.
+Thank you for contributing to VSAG — this guide covers how to report issues, open pull requests, and pass the automated review and merge gates. If this is your first open-source contribution, start with the [First Contributions](https://github.com/firstcontributions/first-contributions) tutorial.
 
 ## Ways to Contribute
 
@@ -35,8 +35,9 @@ Keep a PR in **Draft** or add `kind/hold` to block automatic merging. A PR with 
 Pick a scenario to see how reviews, `/ignore`, `/approve`, `PR CI Gate`, Risk Check, and automatic squash merge interact on `main`-target PRs:
 
 <style>
-.vsag-wf { --wf-bg: var(--bg, #ffffff); --wf-card: var(--sidebar-bg, #f6f8fa); --wf-fg: var(--fg, #1f2328); --wf-muted: #57606a; --wf-border: var(--table-border-color, #d0d7de); --wf-primary: var(--links, #2563eb); --wf-ok: #1a7f37; --wf-warn: #bf8700; margin: 1rem 0 1.5rem; padding: 0.75rem 0.9rem; border: 1px solid var(--wf-border); border-radius: 10px; background: var(--wf-bg); color: var(--wf-fg); }
-html.coal .vsag-wf, html.navy .vsag-wf, html.ayu .vsag-wf { --wf-muted: #9aa5b1; --wf-ok: #3fb950; --wf-warn: #d29922; }
+.vsag-wf { --wf-bg: var(--bg, #ffffff); --wf-card: #f6f8fa; --wf-fg: var(--fg, #1f2328); --wf-muted: #57606a; --wf-border: #cbd5e1; --wf-primary: #1d4ed8; --wf-ok: #1a7f37; --wf-warn: #bf8700; margin: 1rem 0 1.5rem; padding: 0.75rem 0.9rem; border: 1px solid var(--wf-border); border-radius: 10px; background: var(--wf-bg); color: var(--wf-fg); }
+html.rust .vsag-wf { --wf-card: #ecebe4; --wf-muted: #4b5563; --wf-border: #b8b2a6; --wf-primary: #1d4ed8; }
+html.coal .vsag-wf, html.navy .vsag-wf, html.ayu .vsag-wf { --wf-card: #1e2430; --wf-muted: #9aa5b1; --wf-border: #3b4454; --wf-primary: #2563eb; --wf-ok: #3fb950; --wf-warn: #d29922; }
 .vsag-wf-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding-bottom: 0.6rem; border-bottom: 1px solid var(--wf-border); font-size: 13px; }
 .vsag-wf-group { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .vsag-wf-btn { padding: 0.3rem 0.6rem; border: 1px solid var(--wf-border); border-radius: 6px; background: var(--wf-card); color: var(--wf-fg); font: inherit; font-size: 12px; line-height: 1.3; cursor: pointer; }

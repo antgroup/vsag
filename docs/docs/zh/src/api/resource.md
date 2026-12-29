@@ -79,7 +79,7 @@ public:
     explicit Resource(Allocator* allocator, ThreadPool* thread_pool);
     explicit Resource(const std::shared_ptr<Allocator>& allocator,
                       const std::shared_ptr<ThreadPool>& thread_pool);
-    explicit Resource();  // 默认 allocator，无线程池
+    explicit Resource();  // 默认 allocator 与默认线程池
     virtual ~Resource() = default;
 
     virtual std::shared_ptr<Allocator> GetAllocator() const;
@@ -89,10 +89,10 @@ public:
 
 | 构造函数 / 方法 | 说明 |
 | --- | --- |
-| `Resource(Allocator*, ThreadPool*)` | 绑定调用方持有的裸指针（`allocator` 为空时内部创建默认分配器；`thread_pool` 为空时不使用线程池）。 |
-| `Resource(shared_ptr, shared_ptr)` | 以 `std::shared_ptr` 共享持有分配器与线程池（空指针回退规则同上）。 |
-| `Resource()` | 创建并持有默认分配器，不绑定线程池。 |
-| `GetAllocator()` | 返回关联的分配器（`std::shared_ptr<Allocator>`）。 |
+| `Resource(Allocator*, ThreadPool*)` | 借用调用方持有的裸指针（传 `nullptr` 时保持对应资源为空，不会自动创建默认实例；仅自定义线程池时请显式传入 `Engine::CreateDefaultAllocator()`）。 |
+| `Resource(shared_ptr, shared_ptr)` | 以 `std::shared_ptr` 共享持有分配器与线程池（传 `nullptr` 时同样保持为空，不自动创建默认实例）。 |
+| `Resource()` | 创建并持有内置默认分配器与默认线程池。 |
+| `GetAllocator()` | 返回关联的分配器（`std::shared_ptr<Allocator>`）；未配置时返回空 `std::shared_ptr`。 |
 | `GetThreadPool()` | 返回关联的线程池；未配置时返回空 `std::shared_ptr`。 |
 
 ```cpp
@@ -161,10 +161,10 @@ configure_global_options(vsag::Logger* my_logger) {
 
 | 配置项 | 访问接口 | 默认值 | 含义 |
 | --- | --- | --- | --- |
-| 构建线程数 | `num_threads_building()` / `set_num_threads_building(n)` | `4` | 单个索引构建默认使用的线程数。 |
-| 内存块大小上限 | `block_size_limit()` / `set_block_size_limit(bytes)` | `128 MB` | 单次内部分配块的最大字节数（必须 `> 2 MB`）。 |
-| Direct-IO 对齐位数 | `direct_IO_object_align_bit()` / `set_direct_IO_object_align_bit(bits)` | `9` | Direct-IO 对象对齐指数位（`< 21`，进程内最多设置一次）。 |
-| 日志实例 | `logger()` / `set_logger(Logger*)` | `nullptr` | 当前生效的进程级 [`Logger`](#logger)（设置成功返回 `true`）。 |
+| 构建线程数 | `num_threads_building()` / `set_num_threads_building(n)` | `4` | 磁盘构建阶段默认使用的线程数（范围 `1`–`200`）。 |
+| 内存块大小上限 | `block_size_limit()` / `set_block_size_limit(bytes)` | `128 MiB` | 单次内部分配块的最大字节数（必须 `>= 256 KiB`，即 `262144` 字节）。 |
+| Direct-IO 对齐位数 | `direct_IO_object_align_bit()` / `set_direct_IO_object_align_bit(bits)` | `9` | Direct-IO 对象对齐指数位（`<= 21`，最大 `2 MiB`；进程内最多设置一次）。 |
+| 日志实例 | `logger()` / `set_logger(Logger*)` | 内置默认 logger | 当前生效的进程级 [`Logger`](#logger)；`logger()` 延迟初始化并返回内置默认日志器（传 `nullptr` 恢复默认；`set_logger` 返回 `true`）。 |
 
 ## `Logger`
 

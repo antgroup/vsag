@@ -22,11 +22,11 @@ This page lists databases, upstream libraries, benchmark tools, and language bin
 
 - **[ann-benchmarks](https://github.com/erikbern/ann-benchmarks)** — standard ANN benchmark suite; VSAG's [evaluation tool](../tuning/autotune_and_eval.md#evaluation-tool) reads its HDF5 dataset format directly.
 - **[cffi](https://cffi.readthedocs.io/)** — C Foreign Function Interface library used by the `pyvsag` Python package.
-- **[napi-rs](https://napi.rs/)** — Rust N-API framework used by the Node.js / TypeScript binding under `typescript/`.
+- **[node-addon-api](https://github.com/nodejs/node-addon-api)** and **[cmake-js](https://github.com/cmake-js/cmake-js)** — C++17 Node-API wrapper and CMake build tool used by the Node.js / TypeScript binding under `node_bindings/` and `typescript/`.
 
 ## Language Bindings
 
 - **C++17** — primary native API under `include/vsag/`.
 - **Python** — [`pyvsag`](../guide/pyvsag.md), maintained under `python/`.
 - **C** — stable C ABI in [`include/vsag/vsag_c_api.h`](../guide/c_api.md).
-- **Node.js / TypeScript** — npm package `vsag`, maintained under `typescript/`.
+- **Node.js / TypeScript** — npm package [`vsag`](../api/typescript.md), maintained under `node_bindings/` and `typescript/`.

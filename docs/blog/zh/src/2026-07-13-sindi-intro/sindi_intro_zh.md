@@ -196,6 +196,8 @@ $ distance = 1 - inner\_product $
 
 # 3、VSAG 中使用 SINDI
 
+> **当前版本文档：** 在当前 VSAG 版本中，下文示例使用的 `"sindi"` 工厂名已归为 `[Legacy]`（Tier 3）兼容索引。新建稀疏向量检索业务请优先使用 `"sindi_v2"`（Tier 1，支持内存与磁盘倒排及属性过滤），详见 [SINDI_V2 索引参考](https://vsag.io/docs/zh/indexes/sindi_v2.html)与[稀疏向量检索指南](https://vsag.io/docs/zh/scenarios/sparse_search.html)。
+
 ## （1）启用参数示例
 
 下面是一个 SINDI 构建参数示例：

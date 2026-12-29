@@ -22,11 +22,11 @@ status: specialized
 
 - **[ann-benchmarks](https://github.com/erikbern/ann-benchmarks)**：通用的 ANN 基准评测套件，VSAG 的[性能评估工具](../tuning/autotune_and_eval.md#性能评估工具)可直接读取其 HDF5 数据集格式。
 - **[cffi](https://cffi.readthedocs.io/)**：`pyvsag` Python 绑定所使用的 C 外部函数接口库。
-- **[napi-rs](https://napi.rs/)**：`typescript/` 目录下 Node.js / TypeScript 绑定所使用的框架。
+- **[node-addon-api](https://github.com/nodejs/node-addon-api)** 与 **[cmake-js](https://github.com/cmake-js/cmake-js)**：`node_bindings/` 与 `typescript/` 目录下 C++17 Node.js / TypeScript 绑定所使用的 Node-API 封装库与 CMake 构建工具。
 
 ## 语言绑定
 
 - **C++17**：原生主接口，头文件位于 `include/vsag/`。
 - **Python**：[`pyvsag`](../guide/pyvsag.md)，源码位于 `python/`。
 - **C**：稳定 C ABI，头文件为 [`include/vsag/vsag_c_api.h`](../guide/c_api.md)。
-- **Node.js / TypeScript**：npm 包名 `vsag`，源码位于 `typescript/`。
+- **Node.js / TypeScript**：npm 包名 [`vsag`](../api/typescript.md)，源码位于 `node_bindings/` 与 `typescript/`。

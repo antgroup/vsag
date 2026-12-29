@@ -11,7 +11,9 @@ import {
     checkBookRedirects,
     checkCallerOnlyLeaksInContent,
     checkDocsStyleAndMetadata,
+    checkRepoMarkdownLinks,
     checkTableCellBrevityInContent,
+    checkVsagDocsUrlsInContent,
     computeCellProse,
     parseBookTomlRedirects,
     parseDocMetadata,
@@ -490,6 +492,163 @@ describe('validateDocumentation schema, snippet, and llms.txt integration', () =
             assert.ok(errors.some(err => err.includes('Python snippet')));
             assert.ok(errors.some(err => err.includes('docs/landing/llms.txt: out of sync')));
             assert.ok(errors.some(err => err.includes('docs/landing/llms-core.txt: out of sync')));
+        });
+    });
+});
+
+describe('checkRepoMarkdownLinks and vsag.io/docs URL guardrails', () => {
+    const LEGACY_TUNING_BASE = ['https://vsag.io/docs', 'tuning'].join('/');
+
+    it('accepts /docs/en/, /docs/zh/, and /docs/schemas/ URLs while ignoring inline code and fences', () => {
+        const content = [
+            '<!-- agent-hints',
+            'related:',
+            '  - https://vsag.io/docs/en/tuning/autotune_and_eval.html#evaluation-tool',
+            '-->',
+            '# Tools',
+            '',
+            '- English: <https://vsag.io/docs/en/tuning/diagnostics.html#index-diagnosis>',
+            '- Chinese: [中文文档](https://vsag.io/docs/zh/tuning/diagnostics.html#索引诊断)',
+            '- Schema: https://vsag.io/docs/schemas/index-build.schema.json.',
+            `- Template in inline code: \`https://vsag.io/docs/{en,zh}/...\` and \`${LEGACY_TUNING_BASE}/old.html\``,
+            '- Blog and landing URLs stay unaffected: https://vsag.io/blogs/en/ and https://vsag.io/llms.txt',
+            '',
+            '```markdown',
+            `Ignored inside fence: ${LEGACY_TUNING_BASE}/diagnostics.html`,
+            '```',
+            ''
+        ].join('\n');
+
+        assert.deepEqual(checkVsagDocsUrlsInContent(content, 'tools/README.md'), []);
+    });
+
+    it('flags missing /en/ or /zh/ segments, bare https://vsag.io/docs, and http:// URLs', () => {
+        const content = [
+            `<!-- agent-hints: ${LEGACY_TUNING_BASE}/autotune_and_eval.html -->`,
+            `- Missing locale: <${LEGACY_TUNING_BASE}/diagnostics.html#index-diagnosis>`,
+            '- Bare docs root: [https://vsag.io/docs](https://vsag.io/docs)',
+            '- Bare trailing slash: https://vsag.io/docs/',
+            '- Missing trailing slash on locale root: https://vsag.io/docs/en',
+            '- Insecure scheme: http://vsag.io/docs/en/guide/quickstart.html'
+        ].join('\n');
+
+        const errors = checkVsagDocsUrlsInContent(content, 'tools/README.md');
+        assert.equal(errors.length, 6);
+        assert.ok(
+            errors.some(err =>
+                err.includes(`tools/README.md:1: vsag.io/docs URL "${LEGACY_TUNING_BASE}/autotune_and_eval.html"`)
+            )
+        );
+        assert.ok(
+            errors.some(err =>
+                err.includes(`tools/README.md:2: vsag.io/docs URL "${LEGACY_TUNING_BASE}/diagnostics.html#index-diagnosis"`)
+            )
+        );
+        assert.ok(
+            errors.some(err => err.includes('tools/README.md:3: vsag.io/docs URL "https://vsag.io/docs"'))
+        );
+        assert.ok(
+            errors.some(err => err.includes('tools/README.md:4: vsag.io/docs URL "https://vsag.io/docs/"'))
+        );
+        assert.ok(
+            errors.some(err => err.includes('tools/README.md:5: vsag.io/docs URL "https://vsag.io/docs/en"'))
+        );
+        assert.ok(
+            errors.some(err =>
+                err.includes('tools/README.md:6: vsag.io/docs URL "http://vsag.io/docs/en/guide/quickstart.html"')
+            )
+        );
+    });
+
+    it('skips missing optional repo files gracefully and catches broken relative links, anchors, and URLs', () => {
+        withTempRepo(repoRoot => {
+            // Empty synthetic repo passes without requiring repo-level READMEs to exist
+            assert.deepEqual(checkRepoMarkdownLinks({ repositoryRoot: repoRoot }), []);
+
+            writeRepoFile(
+                repoRoot,
+                'docs/docs/en/src/tuning/diagnostics.md',
+                '# Diagnostics\n\n## Index diagnosis\n'
+            );
+            writeRepoFile(
+                repoRoot,
+                'docs/agents/daily-regression.md',
+                '# Nightly Regression\n\n## Python installed-wheel matrix\n'
+            );
+            writeRepoFile(repoRoot, 'typescript/package.json', '{"name": "vsag"}\n');
+            writeRepoFile(repoRoot, 'examples/cpp/103_index_hgraph.cpp', 'int main() { return 0; }\n');
+
+            // Valid repo surfaces (including directory link without README.md and reference-style link)
+            writeRepoFile(
+                repoRoot,
+                'tools/analyze_index/README.md',
+                [
+                    '# Analyze Index',
+                    '',
+                    '- Local: [diagnostics](../../docs/docs/en/src/tuning/diagnostics.md#index-diagnosis)',
+                    '- Web: <https://vsag.io/docs/en/tuning/diagnostics.html#index-diagnosis>',
+                    '- Example: [hgraph][example-link]',
+                    '',
+                    '[example-link]: ../../examples/cpp/103_index_hgraph.cpp',
+                    ''
+                ].join('\n')
+            );
+            writeRepoFile(
+                repoRoot,
+                'examples/typescript/README.md',
+                '# TS Examples\n\nBuild in [`../../typescript/`](../../typescript/) and read <https://vsag.io/docs/en/>.\n'
+            );
+            writeRepoFile(
+                repoRoot,
+                'docs/agents/ci-routing.md',
+                '# CI Routing\n\nSee [matrix](daily-regression.md#python-installed-wheel-matrix).\n'
+            );
+
+            assert.deepEqual(checkRepoMarkdownLinks({ repositoryRoot: repoRoot }), []);
+
+            // Add broken relative link, broken anchor, broken reference link, and invalid vsag.io/docs URL
+            writeRepoFile(
+                repoRoot,
+                'tools/eval/README_zh.md',
+                [
+                    '# 性能评估',
+                    '',
+                    '- Missing file: [broken](../../docs/docs/zh/src/tuning/nonexistent.md)',
+                    '- Missing anchor: [bad anchor](../../docs/docs/en/src/tuning/diagnostics.md#removed-heading)',
+                    `- Bad URL: <${LEGACY_TUNING_BASE}/autotune_and_eval.html#evaluation-tool>`,
+                    '- Bad ref: [missing cpp][missing-ref]',
+                    '',
+                    '[missing-ref]: ../../examples/cpp/999_missing.cpp',
+                    ''
+                ].join('\n')
+            );
+
+            const errors = checkRepoMarkdownLinks({ repositoryRoot: repoRoot });
+            assert.equal(errors.length, 4);
+            assert.ok(
+                errors.some(err =>
+                    err.includes('tools/eval/README_zh.md:3: missing local link target ../../docs/docs/zh/src/tuning/nonexistent.md')
+                )
+            );
+            assert.ok(
+                errors.some(err =>
+                    err.includes(
+                        'tools/eval/README_zh.md:4: missing anchor ../../docs/docs/en/src/tuning/diagnostics.md#removed-heading'
+                    )
+                )
+            );
+            assert.ok(
+                errors.some(err =>
+                    err.includes(
+                        `tools/eval/README_zh.md:5: vsag.io/docs URL "${LEGACY_TUNING_BASE}/autotune_and_eval.html#evaluation-tool"`
+                    )
+                )
+            );
+            assert.ok(
+                errors.some(err =>
+                    err.includes('tools/eval/README_zh.md:8: missing local link target ../../examples/cpp/999_missing.cpp')
+                )
+            );
         });
     });
 });

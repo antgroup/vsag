@@ -79,7 +79,7 @@ public:
     explicit Resource(Allocator* allocator, ThreadPool* thread_pool);
     explicit Resource(const std::shared_ptr<Allocator>& allocator,
                       const std::shared_ptr<ThreadPool>& thread_pool);
-    explicit Resource();  // default allocator, no thread pool
+    explicit Resource();  // default allocator and default thread pool
     virtual ~Resource() = default;
 
     virtual std::shared_ptr<Allocator> GetAllocator() const;
@@ -89,10 +89,10 @@ public:
 
 | Constructor / method | Description |
 | --- | --- |
-| `Resource(Allocator*, ThreadPool*)` | Wraps caller-owned raw pointers (`nullptr` allocator creates a default; `nullptr` pool disables pooling). |
-| `Resource(shared_ptr, shared_ptr)` | Shares ownership of `allocator` and `thread_pool` (same null fallbacks). |
-| `Resource()` | Creates and owns a default allocator with no thread pool. |
-| `GetAllocator()` | Returns the active allocator (`std::shared_ptr<Allocator>`). |
+| `Resource(Allocator*, ThreadPool*)` | Borrows caller-owned raw pointers (`nullptr` leaves that resource unset without creating a default; pass `Engine::CreateDefaultAllocator()` when binding only a custom pool). |
+| `Resource(shared_ptr, shared_ptr)` | Shares ownership of `allocator` and `thread_pool` (`nullptr` leaves that resource unset without creating a default). |
+| `Resource()` | Creates and owns both a default allocator and a default thread pool. |
+| `GetAllocator()` | Returns the bound allocator (`std::shared_ptr<Allocator>`), or `nullptr` when none was configured. |
 | `GetThreadPool()` | Returns the bound thread pool, or `nullptr` when none was configured. |
 
 ```cpp
@@ -161,10 +161,10 @@ configure_global_options(vsag::Logger* my_logger) {
 
 | Setting | Accessors | Default | Meaning |
 | --- | --- | --- | --- |
-| Build threads | `num_threads_building()` / `set_num_threads_building(n)` | `4` | Default worker threads for single-index construction. |
-| Block size limit | `block_size_limit()` / `set_block_size_limit(bytes)` | `128 MB` | Maximum bytes per internal memory block (`> 2 MB`). |
-| Direct-IO alignment | `direct_IO_object_align_bit()` / `set_direct_IO_object_align_bit(bits)` | `9` | Direct-IO alignment exponent in bits (`< 21`, set at most once). |
-| Logger | `logger()` / `set_logger(Logger*)` | `nullptr` | Active process-wide [`Logger`](#logger) (`set_logger` returns `true`). |
+| Build threads | `num_threads_building()` / `set_num_threads_building(n)` | `4` | Default worker threads for disk-backed build stages (`1`–`200`). |
+| Block size limit | `block_size_limit()` / `set_block_size_limit(bytes)` | `128 MiB` | Maximum bytes per internal memory block (`>= 256 KiB`, i.e., `262144` bytes). |
+| Direct-IO alignment | `direct_IO_object_align_bit()` / `set_direct_IO_object_align_bit(bits)` | `9` | Direct-IO alignment exponent in bits (`<= 21`, up to `2 MiB`; set at most once). |
+| Logger | `logger()` / `set_logger(Logger*)` | Built-in default logger | Active process-wide [`Logger`](#logger); `logger()` lazily initializes and returns the built-in default logger (pass `nullptr` to restore it; `set_logger` returns `true`). |
 
 ## `Logger`
 

@@ -127,6 +127,7 @@ class ComparisonTest(unittest.TestCase):
                               "src/simd/pipnn_sq8_avx_vnni.cpp",
                               "src/simd/pipnn_sq8_avx512.cpp",
                               "src/simd/pipnn_sq8_avx512_vnni.cpp",
+                              "src/simd/d2_avx512_vnni.cpp",
                               "src/simd/neon.cpp", "src/simd/pipnn_sq8_neon.cpp",
                               "src/simd/pipnn_sq8_neon_dotprod.cpp",
                               "src/simd/sve.cpp"})
@@ -206,6 +207,7 @@ class ComparisonTest(unittest.TestCase):
                              {"src/simd/avx512vpopcntdq.cpp",
                               "src/simd/pipnn_sq8_avx_vnni.cpp",
                               "src/simd/pipnn_sq8_avx512_vnni.cpp",
+                              "src/simd/d2_avx512_vnni.cpp",
                               "src/simd/neon.cpp", "src/simd/pipnn_sq8_neon.cpp",
                               "src/simd/pipnn_sq8_neon_dotprod.cpp",
                               "src/simd/sve.cpp"})

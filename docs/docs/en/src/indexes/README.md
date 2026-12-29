@@ -2,7 +2,7 @@
 tier: 1
 category: index
 status: recommended
-languages: cpp, python
+languages: cpp, python, c, typescript
 -->
 
 # Indexes
@@ -21,9 +21,9 @@ Start every new deployment with a Tier 1 index matched to your vector representa
 
 | Index | Factory name | Supported `dtype` & `metric_type` | Bindings | Primary workload |
 | --- | --- | --- | --- | --- |
-| [HGraph](hgraph.md) | `"hgraph"` | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` | C++, Python | General-purpose dense proximity graph with quantized traversal, precise reranking, and online `Add` / `Remove`. |
-| [IVF](ivf.md) | `"ivf"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Centroid-partitioned inverted lists for high-throughput batch scans and tight-RAM corpora at 100M+ scale. |
-| [SINDI_V2](sindi_v2.md) | `"sindi_v2"` | `sparse`; `ip` (`1 - inner_product`) | C++, Python | Term-first sparse inverted index for BM25 and learned sparse vectors across memory and disk I/O. |
+| [HGraph](hgraph.md) | `"hgraph"` | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js | General-purpose dense proximity graph with quantized traversal, precise reranking, and online `Add` / `Remove`. |
+| [IVF](ivf.md) | `"ivf"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js | Centroid-partitioned inverted lists for high-throughput batch scans and tight-RAM corpora at 100M+ scale. |
+| [SINDI_V2](sindi_v2.md) | `"sindi_v2"` | `sparse`; `ip` (`1 - inner_product`) | C++, Python, C | Term-first sparse inverted index for BM25 and learned sparse vectors across memory and disk I/O. |
 | [SIMQ](simq.md) | `"simq"` | `float32`, `float16`; `ip` (MaxSim) | C++ | Two-stage representative-graph token routing plus MaxSim document reranking for ColBERT-style multi-vector sets. |
 
 ### Tier 2 — Specialized indexes
@@ -32,10 +32,12 @@ Choose a Tier 2 index when table growth thresholds, hierarchical path prefixes, 
 
 | Index | Factory name | Supported `dtype` & `metric_type` | Bindings | When to choose over Tier 1 |
 | --- | --- | --- | --- | --- |
-| [LazyHGraph](lazy_hgraph.md) | `"lazy_hgraph"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Tiny collections that serve exact flat scans initially and convert in place to HGraph at `transition_threshold`. |
+| [LazyHGraph](lazy_hgraph.md) | `"lazy_hgraph"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js | Tiny collections that serve exact flat scans initially and convert in place to HGraph at `transition_threshold`. |
 | [Pyramid](pyramid.md) | `"pyramid"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++ | Multi-tenant or catalog workloads where every query scopes strictly to `/` hierarchical path prefixes (`Dataset::Paths`). |
-| [BruteForce](brute_force.md) | `"brute_force"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Exhaustive linear scan for recall ground-truth generation or small tables (up to tens of thousands of vectors). |
+| [BruteForce](brute_force.md) | `"brute_force"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js | Exhaustive linear scan for recall ground-truth generation or small tables (up to tens of thousands of vectors). |
 | [WARP](warp.md) | `"warp"` | `float32`, `float16`; `ip`, `l2` (MaxSim) | C++ | Exhaustive parallel MaxSim baseline for small multi-vector collections and exact recall evaluation against SIMQ. |
+
+Note on binding input types: C++ and the [C API](../guide/c_api.md) accept all dense (`float32`, `float16`, `bfloat16`, `int8`) and CSR `sparse` inputs; [Python (`pyvsag`)](../guide/pyvsag.md) accepts dense `float32`, `float16`, `bfloat16`, and CSR `sparse`; and [Node.js / TypeScript (`vsag`)](../api/typescript.md) accepts dense `float32` (`Float32Array`). Multi-vector datasets (`simq`, `warp`) and `Dataset::Paths` (`pyramid`) are C++-only.
 
 ### Tier 3 — Legacy and experimental
 

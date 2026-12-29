@@ -16,7 +16,7 @@ languages: python
 | Python & runtime | CPython 3.10+ (verified on 3.10–3.14); installs `numpy` and `cffi>=1.15` automatically with bundled OpenMP |
 | Prebuilt wheels | Linux `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64` (glibc 2.28+), and macOS 15+ `macosx_15_0_arm64` (Apple Silicon) |
 | Vector modalities | Dense (`float32`, `float16`, `bfloat16` as `uint16` bits) and sparse CSR (`uint32` pointers/indices, `float32` values) |
-| CLI entry points | `pyvsag` (`pyvsag analyze`, `pyvsag eval`), `pyvsag-analyze-index`, `pyvsag-eval` |
+| CLI entry points | `pyvsag` (`pyvsag analyze`, `pyvsag eval`, `pyvsag skill`), `pyvsag-analyze-index`, `pyvsag-eval` |
 | Related | [Installation](installation.md), [5-Minute Quickstart](quickstart.md), [Online Optimization and Diagnostics](../tuning/diagnostics.md) |
 
 ## Installation
@@ -193,6 +193,7 @@ index = pyvsag.Index("sindi_v2", {
         "use_quantization": "fp16",
         "use_reorder": True,
         "rerank_type": "fp32",
+        "term_io": {"type": "memory_io"},
     },
 })
 index.build(index_pointers=ptrs, indices=cols, values=vals, ids=ids)
@@ -209,13 +210,15 @@ For sparse HDF5 benchmark datasets used by `eval_performance`, `pyvsag.sparse` e
 
 ## Diagnostics, evaluation, and CLI entry points
 
-`pyvsag` includes programmatic modules and console commands for index health diagnosis (`pyvsag.analyze`) and benchmark evaluation (`pyvsag.eval`).
+`pyvsag` includes programmatic modules and console commands for index health diagnosis (`pyvsag.analyze`), benchmark evaluation (`pyvsag.eval`), and locating the bundled `vsag-usage` AI coding-agent skill.
 
 | Entry point | Scope | Description |
 | --- | --- | --- |
 | `pyvsag analyze <index_path> [options]` | CLI | Inspects an `hgraph` snapshot, optionally runs query recall/attribution analysis, and renders text, JSON, Markdown, or HTML reports. |
 | `pyvsag-analyze-index` / `python -m pyvsag.analyze` | CLI | Legacy diagnosis command preserving the original CLI option defaults. |
 | `pyvsag eval <job.yaml>` / `pyvsag-eval` | CLI | Executes `eval_performance`-compatible YAML evaluation jobs (`python -m pyvsag.eval`; requires `pyvsag[eval]`). |
+| `pyvsag skill [--path \| --print]` | CLI | Prints the directory containing the bundled `vsag-usage` `SKILL.md` (`--path`, default) or writes `SKILL.md` to stdout (`--print`). |
+| `pyvsag.get_skill_path()` | Python | Returns a `pathlib.Path` to the bundled `vsag-usage` skill directory containing `SKILL.md`. |
 | `pyvsag.analyze.inspect_file(path)` | Python | Reads footer metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`) from any serialized index file. |
 | `pyvsag.analyze.build_report(...)` / `render_report(...)` | Python | Evaluates diagnostic rules (`lang="en"` or `"zh"`) and formats findings as `"text"`, `"json"`, `"markdown"`, or `"html"`. |
 | `pyvsag.eval` (`EvalDataset`, `evaluate_build`, `evaluate_search`, `run_job`) | Python | Measures build throughput, memory, recall, and QPS from NumPy arrays or HDF5 datasets using the native evaluation core. |

@@ -103,6 +103,8 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
       duplicate_distance_threshold_(hgraph_param->duplicate_distance_threshold),
       support_force_remove_(hgraph_param->support_force_remove),
       odescent_param_(hgraph_param->odescent_param),
+      use_d2graph_(hgraph_param->use_d2graph),
+      d2_dim_(hgraph_param->d2_dim),
       pipnn_param_(hgraph_param->pipnn_param),
       graph_type_(hgraph_param->graph_type),
       hierarchical_datacell_param_(hgraph_param->hierarchical_graph_param),
@@ -753,6 +755,7 @@ HGraph::GetCodeByInnerId(InnerIdType inner_id, uint8_t* data) const {
 
 void
 HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
+    auto d2_guard = lock_d2_mutation();
     CHECK_ARGUMENT(!pipnn_param_.incremental_add,
                    "merging indexes invalidates the PiPNN routing tree");
     const auto parameters = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
@@ -1142,6 +1145,7 @@ HGraph::AcquireClusterNodeWriteLock(int64_t label) {
 
 bool
 HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
+    auto d2_guard = lock_d2_mutation();
     CHECK_ARGUMENT(!pipnn_param_.incremental_add,
                    "in-place vector updates invalidate the PiPNN routing tree");
     if (cluster_vector_node_locks_ and not force_update) {
@@ -1274,6 +1278,7 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
 
 bool
 HGraph::UpdateExtraInfo(const DatasetPtr& new_base) {
+    auto d2_guard = lock_d2_mutation();
     return InnerIndexInterface::UpdateExtraInfo(new_base);
 }
 

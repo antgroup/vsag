@@ -17,6 +17,7 @@
       <path d="M0,0 L10,5 L0,10 z" fill="#3e3a39"/>
     </marker>
   </defs>
+  <rect width="720" height="340" rx="8" fill="#ffffff"/>
 
   <text class="lbl" x="20" y="24">RaBitQ &#x2014; sign(&#x27E8;x, p&#x1D62;&#x27E9;) gives one bit per dim</text>
 

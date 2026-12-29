@@ -254,8 +254,10 @@ BruteForce::add_multi_vector(const DatasetPtr& data) {
     const AttributeSet* attrs = data->GetAttributeSets();
     auto* token_cell =
         input.fp16 == nullptr ? nullptr : &dynamic_cast<TokenCodeInterface&>(*inner_codes_);
+    const bool use_parallel =
+        this->thread_pool_ != nullptr and not this->thread_pool_->IsCurrentThread();
     Vector<float> serial_scratch(allocator_);
-    if (token_cell != nullptr && this->thread_pool_ == nullptr) {
+    if (token_cell != nullptr && not use_parallel) {
         serial_scratch.resize(dim_);
     }
     auto add_func =
@@ -266,7 +268,7 @@ BruteForce::add_multi_vector(const DatasetPtr& data) {
         }
         if (token_cell == nullptr) {
             this->inner_codes_->InsertVector(input.fp32 + i, slot.value());
-        } else if (this->thread_pool_ == nullptr) {
+        } else if (not use_parallel) {
             token_cell->InsertFloat16Document(input.fp16[i], slot.value(), serial_scratch.data());
         } else {
             thread_local std::vector<float> scratch;
@@ -288,7 +290,7 @@ BruteForce::add_multi_vector(const DatasetPtr& data) {
                 }
             }
             const auto* attr = attrs == nullptr ? nullptr : attrs + i;
-            if (this->thread_pool_ != nullptr) {
+            if (use_parallel) {
                 // Allocate the slot before submitting: once queued, the future must be tracked.
                 auto& future = futures.emplace_back();
                 future = this->thread_pool_->GeneralEnqueue(add_func, i, label, attr);
@@ -370,6 +372,8 @@ BruteForce::Add(const DatasetPtr& data) {
         CHECK_ARGUMENT(extra_info_size == static_cast<int64_t>(this->extra_info_size_),
                        "extra_infos size mismatch");
     }
+    const bool use_parallel =
+        this->thread_pool_ != nullptr and not this->thread_pool_->IsCurrentThread();
     std::exception_ptr first_exception;
     try {
         for (int64_t j = 0; j < total; ++j) {
@@ -384,7 +388,7 @@ BruteForce::Add(const DatasetPtr& data) {
             const auto* row = first_row + static_cast<uint64_t>(j) * row_bytes;
             const auto* attr = attrs == nullptr ? nullptr : attrs + j;
             const auto* ei_ptr = extra_info == nullptr ? nullptr : extra_info + j * extra_info_size;
-            if (this->thread_pool_ != nullptr) {
+            if (use_parallel) {
                 // Allocate the slot before enqueueing so vector growth cannot lose a future.
                 futures.emplace_back();
                 futures.back() =
@@ -641,12 +645,14 @@ BruteForce::search_with_request(const SearchRequest& request,
 
     std::atomic<uint32_t> dist_cmp{0};
 
-    auto parallel_count = brute_force_params.parallel_search_thread_count;
+    auto* reasoning = reasoning_ctx ? reasoning_ctx.get() : nullptr;
+    const bool run_inline = (this->thread_pool_ == nullptr ||
+                             this->thread_pool_->IsCurrentThread() || reasoning != nullptr);
+    auto parallel_count = run_inline ? int64_t{1} : brute_force_params.parallel_search_thread_count;
     std::vector<DistHeapPtr> heaps(parallel_count);
     for (auto& cur_heap : heaps) {
         cur_heap = DistanceHeap::MakeInstanceBySize<true, true>(this->allocator_, heap_size);
     }
-    auto* reasoning = reasoning_ctx ? reasoning_ctx.get() : nullptr;
 
     auto search_func = [&](InnerIdType start, InnerIdType end, const DistHeapPtr& cur_heap) {
         uint32_t dist_cmp_local = 0;
@@ -738,23 +744,32 @@ BruteForce::search_with_request(const SearchRequest& request,
     // reasoning is enabled so that RecordVisit / RecordFilterReject calls are
     // serialized.  Reasoning is a diagnostic tool and does not need maximum
     // throughput.
-    if (parallel_count == 1 || this->thread_pool_ == nullptr || reasoning != nullptr) {
+    if (parallel_count == 1 || this->thread_pool_ == nullptr ||
+        this->thread_pool_->IsCurrentThread() || reasoning != nullptr) {
         search_func(0, count, heaps[0]);
         heap = heaps[0];
     } else {
         std::vector<std::future<void>> futures;
+        futures.reserve(parallel_count);
         auto chunk_size = (count + parallel_count - 1) / parallel_count;
-        for (auto i = 0; i < parallel_count; ++i) {
-            auto start = i * chunk_size;
-            auto end = std::min(start + chunk_size, count);
-            if (start >= end) {
+        std::exception_ptr first_error = nullptr;
+        try {
+            for (auto i = 0; i < parallel_count; ++i) {
+                auto start = i * chunk_size;
+                auto end = std::min(start + chunk_size, count);
+                if (start >= end) {
+                    continue;
+                }
+                auto future = this->thread_pool_->GeneralEnqueue(search_func, start, end, heaps[i]);
+                futures.emplace_back(std::move(future));
+            }
+        } catch (...) {
+            first_error = std::current_exception();
+        }
+        for (auto& future : futures) {
+            if (not future.valid()) {
                 continue;
             }
-            auto future = this->thread_pool_->GeneralEnqueue(search_func, start, end, heaps[i]);
-            futures.emplace_back(std::move(future));
-        }
-        std::exception_ptr first_error = nullptr;
-        for (auto& future : futures) {
             try {
                 future.get();
             } catch (...) {

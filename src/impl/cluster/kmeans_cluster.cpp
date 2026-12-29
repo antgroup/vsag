@@ -371,18 +371,16 @@ KMeansCluster::Run(uint32_t k,
                                                               gpu.ChunkedBudget(),
                                                               gpu_config_.min_work_threshold);
         if (not accumulated) {
-            for (uint64_t i = 0; i < count; i += bs) {
-                if (thread_pool_->IsCurrentThread()) {
-                    update_centroids_func(i / bs, i, std::min(i + bs, count));
-                } else {
-                    futures.emplace_back(thread_pool_->GeneralEnqueue(
-                        update_centroids_func, i / bs, i, std::min(i + bs, count)));
+            RunTypedKMeansTasks(futures, block_count, [&]() {
+                for (uint64_t i = 0; i < count; i += bs) {
+                    if (thread_pool_->IsCurrentThread()) {
+                        update_centroids_func(i / bs, i, std::min(i + bs, count));
+                    } else {
+                        futures.emplace_back(thread_pool_->GeneralEnqueue(
+                            update_centroids_func, i / bs, i, std::min(i + bs, count)));
+                    }
                 }
-            }
-            for (auto& future : futures) {
-                future.wait();
-            }
-            futures.clear();
+            });
         }
         if (deterministic_reduction) {
             for (uint64_t block_id = 0; block_id < block_count; ++block_id) {
@@ -739,13 +737,17 @@ KMeansCluster::find_nearest_one_with_hgraph(const float* query,
         }
     };
     std::vector<std::future<void>> futures;
-    for (uint64_t i = 0; i < query_count; i += QUERY_BS) {
-        futures.emplace_back(
-            thread_pool_->GeneralEnqueue(func, i, std::min(i + QUERY_BS, query_count)));
-    }
-    for (auto& future : futures) {
-        future.wait();
-    }
+    RunTypedKMeansTasks(
+        futures, query_count / QUERY_BS + (query_count % QUERY_BS != 0 ? 1U : 0U), [&]() {
+            for (uint64_t i = 0; i < query_count; i += QUERY_BS) {
+                if (thread_pool_->IsCurrentThread()) {
+                    func(i, std::min(i + QUERY_BS, query_count));
+                } else {
+                    futures.emplace_back(
+                        thread_pool_->GeneralEnqueue(func, i, std::min(i + QUERY_BS, query_count)));
+                }
+            }
+        });
     return error / static_cast<float>(query_count);
 }
 
@@ -808,8 +810,12 @@ KMeansCluster::find_nearest_one_with_hgraph_typed(const float* query,
     RunTypedKMeansTasks(
         futures, query_count / QUERY_BS + (query_count % QUERY_BS != 0 ? 1U : 0U), [&]() {
             for (uint64_t i = 0; i < query_count; i += QUERY_BS) {
-                futures.emplace_back(
-                    thread_pool_->GeneralEnqueue(func, i, std::min(i + QUERY_BS, query_count)));
+                if (thread_pool_->IsCurrentThread()) {
+                    func(i, std::min(i + QUERY_BS, query_count));
+                } else {
+                    futures.emplace_back(
+                        thread_pool_->GeneralEnqueue(func, i, std::min(i + QUERY_BS, query_count)));
+                }
             }
         });
     return error / static_cast<float>(query_count);

@@ -1,7 +1,7 @@
 <!-- vsag-doc
 tier: 2
 category: guide
-status: recommended
+status: specialized
 -->
 
 # FAQ 常见问题
@@ -19,7 +19,7 @@ status: recommended
 | 稀疏向量（BM25、SPLADE、BGE-M3 sparse） | [`sindi_v2`](../indexes/sindi_v2.md) | 面向 `dtype: "sparse"` 与 `metric_type: "ip"` 的稀疏倒排索引。 |
 | 多向量文档（ColBERT 风格 MaxSim） | [`simq`](../indexes/simq.md) | 对每篇文档包含多条向量的集合执行多向量打分检索。 |
 
-Tier 2 索引覆盖更细分的场景：从小规模起步并逐步增长的集合用 [`lazy_hgraph`](../indexes/lazy_hgraph.md)，多租户或路径分区检索用 [`pyramid`](../indexes/pyramid.md)，小数据集与精确召回基线用 [`brute_force`](../indexes/brute_force.md)。
+Tier 2 索引覆盖更细分的场景：从小规模起步并逐步增长的集合用 [`lazy_hgraph`](../indexes/lazy_hgraph.md)，多租户或路径分区检索用 [`pyramid`](../indexes/pyramid.md)，小规模单向量数据集与精确召回基线用 [`brute_force`](../indexes/brute_force.md)，小规模多向量集合与精确 MaxSim 基线用 [`warp`](../indexes/warp.md)。
 
 VSAG 1.1.0 已移除 `hnsw`、`fresh_hnsw` 与 `diskann` 索引类型，创建这些名称会直接返回不支持该索引的错误。内存图检索请迁移到 `hgraph`；原先使用 DiskANN 的场景请参考[磁盘与低内存检索](../scenarios/disk_search.md)。
 

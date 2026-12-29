@@ -160,12 +160,12 @@ See `examples/cpp/114_index_simq.cpp` and `examples/cpp/110_index_warp.cpp` for 
 
 VSAG converts MaxSim into a distance so results sort in **ascending** order (smaller distance means a closer match):
 
-- **Inner product (`"ip"`, supported by `simq` and `warp`)**: for each query token $q_i$ ($i = 1 \dots |Q|$), VSAG takes the minimum token distance $\min_{d_j \in D}(1 - \langle q_i, d_j \rangle) = 1 - \max_{d_j \in D}\langle q_i, d_j \rangle$ and sums across query tokens:
+- **Inner product (`"ip"`, supported by `simq` and `warp`)**: for each query token `q_i` (`i = 1..|Q|`), VSAG takes the minimum token distance `min_{j=1..|D|}(1 - dot(q_i, d_j)) = 1 - max_{j=1..|D|} dot(q_i, d_j)` and sums across query tokens:
   `distance = sum_{i=1..|Q|} (1 - max_{j=1..|D|} dot(q_i, d_j))`. When dot products exceed `1.0`, the returned distance can be negative.
 - **Squared Euclidean (`"l2"`, supported by `warp` only)**: sums the nearest squared L2 token distance per query token:
   `distance = sum_{i=1..|Q|} min_{j=1..|D|} ||q_i - d_j||^2` (non-negative).
 
-Because total distance sums $|Q|$ per-token terms, its magnitude scales linearly with the query token count $|Q|$. Account for $|Q|$ whenever choosing a `RangeSearch` `radius` or a root-level `"threshold"` on `KnnSearch`.
+Because total distance sums `|Q|` per-token terms, its magnitude scales linearly with the query token count `|Q|`. Account for `|Q|` whenever choosing a `RangeSearch` `radius` or a root-level `"threshold"` on `KnnSearch`.
 
 ### Tuning SIMQ recall, memory, and I/O
 

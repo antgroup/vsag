@@ -37,7 +37,7 @@ ISA_IMPLEMENTATIONS = {
         "src/simd/avx512_mci_packed_filter.cpp",
         "src/simd/pipnn_sq8_avx512.cpp",
     },
-    "avx512vnni": {"src/simd/pipnn_sq8_avx512_vnni.cpp"},
+    "avx512vnni": {"src/simd/pipnn_sq8_avx512_vnni.cpp", "src/simd/d2_avx512_vnni.cpp"},
     "avx512vpopcntdq": {"src/simd/avx512vpopcntdq.cpp"},
     "amx": {"src/simd/amx.cpp"},
     "neon": {"src/simd/neon.cpp", "src/simd/pipnn_sq8_neon.cpp"},
@@ -54,6 +54,13 @@ ISA_REQUIREMENTS = {
     "src/simd/pipnn_sq8_avx_vnni.cpp": ("avx", "avx2", "avxvnni"),
     "src/simd/pipnn_sq8_avx512.cpp": ("avx512f", "avx512dq", "avx512bw", "avx512vl"),
     "src/simd/pipnn_sq8_avx512_vnni.cpp": (
+        "avx512f",
+        "avx512dq",
+        "avx512bw",
+        "avx512vl",
+        "avx512vnni",
+    ),
+    "src/simd/d2_avx512_vnni.cpp": (
         "avx512f",
         "avx512dq",
         "avx512bw",

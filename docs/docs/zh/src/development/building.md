@@ -32,7 +32,7 @@ cd vsag
 make release
 ```
 
-依赖脚本会根据 Linux 发行版或 macOS 自动选择安装流程。macOS 目前支持 arm64 的 C++ 构建，预编译包和 wheel 仍以 Linux 为主。直接运行 `make release` 会生成 `build-release/src/libvsag.{a,so}`。
+依赖脚本会根据 Linux 发行版或 macOS 自动选择安装流程。官方 `pyvsag` 预编译 wheel 同时发布 Linux（`manylinux_2_28_x86_64`、`manylinux_2_28_aarch64`）与 Apple Silicon macOS 15+（`macosx_15_0_arm64`）版本；独立 C++ 与 C 归档包面向 Linux `x86_64`。直接运行 `make release` 会生成 `build-release/src/libvsag.{a,so}`（macOS 为 `.dylib`）。
 
 ## Makefile 目标
 
@@ -131,8 +131,8 @@ pip install wheelhouse/pyvsag-*.whl
 
 - wheel 为 `py3-none` 包，每个架构构建一次即可覆盖所有 CPython 3.10+。
 - `make pyvsag` 运行 `scripts/python/local_build_wheel.sh`，产物写入 `wheelhouse/`。
-- 有 Docker 时，cibuildwheel 在 `manylinux_2_28` 镜像中构建并运行部分 `tests/python` 用例；随后 `scripts/python/check_wheel_libs.py` 检查 wheel 是否打包或链接了 libgfortran、libquadmath、libaio 或 liburing。只有 `VSAG_USE_SYSTEM_DEPS=OFF` 时才执行该检查。
-- 没有 Docker 时改用 `python -m build`，把 wheel 安装到当前虚拟环境（或新建的 `.venv/`）并运行 `tests/python`，此时 wheel 标签为 `linux_<arch>`。
+- 在安装有 Docker 的 Linux 上，cibuildwheel 在 `manylinux_2_28` 镜像中构建并运行部分 `tests/python` 用例；随后 `scripts/python/check_wheel_libs.py` 检查 wheel 是否打包或链接了 libgfortran、libquadmath、libaio 或 liburing（只有 `VSAG_USE_SYSTEM_DEPS=OFF` 时才执行该检查）。
+- 在未安装 Docker 的 Linux 或 Apple Silicon macOS 15+（`arm64`）上，脚本构建本机 wheel（Linux 标签为 `linux_<arch>`，macOS 标签为 `macosx_15_0_arm64` 并静态链接 OpenBLAS 与 LLVM OpenMP 20.1.8），安装到当前虚拟环境（或新建的 `.venv/`）并运行 `tests/python`。
 - wheel 内含 `libvsag_c`，以 `ENABLE_PYBINDS=ON` 和 `ENABLE_LIBAIO=OFF` 构建。不用 Docker 时可以通过 `VSAG_ENABLE_LIBAIO=ON python -m build --wheel python` 覆盖。
 
 安装方式与运行时行为见 [pyvsag](../guide/pyvsag.md)。

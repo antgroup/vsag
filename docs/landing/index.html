@@ -17,6 +17,7 @@
     </script>
 
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
     <title>VSAG — High-performance vector indexing library</title>
     <meta
       name="description"
@@ -29,8 +30,11 @@
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://vsag.io/" />
+    <link rel="canonical" href="https://vsag.io/" />
     <link rel="icon" href="favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="style.css" />
+    <link rel="alternate" type="text/plain" title="LLM Context" href="https://vsag.io/llms.txt" />
+    <link rel="alternate" type="text/plain" title="LLM Core Context" href="https://vsag.io/llms-core.txt" />
   </head>
   <body>
     <a class="skip" href="#main">Skip to content</a>
@@ -49,9 +53,9 @@
               <linearGradient id="goldGradientCircleSmall" x1="2.71" y1="4.33" x2="11.36" y2="4.33" href="#goldGradientBottomRight" />
               <linearGradient id="goldGradientTopRight" x1="143.8" y1="-13.53" x2="55.57" y2="64.82" href="#goldGradientBottomRight" />
               <linearGradient id="darkGradientBottomLeft" x1="64.52" y1="55.38" x2="-2.89" y2="127.73" gradientUnits="userSpaceOnUse">
-                <stop offset="0" stop-color="#000" />
-                <stop offset=".02" stop-color="#010101" />
-                <stop offset="1" stop-color="#3e3a39" />
+                <stop class="brand-stop-0" offset="0" stop-color="#000" />
+                <stop class="brand-stop-1" offset=".02" stop-color="#010101" />
+                <stop class="brand-stop-2" offset="1" stop-color="#3e3a39" />
               </linearGradient>
             </defs>
             <rect fill="url(#goldGradientBottomRight)" x="93.94" y="101.73" width="19.89" height="19.89" />
@@ -64,7 +68,7 @@
           <span class="brand-name">VSAG</span>
         </a>
         <nav class="nav-links" aria-label="Primary">
-          <a href="https://vsag.io/docs/en/">Docs</a>
+          <a class="docs" href="/docs/en/">Docs</a>
           <a class="blog" href="/blogs/">Blog</a>
           <a href="#features">Features</a>
           <a href="#quickstart">Quickstart</a>
@@ -304,6 +308,7 @@ I, D = index.knn_search(vector=q, k=10, parameters=<span class="s">'{"hgraph":{"
 <span class="pp">#include</span> <span class="s">&lt;vsag/vsag.h&gt;</span>
 <span class="pp">#include</span> <span class="s">&lt;iostream&gt;</span>
 
+vsag::init();
 <span class="k">auto</span> result = vsag::Factory::CreateIndex(<span class="s">"hgraph"</span>, R<span class="s">"({
   "dtype": "float32", "metric_type": "l2", "dim": 128,
   "index_param": { "base_quantization_type": "sq8" }
@@ -327,11 +332,11 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
           </div>
           <p class="qs-foot">
             Need more? Follow the
-            <a href="https://vsag.io/docs/en/guide/quickstart.html">5-minute quickstart</a>,
-            explore <a href="https://vsag.io/docs/en/scenarios/dense_search.html">scenario guides</a>,
+            <a href="/docs/en/guide/quickstart.html">5-minute quickstart</a>,
+            explore <a href="/docs/en/scenarios/dense_search.html">scenario guides</a>,
             browse <a href="https://github.com/antgroup/vsag/tree/main/examples">examples/</a>,
             or look up the
-            <a href="https://vsag.io/docs/en/resources/index_parameters.html">parameter reference</a>.
+            <a href="/docs/en/resources/index_parameters.html">parameter reference</a>.
           </p>
         </div>
       </section>
@@ -353,63 +358,63 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
               </thead>
               <tbody>
                 <tr>
-                  <th scope="row"><code>hgraph</code></th>
+                  <th scope="row"><a href="/docs/en/indexes/hgraph.html"><code>hgraph</code></a></th>
                   <td>Tier 1 default dense proximity graph, quantized traversal &amp; online updates</td>
                   <td>Low–Medium</td>
                   <td>Fast</td>
                   <td>Very fast</td>
                 </tr>
                 <tr>
-                  <th scope="row"><code>ivf</code></th>
+                  <th scope="row"><a href="/docs/en/indexes/ivf.html"><code>ivf</code></a></th>
                   <td>Tier 1 large-scale partitioned &amp; batch dense search (100M+ corpora, optional CUDA training)</td>
                   <td>Low–Medium</td>
                   <td>Fast</td>
                   <td>Fast</td>
                 </tr>
                 <tr>
-                  <th scope="row"><code>sindi_v2</code></th>
+                  <th scope="row"><a href="/docs/en/indexes/sindi_v2.html"><code>sindi_v2</code></a></th>
                   <td>Tier 1 sparse vectors (BM25, learned sparse) across in-memory and disk inverted lists</td>
                   <td>Low</td>
                   <td>Fast</td>
                   <td>Very fast</td>
                 </tr>
                 <tr>
-                  <th scope="row"><code>simq</code></th>
+                  <th scope="row"><a href="/docs/en/indexes/simq.html"><code>simq</code></a></th>
                   <td>Tier 1 multi-vector late-interaction (ColBERT / MaxSim) with two-stage candidate routing</td>
                   <td>Medium</td>
                   <td>Fast</td>
                   <td>Fast</td>
                 </tr>
                 <tr>
-                  <th scope="row"><code>pyramid</code></th>
+                  <th scope="row"><a href="/docs/en/indexes/pyramid.html"><code>pyramid</code></a></th>
                   <td>Tier 2 multi-tenant &amp; partitioned dense corpora scoped by <code>/</code> path hierarchies</td>
                   <td>Medium</td>
                   <td>Fast</td>
                   <td>Fast</td>
                 </tr>
                 <tr>
-                  <th scope="row"><code>lazy_hgraph</code></th>
+                  <th scope="row"><a href="/docs/en/indexes/lazy_hgraph.html"><code>lazy_hgraph</code></a></th>
                   <td>Tier 2 adaptive dense tables starting small as exact scans and promoting in place to <code>hgraph</code></td>
                   <td>Low–Medium</td>
                   <td>Instant → Fast</td>
                   <td>Fast → Very fast</td>
                 </tr>
                 <tr>
-                  <th scope="row"><code>brute_force</code></th>
+                  <th scope="row"><a href="/docs/en/indexes/brute_force.html"><code>brute_force</code></a></th>
                   <td>Tier 2 exact single-vector ground-truth baseline and small collections</td>
                   <td>High</td>
                   <td>Instant</td>
                   <td>Linear</td>
                 </tr>
                 <tr>
-                  <th scope="row"><code>warp</code></th>
+                  <th scope="row"><a href="/docs/en/indexes/warp.html"><code>warp</code></a></th>
                   <td>Tier 2 exact parallel MaxSim baseline for small multi-vector collections</td>
                   <td>High</td>
                   <td>Instant</td>
                   <td>Linear</td>
                 </tr>
                 <tr class="deprecated">
-                  <th scope="row"><code>sindi</code> <span class="badge-deprecated">Legacy</span></th>
+                  <th scope="row"><a href="/docs/en/indexes/sindi.html"><code>sindi</code></a> <span class="badge-deprecated">Legacy</span></th>
                   <td>Window-first in-memory sparse snapshot format (use <code>sindi_v2</code> for new deployments)</td>
                   <td>Low</td>
                   <td>Fast</td>
@@ -454,8 +459,8 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
               <p>
                 <code>AutoTune</code> and <code>eval_performance</code>
                 benchmark runners, Draft 2020-12
-                <a href="https://vsag.io/docs/schemas/index-build.schema.json">JSON Schemas</a>,
-                <a href="https://vsag.io/llms.txt">llms.txt</a> context bundles,
+                <a href="/docs/schemas/index-build.schema.json">JSON Schemas</a>,
+                <a href="/llms.txt">llms.txt</a> context bundles,
                 and a bundled <code>vsag-usage</code> coding-agent skill.
               </p>
             </article>
@@ -479,7 +484,7 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
               >
               <a
                 class="btn btn-ghost"
-                href="https://vsag.io/docs/en/development/contributing.html"
+                href="/docs/en/development/contributing.html"
                 >Contributing guide</a
               >
             </div>
@@ -507,11 +512,13 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
           <div>
             <h4>Docs</h4>
             <ul>
-              <li><a href="https://vsag.io/docs/en/guide/installation.html">Installation</a></li>
-              <li><a href="https://vsag.io/docs/en/guide/quickstart.html">Quickstart</a></li>
-              <li><a href="https://vsag.io/docs/en/scenarios/dense_search.html">Scenario guides</a></li>
-              <li><a href="https://vsag.io/docs/en/resources/index_parameters.html">Index parameters</a></li>
-              <li><a href="https://vsag.io/llms.txt">llms.txt (AI context)</a></li>
+              <li><a href="/docs/en/guide/installation.html">Installation</a></li>
+              <li><a href="/docs/en/guide/quickstart.html">Quickstart</a></li>
+              <li><a href="/docs/en/scenarios/dense_search.html">Scenario guides</a></li>
+              <li><a href="/docs/en/tuning/selection_guide.html">Selection &amp; tuning</a></li>
+              <li><a href="/docs/en/indexes/">Indexes &amp; API</a></li>
+              <li><a href="/docs/en/resources/index_parameters.html">Index parameters</a></li>
+              <li><a href="/llms.txt">llms.txt (AI context)</a></li>
             </ul>
           </div>
           <div>
@@ -519,15 +526,15 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
             <ul>
               <li><a href="https://github.com/antgroup/vsag">GitHub</a></li>
               <li><a href="https://github.com/antgroup/vsag/releases">Releases</a></li>
-              <li><a href="https://vsag.io/docs/en/resources/release_notes.html">Release notes</a></li>
-              <li><a href="https://vsag.io/docs/en/misc/contributors.html">Contributors</a></li>
+              <li><a href="/docs/en/resources/release_notes.html">Release notes</a></li>
+              <li><a href="/docs/en/misc/contributors.html">Contributors</a></li>
             </ul>
           </div>
           <div>
             <h4>Language</h4>
             <ul>
-              <li><a href="https://vsag.io/docs/en/">English</a></li>
-              <li><a href="https://vsag.io/docs/zh/">中文</a></li>
+              <li><a href="/docs/en/">English</a></li>
+              <li><a href="/docs/zh/">中文</a></li>
             </ul>
           </div>
         </div>

@@ -41,6 +41,7 @@
     .step-num   { fill: #ffffff; font-size: 11px; font-weight: 700; }
     .note-box   { fill: #ffffff; stroke: #e2e8f0; stroke-width: 1; }
   </style>
+  <rect width="800" height="470" rx="8" fill="#ffffff"/>
 
   <!-- 页眉 -->
   <text class="title"    x="40" y="34">磁盘版 HGraph</text>

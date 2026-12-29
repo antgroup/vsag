@@ -223,7 +223,7 @@ int main() {
 
 - **位宽与度量限制**：要求 `1 <= x <= 4`、`y >= 1`、`x + y <= 8`、`metric_type` 为 `"l2"` 或 `"ip"`（不支持 `"cosine"` 与 `rabitq_pca_dim > 0`），且图存储必须驻留内存（`flat`）。
 - **HGraph `"inline"` 生命周期**：图、`x` 位过滤码与 `y` 位补充码均驻留内存；支持构建后 `Add`、`MARK_REMOVE`、原地更新、范围/迭代器/过滤检索，以及可选 [HGraph MCI 伴随索引](../indexes/hgraph_mci_companion.md)（`use_mci: true`，见 [HGraph fused 与 MCI 路由](../indexes/hgraph.md#fused-rabitq-与-mci-按通过率路由)）。确认只读后调用 `SetImmutable()` 可移除节点锁。不支持 `FORCE_REMOVE`、`deduplicate_storage`、`use_reverse_edges`、`Merge`、`Tune` 与 `Clone`。
-- **`"external_supplement"` 生命周期**：融合邻居与 `x` 位过滤码驻留内存，`y` 位补充码可放内存或磁盘（`base_supplement_io_type: "async_io"`）。在 HGraph 上需开启 `use_reorder: true`，单次查询以单线程展开图，不支持范围或迭代器检索；启用 `search_no_lock: true` 前须先调用 `SetImmutable()` 并设置 `parallelism: 1`（若存在共轭图需设 `use_conjugate_graph_search: false`）。Pyramid 根图融合拆分配置与 `examples/cpp/115_index_pyramid_fused_split.cpp` 详见 [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split)。
+- **`"external_supplement"` 生命周期**：融合邻居与 `x` 位过滤码驻留内存，`y` 位补充码可放内存或磁盘（`base_supplement_io_type: "async_io"`）。在 HGraph 上需开启 `use_reorder: true`，单次查询以单线程展开图，不支持范围或迭代器检索；启用 `search_no_lock: true` 前须先调用 `SetImmutable()` 并设置 `parallelism: 1`（若存在共轭图需设 `use_conjugate_graph_search: false`）。Pyramid 根图融合拆分配置与 `examples/cpp/115_index_pyramid_fused_split.cpp` 详见 [Pyramid 融合拆分存储](../indexes/pyramid.md#pyramid-融合拆分存储)。
 
 ## 相关页面
 

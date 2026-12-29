@@ -50,6 +50,7 @@
     .pchip       { fill: #fff4e6; stroke: #e8590c; stroke-width: 1.3; }
     .pchip-text  { fill: #a14503; font-size: 11px; font-weight: 700; }
   </style>
+  <rect width="780" height="560" rx="8" fill="#ffffff"/>
 
   <!-- Header -->
   <text class="title"    x="40" y="34">Pyramid</text>

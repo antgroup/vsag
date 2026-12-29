@@ -2,12 +2,18 @@
 authors = []
 language = "zh"
 src = "src"
-title = "VSAG文档"
+title = "VSAG 文档"
+
+[output.html]
+site-url = "/docs/zh/"
+git-repository-url = "https://github.com/antgroup/vsag"
+edit-url-template = "https://github.com/antgroup/vsag/edit/main/docs/docs/zh/{path}"
 
 [output.html.redirect]
 "/guide/create_index.html" = "quickstart.html"
 "/guide/knn_search.html" = "quickstart.html"
 "/advanced/attribute_filter.html" = "filtered_search.html"
+"/advanced/hybrid_index.html" = "filtered_search.html"
 "/resources/metric_semantics.html" = "../guide/core_concepts.html#度量语义"
 "/advanced/range_search.html" = "../scenarios/query_modes.html#范围搜索"
 "/advanced/iterator_search.html" = "../scenarios/query_modes.html#迭代式搜索"

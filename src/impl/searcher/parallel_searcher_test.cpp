@@ -439,16 +439,31 @@ TEST_CASE("Distance early stop does not count rescued filter bridges as results"
             return found;
         };
 
-    const std::set<InnerIdType> eligible{4, 5};
-    for (const uint64_t k : {1, 2}) {
-        CAPTURE(k);
-        // Without the rescue no eligible point is reachable.
-        REQUIRE(run_search(basic, 1, k, 0, 0.0F).empty());
-        REQUIRE(run_search(parallel, 2, k, 0, 0.0F).empty());
-        REQUIRE(run_search(basic, 1, k, k, 0.0F) == eligible);
-        REQUIRE(run_search(parallel, 2, k, k, 0.0F) == eligible);
-        REQUIRE(run_search(basic, 1, k, k, 1.0F) == eligible);
-        REQUIRE(run_search(parallel, 2, k, k, 1.0F) == eligible);
+    SECTION("rescue can append a new bridge after the first batch is consumed") {
+        // 1 is a dead end. Rescuing 2 discovers 4 and defers 3, the only route to 5.
+        // Repeated edges must not enqueue the same bridge twice.
+        graph = std::make_shared<MockGraphDataCell>(
+            std::vector<std::vector<InnerIdType>>{{1, 2, 2}, {}, {4, 3, 3}, {5}, {}, {}});
+        const std::set<InnerIdType> first{4};
+        const std::set<InnerIdType> both{4, 5};
+        REQUIRE(run_search(basic, 1, 2, 1, 0.0F) == first);
+        REQUIRE(run_search(parallel, 3, 2, 1, 0.0F) == first);
+        REQUIRE(run_search(basic, 1, 2, 2, 0.0F) == both);
+        REQUIRE(run_search(parallel, 3, 2, 2, 0.0F) == both);
+        return;
+    }
+    SECTION("both bridges are rescued together") {
+        const std::set<InnerIdType> eligible{4, 5};
+        for (const uint64_t k : {1, 2}) {
+            CAPTURE(k);
+            // Without the rescue no eligible point is reachable.
+            REQUIRE(run_search(basic, 1, k, 0, 0.0F).empty());
+            REQUIRE(run_search(parallel, 2, k, 0, 0.0F).empty());
+            REQUIRE(run_search(basic, 1, k, k, 0.0F) == eligible);
+            REQUIRE(run_search(parallel, 2, k, k, 0.0F) == eligible);
+            REQUIRE(run_search(basic, 1, k, k, 1.0F) == eligible);
+            REQUIRE(run_search(parallel, 2, k, k, 1.0F) == eligible);
+        }
     }
 }
 
@@ -690,6 +705,30 @@ TEST_CASE("ParallelSearcher duplicates, early stop reasoning, and RaBitQ lower b
         REQUIRE(result->Size() <= 2);
     }
 
+    SECTION("a filtered exact match still identifies its allowed duplicate across batch splits") {
+        for (const auto threads : {1, 2, 4}) {
+            CAPTURE(threads);
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 8;
+            param.topk = 1;
+            param.consider_duplicate = true;
+            param.parallel_search_thread_count = threads;
+            param.is_inner_id_allowed =
+                std::make_shared<PredicateFilter>([](int64_t id) { return id != 1; });
+            param.skip_ratio = 0.0F;
+            const float query = 1.0F;
+            auto vl = pool->TakeOne();
+            auto result =
+                searcher.Search(graph, flatten, vl, &query, param, LabelTablePtr{}, nullptr);
+            pool->ReturnOne(vl);
+            REQUIRE(param.duplicate_id == 1);
+            REQUIRE(result->Size() == 1);
+            REQUIRE(result->Top().second == 13);
+            REQUIRE(result->Top().first == 0.0F);
+        }
+    }
+
     SECTION("RaBitQ one-bit search collects lower bound candidates across workers") {
         InnerSearchParam param;
         param.ep = 0;
@@ -711,5 +750,95 @@ TEST_CASE("ParallelSearcher duplicates, early stop reasoning, and RaBitQ lower b
         for (const auto& entry : lower_bounds) {
             REQUIRE(entry.second != 99);
         }
+    }
+}
+
+namespace {
+class ThrowNthFactoryComputerFlattenCell final
+    : public FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, FixedLayout<MemoryIO>> {
+public:
+    using Base =
+        FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, FixedLayout<MemoryIO>>;
+    using Base::Base;
+
+    ComputerInterfacePtr
+    FactoryComputer(const void* query) override {
+        const uint64_t limit = fail_on_call.load(std::memory_order_acquire);
+        if (limit > 0 and calls.fetch_add(1, std::memory_order_acq_rel) + 1 == limit) {
+            throw std::runtime_error("injected helper FactoryComputer failure");
+        }
+        return Base::FactoryComputer(query);
+    }
+
+    void
+    ArmFailOnCall(uint64_t ordinal) {
+        calls.store(0, std::memory_order_release);
+        fail_on_call.store(ordinal, std::memory_order_release);
+    }
+
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> fail_on_call{0};
+};
+}  // namespace
+
+TEST_CASE("ParallelSearcher surfaces early helper FactoryComputer failures without hanging",
+          "[ut][ParallelSearcher][regression]") {
+    constexpr uint32_t node_count = 1100;
+    constexpr uint64_t dim = 4;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    std::vector<float> vectors(node_count * dim, 0.0F);
+    std::vector<InnerIdType> ids(node_count);
+    for (uint32_t i = 0; i < node_count; ++i) {
+        ids[i] = static_cast<InnerIdType>(i);
+        vectors[static_cast<uint64_t>(i) * dim] = static_cast<float>(i) * 0.01F;
+    }
+
+    IndexCommonParam common;
+    common.dim_ = dim;
+    common.allocator_ = allocator;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+
+    auto quantizer_param =
+        QuantizerParameter::GetQuantizerParameterByJson(JsonType::Parse(R"({"type":"fp32"})"));
+    auto io_param = IOParameter::GetIOParameterByJson(JsonType::Parse(R"({"type":"memory_io"})"));
+    auto flatten =
+        std::make_shared<ThrowNthFactoryComputerFlattenCell>(quantizer_param, io_param, common);
+    flatten->Train(vectors.data(), node_count);
+    flatten->BatchInsertVector(vectors.data(), node_count, ids.data());
+
+    auto vl_pool =
+        std::make_shared<VisitedListPool>(2, allocator.get(), node_count, allocator.get());
+    auto executor = std::make_shared<SafeThreadPool>(std::make_shared<DefaultThreadPool>(4));
+    ParallelSearcher searcher(common, executor);
+
+    SECTION("Degree-one graph with >1023 expansions skips zero-count tasks and surfaces failure") {
+        // Call 1 = coordinator, Call 2 = helper 0, Call 3 = helper 1 (receives 0 points/hop).
+        auto chain_graph = MakeRingGraph(node_count, 1);
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = node_count;
+        param.topk = 10;
+        param.parallel_search_thread_count = 3;
+
+        flatten->ArmFailOnCall(3);
+        auto vl = vl_pool->TakeOne();
+        REQUIRE_THROWS_AS(searcher.Search(chain_graph, flatten, vl, vectors.data(), param),
+                          std::runtime_error);
+        vl_pool->ReturnOne(vl);
+    }
+
+    SECTION("Multi-neighbor graph aborts hop wait and surfaces helper failure") {
+        auto wide_graph = MakeRingGraph(128, 8);
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 64;
+        param.topk = 10;
+        param.parallel_search_thread_count = 3;
+
+        flatten->ArmFailOnCall(3);
+        auto vl = vl_pool->TakeOne();
+        REQUIRE_THROWS_AS(searcher.Search(wide_graph, flatten, vl, vectors.data(), param),
+                          std::runtime_error);
+        vl_pool->ReturnOne(vl);
     }
 }

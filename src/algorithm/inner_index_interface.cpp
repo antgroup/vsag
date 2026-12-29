@@ -1020,6 +1020,41 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
         uint64_t{1}, std::min<uint64_t>(this->build_thread_count_, static_cast<uint64_t>(count))));
     const auto item_per_thread =
         count / thread_count + static_cast<int64_t>(count % thread_count != 0);
+    const bool run_parallel = (this->thread_pool_ != nullptr and
+                               not this->thread_pool_->IsCurrentThread() and thread_count > 1);
+    auto run_chunks = [&](auto&& chunk_fn) {
+        if (not run_parallel) {
+            chunk_fn(0, count);
+            return;
+        }
+        std::vector<std::future<void>> futures;
+        futures.reserve(thread_count);
+        std::exception_ptr submit_error;
+        try {
+            for (int64_t i = 0; i < thread_count; ++i) {
+                const auto begin = i * item_per_thread;
+                const auto end = std::min(begin + item_per_thread, count);
+                futures.emplace_back(this->thread_pool_->GeneralEnqueue(chunk_fn, begin, end));
+            }
+        } catch (...) {
+            submit_error = std::current_exception();
+        }
+        for (auto& future : futures) {
+            if (not future.valid()) {
+                continue;
+            }
+            try {
+                future.get();
+            } catch (...) {
+                if (submit_error == nullptr) {
+                    submit_error = std::current_exception();
+                }
+            }
+        }
+        if (submit_error != nullptr) {
+            std::rethrow_exception(submit_error);
+        }
+    };
     if ((selected_data_flag & DATA_FLAG_FLOAT32_VECTOR) != 0U) {
         auto* fp32_data = reinterpret_cast<float*>(
             this->allocator_->Allocate(count * this->dim_ * sizeof(float)));
@@ -1029,20 +1064,7 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
                 this->GetFloat32VectorByInnerId(inner_ids[i], fp32_data + i * this->dim_);
             }
         };
-        if (this->thread_pool_ != nullptr and thread_count > 1) {
-            std::vector<std::future<void>> futures;
-            futures.reserve(thread_count);
-            for (int64_t i = 0; i < thread_count; ++i) {
-                const auto begin = i * item_per_thread;
-                const auto end = std::min(begin + item_per_thread, count);
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(get_vec_func, begin, end));
-            }
-            for (auto& future : futures) {
-                future.get();
-            }
-        } else {
-            get_vec_func(0, count);
-        }
+        run_chunks(get_vec_func);
     }
 
     if ((selected_data_flag & DATA_FLAG_ATTRIBUTE) != 0U) {
@@ -1053,20 +1075,7 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
                 this->GetAttributeSetByInnerId(inner_ids[i], attribute_data + i);
             }
         };
-        if (this->thread_pool_ != nullptr and thread_count > 1) {
-            std::vector<std::future<void>> futures;
-            futures.reserve(thread_count);
-            for (int64_t i = 0; i < thread_count; ++i) {
-                const auto begin = i * item_per_thread;
-                const auto end = std::min(begin + item_per_thread, count);
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(get_attr_func, begin, end));
-            }
-            for (auto& future : futures) {
-                future.get();
-            }
-        } else {
-            get_attr_func(0, count);
-        }
+        run_chunks(get_attr_func);
     }
 
     if ((selected_data_flag & DATA_FLAG_EXTRA_INFO) != 0U) {
@@ -1079,21 +1088,7 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
                                                      extra_info + i * extra_info_size_);
             }
         };
-        if (this->thread_pool_ != nullptr and thread_count > 1) {
-            std::vector<std::future<void>> futures;
-            futures.reserve(thread_count);
-            for (int64_t i = 0; i < thread_count; ++i) {
-                const auto begin = i * item_per_thread;
-                const auto end = std::min(begin + item_per_thread, count);
-                futures.emplace_back(
-                    this->thread_pool_->GeneralEnqueue(get_extra_info_func, begin, end));
-            }
-            for (auto& future : futures) {
-                future.get();
-            }
-        } else {
-            get_extra_info_func(0, count);
-        }
+        run_chunks(get_extra_info_func);
     }
     if ((selected_data_flag & DATA_FLAG_ID) != 0U) {
         auto* new_ids =

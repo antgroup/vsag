@@ -532,6 +532,20 @@
           "description": "[Experimental] Enable Feedback/Pretrain conjugate-graph enhancement.",
           "x-vsag-tier": 3
         },
+        "use_d2graph": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Build a read-only D²Graph snapshot for float32 L2 PiPNN. Select the navigation width automatically unless d2_dim is set.",
+          "x-vsag-tier": 3
+        },
+        "d2_dim": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 2048,
+          "multipleOf": 64,
+          "description": "[Experimental] Fixed D²Graph navigation width, at most dim. Implies use_d2graph=true and conflicts with explicit false.",
+          "x-vsag-tier": 3
+        },
         "pipnn_leaf_neighbor_count": {
           "type": "integer",
           "minimum": 1,
@@ -775,6 +789,26 @@
         {
           "if": {
             "anyOf": [
+              { "required": ["d2_dim"] },
+              {
+                "required": ["use_d2graph"],
+                "properties": { "use_d2graph": { "const": true } }
+              }
+            ]
+          },
+          "then": {
+            "required": ["graph_type"],
+            "properties": {
+              "graph_type": { "const": "pipnn" },
+              "use_d2graph": { "const": true },
+              "max_degree": { "maximum": 64 },
+              "support_duplicate": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
               { "required": ["tq_chain"] },
               { "required": ["mrle_dim"] }
             ]
@@ -959,6 +993,13 @@
           "description": "Enable RaBitQ filter-plane traversal and lower-bound screening.",
           "x-vsag-tier": 1
         },
+        "d2_rerank": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000,
+          "description": "[Experimental] Enable D²Graph for single-query unfiltered KNN with this reranking budget (at least topk). Omit for ordinary HGraph search.",
+          "x-vsag-tier": 3
+        },
         "rabitq_rerank_candidates": {
           "type": "integer",
           "minimum": 1,
@@ -1068,6 +1109,15 @@
           "default": 32768,
           "description": "[Experimental] Maximum valid-set size eligible for mci_seed_coverage (0 means unlimited).",
           "x-vsag-tier": 3
+        }
+      },
+      "if": { "required": ["d2_rerank"] },
+      "then": {
+        "propertyNames": {
+          "enum": ["ef_search", "d2_rerank", "search_no_lock", "use_conjugate_graph_search"]
+        },
+        "properties": {
+          "use_conjugate_graph_search": { "const": false }
         }
       }
     },

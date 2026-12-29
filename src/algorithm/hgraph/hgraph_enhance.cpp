@@ -145,6 +145,7 @@ HGraph::Pretrain(const std::vector<int64_t>& base_tag_ids,
 
 bool
 HGraph::UpdateId(int64_t old_id, int64_t new_id) {
+    auto d2_guard = lock_d2_mutation();
     if (old_id == new_id) {
         return true;
     }

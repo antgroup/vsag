@@ -13,11 +13,11 @@ Use this skill whenever configuring or calling **VSAG** (`pyvsag`, C++17 `#inclu
 
 | Modality / Workload | Factory Name | Tier | `dtype` & `metric_type` | Binding Support & Selection Rule |
 | --- | --- | --- | --- | --- |
-| Dense single-vector (general default) | `"hgraph"` | **Tier 1** | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js. Default for `1K`–`100M+` vectors, online `Add`/`Remove`, and SSD reorder. |
-| Dense single-vector (partitioned / batch) | `"ivf"` | **Tier 1** | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C. Pick for `100M+` tight-RAM corpora (no graph edges) or high batch QPS (`buckets_count` ~ `sqrt(N)`–`4*sqrt(N)`). |
-| Dense tables starting tiny with growth | `"lazy_hgraph"` | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python. Exact flat scan below `transition_threshold`; promotes in place to `hgraph` automatically. |
-| Dense exact baseline / small tables | `"brute_force"` | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js. 100% recall ground truth or small collections (`< 50K` rows). |
-| Sparse lexical / learned (`BM25`, `SPLADE`) | `"sindi_v2"` | **Tier 1** | `sparse`; `ip` (`1 - dot`) | C++, Python (CSR). Term-first inverted index in RAM or on SSD. **NEVER default to legacy `"sindi"`.** |
+| Dense single-vector (general default) | `"hgraph"` | **Tier 1** | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js (`float32`). Default for `1K`–`100M+` vectors, online `Add`/`Remove`, and SSD reorder. |
+| Dense single-vector (partitioned / batch) | `"ivf"` | **Tier 1** | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js (`float32`). Pick for `100M+` tight-RAM corpora (no graph edges) or high batch QPS (`buckets_count` ~ `sqrt(N)`–`4*sqrt(N)`). |
+| Dense tables starting tiny with growth | `"lazy_hgraph"` | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js (`float32`). Exact flat scan below `transition_threshold`; promotes in place to `hgraph` automatically. |
+| Dense exact baseline / small tables | `"brute_force"` | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js (`float32`). 100% recall ground truth or small collections (`< 50K` rows). |
+| Sparse lexical / learned (`BM25`, `SPLADE`) | `"sindi_v2"` | **Tier 1** | `sparse`; `ip` (`1 - dot`) | C++, Python & C (CSR). Term-first inverted index in RAM or on SSD. **NEVER default to legacy `"sindi"`.** |
 | Multi-vector MaxSim (`ColBERT`, ANN) | `"simq"` | **Tier 1** | `float32`, `float16`; `ip` | C++ only (`Dataset::MultiVectors` / `Float16MultiVectors`). Two-stage representative graph (`coarse_k`) + MaxSim rerank (`rerank_k`). |
 | Multi-vector MaxSim (exact baseline) | `"warp"` | Tier 2 | `float32`, `float16`; `ip`, `l2` | C++ only (`Dataset::MultiVectors`). Exhaustive MaxSim scan for small corpora or ground truth. |
 | Multi-tenant `/` path hierarchies | `"pyramid"` | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++ (`Dataset::Paths`). Dedicated sub-graphs per `/` path prefix (`"no_build_levels": [0]` skips global root). |

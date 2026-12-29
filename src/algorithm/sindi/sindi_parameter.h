@@ -99,6 +99,7 @@ public:
 
 public:
     // search
+    bool use_maxscore{false};
     uint32_t n_candidate{0};
     uint32_t window_parallelism{1};
     static constexpr double DEFAULT_PARALLEL_N_CANDIDATE_RATIO = 2.0;

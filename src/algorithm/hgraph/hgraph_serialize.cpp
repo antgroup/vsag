@@ -1158,6 +1158,7 @@ HGraph::read_streaming_body(StreamReader& reader,
 
 void
 HGraph::Deserialize(StreamReader& reader) {
+    auto d2_guard = lock_d2_mutation();
     uint64_t magic = 0;
     if (reader.Length() >= sizeof(magic)) {
         const auto cursor = reader.GetCursor();

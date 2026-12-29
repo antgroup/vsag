@@ -73,6 +73,9 @@ public:
         bool cpu_available{false};
         // Use the existing alignment padding; only the caller writes this in worker 0.
         bool ranked{false};
+        // Valid physical entries rejected before scoring, including replicas. IVF uses
+        // 32-bit inner IDs. Keep this counter in the padding before the ranked stages.
+        uint32_t attr_rejected{0};
         RankedStages stages{};
     };
     static_assert(sizeof(Worker) == 128, "Keep the existing profiling worker stride");
@@ -161,7 +164,8 @@ public:
             out << " buckets=" << worker.buckets << " candidates=" << worker.distance_candidates
                 << " batches=" << worker.distance_batches
                 << " attr_ms=" << worker.attribute_exec_ns / 1e6
-                << " dist_ms=" << worker.distance_callback_ns / 1e6 << '\n';
+                << " dist_ms=" << worker.distance_callback_ns / 1e6
+                << " attr_rejected=" << worker.attr_rejected << '\n';
         }
         return out.str();
     }

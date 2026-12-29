@@ -429,7 +429,9 @@ V1 只在 build-and-search 记录中提供 artifact 字段。`artifacts.source` 
 | `selection` | `objective_metric_unavailable` | 存在成功 trial，但都没有产生目标指标。 |
 | `evaluation`、`report` | `execution_failed` | 顶层执行或报告写入失败。 |
 
-## CLI Summary
+<a id="cli-summary"></a>
+
+## CLI 终端摘要
 
 CLI 按以下顺序输出完整报告的紧凑子集：
 

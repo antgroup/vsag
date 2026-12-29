@@ -11,10 +11,19 @@
   }
 </script>
 
+<!-- Machine-readable LLM context bundles for AI assistants and doc crawlers. -->
+<link rel="alternate" type="text/plain" title="LLM Context" href="https://vsag.io/llms.txt">
+<link rel="alternate" type="text/plain" title="LLM Core Context" href="https://vsag.io/llms-core.txt">
+
 <!-- Language toggle and Copy Markdown buttons injected into mdBook's top menu bar. -->
 <!-- Shared across docs/{en,zh} and blog/{en,zh}. Keep these four copies in sync. -->
 <style>
+  .right-buttons {
+    display: flex;
+    align-items: center;
+  }
   #lang-toggle,
+  #lang-toggle:visited,
   #copy-md {
     display: inline-flex;
     align-items: center;
@@ -49,6 +58,9 @@
   #copy-md[data-state="copied"] {
     color: var(--icons-hover);
   }
+  #copy-md[data-state="failed"] {
+    color: var(--blockquote-caution-color, #d91b29);
+  }
   #copy-md svg {
     width: 1em;
     height: 1em;
@@ -65,6 +77,11 @@
     white-space: nowrap;
     border: 0;
   }
+  .content img[src$=".svg"],
+  .content .checkbox-img:checked ~ .img-wrapper > img[src$=".svg"] {
+    background: #ffffff;
+    border-radius: 8px;
+  }
   @media (max-width: 600px) {
     #copy-md:not([data-state]) .copy-md-text {
       display: none;
@@ -78,19 +95,21 @@
     //   /blogs/en/...  /blogs/zh/...
     // mdBook sources in this repo live under docs/docs/{en,zh} and docs/blog/{en,zh};
     // the deploy workflow renames blog -> blogs, so runtime paths use /blogs/.
+    // Raw .md mirrors are served alongside HTML under /docs/, whereas /blogs/ uses
+    // a custom generator that does not expose raw .md files at matching URLs.
     var PAIRS = [
-      { a: '/docs/en/',  b: '/docs/zh/'  },
-      { a: '/blogs/en/', b: '/blogs/zh/' }
+      { a: '/docs/en/',  b: '/docs/zh/',  rawMd: true  },
+      { a: '/blogs/en/', b: '/blogs/zh/', rawMd: false }
     ];
 
     function detect(pathname) {
       for (var i = 0; i < PAIRS.length; i++) {
         var p = PAIRS[i];
         if (pathname.indexOf(p.a) === 0) {
-          return { current: 'en', other: 'zh', currentRoot: p.a, otherRoot: p.b };
+          return { current: 'en', other: 'zh', currentRoot: p.a, otherRoot: p.b, rawMd: p.rawMd };
         }
         if (pathname.indexOf(p.b) === 0) {
-          return { current: 'zh', other: 'en', currentRoot: p.b, otherRoot: p.a };
+          return { current: 'zh', other: 'en', currentRoot: p.b, otherRoot: p.a, rawMd: p.rawMd };
         }
       }
       return null;
@@ -98,6 +117,10 @@
 
     function buildTargetUrl(info, pathname) {
       var rest = pathname.slice(info.currentRoot.length);
+      if (info.currentRoot.indexOf('/blogs/') === 0) {
+        var suffixRe = new RegExp('_' + info.current + '(\\.html|\\.md)?$');
+        rest = rest.replace(suffixRe, '_' + info.other + '$1');
+      }
       return info.otherRoot + rest;
     }
 
@@ -107,21 +130,28 @@
       return docLang.toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en';
     }
 
-    function resolveMarkdownUrl(pathname) {
-      if (!pathname || /(?:^|\/)print\.html$/.test(pathname)) return null;
+    function resolveMarkdownCandidates(pathname) {
+      if (!pathname || /(?:^|\/)print\.html$/.test(pathname)) return [];
       if (pathname.slice(-1) === '/') {
-        return pathname + 'README.md';
+        return [pathname + 'README.md'];
       }
       if (pathname === 'index.html' || pathname.slice(-11) === '/index.html') {
-        return pathname.slice(0, -10) + 'README.md';
+        return [pathname.slice(0, -10) + 'README.md'];
       }
       if (pathname.slice(-5) === '.html') {
-        return pathname.slice(0, -5) + '.md';
+        return [pathname.slice(0, -5) + '.md'];
       }
       if (pathname.slice(-3) === '.md') {
-        return pathname;
+        return [pathname];
       }
-      return pathname + '/README.md';
+      // Extensionless GitHub Pages URL (e.g. /docs/en/guide/quickstart):
+      // try pathname + '.md' first, falling back to pathname + '/README.md'.
+      return [pathname + '.md', pathname + '/README.md'];
+    }
+
+    function resolveMarkdownUrl(pathname) {
+      var candidates = resolveMarkdownCandidates(pathname);
+      return candidates.length > 0 ? candidates[0] : null;
     }
 
     function copyViaTextarea(text, returnFocusEl) {
@@ -245,8 +275,8 @@
 
       btn.addEventListener('click', function () {
         if (btn.getAttribute('aria-busy') === 'true') return;
-        var mdUrl = resolveMarkdownUrl(window.location.pathname);
-        if (!mdUrl) return;
+        var candidates = resolveMarkdownCandidates(window.location.pathname);
+        if (!candidates.length) return;
         btn.setAttribute('aria-busy', 'true');
 
         var controller = (typeof AbortController === 'function') ? new AbortController() : null;
@@ -256,12 +286,21 @@
         var opts = { credentials: 'same-origin' };
         if (controller) opts.signal = controller.signal;
 
-        fetch(mdUrl, opts).then(function (r) {
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          var ct = (r.headers && typeof r.headers.get === 'function' && r.headers.get('content-type')) || '';
-          if (ct.indexOf('text/html') !== -1) throw new Error('Unexpected HTML response');
-          return r.text();
-        }).then(function (markdown) {
+        function fetchMarkdown(index) {
+          return fetch(candidates[index], opts).then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            var ct = (r.headers && typeof r.headers.get === 'function' && r.headers.get('content-type')) || '';
+            if (ct.indexOf('text/html') !== -1) throw new Error('Unexpected HTML response');
+            return r.text();
+          }).catch(function (err) {
+            if (index + 1 < candidates.length && !(controller && controller.signal && controller.signal.aborted)) {
+              return fetchMarkdown(index + 1);
+            }
+            throw err;
+          });
+        }
+
+        fetchMarkdown(0).then(function (markdown) {
           clearTimeout(timer);
           return copyTextToClipboard(markdown, btn);
         }).then(function (ok) {
@@ -282,23 +321,46 @@
     }
 
     function createLangButton(info) {
-      // Use a real <button> so keyboard activation (Enter/Space) and focus
-      // styles match the other icons in mdBook's .right-buttons toolbar.
-      var btn = document.createElement('button');
+      // Use a real <a href="..."> so Cmd/Ctrl-click, middle-click, and
+      // "Open Link in New Tab" work natively while unmodified primary clicks
+      // probe with HEAD and fall back to the target language root on 404.
+      var btn = document.createElement('a');
+      var initialHref = buildTargetUrl(info, window.location.pathname) + (window.location.hash || '');
       btn.id = 'lang-toggle';
-      btn.type = 'button';
+      btn.href = initialHref;
+      btn.setAttribute('href', initialHref);
       // Show the *target* language so users know what clicking does. Set
-      // `lang` so screen readers pronounce "中" / "EN" in the right voice.
+      // `lang` and `hreflang` so screen readers and crawlers identify the target locale.
       btn.textContent = info.other === 'zh' ? '\u4e2d' : 'EN';
       btn.lang = info.other;
+      btn.setAttribute('hreflang', info.other);
       btn.title = info.other === 'zh' ? '\u5207\u6362\u4e3a\u4e2d\u6587' : 'Switch to English';
       btn.setAttribute('aria-label', btn.title);
 
-      btn.addEventListener('click', function () {
-        // Guard against rapid double-clicks firing concurrent probes.
-        if (btn.getAttribute('aria-busy') === 'true') return;
+      btn.addEventListener('click', function (e) {
         var target = buildTargetUrl(info, window.location.pathname);
         var hash = window.location.hash || '';
+        var fullTarget = target + hash;
+        btn.href = fullTarget;
+        btn.setAttribute('href', fullTarget);
+
+        // Let modified clicks (Cmd/Ctrl/Shift/Alt) and non-primary mouse buttons
+        // (e.g. middle-click) follow `href` natively without JS interception.
+        if (e && (
+          e.defaultPrevented ||
+          (typeof e.button === 'number' && e.button !== 0) ||
+          e.metaKey ||
+          e.ctrlKey ||
+          e.shiftKey ||
+          e.altKey
+        )) {
+          return;
+        }
+        if (e && typeof e.preventDefault === 'function') {
+          e.preventDefault();
+        }
+        // Guard against rapid double-clicks firing concurrent probes.
+        if (btn.getAttribute('aria-busy') === 'true') return;
         btn.setAttribute('aria-busy', 'true');
         // Bound the HEAD probe so a stalled network does not leave the
         // toggle stuck in the busy state forever.
@@ -309,9 +371,11 @@
         // Prefer HEAD to check existence without downloading the page.
         fetch(target, opts).then(function (r) {
           clearTimeout(timer);
-          window.location.assign(r.ok ? (target + hash) : info.otherRoot);
+          btn.removeAttribute('aria-busy');
+          window.location.assign(r.ok ? fullTarget : info.otherRoot);
         }).catch(function () {
           clearTimeout(timer);
+          btn.removeAttribute('aria-busy');
           // Network error / CORS / offline / timeout -> fall back to language root.
           window.location.assign(info.otherRoot);
         });
@@ -333,7 +397,7 @@
         bar.insertBefore(langBtn, bar.firstChild);
       }
 
-      if (!document.getElementById('copy-md') && info && resolveMarkdownUrl(window.location.pathname)) {
+      if (!document.getElementById('copy-md') && info && info.rawMd && resolveMarkdownUrl(window.location.pathname)) {
         var copyBtn = createCopyButton(info);
         bar.insertBefore(copyBtn, langBtn || bar.firstChild);
       }

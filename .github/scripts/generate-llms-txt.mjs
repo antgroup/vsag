@@ -383,8 +383,11 @@ export function extractTier2Excerpt(content, relPath) {
         .trim();
 }
 
-export function formatTierTag({ tier, status, isContributingPart }) {
-    if (isContributingPart && tier !== '1' && tier !== '2' && tier !== '3') {
+export function formatTierTag({ tier, category, status, isContributingPart }) {
+    if (
+        category === 'project' ||
+        (isContributingPart && tier !== '1' && tier !== '2' && tier !== '3')
+    ) {
         return '[Part 5 - Project]';
     }
     if (tier === '1') {
@@ -392,6 +395,9 @@ export function formatTierTag({ tier, status, isContributingPart }) {
     }
     if (tier === '2') {
         return '[Tier 2 - Specialized]';
+    }
+    if (tier === '3' && status === 'specialized') {
+        return '[Tier 3 - Specialized]';
     }
     if (status === 'legacy') {
         return '[Tier 3 - Legacy]';
