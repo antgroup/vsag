@@ -464,9 +464,8 @@ TEST_CASE("EMeans CUDA backend matches CPU and handles fallbacks safely", "[ut][
 
         fail_alloc.Arm();
         double failed_err = -1.0;
-        REQUIRE_THROWS_AS(
-            oom_gpu.Run(k, data.data(), count, 4, &failed_err, seed + 1U, batch_size),
-            std::bad_alloc);
+        REQUIRE_THROWS_AS(oom_gpu.Run(k, data.data(), count, 4, &failed_err, seed + 1U, batch_size),
+                          std::bad_alloc);
         REQUIRE(fail_alloc.Hits() == 2);
         REQUIRE(oom_gpu.k_centroids_ == prev_ptr);
         REQUIRE(failed_err == -1.0);
@@ -478,11 +477,17 @@ TEST_CASE("EMeans CUDA backend matches CPU and handles fallbacks safely", "[ut][
         // and consistent zero reassignment error (e.g., (1, 1, 4096) vs (0, 0, 4096) and 8192).
         for (const float offset : {4096.0F, 8192.0F}) {
             const std::vector<float> cancel_data = {
-                1.0F, 1.0F, offset, 0.0F, 0.0F, offset,
+                1.0F,
+                1.0F,
+                offset,
+                0.0F,
+                0.0F,
+                offset,
             };
             vsag::EMeansCluster cancel_gpu(3, allocator.get(), nullptr, cfg);
             double cancel_err = -1.0;
-            auto cancel_labels = cancel_gpu.Run(2, cancel_data.data(), 2, 1, &cancel_err, 0U, 2, 0.5);
+            auto cancel_labels =
+                cancel_gpu.Run(2, cancel_data.data(), 2, 1, &cancel_err, 0U, 2, 0.5);
             REQUIRE(cancel_gpu.LastRunUsedGpu());
             REQUIRE(cancel_labels.size() == 2);
             REQUIRE(cancel_labels[0] != cancel_labels[1]);

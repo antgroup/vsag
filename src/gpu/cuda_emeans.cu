@@ -94,10 +94,8 @@ finalize_centroids_and_norms(const float* __restrict__ ema_sums,
         return;
     }
     const int32_t fc = final_counts[j];
-    const float* src =
-        (fc > 0 ? final_sums : ema_sums) + static_cast<uint64_t>(j) * dim;
-    const float inv =
-        static_cast<float>(1.0 / (fc > 0 ? static_cast<double>(fc) : ema_counts[j]));
+    const float* src = (fc > 0 ? final_sums : ema_sums) + static_cast<uint64_t>(j) * dim;
+    const float inv = static_cast<float>(1.0 / (fc > 0 ? static_cast<double>(fc) : ema_counts[j]));
     float* dst = centroids + static_cast<uint64_t>(j) * dim;
     double acc = 0.0;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
@@ -182,8 +180,7 @@ emeans_fused_argmin(const float* __restrict__ dist,
         if (threadIdx.x < s) {
             const float ov = s_val[threadIdx.x + s];
             const int oi = s_idx[threadIdx.x + s];
-            if (ov < s_val[threadIdx.x] ||
-                (ov == s_val[threadIdx.x] && oi < s_idx[threadIdx.x])) {
+            if (ov < s_val[threadIdx.x] || (ov == s_val[threadIdx.x] && oi < s_idx[threadIdx.x])) {
                 s_val[threadIdx.x] = ov;
                 s_idx[threadIdx.x] = oi;
             }
@@ -544,11 +541,9 @@ CudaRunEMeans(const CudaEMeansParams& params,
         }
     }
 
-    if (cudaMemcpyAsync(session.d_ema_sums.Get(),
-                        host_sums.data(),
-                        kd_bytes,
-                        cudaMemcpyHostToDevice,
-                        s) != cudaSuccess ||
+    if (cudaMemcpyAsync(
+            session.d_ema_sums.Get(), host_sums.data(), kd_bytes, cudaMemcpyHostToDevice, s) !=
+            cudaSuccess ||
         cudaMemcpyAsync(session.d_ema_counts.Get(),
                         host_counts.data(),
                         k_dbl_bytes,
@@ -580,8 +575,8 @@ CudaRunEMeans(const CudaEMeansParams& params,
             const uint64_t cur_size = std::min<uint64_t>(batch_size, count - b * batch_size);
 
             const double cosine =
-                0.5 * (1.0 + std::cos(kPi * static_cast<double>(t) /
-                                      static_cast<double>(total_updates)));
+                0.5 *
+                (1.0 + std::cos(kPi * static_cast<double>(t) / static_cast<double>(total_updates)));
             const double alpha =
                 std::min(params.peak_step * (kStepFloorRatio + (1.0 - kStepFloorRatio) * cosine),
                          1.0 - kMinGamma);
@@ -665,11 +660,7 @@ CudaRunEMeans(const CudaEMeansParams& params,
 
             // Update GPU-resident EMA counts (double) and sums (float) in place.
             emeans_ema_update_counts<<<ema_cnt_blocks, kThreads, 0, s>>>(
-                session.d_ema_counts.Get(),
-                session.d_batch_counts.Get(),
-                params.k,
-                gamma,
-                alpha);
+                session.d_ema_counts.Get(), session.d_batch_counts.Get(), params.k, gamma, alpha);
             emeans_ema_update_sums<<<static_cast<uint32_t>(ema_sum_blocks), kThreads, 0, s>>>(
                 session.d_ema_sums.Get(),
                 session.d_batch_sums.Get(),
@@ -689,9 +680,8 @@ CudaRunEMeans(const CudaEMeansParams& params,
                                cudaMemcpyDeviceToHost) != cudaSuccess) {
                     return false;
                 }
-                const double mean =
-                    std::accumulate(host_counts.begin(), host_counts.end(), 0.0) /
-                    static_cast<double>(kk);
+                const double mean = std::accumulate(host_counts.begin(), host_counts.end(), 0.0) /
+                                    static_cast<double>(kk);
                 bool has_dead = false;
                 for (uint64_t j = 0; j < kk; ++j) {
                     if (host_counts[j] < kRevivalThreshold * mean) {
@@ -780,16 +770,15 @@ CudaRunEMeans(const CudaEMeansParams& params,
                         static_cast<int>(kk)) != CUBLAS_STATUS_SUCCESS) {
             return false;
         }
-        emeans_fused_argmin<<<static_cast<int>(cur), kThreads, 0, s>>>(
-            session.d_distances.Get(),
-            static_cast<int>(kk),
-            params.dim,
-            session.d_rows.Get(),
-            session.d_centroids.Get(),
-            session.d_centroid_sqr.Get(),
-            session.d_row_sqr.Get(),
-            session.d_best_idx.Get(),
-            session.d_best_val.Get());
+        emeans_fused_argmin<<<static_cast<int>(cur), kThreads, 0, s>>>(session.d_distances.Get(),
+                                                                       static_cast<int>(kk),
+                                                                       params.dim,
+                                                                       session.d_rows.Get(),
+                                                                       session.d_centroids.Get(),
+                                                                       session.d_centroid_sqr.Get(),
+                                                                       session.d_row_sqr.Get(),
+                                                                       session.d_best_idx.Get(),
+                                                                       session.d_best_val.Get());
         if (cudaMemcpyAsync(session.h_labels.Get(),
                             session.d_best_idx.Get(),
                             cur * sizeof(int32_t),

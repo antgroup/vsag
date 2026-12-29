@@ -243,11 +243,8 @@ EMeansCluster::Run(uint32_t k,
             Vector<int32_t> gpu_labels(count, 0, allocator_);
             double gpu_err = 0.0;
             gpu::CudaEMeansStats gpu_stats{};
-            if (gpu::CudaRunEMeans(gpu_params,
-                                   gpu_centroids.data(),
-                                   gpu_labels.data(),
-                                   &gpu_err,
-                                   &gpu_stats)) {
+            if (gpu::CudaRunEMeans(
+                    gpu_params, gpu_centroids.data(), gpu_labels.data(), &gpu_err, &gpu_stats)) {
                 Vector<int> labels(count, 0, allocator_);
                 for (uint64_t i = 0; i < count; ++i) {
                     labels[i] = gpu_labels[i];

@@ -107,7 +107,8 @@ private:
 };
 
 std::vector<float>
-make_clustered_data(uint64_t n, int32_t dim, uint32_t num_modes, uint32_t seed, float offset = 0.0F) {
+make_clustered_data(
+    uint64_t n, int32_t dim, uint32_t num_modes, uint32_t seed, float offset = 0.0F) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> center_dist(-2.0F, 2.0F);
     std::vector<float> modes(static_cast<uint64_t>(num_modes) * static_cast<uint64_t>(dim));
@@ -226,21 +227,29 @@ main() {
         float offset{0.0F};
     };
     const std::vector<Config> configs = {
-        {16384, 128, 64, 0, 0, 3, 2},           // small: stays on CPU (default threshold)
-        {100000, 128, 512, 0, 0, 3, 3},         // medium 128D
-        {250000, 128, 1024, 16384, 0, 3, 3, 0.0F},   // 250K 128D K=1024 B=16384 (centered)
-        {250000, 128, 1024, 16384, 0, 3, 3, 5.0F},   // 250K 128D K=1024 B=16384 (uncentered, ||c||^2~3.5e3)
-        {250000, 128, 1024, 32768, 0, 3, 3},    // 250K 128D K=1024 B=32768
-        {250000, 768, 512, 0, 0, 3, 3},         // 250K 768D K=512
-        {1000000, 128, 1024, 0, 0, 3, 3},       // 1M 128D K=1024 default budget
+        {16384, 128, 64, 0, 0, 3, 2},               // small: stays on CPU (default threshold)
+        {100000, 128, 512, 0, 0, 3, 3},             // medium 128D
+        {250000, 128, 1024, 16384, 0, 3, 3, 0.0F},  // 250K 128D K=1024 B=16384 (centered)
+        {250000,
+         128,
+         1024,
+         16384,
+         0,
+         3,
+         3,
+         5.0F},  // 250K 128D K=1024 B=16384 (uncentered, ||c||^2~3.5e3)
+        {250000, 128, 1024, 32768, 0, 3, 3},         // 250K 128D K=1024 B=32768
+        {250000, 768, 512, 0, 0, 3, 3},              // 250K 768D K=512
+        {1000000, 128, 1024, 0, 0, 3, 3},            // 1M 128D K=1024 default budget
         {1000000, 128, 1024, 0, 64ULL << 20, 3, 2},  // 1M 128D K=1024 tight 64 MiB budget
-        {1000000, 128, 4096, 0, 0, 3, 2},       // 1M 128D K=4096
-        {1000000, 768, 512, 0, 0, 3, 2},        // 1M 768D K=512
+        {1000000, 128, 4096, 0, 0, 3, 2},            // 1M 128D K=4096
+        {1000000, 768, 512, 0, 0, 3, 2},             // 1M 768D K=512
     };
 
     std::cout << "=== 1. End-to-End CPU (16T AMX/OpenBLAS) vs CUDA (H100) E-Means ===" << std::endl;
     for (const auto& cfg : configs) {
-        auto data = make_clustered_data(cfg.n, cfg.dim, std::min<uint32_t>(cfg.k, 128), 42, cfg.offset);
+        auto data =
+            make_clustered_data(cfg.n, cfg.dim, std::min<uint32_t>(cfg.k, 128), 42, cfg.offset);
         double cpu_sum = 0.0;
         double gpu_sum = 0.0;
         double cpu_err = 0.0;
@@ -287,9 +296,10 @@ main() {
         const double rel_mse = std::abs(gpu_err - cpu_err) / std::max(1.0, std::abs(cpu_err));
         std::cout << "N=" << cfg.n << " D=" << cfg.dim << " K=" << cfg.k << " B=" << cfg.batch_size
                   << " offset=" << cfg.offset << " budget=" << (cfg.gpu_budget >> 20) << "MiB"
-                  << " | used_gpu=" << (used_gpu ? "Y" : "N")
-                  << " | CPU=" << t_cpu << "s (MSE=" << cpu_err << ", host_peak="
-                  << (static_cast<double>(cpu_host_peak) / (1024.0 * 1024.0)) << "MiB)"
+                  << " | used_gpu=" << (used_gpu ? "Y" : "N") << " | CPU=" << t_cpu
+                  << "s (MSE=" << cpu_err
+                  << ", host_peak=" << (static_cast<double>(cpu_host_peak) / (1024.0 * 1024.0))
+                  << "MiB)"
                   << " | GPU=" << t_gpu << "s (MSE=" << gpu_err << ", rel_diff=" << rel_mse
                   << ", host_peak=" << (static_cast<double>(gpu_host_peak) / (1024.0 * 1024.0))
                   << "MiB, dev_peak=" << (static_cast<double>(gpu_dev_peak) / (1024.0 * 1024.0))
