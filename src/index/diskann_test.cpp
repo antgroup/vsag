@@ -588,3 +588,26 @@ TEST_CASE("diskann serialize in streaming", "[ut][diskann]") {
     REQUIRE(deserialize_result.has_value());
     in_file.close();
 }
+
+TEST_CASE("diskann vamana worker exception propagation", "[ut][diskann]") {
+    constexpr uint64_t num_elements = 16;
+    constexpr uint64_t dim = 32;
+    auto [ids, vectors] =
+        fixtures::generate_ids_and_vectors(static_cast<int64_t>(num_elements), dim);
+
+    diskann::Index<float, int64_t, int64_t> diskann_index(
+        diskann::Metric::L2, dim, num_elements, false, true, false, false, 0, false);
+    auto build_params = diskann::IndexWriteParametersBuilder(64, 16)
+                            .with_max_occlusion_size(0)
+                            .with_num_threads(4)
+                            .build();
+
+    bool caught = false;
+    try {
+        diskann_index.build(vectors.data(), num_elements, build_params, ids, false);
+    } catch (const diskann::ANNException& e) {
+        caught = true;
+        REQUIRE(std::string(e.what()).find("pruned_list is empty") != std::string::npos);
+    }
+    REQUIRE(caught);
+}

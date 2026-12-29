@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT license.
 
+#include <atomic>
+#include <exception>
+#include <mutex>
 #include <type_traits>
 #include <boost/dynamic_bitset.hpp>
 #include <unordered_set>
@@ -1767,11 +1770,16 @@ void Index<T, TagT, LabelT>::link(const IndexWriteParameters &parameters)
     tsl::robin_set<uint32_t> visited;
     visit_order.reserve(_nd + _num_frozen_pts);
 
+    bool visit_start = false;
     for (uint32_t i = _start + 1; i < (uint32_t)_nd + _start + 1; i++)
     {
         uint32_t loc = i % _nd;
         if (not _partial_build || _builded_nodes->find(loc) == _builded_nodes->end())
         {
+            if (loc == _start)
+            {
+                visit_start = true;
+            }
             visit_order.emplace_back(loc);
         }
     }
@@ -1779,6 +1787,10 @@ void Index<T, TagT, LabelT>::link(const IndexWriteParameters &parameters)
     // If there are any frozen points, add them all.
     for (uint32_t frozen = (uint32_t)_max_points; frozen < _max_points + _num_frozen_pts; frozen++)
     {
+        if (frozen == _start)
+        {
+            visit_start = true;
+        }
         visit_order.emplace_back(frozen);
     }
 
@@ -1789,17 +1801,8 @@ void Index<T, TagT, LabelT>::link(const IndexWriteParameters &parameters)
 
     diskann::Timer link_timer;
 
-    bool skip_build = false;
-
-#pragma omp parallel for schedule(dynamic, 2048)
-    for (int64_t node_ctr = 0; node_ctr < (int64_t)(visit_order.size()); node_ctr++)
-    {
-        if (_partial_build && skip_build)
-        {
-            continue;
-        }
-        auto node = visit_order[node_ctr];
-
+    std::atomic<bool> skip_build{false};
+    auto link_node = [&](uint32_t node) {
         ScratchStoreManager<InMemQueryScratch<T>> manager(_query_scratch);
         auto scratch = manager.scratch_space();
 
@@ -1823,13 +1826,61 @@ void Index<T, TagT, LabelT>::link(const IndexWriteParameters &parameters)
                 _builded_nodes->insert(node);
                 if (_builded_nodes->size() * _batch_num >= _round * _nd)
                 {
-                    skip_build = true;
+                    skip_build.store(true, std::memory_order_relaxed);
                 }
             }
             assert(_final_graph[node].size() <= _indexingRange);
         }
 
         inter_insert(node, pruned_list, scratch);
+    };
+
+    std::exception_ptr worker_exception = nullptr;
+    std::atomic<bool> has_exception{false};
+    std::mutex exception_mutex;
+
+#pragma omp parallel for schedule(dynamic, 2048)
+    for (int64_t node_ctr = 0; node_ctr < (int64_t)(visit_order.size()); node_ctr++)
+    {
+        if (has_exception.load(std::memory_order_relaxed))
+        {
+            continue;
+        }
+        if (_partial_build && skip_build.load(std::memory_order_relaxed))
+        {
+            continue;
+        }
+        auto node = visit_order[node_ctr];
+        if (node == _start)
+        {
+            continue;
+        }
+        try
+        {
+            link_node(node);
+        }
+        catch (...)
+        {
+            std::lock_guard<std::mutex> guard(exception_mutex);
+            if (worker_exception == nullptr)
+            {
+                worker_exception = std::current_exception();
+            }
+            has_exception.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    if (worker_exception != nullptr)
+    {
+        std::rethrow_exception(worker_exception);
+    }
+
+    // Visit the entry point after all non-entry nodes have completed so that
+    // _start already has reverse edges to seed its greedy search before it is
+    // searched and pruned (matching the intended sequential visit order).
+    if (visit_start && !(_partial_build && skip_build.load(std::memory_order_relaxed)))
+    {
+        link_node(_start);
     }
     if (not visit_order.empty())
     {
