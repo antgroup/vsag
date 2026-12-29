@@ -15,6 +15,7 @@
 #include "e_means_cluster.h"
 
 #include <algorithm>
+#include <catch2/catch_approx.hpp>
 #include <cmath>
 #include <cstdint>
 #include <limits>
