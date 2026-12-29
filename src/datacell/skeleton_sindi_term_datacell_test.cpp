@@ -20,6 +20,7 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
+#include <cstring>
 #include <random>
 #include <sstream>
 #include <unordered_set>
@@ -438,4 +439,134 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
         2, common_param.allocator_.get(), qparams, 10000, io_param2, common_param);
     REQUIRE_THROWS_WITH(dc2->DeserializeTermLayout(reader2, 1, 10),
                         Catch::Matchers::ContainsSubstring("out of range"));
+
+    auto make_stream = [](const std::vector<uint32_t>& skel_head,
+                          const std::vector<uint16_t>& skel_ids,
+                          const std::vector<uint8_t>& skel_vals,
+                          const std::vector<uint32_t>& first_group,
+                          const std::vector<TailPageGroup>& groups,
+                          const std::vector<uint8_t>& tail_bytes) {
+        std::stringstream stream;
+        IOStreamWriter w(stream);
+        StreamWriter::WriteObj(w, sindi_skeleton_utils::kSkeletonTailFormatVersion);
+        StreamWriter::WriteObj(w, uint32_t{2});
+        StreamWriter::WriteObj(w, uint32_t{4096});
+        StreamWriter::WriteVector(w, skel_head);
+        StreamWriter::WriteVector(w, skel_ids);
+        StreamWriter::WriteVector(w, skel_vals);
+        StreamWriter::WriteVector(w, first_group);
+        StreamWriter::WriteVector(w, groups);
+        StreamWriter::WriteObj(w, static_cast<uint64_t>(tail_bytes.size()));
+        if (not tail_bytes.empty()) {
+            w.Write(reinterpret_cast<const char*>(tail_bytes.data()), tail_bytes.size());
+        }
+        stream.seekg(0, std::ios::beg);
+        return stream;
+    };
+
+    auto load_with_buffer = [&](std::stringstream& stream, const char* expected_substr) {
+        auto p = dir.GenerateRandomFile(true);
+        auto iop = IOParameter::GetIOParameterByJson(
+            JsonType::Parse(fmt::format(R"({{"type":"buffer_io","file_path":"{}"}})", p)));
+        IOStreamReader r(stream);
+        auto cell = SkeletonDiskSindiTermDataCellInterface::MakeInstance(
+            2, common_param.allocator_.get(), qparams, 10000, iop, common_param);
+        REQUIRE_THROWS_WITH(cell->DeserializeTermLayout(r, 1, 10),
+                            Catch::Matchers::ContainsSubstring(expected_substr));
+    };
+
+    // 1. Non-monotonic skeleton head offsets
+    {
+        auto s = make_stream({0, 2, 1}, {1}, {200}, {0, 0, 0}, {}, {});
+        load_with_buffer(s, "monotonic");
+    }
+
+    // 2. Duplicate local_id inside a skeleton cell
+    {
+        auto s = make_stream({0, 2, 2}, {3, 3}, {200, 150}, {0, 0, 0}, {}, {});
+        load_with_buffer(s, "duplicate");
+    }
+
+    // 3. Duplicate (window, local_id) across skeleton and tail
+    {
+        std::vector<uint8_t> page(4096, 0);
+        const uint32_t w0 = 0;
+        const uint16_t c1 = 1;
+        const uint16_t dup_lid = 1;
+        std::memcpy(page.data(), &w0, 4);
+        std::memcpy(page.data() + 4, &c1, 2);
+        std::memcpy(page.data() + 6, &dup_lid, 2);
+        page[8] = 100;
+        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 9, 100, 1}}, page);
+        load_with_buffer(s, "duplicate");
+    }
+
+    // 4. Truncated tail window header (bytes < 6)
+    {
+        std::vector<uint8_t> page(4096, 0);
+        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 4, 100, 1}}, page);
+        load_with_buffer(s, "truncated");
+    }
+
+    // 5. Out-of-range window_id in tail run
+    {
+        std::vector<uint8_t> page(4096, 0);
+        const uint32_t bad_w = 5;
+        const uint16_t c1 = 1;
+        const uint16_t lid = 2;
+        std::memcpy(page.data(), &bad_w, 4);
+        std::memcpy(page.data() + 4, &c1, 2);
+        std::memcpy(page.data() + 6, &lid, 2);
+        page[8] = 100;
+        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 9, 100, 1}}, page);
+        load_with_buffer(s, "corrupted");
+    }
+
+    // 6. Short tail run (declared count exceeds remaining group bytes)
+    {
+        std::vector<uint8_t> page(4096, 0);
+        const uint32_t w0 = 0;
+        const uint16_t big_cnt = 5;
+        std::memcpy(page.data(), &w0, 4);
+        std::memcpy(page.data() + 4, &big_cnt, 2);
+        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 9, 100, 1}}, page);
+        load_with_buffer(s, "corrupted");
+    }
+
+    // 7. ReaderIO payloads_validated_ gate before SetIO is called
+    {
+        std::vector<uint8_t> page(4096, 0);
+        const uint32_t w0 = 0;
+        const uint16_t c1 = 1;
+        const uint16_t lid = 2;
+        std::memcpy(page.data(), &w0, 4);
+        std::memcpy(page.data() + 4, &c1, 2);
+        std::memcpy(page.data() + 6, &lid, 2);
+        page[8] = 100;
+        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 9, 100, 1}}, page);
+        auto reader_io_param =
+            IOParameter::GetIOParameterByJson(JsonType::Parse(R"({"type":"reader_io"})"));
+        IOStreamReader r(s);
+        auto cell = SkeletonDiskSindiTermDataCellInterface::MakeInstance(
+            2, common_param.allocator_.get(), qparams, 10000, reader_io_param, common_param);
+        REQUIRE_NOTHROW(cell->DeserializeTermLayout(r, 1, 10));
+
+        uint32_t qid = 0;
+        float qval = 1.0F;
+        SparseVector qv{1, &qid, &qval};
+        SINDIV2SearchParameter sp;
+        auto comp = std::make_shared<SparseTermComputer>(qv, sp, common_param.allocator_.get(), 1);
+        Vector<uint32_t> qterms(common_param.allocator_.get());
+        qterms.push_back(0);
+        SindiQueryContext qctx(common_param.allocator_.get());
+        REQUIRE_THROWS_WITH(
+            cell->PrepareQueryContext(comp, qterms, sp, qctx, common_param.allocator_.get()),
+            Catch::Matchers::ContainsSubstring("not been validated"));
+        QueryTermBuffers empty_qtb(common_param.allocator_.get());
+        REQUIRE_THROWS_WITH(cell->CalcDistanceByInnerId(comp, 2, empty_qtb),
+                            Catch::Matchers::ContainsSubstring("not been validated"));
+        SparseVector out_sv{};
+        REQUIRE_THROWS_WITH(cell->GetSparseVector(2, &out_sv, common_param.allocator_.get()),
+                            Catch::Matchers::ContainsSubstring("not been validated"));
+    }
 }

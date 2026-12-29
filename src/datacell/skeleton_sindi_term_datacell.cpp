@@ -391,27 +391,32 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::validate_directory(uint64_t payload_size)
         CHECK_ARGUMENT(skel_head_[i] >= skel_head_[i - 1], "skeleton head offsets must be monotonic");
     }
     // Validate skeleton posting local IDs are within each window's valid document range and unique per (w, t)
-    std::vector<uint32_t> seen_gen(window_size_, 0);
-    uint32_t cur_gen = 0;
-    for (uint32_t w = 0; w < window_count_; ++w) {
-        const uint32_t w_docs = this->window_doc_count(w);
-        const uint64_t win_base = static_cast<uint64_t>(w) * term_dict_count_;
-        for (uint32_t t = 0; t < term_dict_count_; ++t) {
-            const uint32_t kb = skel_head_[win_base + t];
-            const uint32_t ke = skel_head_[win_base + t + 1];
-            if (kb == ke) {
+    if (not skel_ids_.empty()) {
+        std::vector<uint32_t> seen_gen(window_size_, 0);
+        uint32_t cur_gen = 0;
+        for (uint32_t w = 0; w < window_count_; ++w) {
+            const uint64_t win_base = static_cast<uint64_t>(w) * term_dict_count_;
+            if (skel_head_[win_base] == skel_head_[win_base + term_dict_count_]) {
                 continue;
             }
-            if (++cur_gen == 0) {
-                std::fill(seen_gen.begin(), seen_gen.end(), 0);
-                cur_gen = 1;
-            }
-            for (uint32_t k = kb; k < ke; ++k) {
-                const uint16_t lid = skel_ids_[k];
-                CHECK_ARGUMENT(lid < w_docs, "SINDI_V2 skeleton posting local_id out of range");
-                CHECK_ARGUMENT(seen_gen[lid] != cur_gen,
-                               "SINDI_V2 duplicate posting local_id in skeleton cell");
-                seen_gen[lid] = cur_gen;
+            const uint32_t w_docs = this->window_doc_count(w);
+            for (uint32_t t = 0; t < term_dict_count_; ++t) {
+                const uint32_t kb = skel_head_[win_base + t];
+                const uint32_t ke = skel_head_[win_base + t + 1];
+                if (kb == ke) {
+                    continue;
+                }
+                if (++cur_gen == 0) {
+                    std::fill(seen_gen.begin(), seen_gen.end(), 0);
+                    cur_gen = 1;
+                }
+                for (uint32_t k = kb; k < ke; ++k) {
+                    const uint16_t lid = skel_ids_[k];
+                    CHECK_ARGUMENT(lid < w_docs, "SINDI_V2 skeleton posting local_id out of range");
+                    CHECK_ARGUMENT(seen_gen[lid] != cur_gen,
+                                   "SINDI_V2 duplicate posting local_id in skeleton cell");
+                    seen_gen[lid] = cur_gen;
+                }
             }
         }
     }
@@ -525,7 +530,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::validate_bound_payloads() const {
     if (groups_.empty()) {
         return;
     }
-    // Validate every tail group's window runs, local_id bounds, and per-(term, window) uniqueness across skeleton + tail
+    // Mirrors DiskSindiTermDataCell::validate_bound_payloads(): eagerly verifies tail payload
+    // integrity on load so hot-path SIMD accumulation never writes out-of-bounds on corrupt files.
     std::vector<uint8_t> term_buf;
     std::vector<uint64_t> term_seen;
     for (uint32_t t = 0; t < term_dict_count_; ++t) {
@@ -1105,6 +1111,10 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::CalcDistanceByInnerId(
     const QueryTermBuffers& query_term_buffers) const {
     (void)query_term_buffers;
     std::shared_lock lock(layout_mutex_);
+    if (not groups_.empty()) {
+        CHECK_ARGUMENT(payloads_validated_,
+                       "SINDI_V2 skeleton tail payloads have not been validated");
+    }
     const uint32_t window_id = base_id / window_size_;
     const auto local_id = static_cast<uint16_t>(base_id % window_size_);
     if (window_id >= window_count_) {
@@ -1186,6 +1196,10 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::GetSparseVector(uint32_t inner_id,
                                                        Allocator* specified_allocator) const {
     Allocator* alloc = specified_allocator != nullptr ? specified_allocator : allocator_;
     std::shared_lock lock(layout_mutex_);
+    if (not groups_.empty()) {
+        CHECK_ARGUMENT(payloads_validated_,
+                       "SINDI_V2 skeleton tail payloads have not been validated");
+    }
     const uint32_t window_id = inner_id / window_size_;
     const auto local_id = static_cast<uint16_t>(inner_id % window_size_);
     Vector<uint32_t> ids(alloc);
