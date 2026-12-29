@@ -4591,6 +4591,11 @@ PiPNNGraphBuilderParameter::FromJson(const JsonType& json) {
         cng_reverse = json[PIPNN_PARAMETER_CNG_REVERSE].GetBool();
     }
     fanout = {10, cng_reverse ? 3U : 2U};
+    lean128 = false;
+    if (json.Contains(PIPNN_PARAMETER_LEAN128)) {
+        require_argument(json[PIPNN_PARAMETER_LEAN128].IsBool(), "pipnn_lean128 must be a boolean");
+        lean128 = json[PIPNN_PARAMETER_LEAN128].GetBool();
+    }
     adaptive_pruning = json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING)
                            ? json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].GetBool()
                            : false;
@@ -4651,6 +4656,9 @@ PiPNNGraphBuilderParameter::ToJson() const {
     JsonType json;
     if (cng_reverse) {
         json[PIPNN_PARAMETER_CNG_REVERSE].SetBool(true);
+    }
+    if (lean128) {
+        json[PIPNN_PARAMETER_LEAN128].SetBool(true);
     }
     if (add_use_codes) {
         json["pipnn_add_use_codes"].SetBool(true);
@@ -4731,6 +4739,8 @@ PiPNNGraphBuilderParameter::Validate(uint64_t max_degree) const {
     require_argument(reservoir_size > 0, "PiPNN reservoir_size must be positive");
     require_argument(std::isfinite(alpha) and alpha >= 1.0F,
                      "PiPNN alpha must be finite and at least 1");
+    require_argument(not lean128 or (cng_reverse and max_degree <= 64),
+                     "pipnn_lean128 requires pipnn_cng_reverse and max_degree <= 64");
     require_argument(not cng_reverse or not incremental_add,
                      "pipnn_cng_reverse requires a batch build without pipnn_incremental_add");
     require_argument(

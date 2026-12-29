@@ -294,10 +294,15 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 | `pipnn_reservoir_size` | int | `64` | Pre-pruning candidate slots per node (effective floor is `max_degree`). |
 | `pipnn_build_quantization_type` | string | `"fp32"` | Candidate-generation precision: `"fp32"`, `"sq8_local"`, or `"rabitq"` (quantized modes require `dim <= 65535` and `pipnn_incremental_add: false`). |
 | `pipnn_cng_reverse` | bool | `false` | Enable L2-only Alpha-CNG pruning and reverse insertion (incompatible with `pipnn_adaptive_pruning` and `pipnn_incremental_add`). |
+| `pipnn_lean128` | bool | `false` | Refine incoming coverage after Alpha-CNG pruning. Requires `pipnn_cng_reverse: true`, dense `float32` L2 input, `max_degree <= 64` and `support_duplicate: false`. |
 | `pipnn_incremental_add` | bool | `false` | Persist PiPNN partition state for `float32` incremental `Add` (disables `SerializeStreaming`, MCI, fused RaBitQ, and force remove). |
 | `pipnn_add_use_codes` | bool | `false` | Use stored symmetric quantized codes instead of retained `float32` rows during incremental PiPNN `Add`. |
 | `pipnn_adaptive_pruning` | bool | `false` | Enable L2-only per-node adaptive `alpha` adjustment during initial PiPNN pruning. |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | Step size for `pipnn_adaptive_pruning` (`>= 0`, `alpha - 2 * step > 0`). |
+
+**Lean128** uses only the batch vectors and bottom graph to find 128 approximate neighbors per point. It uses the closest 32 to improve local access, then looks for new two-hop paths from outside each neighborhood. An exchange replaces an edge in the same source row, so even full rows keep their outdegree. The final pass tries to connect unreachable components. A component can remain unreachable if no eligible edge can be replaced.
+
+The refinement runs only during initial construction with more than 128 accepted points. Allow extra build time and memory for candidate expansion, reverse edges and path scoring. The two candidate tables alone use about 2 KiB per point while both are live. Reload a snapshot with the same `pipnn_lean128` setting. Compare recall and throughput across `ef_search` values on your workload.
 
 ### Experimental adaptive pruning
 

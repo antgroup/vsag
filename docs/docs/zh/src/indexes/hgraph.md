@@ -294,10 +294,15 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 | `pipnn_reservoir_size` | int | `64` | 最终剪枝前每节点保留的候选池容量（实际下限不低于 `max_degree`）。 |
 | `pipnn_build_quantization_type` | string | `"fp32"` | 候选生成精度：`"fp32"`、`"sq8_local"` 或 `"rabitq"`（量化模式要求 `dim <= 65535` 且关闭 `pipnn_incremental_add`）。 |
 | `pipnn_cng_reverse` | bool | `false` | 启用仅限 L2 的 Alpha-CNG 剪枝与反向插边（不可与 `pipnn_adaptive_pruning` 或 `pipnn_incremental_add` 同开）。 |
+| `pipnn_lean128` | bool | `false` | 在 Alpha-CNG 剪枝后改善入向覆盖。要求 `pipnn_cng_reverse: true`、稠密 `float32` 输入、L2 距离、`max_degree <= 64` 和 `support_duplicate: false`。 |
 | `pipnn_incremental_add` | bool | `false` | 保存 PiPNN 分区状态以支持 `float32` 增量 `Add`（不支持流式序列化、MCI、fused RaBitQ 与物理删除）。 |
 | `pipnn_add_use_codes` | bool | `false` | 增量 PiPNN `Add` 改用已存储的对称量化码计算距离，释放历史 `float32` 副本。 |
 | `pipnn_adaptive_pruning` | bool | `false` | 在首次 PiPNN 批量构图的最终剪枝中启用仅限 L2 的逐点动态 `alpha`。 |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | `pipnn_adaptive_pruning` 的 `alpha` 调整步长（`>= 0` 且 `alpha - 2 * step > 0`）。 |
+
+**Lean128** 只用批量输入的向量和底层图为每个点找出 128 个近似近邻。先用最近的 32 个近邻改善局部可达性，再寻找从邻域外到达该点的两跳路径。每次在同一源点的邻接表中删一条边、加一条边，已满的邻接表也能换边，每个点的出度保持不变。最后尝试连接从入口不可达的分量。若找不到符合条件的可替换边，分量仍可能不可达。
+
+仅当首次构图接收的有效点超过 128 个时才执行上述优化。候选扩展、反向邻接表和路径评分都会增加构图时间和临时内存开销。仅两份候选表同时存在时就需约 2 KiB/点。加载快照时请沿用构图时的 `pipnn_lean128` 设置，并在实际数据上比较不同 `ef_search` 下的召回率和吞吐量。
 
 ### 实验性自适应剪枝
 

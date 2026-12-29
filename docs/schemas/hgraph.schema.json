@@ -610,6 +610,12 @@
           "description": "[Experimental] Candidate-generation precision for CPU PiPNN builds.",
           "x-vsag-tier": 3
         },
+        "pipnn_lean128": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Refine a batch Alpha-CNG graph by exchanging edges within rows using 128 training neighbors. Requires FP32 L2 input, max_degree <= 64 and no duplicate grouping.",
+          "x-vsag-tier": 3
+        },
         "pipnn_cng_reverse": {
           "type": "boolean",
           "default": false,

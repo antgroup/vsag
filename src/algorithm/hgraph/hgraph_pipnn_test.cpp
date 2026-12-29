@@ -1736,6 +1736,111 @@ TEST_CASE("HGraph Alpha-CNG config selects the SQ8 PiPNN pipeline", "[ut][pipnn]
     }
 }
 
+TEST_CASE("HGraph lean128 requires a compatible Alpha-CNG batch build",
+          "[ut][pipnn][hgraph][lean128]") {
+    auto parameter = MakePiPNNHGraphParam();
+    auto common = MakePiPNNCommonParam(32);
+    const auto map = [&]() {
+        return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+            vsag::HGraph::CheckAndMappingExternalParam(parameter, common));
+    };
+    parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetBool(true);
+    const auto original = map();
+    CHECK_FALSE(original->pipnn_param.lean128);
+    parameter[vsag::PIPNN_PARAMETER_LEAN128].SetBool(true);
+    const auto enabled = map();
+    auto copy = std::make_shared<vsag::HGraphParameter>();
+    copy->FromJson(enabled->ToJson());
+    REQUIRE(copy->pipnn_param.lean128);
+    CHECK(enabled->CheckCompatibility(copy));
+    CHECK_FALSE(original->CheckCompatibility(copy));
+
+    SECTION("invalid parameter type") {
+        parameter[vsag::PIPNN_PARAMETER_LEAN128].SetInt(1);
+        CHECK_THROWS(map());
+    }
+    SECTION("invalid pruning policy or degree") {
+        parameter["max_degree"].SetInt(65);
+        CHECK_THROWS(map());
+        parameter["max_degree"].SetInt(32);
+        parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetBool(false);
+        CHECK_THROWS(map());
+        parameter["graph_type"].SetString("nsw");
+        CHECK_THROWS(map());
+    }
+    SECTION("unsupported input") {
+        common.data_type_ = vsag::DataTypes::DATA_TYPE_FP16;
+        CHECK_THROWS(MakePiPNNIndex(parameter, common));
+        common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+        parameter["support_duplicate"].SetBool(true);
+        CHECK_THROWS(MakePiPNNIndex(parameter, common));
+    }
+}
+
+TEST_CASE("HGraph lean128 preserves row budgets and fused neighbors across reload",
+          "[ut][pipnn][hgraph][lean128]") {
+    constexpr int64_t dim = 32;
+    const int64_t count = GENERATE(128, 512);
+    const auto common = MakePiPNNCommonParam(dim);
+    auto parameter = MakeHalfFusedSafetyParam(3);
+    parameter["max_degree"].SetInt(32);
+    parameter["ef_construction"].SetInt(128);
+    parameter["pipnn_cng_reverse"].SetBool(true);
+    parameter["pipnn_build_quantization_type"].SetString("fp32");
+    std::mt19937 rng(12345);
+    std::normal_distribution<float> draw;
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = 5000 + i * 3;
+        for (int64_t j = 0; j < dim; ++j) {
+            vectors[i * dim + j] = draw(rng);
+        }
+    }
+    const auto data = MakeDataset(vectors, labels, dim, count);
+    const auto build = [&]() {
+        auto index = MakePiPNNIndex(parameter, common);
+        auto result = index->Build(data);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().empty());
+        return index;
+    };
+    auto base = build();
+    parameter["pipnn_lean128"].SetBool(true);
+    auto index = build();
+    auto binary = index->Serialize();
+    REQUIRE(binary.has_value());
+    auto copy = MakePiPNNIndex(parameter, common);
+    REQUIRE(copy->Deserialize(binary.value()).has_value());
+    auto neighbors = [](const auto& owner, uint32_t i) {
+        auto graph = std::static_pointer_cast<vsag::HGraph>(owner->GetInnerIndex());
+        return vsag::HGraphFusedInputTestAccess::NeighborLabels(*graph, i);
+    };
+    uint32_t changed = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto before = neighbors(base, i);
+        auto after = neighbors(index, i);
+        REQUIRE(before.size() == after.size());
+        REQUIRE(neighbors(copy, i) == after);
+        changed += before != after;
+        std::sort(after.begin(), after.end());
+        REQUIRE(std::adjacent_find(after.begin(), after.end()) == after.end());
+    }
+    CHECK((changed > 0) == (count > 128));
+    auto query = MakeDataset(vectors, labels, dim, 1);
+    const std::string search = R"({"hgraph":{"ef_search":128}})";
+    auto a = index->KnnSearch(query, 10, search);
+    auto b = copy->KnnSearch(query, 10, search);
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    REQUIRE(a.value()->GetDim() == 10);
+    REQUIRE(b.value()->GetDim() == 10);
+    for (int i = 0; i < 10; ++i) {
+        CHECK(a.value()->GetIds()[i] == b.value()->GetIds()[i]);
+        CHECK(a.value()->GetDistances()[i] == b.value()->GetDistances()[i]);
+    }
+}
+
 TEST_CASE("HGraph PiPNN sq8_local builds searches and round-trips", "[ut][pipnn][hgraph]") {
     const auto metric =
         GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR, vsag::MetricType::METRIC_TYPE_COSINE);

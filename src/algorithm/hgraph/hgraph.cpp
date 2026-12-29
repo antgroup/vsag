@@ -146,6 +146,12 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
                            "incremental PiPNN requires FP32 input without force removal, fused "
                            "storage, conjugate graph or MCI");
         }
+        if (pipnn_param_.lean128) {
+            const bool valid_input =
+                common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT && !support_duplicate_;
+            CHECK_ARGUMENT(valid_input,
+                           "PiPNN lean128 requires FP32 input without duplicate grouping");
+        }
         if (pipnn_param_.cng_reverse) {
             CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
                            "PiPNN Alpha-CNG reverse insertion requires L2");

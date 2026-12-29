@@ -225,6 +225,14 @@ HGraphParameter::FromJson(const JsonType& json) {
                            "pipnn_cng_reverse requires graph_type=pipnn");
         }
     }
+    if (graph_json.Contains(PIPNN_PARAMETER_LEAN128)) {
+        const auto enabled = graph_json[PIPNN_PARAMETER_LEAN128];
+        CHECK_ARGUMENT(enabled.IsBool(), "pipnn_lean128 must be a boolean");
+        if (enabled.GetBool()) {
+            CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
+                           "pipnn_lean128 requires graph_type=pipnn");
+        }
+    }
     if (graph_json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING) and
         graph_json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].GetBool()) {
         CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
@@ -432,6 +440,7 @@ HGraphParameter::CheckCompatibility(const ParamPtr& other) const {
         return false;
     }
     CHECK_FIELD_EQ(*this, *p, pipnn_param.cng_reverse);
+    CHECK_FIELD_EQ(*this, *p, pipnn_param.lean128);
     CHECK_FIELD_EQ(*this, *p, pipnn_param.adaptive_pruning);
     if (this->pipnn_param.adaptive_pruning) {
         CHECK_FIELD_EQ(*this, *p, graph_type);
