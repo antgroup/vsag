@@ -1,0 +1,276 @@
+package vsag
+
+import (
+	"errors"
+	"math"
+	"math/rand"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"testing"
+)
+
+const dim = 32
+const baseConfig = `{"dtype":"float32","metric_type":"l2","dim":32}`
+const hgraphConfig = `{"dtype":"float32","metric_type":"l2","dim":32,"index_param":{"base_quantization_type":"fp32","max_degree":16,"ef_construction":100,"build_thread_count":1}}`
+const ivfConfig = `{"dtype":"float32","metric_type":"l2","dim":32,"index_param":{"buckets_count":4,"base_quantization_type":"sq8","use_reorder":false}}`
+
+func data(n int) ([]int64, []float32) {
+	rng := rand.New(rand.NewSource(3392))
+	ids := make([]int64, n)
+	x := make([]float32, n*dim)
+	for j := range ids {
+		ids[j] = 1<<34 + int64(j)
+	}
+	for j := range x {
+		x[j] = rng.Float32()
+	}
+	return ids, x
+}
+func built(t testing.TB, name, config string, n int) (*Index, []int64, []float32) {
+	t.Helper()
+	i, err := New(name, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { i.Close() })
+	ids, x := data(n)
+	failed, err := i.Build(ids, x)
+	if err != nil || len(failed) > 0 {
+		t.Fatalf("Build: %v %v", failed, err)
+	}
+	return i, ids, x
+}
+
+var backends = []struct{ name, config, search string }{
+	{"brute_force", baseConfig, "{}"},
+	{"hgraph", hgraphConfig, `{"hgraph":{"ef_search":64}}`},
+	{"ivf", ivfConfig, `{"ivf":{"scan_buckets_count":4}}`},
+}
+
+func TestBackends(t *testing.T) {
+	for _, tc := range backends {
+		t.Run(tc.name, func(t *testing.T) {
+			i, ids, x := built(t, tc.name, tc.config, 512)
+			batch, err := i.BatchKNN(x[:2*dim], 5, tc.search, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for j, r := range batch {
+				single, err := i.KNN(x[j*dim:(j+1)*dim], 5, tc.search, nil)
+				if err != nil || r.Count != 5 || len(r.IDs) != 5 || r.IDs[0] != ids[j] || !reflect.DeepEqual(single, r) {
+					t.Fatalf("row %d: %+v %+v %v", j, r, single, err)
+				}
+			}
+			if tc.name == "ivf" {
+				routed, err := i.BatchKNN(x[:2*dim], 1, `{"ivf":{"disable_bucket_scan":true,"scan_buckets_count":3}}`, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range routed {
+					if r.Count != 3 || len(r.IDs) != 1 || cap(r.Distances) != 1 {
+						t.Fatalf("routing: %+v", r)
+					}
+				}
+			}
+			path := filepath.Join(t.TempDir(), "index")
+			if err := i.Save(path); err != nil {
+				t.Fatal(err)
+			}
+			compareC(t, tc.name, tc.config, path, tc.search, x[:2*dim], batch)
+			restored, err := Load(tc.name, tc.config, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restored.Close()
+			again, err := restored.BatchKNN(x[:2*dim], 5, tc.search, nil)
+			if err != nil || !reflect.DeepEqual(batch, again) {
+				t.Fatalf("reload: %v %v / %v", err, batch, again)
+			}
+		})
+	}
+}
+
+func TestBackendMutationsAndFilters(t *testing.T) {
+	for _, tc := range backends {
+		t.Run(tc.name, func(t *testing.T) {
+			i, ids, x := built(t, tc.name, tc.config, 512)
+			q := x[:dim]
+			for _, f := range []*Filter{{IDs: ids[:1]}, {Range: &[2]int64{ids[0], ids[0]}}, {Deny: true, IDs: ids[:1]}} {
+				r, e := i.KNN(q, 3, tc.search, f)
+				if e != nil || len(r.IDs) == 0 {
+					t.Errorf("filter: %v %v", r, e)
+					continue
+				}
+				for _, id := range r.IDs {
+					if (id == ids[0]) == f.Deny {
+						t.Errorf("unexpected filter result %v", r)
+					}
+				}
+			}
+			v := make([]float32, dim)
+			failed, e := i.Add([]int64{123}, v)
+			if e != nil || len(failed) != 0 {
+				t.Errorf("add: %v %v", failed, e)
+				return
+			}
+			before, e := i.KNN(v, 3, tc.search, nil)
+			if e != nil || len(before.IDs) == 0 || before.IDs[0] != 123 {
+				t.Errorf("after add: %v %v", before, e)
+				return
+			}
+			copyIDs := append([]int64(nil), before.IDs...)
+			n, e := i.Remove([]int64{123})
+			if e != nil || n != 1 {
+				t.Errorf("remove: %d %v", n, e)
+			} else {
+				after, e := i.KNN(v, 3, tc.search, nil)
+				if e != nil || len(after.IDs) == 0 {
+					t.Errorf("after removal: %v %v", after, e)
+				}
+				for _, id := range after.IDs {
+					if id == 123 {
+						t.Error("deleted ID returned")
+					}
+				}
+			}
+			i.Close()
+			if !reflect.DeepEqual(copyIDs, before.IDs) {
+				t.Error("output changed after close")
+			}
+		})
+	}
+}
+
+func TestKnownSquaredL2(t *testing.T) {
+	i, err := New("brute_force", `{"dtype":"float32","metric_type":"l2","dim":2}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer i.Close()
+	failed, err := i.Build([]int64{40, 10, 20}, []float32{3, 4, 1, 0, 0, 2})
+	if err != nil || len(failed) > 0 {
+		t.Fatal(failed, err)
+	}
+	// From (0,0) the squared distances are 25, 1 and 4.
+	got, err := i.KNN([]float32{0, 0}, 3, "{}", nil)
+	want := Result{IDs: []int64{10, 20, 40}, Distances: []float32{1, 4, 25}, Count: 3}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v, err %v", got, want, err)
+	}
+	r, err := i.KNN([]float32{0, 0}, 3, "{}", &Filter{IDs: []int64{40}})
+	if err != nil || len(r.IDs) != 1 || cap(r.IDs) != 1 || r.IDs[0] != 40 {
+		t.Fatal(r, err)
+	}
+}
+
+func TestResultLimit(t *testing.T) {
+	i, _, x := built(t, "brute_force", baseConfig, 8)
+	if fitsResultLimit(math.MaxInt, math.MaxInt, math.MaxInt) || fitsResultLimit(10000, 10000, DefaultResultLimit) {
+		t.Fatal("oversized result accepted")
+	}
+	if _, err := i.KNN(x[:dim], DefaultResultLimit/12+1, "{}", nil); !errors.Is(err, ErrResultTooLarge) {
+		t.Fatal(err)
+	}
+	alias := *i
+	// On linux/amd64 each row has 56 bytes of Result and 8 of count.
+	const twoRows = 2 * (56 + 8 + 3*12)
+	if err := alias.SetResultLimit(twoRows); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := i.BatchKNN(x[:2*dim], 3, "{}", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.SetResultLimit(twoRows - 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alias.BatchKNN(x[:2*dim], 3, "{}", nil); !errors.Is(err, ErrResultTooLarge) {
+		t.Fatal(err)
+	}
+	if err := i.SetResultLimit(0); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	i.Close()
+	if err := i.SetResultLimit(100); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestInvalidInputs(t *testing.T) {
+	for _, cfg := range []string{"!", `{"dim":0,"dtype":"float32"}`, `{"dim":1,"dtype":"int8"}`, `{"dim":1,"dtype":"float32","metric_type":"invalid"}`} {
+		if i, err := New("brute_force", cfg); err == nil {
+			i.Close()
+			t.Fatal(cfg)
+		}
+	}
+	i, ids, x := built(t, "brute_force", baseConfig, 8)
+	if _, err := i.Add(ids, x[1:]); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := i.Build(nil, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	for _, q := range [][]float32{nil, x, x[:dim-1]} {
+		if _, err := i.KNN(q, 2, "{}", nil); !errors.Is(err, ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+	for _, k := range []int{-1, 0, 1 << 40} {
+		if _, err := i.BatchKNN(x, k, "{}", nil); !errors.Is(err, ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []*Filter{{}, {Range: &[2]int64{2, 1}}} {
+		if _, err := i.KNN(x[:dim], 1, "{}", f); !errors.Is(err, ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Load("brute_force", baseConfig, filepath.Join(t.TempDir(), "absent")); err == nil {
+		t.Fatal("loaded missing file")
+	}
+}
+
+func TestConcurrentClose(t *testing.T) {
+	i, ids, x := built(t, "brute_force", baseConfig, 128)
+	alias := *i
+	var wg sync.WaitGroup
+	ready := make(chan struct{}, 8)
+	for j := 0; j < cap(ready); j++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 100; n++ {
+				_, err := alias.BatchKNN(x, 3, "{}", nil)
+				if n == 0 {
+					ready <- struct{}{}
+				}
+				if errors.Is(err, ErrClosed) {
+					return
+				}
+				if err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	for j := 0; j < cap(ready); j++ {
+		<-ready
+	}
+	if err := i.Close(); err != nil {
+		t.Error(err)
+	}
+	wg.Wait()
+	if err := alias.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, e1 := i.KNN(x[:dim], 1, "{}", nil)
+	_, e2 := i.Build(ids, x)
+	_, e3 := i.Add(ids, x)
+	_, e4 := i.Remove(ids)
+	for j, err := range []error{e1, e2, e3, e4, i.Save("closed")} {
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("operation %d after close: %v", j, err)
+		}
+	}
+}

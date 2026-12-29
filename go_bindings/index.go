@@ -1,0 +1,203 @@
+// Package vsag provides dense float32 vector search through the native VSAG C ABI.
+package vsag
+
+/*
+#cgo CFLAGS: -I${SRCDIR}/../include
+#cgo LDFLAGS: -lvsag_c
+#include <stdlib.h>
+#include <vsag/vsag_c_api.h>
+
+// Keep the entire dataset lifetime inside one cgo call. The numeric slices
+// remain pinned by cgo until the last borrowing handle has been destroyed.
+static vsag_error_t* write_rows(vsag_index_t* index, int build, int64_t n,
+    int64_t dim, const int64_t* ids, const float* rows, vsag_id_list_t** rejected) {
+    vsag_dataset_t* data = NULL;
+    vsag_error_t* err = vsag_dataset_create(&data);
+    if (!err) err = vsag_dataset_set_num_elements(data, n);
+    if (!err) err = vsag_dataset_set_dim(data, dim);
+    if (!err) err = vsag_dataset_set_ids(data, ids);
+    if (!err) err = vsag_dataset_set_float32_vectors(data, rows);
+    if (!err) {
+        err = build ? vsag_index_build_with_failed_ids(index, data, rejected)
+                    : vsag_index_add_with_failed_ids(index, data, rejected);
+    }
+    vsag_dataset_destroy(data);
+    return err;
+}
+*/
+import "C"
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"unsafe"
+)
+
+var (
+	ErrClosed         = errors.New("vsag: closed index")
+	ErrInvalid        = errors.New("vsag: invalid input")
+	ErrResultTooLarge = errors.New("vsag: query result exceeds byte limit")
+	ErrUnsupported    = errors.New("vsag: unsupported index or operation")
+)
+
+// NativeError preserves the native error code after releasing the C error.
+type NativeError struct {
+	Code    int
+	Message string
+}
+
+func (e *NativeError) Error() string { return fmt.Sprintf("vsag (%d): %s", e.Code, e.Message) }
+func (e *NativeError) Is(target error) bool {
+	return target == ErrUnsupported && (e.Code == C.VSAG_UNSUPPORTED_INDEX || e.Code == C.VSAG_UNSUPPORTED_INDEX_OPERATION)
+}
+func check(e *C.vsag_error_t) error {
+	if e == nil {
+		return nil
+	}
+	defer C.vsag_error_destroy(e)
+	return &NativeError{int(C.vsag_error_code(e)), C.GoString(C.vsag_error_message(e))}
+}
+
+// Index copies share the same lifetime. Always call Close when finished.
+type Index struct{ state *handle }
+type handle struct {
+	sync.RWMutex
+	ptr         *C.vsag_index_t
+	dim         int
+	resultLimit int
+}
+
+// New creates an empty index using native build JSON with dtype float32.
+func New(name, config string) (*Index, error) {
+	var fields map[string]json.RawMessage
+	var dim int
+	var dtype string
+	if name == "" || strings.ContainsRune(name, 0) || json.Unmarshal([]byte(config), &fields) != nil ||
+		json.Unmarshal(fields["dim"], &dim) != nil || dim <= 0 ||
+		json.Unmarshal(fields["dtype"], &dtype) != nil || dtype != "float32" {
+		return nil, fmt.Errorf("%w: expected index name, positive dim and float32 dtype", ErrInvalid)
+	}
+	cn, cc := C.CString(name), C.CString(config)
+	defer C.free(unsafe.Pointer(cn))
+	defer C.free(unsafe.Pointer(cc))
+	var p *C.vsag_index_t
+	if err := check(C.vsag_index_create(cn, cc, &p)); err != nil {
+		return nil, err
+	}
+	return &Index{&handle{ptr: p, dim: dim, resultLimit: DefaultResultLimit}}, nil
+}
+
+// Close waits for in-flight calls. Repeated calls are safe.
+func (i *Index) Close() error {
+	if i == nil || i.state == nil {
+		return nil
+	}
+	h := i.state
+	h.Lock()
+	defer h.Unlock()
+	if h.ptr != nil {
+		C.vsag_index_destroy(h.ptr)
+		h.ptr = nil
+	}
+	return nil
+}
+
+func (i *Index) acquire(read bool) (*handle, func(), error) {
+	if i == nil || i.state == nil {
+		return nil, nil, ErrClosed
+	}
+	h := i.state
+	unlock := h.Unlock
+	if read {
+		h.RLock()
+		unlock = h.RUnlock
+	} else {
+		h.Lock()
+	}
+	if h.ptr == nil {
+		unlock()
+		return nil, nil, ErrClosed
+	}
+	return h, unlock, nil
+}
+
+func idPtr(ids []int64) *C.int64_t     { return (*C.int64_t)(unsafe.Pointer(unsafe.SliceData(ids))) }
+func floatPtr(rows []float32) *C.float { return (*C.float)(unsafe.Pointer(unsafe.SliceData(rows))) }
+
+// Build indexes row-major vectors and returns IDs rejected by the backend.
+func (i *Index) Build(ids []int64, rows []float32) ([]int64, error) { return i.write(ids, rows, 1) }
+
+// Add inserts rows and returns IDs rejected by the backend.
+func (i *Index) Add(ids []int64, rows []float32) ([]int64, error) { return i.write(ids, rows, 0) }
+
+func (i *Index) write(ids []int64, rows []float32, build C.int) ([]int64, error) {
+	h, done, err := i.acquire(false)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	if len(ids) == 0 || len(rows)%h.dim != 0 || len(rows)/h.dim != len(ids) {
+		return nil, fmt.Errorf("%w: vector and ID lengths do not match dimension %d", ErrInvalid, h.dim)
+	}
+	var rejected *C.vsag_id_list_t
+	if err := check(C.write_rows(
+		h.ptr, build, C.int64_t(len(ids)), C.int64_t(h.dim),
+		idPtr(ids), floatPtr(rows), &rejected,
+	)); err != nil {
+		return nil, err
+	}
+	defer C.vsag_id_list_destroy(rejected)
+	data := unsafe.Slice((*int64)(unsafe.Pointer(C.vsag_id_list_data(rejected))), int(C.vsag_id_list_count(rejected)))
+	return append([]int64(nil), data...), nil
+}
+
+// Remove returns the number of IDs removed when supported by the index.
+func (i *Index) Remove(ids []int64) (int, error) {
+	h, done, err := i.acquire(false)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
+	if len(ids) == 0 {
+		return 0, ErrInvalid
+	}
+	var n C.uint64_t
+	err = check(C.vsag_index_remove(h.ptr, idPtr(ids), C.uint64_t(len(ids)), &n))
+	return int(n), err
+}
+
+// Save writes a native VSAG index file.
+func (i *Index) Save(path string) error {
+	h, done, err := i.acquire(false)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if path == "" || strings.ContainsRune(path, 0) {
+		return ErrInvalid
+	}
+	p := C.CString(path)
+	defer C.free(unsafe.Pointer(p))
+	return check(C.vsag_index_serialize_file(h.ptr, p))
+}
+
+// Load restores a file using the original index name and build configuration.
+func Load(name, config, path string) (*Index, error) {
+	if path == "" || strings.ContainsRune(path, 0) {
+		return nil, ErrInvalid
+	}
+	i, err := New(name, config)
+	if err != nil {
+		return nil, err
+	}
+	p := C.CString(path)
+	defer C.free(unsafe.Pointer(p))
+	if err = check(C.vsag_index_deserialize_file(i.state.ptr, p)); err != nil {
+		i.Close()
+		return nil, err
+	}
+	return i, nil
+}

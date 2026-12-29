@@ -1,0 +1,44 @@
+# VSAG for Go
+
+[中文](README.zh.md)
+
+Use the VSAG C ABI from Go on Linux amd64. This module requires Go 1.22+, cgo, a C/C++ toolchain, CMake and the native VSAG dependencies. Installing the Go module alone cannot supply the C header or shared library. Run these commands from a VSAG source checkout with the [Ubuntu build dependencies](../scripts/deps/install_deps_ubuntu.sh) installed.
+
+```sh
+sudo apt-get install gfortran libopenblas-dev liblapacke-dev
+bash go_bindings/check.sh
+```
+
+The script builds the existing `vsag_c` target (enabled by `ENABLE_PYBINDS`, no Python runtime required), runs vet, tests, the race detector, strict cgo checks, AddressSanitizer and the [example](example/main.go). Use a path without spaces. To reuse a build in a new shell:
+
+```sh
+export CGO_ENABLED=1
+export CGO_LDFLAGS="-L$PWD/build-go/src"
+export LD_LIBRARY_PATH="$PWD/build-go/src${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+cd go_bindings
+go run ./example
+go test -run '^$' -bench BenchmarkSearch -benchmem -count 3
+```
+
+For a separate Go application, require `github.com/antgroup/vsag/go_bindings` and replace it with the local module directory during development. When using an installed SDK, add the matching header root to `CGO_CFLAGS` and the directory containing `libvsag_c.so` to the linker and loader paths above.
+
+## API and ownership
+
+Linux amd64 CI runs the full checks with Go 1.26.x and repeats the functional tests with Go 1.22.12 using the same native library.
+
+Each KNN or BatchKNN call defaults to a 64 MiB budget for Go result buffers. On amd64 the estimate is rows × (64 + 12 × k) bytes for row headers, counts, IDs and distances. An oversized request returns an error matching `errors.Is(err, vsag.ErrResultTooLarge)` before allocating results. Reduce k, split the batch, or explicitly set a positive byte limit with `index.SetResultLimit(16 << 20)` for 16 MiB. Aliases share the setting. Load creates a new index with the default limit. This is not a process memory cap. Account separately for inputs, filters, allocator overhead, concurrent requests and native memory.
+
+- Pass the native index name and JSON to `New`. Use positive `dim`, `dtype: float32` and contiguous row-major vectors with one int64 ID per row. Build and Add return the backend's rejected IDs. Check both the error and the rejected list.
+- KNN accepts one vector. BatchKNN processes all rows in one C call, sequentially inside VSAG. A nil filter accepts all IDs. Use a nonempty ID list (optionally Deny) or an inclusive range. IVF routing can return Count greater than k. Only the first k entries are materialized.
+- Save and Load use the native format. Supply the original index name and configuration. Check errors with `errors.Is(err, vsag.ErrUnsupported)` or inspect `*vsag.NativeError`. Add, filtering, removal and persistence depend on the selected backend.
+- Always defer Close after opening. Concurrent searches share a read lock. Writes, Save and Close are exclusive. Close waits for active calls and is idempotent. Subsequent calls return ErrClosed.
+- The dataset borrow ends inside the cgo call. Never mutate inputs during a call. Search output is Go-owned and survives Close. A retained row keeps its batch allocation alive.
+
+## Validation
+
+The tests load the same saved HGraph, IVF and BruteForce files through C and Go and compare counts, IDs and FP32 distances on seeded queries. The benchmark uses 1,024 vectors of dimension 32, L2, k=5 and batches of 1 and 32. Compare ns/op for equal batch sizes and queries/s for throughput. The native loop reuses output buffers. Go includes validation, locking, cgo and result allocations. Report relative overhead as (Go time / C time − 1) × 100%.
+
+The Go race detector covers Go synchronization. The default ASan check instruments the Go/cgo build, not every instruction in a separately compiled VSAG library. Use an instrumented native build for deeper native analysis.
+
+The script runs the standalone C client with leak detection first. For Go only, it defaults to `LSAN_OPTIONS=use_root_regions=0` because scanning registered Go heap regions can crash LeakSanitizer on WSL. This leaves leak detection on and excludes these regions from the reachability roots. Set `LSAN_OPTIONS=use_root_regions=1` to run with the default root scan on other hosts.
