@@ -51,7 +51,27 @@ For in-memory reranking, use the following `index_param` with `rerank_type` set 
 
 Reranking uses unpruned document vectors. With an explicit `memory_budget`, the builder reserves space for resident codes, offsets and the quantizer before sizing the posting lists. A row with `n` terms takes `4 + 6n` bytes rounded up to a multiple of four for FP16, or `4 + 8n` bytes for FP32. Changing precision or storage at a fixed budget can change the posting layout. `GetStats()` reports `rerank_memory_bytes` and `rerank_disk_bytes` (zero for `memory_io`).
 
-For example, request the following search parameters with `k=100`.
+## Disk-backed postings
+
+To reduce resident memory without reranking, use these settings in `index_param`.
+
+```json
+{
+  "adaptive": true,
+  "use_reorder": false,
+  "term_io": {"type": "async_io", "file_path": "tiered.postings"}
+}
+```
+
+By default, `term_io` uses `memory_io`. With `async_io`, each block reads the matching terms’ head and middle codes together in one batch. Tail codes, row offsets, per-window counts, outlier weights, labels and term metadata stay in memory. Allow working memory for the matched lists and I/O buffers per concurrent query. VSAG uses its buffered fallback on builds without libaio.
+
+Use a dedicated writable file for each live index. Build and restore overwrite this file. Keep it separate from snapshots and any `rerank_io` file. A new file is removed when the index closes. A pre-existing file stays on disk.
+
+The builder plans the same layout at a given `memory_budget` and moves the two encoded arrays to disk after building each block. Budget for these temporary arrays during construction. `GetStats().term_disk_bytes` reports their combined payload in bytes. `GetMemoryUsage()` excludes this payload. Snapshots contain both arrays and can switch `term_io` on reload. Streaming restore copies the codes in chunks of up to 4 MiB.
+
+## Search and snapshots
+
+For an index with reranking enabled, the following search settings use `k=100`.
 
 ```json
 {
@@ -72,6 +92,6 @@ Adaptive indexes and indexes with reranking enabled support serialization. For l
 
 Snapshots with separate outlier weights require a reader that supports the extended format. Upgrade all readers before publishing a rebuilt index. Snapshots without these weights keep the original format. You can load existing snapshots, but recovering precision lost during quantization requires rebuilding from the original vectors.
 
-`query_prune_ratio` is in [0, 1) and defaults to zero. A positive ratio keeps the highest-weight `floor((1 - query_prune_ratio) * query_length)` entries, with a minimum of one for a nonempty query. Pruning affects the in-memory candidate search and tier scoring only. Reranking always uses the original query. An optional `timeout_ms` bounds the search. A timeout fails the request.
+`query_prune_ratio` is in [0, 1) and defaults to zero. A positive ratio keeps the highest-weight `floor((1 - query_prune_ratio) * query_length)` entries, with a minimum of one for a nonempty query. Pruning affects candidate search and tier scoring only. Reranking always uses the original query. An optional `timeout_ms` bounds the search. A timeout fails the request.
 
 In manual mode `min_weight` applies to all postings and `tail_threshold` to postings outside the head. Set `0 <= min_weight <= tail_threshold < 16` and `0 < head_size < middle_end`. Blocks hold at most 2^25 documents each. Reranking takes place after merging the block results.

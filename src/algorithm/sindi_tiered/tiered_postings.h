@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <nlohmann/json_fwd.hpp>
 #include <numeric>
 #include <optional>
@@ -15,6 +16,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "io/async_io/async_io.h"
 #include "tiered_plan.h"
 #include "utils/float_utils.h"
 #include "utils/timer.h"
@@ -208,6 +210,8 @@ struct Scratch {
         }
     }
 
+    std::vector<uint32_t> head_codes;
+    std::vector<uint16_t> middle_codes;
     std::vector<Cursor> heads;
     std::vector<OutlierCursor> outliers;
     std::vector<Run> runs;
@@ -218,6 +222,30 @@ struct Scratch {
 class Postings {
     friend struct Snapshot;
     static constexpr uint32_t NONE = std::numeric_limits<uint32_t>::max();
+
+    // All blocks append to one file. Each block stores its two packed arrays
+    // consecutively, so the resident directory also addresses the disk layout.
+    struct Disk {
+        std::shared_ptr<AsyncIO> io;
+        uint64_t start{0};
+        uint64_t heads{0};
+        uint64_t middle{0};
+
+        uint64_t
+        MiddleStart() const {
+            return start + heads * sizeof(uint32_t);
+        }
+    };
+
+    uint64_t
+    HeadCount() const {
+        return disk_.io ? disk_.heads : heads_.size();
+    }
+
+    uint64_t
+    MiddleCount() const {
+        return disk_.io ? disk_.middle : middle_.size();
+    }
 
     struct Key {
         uint32_t term;
@@ -449,6 +477,21 @@ public:
         return !outliers_.empty();
     }
 
+    void
+    Offload(const std::shared_ptr<AsyncIO>& io) {
+        disk_ = {io, io->Size(), heads_.size(), middle_.size()};
+        auto append = [&](auto& codes) {
+            if (!codes.empty()) {
+                io->WriteAt(io->Size(),
+                            reinterpret_cast<const uint8_t*>(codes.data()),
+                            codes.size() * sizeof(codes.front()));
+                std::decay_t<decltype(codes)>().swap(codes);
+            }
+        };
+        append(heads_);
+        append(middle_);
+    }
+
     [[nodiscard]] uint64_t
     Bytes() const {
         return keys_.capacity() * sizeof(Key) + segments_.capacity() * sizeof(Segment) +
@@ -633,8 +676,50 @@ private:
         }
     }
 
+    // Bind the cursors only after sizing the per-query buffers. Reads for
+    // both tiers share a batch, including terms with only a head.
+    void
+    fetch(std::vector<ReadRequest>& reads, Scratch& work) const {
+        uint64_t high = 0;
+        uint64_t medium = 0;
+        const auto split = disk_.MiddleStart();
+        for (const auto& read : reads) {
+            if (read.offset < split) {
+                high += read.size / sizeof(uint32_t);
+            } else {
+                medium += read.size / sizeof(uint16_t);
+            }
+        }
+        work.head_codes.resize(high);
+        work.middle_codes.resize(medium);
+        auto* head = work.head_codes.data();
+        auto* middle = work.middle_codes.data();
+        auto cursor = work.heads.begin();
+        auto run = work.runs.begin();
+        for (auto& read : reads) {
+            if (read.offset < split) {
+                read.destination = reinterpret_cast<uint8_t*>(head);
+                cursor->next = head;
+                head += read.size / sizeof(uint32_t);
+                cursor->end = head;
+                ++cursor;
+            } else {
+                read.destination = reinterpret_cast<uint8_t*>(middle);
+                run->next = middle;
+                middle += read.size / sizeof(uint16_t);
+                ++run;
+            }
+        }
+        work.CheckDeadline();
+        if (!disk_.io->ReadMany(reads.data(), reads.size())) {
+            throw std::runtime_error("tiered posting batch read failed");
+        }
+        work.CheckDeadline();
+    }
+
     void
     prepare(const SparseVector& query, Scratch& work) const {
+        std::vector<ReadRequest> reads;
         work.heads.clear();
         work.outliers.clear();
         work.runs.clear();
@@ -664,13 +749,26 @@ private:
             } else if (!(gain > 0)) {
                 continue;
             }
-            work.heads.push_back(
-                {heads_.data() + it->start, heads_.data() + (it + 1)->start, gain, outlier});
+            const auto end = (it + 1)->start;
+            if (disk_.io) {
+                reads.push_back({nullptr,
+                                 disk_.start + sizeof(uint32_t) * it->start,
+                                 sizeof(uint32_t) * (end - it->start)});
+                work.heads.push_back({nullptr, nullptr, gain, outlier});
+            } else {
+                work.heads.push_back(
+                    {heads_.data() + it->start, heads_.data() + end, gain, outlier});
+            }
             if (segment == NONE) {
                 continue;
             }
             const auto& seg = segments_[segment];
-            work.runs.push_back({middle_.data() + seg.start,
+            if (disk_.io) {
+                reads.push_back({nullptr,
+                                 disk_.MiddleStart() + sizeof(uint16_t) * seg.start,
+                                 sizeof(uint16_t) * seg.size});
+            }
+            work.runs.push_back({disk_.io ? nullptr : middle_.data() + seg.start,
                                  lengths_.data() + uint64_t(segment) * windows_,
                                  seg.scale * w,
                                  seg.bias * w});
@@ -684,6 +782,9 @@ private:
                         w * (seg.tail_bias + static_cast<float>(code) * seg.tail_scale);
                 }
             }
+        }
+        if (!reads.empty()) {
+            fetch(reads, work);
         }
     }
 
@@ -705,6 +806,7 @@ private:
     uint32_t head_cap_{0};
     uint32_t middle_cap_{0};
     uint32_t windows_{0};
+    Disk disk_;
     std::vector<Key> keys_;
     std::vector<Segment> segments_;
     std::vector<uint32_t> heads_;

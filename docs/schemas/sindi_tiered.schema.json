@@ -7,7 +7,7 @@
   "$defs": {
     "memory_io": {
       "type": "object",
-      "description": "Resident reranking vectors.",
+      "description": "Resident posting codes or reranking vectors.",
       "x-vsag-tier": 3,
       "additionalProperties": false,
       "required": ["type"],
@@ -17,7 +17,7 @@
     },
     "async_io": {
       "type": "object",
-      "description": "File-backed FP16 or FP32 reranking vectors.",
+      "description": "File-backed posting codes or FP16/FP32 reranking vectors.",
       "x-vsag-tier": 3,
       "additionalProperties": false,
       "required": ["type", "file_path"],
@@ -78,6 +78,10 @@
         "rerank_type": {
           "enum": ["fp16", "fp32", "dmq8"], "default": "fp16",
           "description": "Encoding for reranking vectors.", "x-vsag-tier": 3
+        },
+        "term_io": {
+          "oneOf": [{ "$ref": "#/$defs/memory_io" }, { "$ref": "#/$defs/async_io" }],
+          "description": "Storage for head and middle postings. Defaults to memory_io. Use a dedicated file separate from rerank_io and snapshots.", "x-vsag-tier": 3
         },
         "rerank_io": {
           "oneOf": [{ "$ref": "#/$defs/memory_io" }, { "$ref": "#/$defs/async_io" }],

@@ -18,6 +18,10 @@ struct Snapshot {
 
     static constexpr uint64_t WITH_OUTLIERS = 0x5449455245440002ULL;
 
+    // Keep the original vector length and payload format in both directions.
+    // Never materialize a whole disk-backed posting array during restore.
+    static constexpr uint64_t CHUNK = 4ULL << 20;
+
     struct Writer {
         StreamWriter& stream;
         template <typename T>
@@ -29,6 +33,27 @@ struct Snapshot {
         void
         operator()(const std::vector<T>& vec) const {
             StreamWriter::WriteVector(stream, vec);
+        }
+
+        void
+        operator()(const Postings::Disk& disk) const {
+            std::vector<uint8_t> buffer;
+            auto save = [&](uint64_t offset, uint64_t count, uint64_t width) {
+                (*this)(count);
+                const auto bytes = count * width;
+                if (stream.IsForSizing()) {
+                    stream.Write(nullptr, bytes);
+                    return;
+                }
+                buffer.resize(std::min(CHUNK, bytes));
+                for (uint64_t pos = 0; pos < bytes; pos += CHUNK) {
+                    const auto n = std::min(CHUNK, bytes - pos);
+                    Require(disk.io->ReadAt(offset + pos, n, buffer.data()));
+                    stream.Write(reinterpret_cast<const char*>(buffer.data()), n);
+                }
+            };
+            save(disk.start, disk.heads, sizeof(uint32_t));
+            save(disk.MiddleStart(), disk.middle, sizeof(uint16_t));
         }
     };
 
@@ -73,6 +98,25 @@ struct Snapshot {
                 stream.Read(reinterpret_cast<char*>(vec.data()), n * sizeof(T));
             }
         }
+
+        void
+        operator()(Postings::Disk& disk) {
+            std::vector<uint8_t> buffer;
+            auto load = [&](uint64_t& count, uint64_t width) {
+                (*this)(count);
+                Require(count < Postings::NONE);
+                const auto bytes = count * width;
+                Check(bytes);
+                buffer.resize(std::min(CHUNK, bytes));
+                for (uint64_t pos = 0; pos < bytes; pos += CHUNK) {
+                    const auto n = std::min(CHUNK, bytes - pos);
+                    stream.Read(reinterpret_cast<char*>(buffer.data()), n);
+                    disk.io->WriteAt(disk.io->Size(), buffer.data(), n);
+                }
+            };
+            load(disk.heads, sizeof(uint32_t));
+            load(disk.middle, sizeof(uint16_t));
+        }
     };
 
     static void
@@ -94,8 +138,12 @@ struct Snapshot {
         archive(p.middle_cap_);
         archive(p.keys_);
         archive(p.segments_);
-        archive(p.heads_);
-        archive(p.middle_);
+        if (p.disk_.io) {
+            archive(p.disk_);
+        } else {
+            archive(p.heads_);
+            archive(p.middle_);
+        }
         archive(p.lengths_);
         archive(p.offsets_);
         archive(p.tail_);
@@ -103,6 +151,14 @@ struct Snapshot {
             archive(p.outlier_lists_);
             archive(p.outliers_);
         }
+    }
+
+    static void
+    LoadBlock(Reader& in, Postings& p, bool extended, const std::shared_ptr<AsyncIO>& io) {
+        if (io) {
+            p.disk_ = {io, io->Size()};
+        }
+        Visit(in, p, extended);
     }
 
     static void
@@ -117,14 +173,29 @@ struct Snapshot {
         p.adaptive_ = config.adaptive;
         p.windows_ = (rows + p.window_ - 1) / p.window_;
         Require(!p.keys_.empty() && p.keys_.front().start == 0 &&
-                p.keys_.back().start == p.heads_.size() &&
+                p.keys_.back().start == p.HeadCount() &&
                 p.lengths_.size() == p.windows_ * p.segments_.size());
+        // Validate the same row ordering and escapes on either backend.
+        constexpr uint64_t batch = CHUNK / sizeof(uint32_t);
+        std::vector<uint32_t> buffer;
+        auto head_at = [&](uint64_t j) {
+            if (!p.disk_.io) {
+                return p.heads_[j];
+            }
+            if (j % batch == 0) {
+                buffer.resize(std::min(batch, p.HeadCount() - j));
+                Require(p.disk_.io->ReadAt(p.disk_.start + j * sizeof(uint32_t),
+                                           buffer.size() * sizeof(uint32_t),
+                                           reinterpret_cast<uint8_t*>(buffer.data())));
+            }
+            return buffer[j % batch];
+        };
         uint64_t lists = 0;
         uint64_t extra = 0;
         for (uint64_t i = 0; i + 1 < p.keys_.size(); ++i) {
             const auto& key = p.keys_[i];
             const auto end = p.keys_[i + 1].start;
-            Require(key.start < end && end <= p.heads_.size() && std::isfinite(key.scale) &&
+            Require(key.start < end && end <= p.HeadCount() && std::isfinite(key.scale) &&
                     key.scale >= 0 && (i == 0 || key.term > p.keys_[i - 1].term));
             const bool exceptional = key.index != Postings::NONE && key.index >= p.segments_.size();
             const auto first = extra;
@@ -138,7 +209,7 @@ struct Snapshot {
             // A cursor advances by window and never revisits an earlier row.
             uint32_t next_row = 0;
             for (auto j = key.start; j < end; ++j) {
-                const auto code = p.heads_[j];
+                const auto code = head_at(j);
                 const auto row = code >> p.head_bits_;
                 Require(row >= next_row && row < rows);
                 if ((code & ((1U << p.head_bits_) - 1)) == 0) {
@@ -154,7 +225,7 @@ struct Snapshot {
         uint64_t total = 0;
         auto counts = p.lengths_.begin();
         for (const auto& s : p.segments_) {
-            Require(s.start == total &&
+            Require(s.size > 0 && s.start == total &&
                     (s.tag == Postings::NONE || s.tag < (1U << (16 - p.tail_bits_))));
             Require(std::isfinite(s.scale) && std::isfinite(s.bias) &&
                     std::isfinite(s.tail_scale) && std::isfinite(s.tail_bias));
@@ -163,7 +234,7 @@ struct Snapshot {
             Require(total == uint64_t(s.start) + s.size);
             counts = end;
         }
-        Require(total == p.middle_.size());
+        Require(total == p.MiddleCount());
         if (!p.offsets_.empty()) {
             Require(p.offsets_.size() == uint64_t(rows) + 1 && p.offsets_.front() == 0 &&
                     p.offsets_.back() == p.tail_.size() &&

@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include "allocator/memory_record_allocator.h"
+#include "impl/allocator/safe_allocator.h"
 #include "tiered_snapshot.h"
 #include "unittest.h"
 #include "vsag/vsag.h"
@@ -236,6 +237,141 @@ make_tiered(const nlohmann::json& options) {
     nlohmann::json params{
         {"dtype", "sparse"}, {"metric_type", "ip"}, {"dim", 1024}, {"index_param", options}};
     return Factory::CreateIndex("sindi_tiered", params.dump());
+}
+
+TEST_CASE("Tiered disk postings share the memory scoring path", "[ut][SindiTiered]") {
+    fixtures::TempDir dir("tiered_terms");
+    const auto path = dir.GenerateRandomFile(false);
+    Json opts{{"head_size", 1}, {"middle_end", 2}, {"window_size", 4096}};
+    uint32_t terms[]{9, 11, UINT32_MAX};
+    uint32_t unsorted[]{UINT32_MAX, 9};
+    float weights[]{1, 0.75F, 0.5F};
+    SparseVector docs[] = {{1, terms, weights}, {2, terms, weights + 1}, {2, unsorted, weights}};
+    int64_t ids[]{902, 17, 42};
+    auto base = dataset(docs, 3, ids);
+    auto memory = make_tiered(opts).value();
+    REQUIRE(memory->Build(base).has_value());
+    opts["term_io"] = {{"type", "async_io"}, {"file_path", path}};
+    auto disk = make_tiered(opts).value();
+    REQUIRE(disk->Build(base).has_value());
+    const auto stats = Json::parse(disk->GetStats());
+    REQUIRE(stats["blocks"] == Json::parse(memory->GetStats())["blocks"]);
+    REQUIRE(stats["blocks"][0]["tail"] == 1);
+    REQUIRE(stats["term_disk_bytes"] == 14);
+    REQUIRE(std::filesystem::file_size(path) == 14);
+    REQUIRE(memory->GetMemoryUsage() == disk->GetMemoryUsage() + 14);
+
+    SparseVector v{3, terms, weights};
+    auto q = dataset(&v);
+    auto search = [&](const IndexPtr& index) {
+        return index->KnnSearch(q, 3, R"({"n_candidate":3})").value();
+    };
+    const auto expected = search(memory);
+    REQUIRE(expected->GetDim() == 3);
+    std::vector<std::future<DatasetPtr>> results;
+    for (int i = 0; i < 4; ++i) {
+        results.push_back(std::async(std::launch::async, search, disk));
+    }
+    for (auto& result : results) {
+        const auto actual = result.get();
+        REQUIRE(actual->GetDim() == expected->GetDim());
+        for (int i = 0; i < 3; ++i) {
+            REQUIRE(actual->GetIds()[i] == expected->GetIds()[i]);
+            REQUIRE(actual->GetDistances()[i] == expected->GetDistances()[i]);
+        }
+    }
+    uint32_t miss = 99;
+    SparseVector other{1, &miss, weights};
+    REQUIRE(disk->KnnSearch(dataset(&other), 1, "{}").value()->GetDim() == 0);
+    std::filesystem::resize_file(path, 0);
+    REQUIRE_FALSE(disk->KnnSearch(q, 3, "{}").has_value());
+}
+
+TEST_CASE("Tiered snapshots keep postings portable across term backends", "[ut][SindiTiered]") {
+    const bool adaptive = GENERATE(true, false);
+    fixtures::TempDir dir("tiered_term_snapshot");
+    Json opts{{"adaptive", adaptive}, {"term_io", {{"type", "memory_io"}}}};
+    if (!adaptive) {
+        opts["head_size"] = 1;
+        opts["middle_end"] = 2;
+        opts["use_reorder"] = true;
+        opts["rerank_io"] = {{"type", "memory_io"}};
+    }
+    uint32_t terms[]{7, 13};
+    float weights[]{3, 2, 1};
+    SparseVector docs[] = {{2, terms, weights}, {2, terms, weights + 1}, {1, terms, weights + 2}};
+    int64_t ids[]{7, 13, 19};
+    auto memory = make_tiered(opts).value();
+    REQUIRE(memory->Build(dataset(docs, 3, ids)).has_value());
+    auto file = opts;
+    file["term_io"] = {{"type", "async_io"}, {"file_path", dir.GenerateRandomFile(false)}};
+    auto disk = make_tiered(file).value();
+    std::stringstream original;
+    REQUIRE(memory->Serialize(original).has_value());
+    REQUIRE(disk->Deserialize(original).has_value());
+    std::stringstream saved;
+    REQUIRE(disk->Serialize(saved).has_value());
+    REQUIRE(saved.str() == original.str());
+    auto copy = make_tiered(opts).value();
+    REQUIRE(copy->Deserialize(saved).has_value());
+    const auto q = dataset(docs);
+    const auto search = R"({"rerank_candidates":0})";
+    auto expected = memory->KnnSearch(q, 1, search).value();
+    REQUIRE(expected->GetDim() == 1);
+    REQUIRE(std::fabs(expected->GetDistances()[0] + 12.0F) < 1e-5F);
+    for (const auto& index : {disk, copy}) {
+        auto result = index->KnnSearch(q, 1, search).value();
+        REQUIRE(result->GetDim() == 1);
+        REQUIRE(result->GetIds()[0] == 7);
+        REQUIRE(result->GetDistances()[0] == expected->GetDistances()[0]);
+    }
+    if (adaptive) {
+        file["memory_budget"] = disk->GetMemoryUsage();
+        file["term_io"]["file_path"] = dir.GenerateRandomFile(false);
+        auto tight = make_tiered(file).value();
+        REQUIRE(tight->Deserialize(memory->Serialize().value()).has_value());
+        opts["memory_budget"] = disk->GetMemoryUsage();
+        REQUIRE_FALSE(
+            make_tiered(opts).value()->Deserialize(disk->Serialize().value()).has_value());
+    }
+}
+
+TEST_CASE("Tiered rejects invalid or shared posting storage", "[ut][SindiTiered]") {
+    for (const auto& io : {Json{{"type", "async_io"}},
+                           Json{{"type", "buffer_io"}},
+                           Json{{"type", "async_io"}, {"file_path", ""}},
+                           Json{{"type", "memory_io"}, {"file_path", "unused"}}}) {
+        REQUIRE_FALSE(make_tiered({{"term_io", io}}).has_value());
+    }
+    const Json io{{"type", "async_io"}, {"file_path", "same"}};
+    REQUIRE_FALSE(
+        make_tiered({{"term_io", io}, {"use_reorder", true}, {"rerank_io", io}}).has_value());
+}
+
+TEST_CASE("Tiered disk blocks use independent posting offsets", "[ut][SindiTiered]") {
+    fixtures::TempDir dir("tiered_blocks");
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto io = std::make_shared<AsyncIO>(dir.GenerateRandomFile(false), allocator.get());
+    tiered::Config config;
+    config.window_size = 4096;
+    config.head_size = 1;
+    config.middle_end = 2;
+    tiered::Scratch work;
+    for (uint32_t row : {0U, 4096U}) {
+        const uint64_t list[] = {tiered::Term::Pack(7, row, 1.0F),
+                                 tiered::Term::Pack(7, row + 1, 0.5F)};
+        tiered::Postings p;
+        p.Construct({{7, 2, list}}, 4098, config, 0);
+        p.Offload(io);
+        tiered::Snapshot::Restore(p, 4098, config);
+        uint32_t id = 7;
+        float weight = 1;
+        uint64_t limit = 100;
+        p.Search({1, &id, &weight}, 1, 1, limit, [](uint32_t) { return true; }, work);
+        REQUIRE(work.hits.size() == 1);
+        REQUIRE(work.hits.front().row == row);
+    }
+    REQUIRE(io->Size() == 12);
 }
 
 TEST_CASE("Tiered compact build preserves sorted postings and snapshots", "[ut][SindiTiered]") {

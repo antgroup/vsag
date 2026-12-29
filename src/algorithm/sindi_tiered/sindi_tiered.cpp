@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <filesystem>
 #include <initializer_list>
 #include <limits>
 #include <new>
@@ -37,6 +38,7 @@ struct Parameters final : InnerIndexParameter {
     bool low_memory_build{false};
     Precision precision{Precision::NONE};
     std::string path;
+    std::string term_path;
     uint32_t shared_codebook_threshold{SparseDmqQuantizer::DEFAULT_SHARED_CODEBOOK_THRESHOLD};
 
     [[nodiscard]] bool
@@ -54,6 +56,20 @@ struct IndexData {
     std::vector<Block> blocks;
     std::unique_ptr<SparseDmqDataCell> dmq;
     std::unique_ptr<FloatReranker> floats;
+    std::shared_ptr<AsyncIO> terms;
+
+    void
+    InitTerms(const Parameters& params, const IndexCommonParam& common) {
+        if (params.term_path.empty()) {
+            return;
+        }
+        terms = std::make_shared<AsyncIO>(params.term_path, common.allocator_.get());
+        if (!params.path.empty() && std::filesystem::exists(params.path)) {
+            CHECK_ARGUMENT(!std::filesystem::equivalent(params.term_path, params.path),
+                           "term_io and rerank_io require separate files");
+        }
+        terms->Resize(0);
+    }
 
     void
     InitRerank(const Parameters& params, const IndexCommonParam& common) {
@@ -131,6 +147,24 @@ read_flag(const JsonType& json, const char* key) {
     return json[key].GetBool();
 }
 
+std::string
+read_io_path(const JsonType& io, bool allow_disk) {
+    require_argument(io.IsObject() && io.Contains(TYPE_KEY) && io[TYPE_KEY].IsString(),
+                     "expected IO type");
+    const auto backend = Parameter::TryToParseType(io);
+    if (backend == IO_TYPE_VALUE_MEMORY_IO) {
+        require_argument(io.GetInnerJson()->size() == 1, "memory_io takes no file path");
+        return {};
+    }
+    require_argument(allow_disk && backend == IO_TYPE_VALUE_ASYNC_IO &&
+                         io.Contains(IO_FILE_PATH_KEY) && io[IO_FILE_PATH_KEY].IsString() &&
+                         io.GetInnerJson()->size() == 2,
+                     "expected memory_io or permitted async_io with file_path");
+    const auto path = io[IO_FILE_PATH_KEY].GetString();
+    require_argument(!path.empty() && path.find('\0') == std::string::npos, "invalid file_path");
+    return path;
+}
+
 void
 read_rerank(const JsonType& json, tiered::Parameters& params) {
     params.use_reorder = read_flag(json, USE_REORDER_KEY);
@@ -146,21 +180,7 @@ read_rerank(const JsonType& json, tiered::Parameters& params) {
                                                         : SPARSE_RERANK_TYPE_FP16;
     const bool dmq = type == SPARSE_RERANK_TYPE_DMQ8;
     if (json.Contains("rerank_io")) {
-        const auto io = json["rerank_io"];
-        require_argument(io.IsObject() && io.Contains(TYPE_KEY) && io[TYPE_KEY].IsString(),
-                         "expected rerank_io.type");
-        const auto backend = Parameter::TryToParseType(io);
-        if (backend == IO_TYPE_VALUE_MEMORY_IO) {
-            require_argument(io.GetInnerJson()->size() == 1, "memory_io takes no file path");
-        } else {
-            require_argument(!dmq && backend == IO_TYPE_VALUE_ASYNC_IO &&
-                                 io.Contains(IO_FILE_PATH_KEY) && io[IO_FILE_PATH_KEY].IsString() &&
-                                 io.GetInnerJson()->size() == 2,
-                             "expected memory_io or async_io with file_path for fp16/fp32");
-            params.path = io[IO_FILE_PATH_KEY].GetString();
-            require_argument(!params.path.empty() && params.path.find('\0') == std::string::npos,
-                             "invalid file_path");
-        }
+        params.path = read_io_path(json["rerank_io"], !dmq);
     }
     if (dmq) {
         params.precision = Precision::DMQ8;
@@ -233,6 +253,7 @@ SindiTiered::CheckAndMappingExternalParam(const JsonType& json, const IndexCommo
                 "low_memory_build",
                 USE_REORDER_KEY,
                 SPARSE_RERANK_TYPE,
+                "term_io",
                 "rerank_io",
                 SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD,
                 BUILD_THREAD_COUNT_KEY});
@@ -254,6 +275,11 @@ SindiTiered::CheckAndMappingExternalParam(const JsonType& json, const IndexCommo
                          "memory_budget must be positive bytes in adaptive mode");
     }
     read_rerank(json, *param);
+    if (json.Contains("term_io")) {
+        param->term_path = read_io_path(json["term_io"], true);
+        require_argument(param->term_path.empty() || param->term_path != param->path,
+                         "term_io and rerank_io require separate files");
+    }
     c.window_size = read_count(json, SPARSE_WINDOW_SIZE, c.window_size);
     c.head_size = read_count(json, "head_size", c.head_size);
     c.middle_end = read_count(json, "middle_end", c.middle_end);
@@ -458,9 +484,9 @@ tiered::Postings::Stats(uint32_t first) const {
             {"tail_bits", tail_bits_},
             {"head_cap", head_cap_},
             {"middle_cap", middle_cap_},
-            {"head", heads_.size()},
+            {"head", HeadCount()},
             {"outliers", outliers_.size()},
-            {"middle", middle_.size()},
+            {"middle", MiddleCount()},
             {"tail", tail_.size()}};
 }
 
@@ -473,6 +499,7 @@ SindiTiered::GetStats() const {
     return nlohmann::json({{"adaptive", params_->layout.adaptive},
                            {"blocks", std::move(layouts)},
                            {"memory_bytes", GetMemoryUsage()},
+                           {"term_disk_bytes", data_->terms ? data_->terms->Size() : 0},
                            {"rerank_memory_bytes", data_->RerankBytes()},
                            {"rerank_disk_bytes", data_->floats ? data_->floats->DiskBytes() : 0}})
         .dump();
@@ -506,6 +533,7 @@ SindiTiered::Build(const DatasetPtr& base) {
             check_row(vectors[i], tmp, limit);
         }
     }
+    next->InitTerms(*params_, common_);
     next->InitRerank(*params_, common_);
     // Reserve resident rerank storage before planning the postings. Encode floating
     // point rows only once the layout fits, regardless of the target backend.
@@ -531,6 +559,9 @@ SindiTiered::Build(const DatasetPtr& base) {
                                        thread_pool_,
                                        static_cast<uint32_t>(build_thread_count_),
                                        params_->low_memory_build);
+                if (next->terms) {
+                    p.Offload(next->terms);
+                }
                 next->blocks.push_back({start, std::move(p)});
                 return;
             } catch (const std::overflow_error&) {
@@ -767,6 +798,7 @@ SindiTiered::Deserialize(StreamReader& reader) {
     uint32_t count = 0;
     in(count);
     Snapshot::Require(count > 0 && count <= n);
+    next->InitTerms(*params_, common_);
     uint32_t start = 0;
     for (uint32_t b = 0; b < count; ++b) {
         uint32_t end = 0;
@@ -774,7 +806,7 @@ SindiTiered::Deserialize(StreamReader& reader) {
         Snapshot::Require(end > start && end <= n);
         next->blocks.push_back({start, {}});
         auto& p = next->blocks.back().postings;
-        Snapshot::Visit(in, p, extended);
+        Snapshot::LoadBlock(in, p, extended, next->terms);
         Snapshot::Restore(p, end - start, config);
         start = end;
     }
