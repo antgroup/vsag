@@ -85,6 +85,81 @@ func TestDenseOnly(t *testing.T) {
 	}
 }
 
+func TestExtraInfoWrites(t *testing.T) {
+	config := strings.Replace(hgraphConfig, `"dim":32`, `"dim":32,"extra_info_size":4,"EXTRA_INFO_SIZE":0`, 1)
+	i, err := New("hgraph", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer i.Close()
+	ids, rows := data(2)
+	checkWrites := func(index *Index) {
+		t.Helper()
+		if _, err := index.Build(ids, rows); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("Build: expected ErrUnsupported, got %v", err)
+		}
+		if _, err := index.Add(ids, rows); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("Add: expected ErrUnsupported, got %v", err)
+		}
+	}
+	checkWrites(i)
+	path := filepath.Join(t.TempDir(), "index")
+	if err := i.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load("hgraph", config, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loaded.Close()
+	checkWrites(loaded)
+}
+
+func TestExtraInfoSize(t *testing.T) {
+	for _, size := range []string{"-1", "null", `"4"`} {
+		cfg := strings.Replace(baseConfig, "}", `,"extra_info_size":`+size+"}", 1)
+		got, err := New("brute_force", cfg)
+		if got != nil {
+			got.Close()
+			t.Fatalf("accepted extra_info_size=%s", size)
+		}
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("extra_info_size=%s: %v", size, err)
+		}
+	}
+	cfg := strings.Replace(baseConfig, "}", `,"extra_info_size":0}`, 1)
+	i, _, _ := built(t, "brute_force", cfg, 2)
+	if rejected, err := i.Add([]int64{42}, make([]float32, dim)); err != nil || len(rejected) != 0 {
+		t.Fatalf("Add with zero extra_info_size: %v %v", rejected, err)
+	}
+}
+
+func TestRequiredMetric(t *testing.T) {
+	footer := []byte(`{"has_footer":true,"metric_type":null}`)
+	for _, config := range []string{
+		`{"dim":32,"dtype":"float32"}`,
+		`{"dim":32,"dtype":"float32","METRIC_TYPE":"l2"}`,
+		`{"dim":32,"dtype":"float32","metric_type":null}`,
+	} {
+		if err := validateMetadata(footer, "brute_force", config, dim); !errors.Is(err, ErrInvalid) {
+			t.Errorf("expected invalid metric for %s, got %v", config, err)
+		}
+		for _, open := range []func() (*Index, error){
+			func() (*Index, error) { return New("brute_force", config) },
+			func() (*Index, error) { return Load("brute_force", config, "unused") },
+		} {
+			got, err := open()
+			if got != nil {
+				got.Close()
+				t.Fatalf("accepted %s", config)
+			}
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("%s: expected ErrInvalid, got %v", config, err)
+			}
+		}
+	}
+}
+
 func TestLoadPreservesBackingFile(t *testing.T) {
 	dir := t.TempDir()
 	backing := filepath.Join(dir, "producer")

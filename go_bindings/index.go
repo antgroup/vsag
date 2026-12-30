@@ -69,6 +69,7 @@ type handle struct {
 	sync.RWMutex
 	ptr         *C.vsag_index_t
 	dim         int
+	extraSize   int
 	resultLimit int
 }
 
@@ -81,6 +82,29 @@ func validateABI(library, header uint32) error {
 		return fmt.Errorf("%w: libvsag_c reports %d, header expects %d", ErrABI, library, header)
 	}
 	return nil
+}
+
+// Match native keys exactly. The metric is required but extra_info_size defaults to zero.
+func metricAndExtra(fields map[string]json.RawMessage) (string, int, error) {
+	var metric string
+	if raw, ok := fields["metric_type"]; !ok {
+		return "", 0, fmt.Errorf("%w: missing metric_type", ErrInvalid)
+	} else if err := json.Unmarshal(raw, &metric); err != nil {
+		return "", 0, fmt.Errorf("%w: reading metric_type: %w", ErrInvalid, err)
+	}
+	if metric == "" {
+		return "", 0, fmt.Errorf("%w: empty metric_type", ErrInvalid)
+	}
+	var extra int
+	if raw, ok := fields["extra_info_size"]; ok {
+		if err := json.Unmarshal(raw, &extra); err != nil {
+			return "", 0, fmt.Errorf("%w: reading extra_info_size: %w", ErrInvalid, err)
+		}
+		if extra < 0 || string(raw) == "null" {
+			return "", 0, fmt.Errorf("%w: expected nonnegative extra_info_size", ErrInvalid)
+		}
+	}
+	return metric, extra, nil
 }
 
 // New creates a dense float32 hgraph, ivf or brute_force index.
@@ -112,6 +136,10 @@ func newIndex(name, config string, restoring bool) (*Index, error) {
 	if raw, ok := fields["repr"]; ok && (json.Unmarshal(raw, &repr) != nil || repr != "dense") {
 		return nil, fmt.Errorf("%w: expected dense repr", ErrUnsupported)
 	}
+	_, extra, err := metricAndExtra(fields)
+	if err != nil {
+		return nil, err
+	}
 	if restoring {
 		// Native construction alone can resize a producer's backing files.
 		var params any
@@ -129,7 +157,7 @@ func newIndex(name, config string, restoring bool) (*Index, error) {
 	if err := check(C.vsag_index_create(cn, cc, &p)); err != nil {
 		return nil, err
 	}
-	return &Index{&handle{ptr: p, dim: dim, resultLimit: DefaultResultLimit}}, nil
+	return &Index{&handle{ptr: p, dim: dim, extraSize: extra, resultLimit: DefaultResultLimit}}, nil
 }
 
 // Close waits for in-flight calls. Repeated calls are safe.
@@ -181,6 +209,10 @@ func (i *Index) write(ids []int64, rows []float32, build C.int) ([]int64, error)
 		return nil, err
 	}
 	defer done()
+	// write_rows supplies only IDs and vectors, never a per-row payload.
+	if h.extraSize > 0 {
+		return nil, fmt.Errorf("%w: Build and Add cannot supply extra_info_size=%d", ErrUnsupported, h.extraSize)
+	}
 	if len(ids) == 0 || len(rows)%h.dim != 0 || len(rows)/h.dim != len(ids) {
 		return nil, fmt.Errorf("%w: vector and ID lengths do not match dimension %d", ErrInvalid, h.dim)
 	}
@@ -257,15 +289,9 @@ func validateMetadata(data []byte, name, config string, dim int) error {
 	if err := json.Unmarshal([]byte(config), &fields); err != nil {
 		return fmt.Errorf("%w: reading build configuration: %w", ErrInvalid, err)
 	}
-	var metric string
-	if err := json.Unmarshal(fields["metric_type"], &metric); err != nil {
-		return fmt.Errorf("%w: reading metric_type: %w", ErrInvalid, err)
-	}
-	var extra int
-	if raw, ok := fields["extra_info_size"]; ok {
-		if err := json.Unmarshal(raw, &extra); err != nil {
-			return fmt.Errorf("%w: reading extra_info_size: %w", ErrInvalid, err)
-		}
+	metric, extra, err := metricAndExtra(fields)
+	if err != nil {
+		return err
 	}
 	if info.Name != nil && *info.Name != "" && !strings.EqualFold(*info.Name, name) {
 		return fmt.Errorf("%w: file index %q does not match %q", ErrInvalid, *info.Name, name)
