@@ -2645,10 +2645,27 @@ TEST_CASE("PiPNN Alpha-CNG applies exact squared L2 and replaces overflow rows",
     SECTION("forward retries a rejected neighbor at larger alpha and uses squared L2") {
         Row pool({{0.1F, 3}, {1.0F, 9}, {1.1F, 4}}, allocator);
         auto distance = [](auto a, auto b) { return (a == 3 && b == 9) ? 0.8F : 0.01F; };
-        pruner.Select(pool, 3, false, distance);
+        pruner.Select(pool, 4, false, distance);
         REQUIRE(pruner.Selected().size() == 2);
         CHECK(pool[pruner.Selected()[0]].second == 3);
         CHECK(pool[pruner.Selected()[1]].second == 9);
+    }
+    SECTION("only forward pruning stops relaxing alpha at half the degree") {
+        const auto degree = GENERATE(4U, 5U);
+        Row pool(allocator);
+        for (uint32_t i = 0; i <= degree; ++i) {
+            pool.emplace_back(1.0F, i);
+        }
+        // At the initial alpha only the first two candidates survive.
+        auto distance = [](auto, auto b) { return b < 2 ? 2.0F : 0.8F; };
+        pruner.Select(pool, degree, false, distance);
+        CHECK(pruner.Selected().size() == 2);
+        pruner.Select(pool, degree, true, distance);
+        CHECK(pruner.Selected().size() == degree);
+
+        // The forward pass can still fill the row without relaxing alpha.
+        pruner.Select(pool, degree, false, [](auto, auto) { return 2.0F; });
+        CHECK(pruner.Selected().size() == degree);
     }
     SECTION("overflow removes stale suffix entries and releases capacity") {
         Row destination({{1.2F, 4}, {1.3F, 5}, {1.0F, 6}}, allocator);

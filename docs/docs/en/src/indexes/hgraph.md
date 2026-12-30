@@ -293,7 +293,7 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 | `pipnn_hash_plane_count` | int | `12` | Directional hash bits (`[1, 15]`; requires `max_degree <= 2^pipnn_hash_plane_count`). |
 | `pipnn_reservoir_size` | int | `64` | Pre-pruning candidate slots per node (effective floor is `max_degree`). |
 | `pipnn_build_quantization_type` | string | `"fp32"` | Candidate-generation precision: `"fp32"`, `"sq8_local"`, or `"rabitq"` (quantized modes require `dim <= 65535` and `pipnn_incremental_add: false`). |
-| `pipnn_cng_reverse` | bool | `false` | Enable L2-only Alpha-CNG pruning and reverse insertion (incompatible with `pipnn_adaptive_pruning` and `pipnn_incremental_add`). |
+| `pipnn_cng_reverse` | bool | `false` | Enable L2-only Alpha-CNG pruning and reverse insertion (incompatible with `pipnn_adaptive_pruning` and `pipnn_incremental_add`). Forward pruning stops increasing alpha once a pass selects at least `floor(max_degree / 2)` neighbors. Each pass can still select up to `max_degree`. |
 | `pipnn_incremental_add` | bool | `false` | Persist PiPNN partition state for `float32` incremental `Add` (disables `SerializeStreaming`, MCI, fused RaBitQ, and force remove). |
 | `pipnn_add_use_codes` | bool | `false` | Use stored symmetric quantized codes instead of retained `float32` rows during incremental PiPNN `Add`. |
 | `pipnn_adaptive_pruning` | bool | `false` | Enable L2-only per-node adaptive `alpha` adjustment during initial PiPNN pruning. |
