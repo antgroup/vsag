@@ -217,11 +217,28 @@ func TestMetadataConfigErrors(t *testing.T) {
 	}{
 		{`{"metric_type":`, &syntaxErr},
 		{`{"metric_type":42}`, &typeErr},
+		{`{"metric_type":"l2","extra_info_size":"bad"}`, &typeErr},
 	} {
 		err := validateMetadata(footer, "brute_force", tc.config, dim)
 		if !errors.Is(err, ErrInvalid) || !errors.As(err, tc.target) {
 			t.Errorf("expected ErrInvalid and JSON cause for %q, got %v", tc.config, err)
 		}
+	}
+}
+
+func TestMetadataExactConfigKeys(t *testing.T) {
+	const config = `{"metric_type":"l2","METRIC_TYPE":"cosine","extra_info_size":4,"Extra_Info_Size":8}`
+	for _, footer := range []string{
+		`{"has_footer":true,"metric_type":"cosine"}`,
+		`{"has_footer":true,"extra_info_size":8}`,
+	} {
+		if err := validateMetadata([]byte(footer), "brute_force", config, dim); !errors.Is(err, ErrInvalid) {
+			t.Errorf("expected mismatch for %s, got %v", footer, err)
+		}
+	}
+	footer := []byte(`{"has_footer":true,"metric_type":"l2","extra_info_size":4}`)
+	if err := validateMetadata(footer, "brute_force", config, dim); err != nil {
+		t.Fatalf("exact keys should match: %v", err)
 	}
 }
 

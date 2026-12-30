@@ -251,12 +251,21 @@ func validateMetadata(data []byte, name, config string, dim int) error {
 	if !info.HasFooter {
 		return fmt.Errorf("%w: missing index footer", ErrInvalid)
 	}
-	var expected struct {
-		Metric string `json:"metric_type"`
-		Extra  int    `json:"extra_info_size"`
-	}
-	if err := json.Unmarshal([]byte(config), &expected); err != nil {
+	// VSAG matches keys exactly. Decoding into a struct would let a later
+	// differently cased key override the value used by the native index.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(config), &fields); err != nil {
 		return fmt.Errorf("%w: reading build configuration: %w", ErrInvalid, err)
+	}
+	var metric string
+	if err := json.Unmarshal(fields["metric_type"], &metric); err != nil {
+		return fmt.Errorf("%w: reading metric_type: %w", ErrInvalid, err)
+	}
+	var extra int
+	if raw, ok := fields["extra_info_size"]; ok {
+		if err := json.Unmarshal(raw, &extra); err != nil {
+			return fmt.Errorf("%w: reading extra_info_size: %w", ErrInvalid, err)
+		}
 	}
 	if info.Name != nil && *info.Name != "" && !strings.EqualFold(*info.Name, name) {
 		return fmt.Errorf("%w: file index %q does not match %q", ErrInvalid, *info.Name, name)
@@ -264,15 +273,15 @@ func validateMetadata(data []byte, name, config string, dim int) error {
 	if info.Dim != nil && *info.Dim != dim {
 		return fmt.Errorf("%w: file dimension %d does not match configured dimension %d", ErrInvalid, *info.Dim, dim)
 	}
-	if info.Metric != nil && *info.Metric != expected.Metric {
-		return fmt.Errorf("%w: file metric %q does not match %q", ErrInvalid, *info.Metric, expected.Metric)
+	if info.Metric != nil && *info.Metric != metric {
+		return fmt.Errorf("%w: file metric %q does not match %q", ErrInvalid, *info.Metric, metric)
 	}
 	// New accepts only float32 vectors.
 	if info.Dtype != nil && *info.Dtype != "float32" {
 		return fmt.Errorf("%w: file data type %q does not match float32", ErrInvalid, *info.Dtype)
 	}
-	if info.Extra != nil && *info.Extra != expected.Extra {
-		return fmt.Errorf("%w: file extra_info_size %d does not match %d", ErrInvalid, *info.Extra, expected.Extra)
+	if info.Extra != nil && *info.Extra != extra {
+		return fmt.Errorf("%w: file extra_info_size %d does not match %d", ErrInvalid, *info.Extra, extra)
 	}
 	return nil
 }
