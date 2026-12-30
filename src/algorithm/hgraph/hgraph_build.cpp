@@ -42,6 +42,7 @@
 #include "impl/searcher/basic_searcher.h"
 #include "io/memory_io/memory_io_parameter.h"
 #include "mci_add_candidates.h"
+#include "pipnn_connectivity.h"
 #include "pipnn_storage_build.h"
 #include "quantization/scalar_quantization/scalar_quantizer_parameter.h"
 #include "simd/fp32_simd.h"
@@ -287,11 +288,13 @@ private:
 
 void
 HGraph::Train(const DatasetPtr& base) {
+    validate_split_input(base);
     AddImpl(*this).Train(base);
 }
 
 std::vector<int64_t>
 HGraph::Add(const DatasetPtr& data) {
+    validate_split_input(data, /*require_ids=*/true);
     return AddImpl(*this).Run(data);
 }
 
@@ -323,6 +326,7 @@ HGraph::AddImpl::train_codes_with_dataset(const DatasetPtr& train_data) {
 
 std::vector<int64_t>
 HGraph::Build(const DatasetPtr& data) {
+    validate_split_input(data, /*require_ids=*/true);
     CHECK_ARGUMENT(GetNumElements() == 0, "index is not empty");
     this->build_cache_hit_rate_ = -1.0F;
     this->build_cache_hit_nodes_ = 0;
@@ -346,13 +350,13 @@ HGraph::Build(const DatasetPtr& data) {
     }
     std::vector<int64_t> ret;
     if (graph_type_ == GRAPH_TYPE_VALUE_NSW) {
-        this->Train(data);
-        ret = this->Add(data);
+        AddImpl(*this).Train(data);
+        ret = AddImpl(*this).Run(data);
     } else if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
         // build_by_pipnn() trains the flatten codes itself when needed.
         ret = this->build_by_pipnn(data);
     } else {
-        this->Train(data);
+        AddImpl(*this).Train(data);
         ret = this->build_by_odescent(data);
     }
     if (use_elp_optimizer_) {
@@ -454,7 +458,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
 
     bool defer_persistent_codes = temporary_sq8_build_data != nullptr;
     if (not defer_persistent_codes) {
-        this->Train(data);
+        AddImpl(*this).Train(data);
     }
     // Backport: 1.0 lacks the fused/dedup variants of this path, so only the
     // "all rows are valid" (no duplicate label was filtered out) case can use
@@ -611,6 +615,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         cache_->source_ids_.clear();
         cache_->neighbors_.clear();
         refresh_cache_memory();
+        connect_pipnn_components(*bottom_graph_, inner_ids, total_count_.load(), allocator_);
         if (cache_attempt) {
             build_cache_hit_nodes_ = cache_->pipnn == nullptr ? 0 : cache_->pipnn->reused_rows;
             build_cache_missed_nodes_ = inner_ids.size() - build_cache_hit_nodes_;
@@ -680,10 +685,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
     if (defer_persistent_codes) {
         build_data.reset();
         temporary_sq8_build_data.reset();
-        // 1.0's Train() is the equivalent of main's
-        // train_codes_with_dataset(sample_train_dataset(data)); 1.0 has no
-        // fused RaBitQ datacell, so no extra branch is needed here.
-        this->Train(data);
+        AddImpl(*this).Train(data);
         if (this->storage_state_->deduplicate_storage_) {
             materialize_storage();
         } else if (all_rows_are_valid) {
@@ -2215,7 +2217,7 @@ HGraph::build_with_cache(const DatasetPtr& data) {
                    "build_with_cache requires Dataset::SourceID to be set");
 
     const auto build_begin = build_cache_now_us();
-    this->Train(data);
+    AddImpl(*this).Train(data);
 
     BuildCachePlan plan(allocator_);
     this->cache_collect_valid_indices(data, plan);

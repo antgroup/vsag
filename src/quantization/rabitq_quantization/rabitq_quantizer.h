@@ -58,12 +58,18 @@ public:
             RaBitQuantizerParameter::DEFAULT_RABITQ_BITS_PER_DIM_FILTER,
         bool fast_encode_rabitq = RaBitQuantizerParameter::DEFAULT_FAST_ENCODE_RABITQ,
         uint64_t fast_encode_rabitq_rounds =
-            RaBitQuantizerParameter::DEFAULT_FAST_ENCODE_RABITQ_ROUNDS);
+            RaBitQuantizerParameter::DEFAULT_FAST_ENCODE_RABITQ_ROUNDS,
+        uint64_t split_cluster_count = 1);
 
     explicit RaBitQuantizer(const RaBitQuantizerParamPtr& param,
                             const IndexCommonParam& common_param);
 
     explicit RaBitQuantizer(const QuantizerParamPtr& param, const IndexCommonParam& common_param);
+
+    [[nodiscard]] bool
+    IsMultiCenter() const {
+        return cluster_count_ > 1;
+    }
 
     bool
     TrainImpl(const float* data, uint64_t count);
@@ -358,7 +364,26 @@ private:
     // random projection related
     bool use_fht_{false};
     std::shared_ptr<VectorTransformer> rom_;
-    std::vector<float> centroid_;  // TODO(ZXY): use centroids (e.g., IVF or Graph) outside
+    // Contiguous rotated centers. The legacy model contains exactly one.
+    std::vector<float> centroid_;
+    uint64_t cluster_count_{1};
+    SafeThreadPoolPtr training_pool_;
+    uint64_t query_stride_{0};
+    uint64_t code_without_cluster_{0};
+
+    [[nodiscard]] uint64_t
+    ClusterFieldSize() const {
+        return IsMultiCenter() ? sizeof(uint32_t) : 0;
+    }
+
+    [[nodiscard]] const uint8_t*
+    SelectQuery(const uint8_t* query, const uint8_t* code, uint64_t code_size) const;
+
+    void
+    TrainCenters(const float* data, uint64_t count);
+
+    [[nodiscard]] uint64_t
+    ClusterId(const uint8_t* code, uint64_t code_size) const;
 
     // pca related
     std::shared_ptr<PCATransformer> pca_;

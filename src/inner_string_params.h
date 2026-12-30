@@ -123,6 +123,7 @@ const char* const RABITQ_QUANTIZATION_VERSION_KEY = "rabitq_version";
 const char* const RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY = "rabitq_bits_per_dim_query";
 const char* const RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY = "rabitq_bits_per_dim_base";
 const char* const RABITQ_QUANTIZATION_BITS_PER_DIM_FILTER_KEY = "rabitq_bits_per_dim_filter";
+const char* const RABITQ_SPLIT_CLUSTER_COUNT_KEY = "rabitq_split_cluster_count";
 const char* const RABITQ_QUANTIZATION_ERROR_RATE_KEY = "rabitq_error_rate";
 const char* const FAST_ENCODE_RABITQ_KEY = "fast_encode_rabitq";
 const char* const FAST_ENCODE_RABITQ_ROUNDS_KEY = "fast_encode_rabitq_rounds";

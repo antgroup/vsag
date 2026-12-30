@@ -47,6 +47,7 @@ The relevant parameters are:
 | `rabitq_error_rate` | Default positive multiplier applied to the lower-bound error term. |
 | `fast_encode_rabitq` | Defaults to `true`. Uses CAQ to select the complete `x+y` bit code before splitting it. Set to `false` to use the original RaBitQ encoder. |
 | `fast_encode_rabitq_rounds` | Maximum CAQ adjustment rounds, from 1 to 32. Defaults to 6. CAQ stops early when no coordinate changes. |
+| `rabitq_split_cluster_count` | `1` by default. Set to `16` to train multiple centers. |
 | `use_reorder` | Should be `true` so candidates are ranked with the `x+y` distance. |
 
 The constraints are:
@@ -86,6 +87,18 @@ routed to MCI, also set `use_mci: true` and `mci_use_memory_quantization: true`.
 With `enable_reorder: false`, both return x-bit scores. An explicitly selected
 exact brute-force scan uses its configured full-precision storage.
 
+## Multi-center encoding
+
+For float32 L2 data without PCA reduction, add `"rabitq_split_cluster_count": 16`
+to the Split build parameters in `index_param`. Training uses k-means++ initialization
+for up to 16 centers. With fewer training vectors the model repeats the available
+centers. Each vector uses the residual from its nearest center. The center ID adds
+four bytes including padding to the x-bit record. The y-bit record keeps its size.
+
+The index saves the centers and shared rotation. Use the same center count
+when loading. Existing single-center snapshots work with the default setting.
+Changing the count requires rebuilding from the original vectors. `Tune()` cannot change it.
+
 ## Incremental Add
 
 In 1.0, split RaBitQ supports incremental `Add()` with `store_raw_vector: false`.
@@ -113,12 +126,22 @@ continue to use the packed records. The cache grows on demand, using roughly one
 byte per encoded dimension per point plus metadata. It is excluded from snapshots,
 starts empty on reload and is released by `SetImmutable()`.
 
+## Updates, removals and recovery
+
+- Updating a vector refreshes its center ID, both code parts and any separately stored raw vector.
+- Physical removal requires `support_force_remove`. Graph repair uses raw vectors when
+  available. Otherwise it computes pairwise distances from the full `x+y` codes,
+  taking each vector's center into account.
+- Upgrade readers before writing non-MCI snapshots with marked deletions. If an older
+  snapshot omitted deletion marks, replay deletions or rebuild from live rows before
+  serving queries. See [filtered search](../advanced/filtered_search.md).
+
 ## Search pipeline
 
 The split search path has four stages:
 
-1. The query is transformed and normalized once. For supported filter widths,
-   a byte lookup table is also built once per query.
+1. Rotate the query once. Normalize it relative to each center. Each candidate
+   selects its own center for both the lower bound and full distance.
 2. Graph traversal reads only the filter record. It computes an x-bit distance
    estimate and a conservative lower bound for each visited vector.
 3. Reorder discards candidates whose lower bound cannot enter the result set.
@@ -187,6 +210,7 @@ optional MRQ residual norm
 optional raw norm for IP/cosine
 lower-bound error
 filter approximation error
+center ID and padding for multi-center encoding
 ```
 
 For one vector, its plane payload is:
@@ -262,9 +286,13 @@ traversal estimate, while the final ranking uses the `x+y` distance.
 
 ## Query lookup table and SIMD
 
-For `x = 2` and `x = 3`, the query computer builds a FastScan-style byte
-lookup table. Each table row corresponds to eight query coordinates and has
-256 entries:
+Multi-center queries use the residuals directly. For `x = 4`, AVX2 and AVX-512
+kernels compute the centered inner product from four bit planes. Four candidates
+with the same center can share a batch kernel. Mixed batches score each candidate
+separately with its own center's query residual. A scalar fallback is available.
+
+For `x = 2` and `x = 3`, single-center queries build a byte lookup table.
+Each table row corresponds to eight query coordinates and has 256 entries.
 
 ```text
 LUT[block][byte_value]
@@ -286,7 +314,7 @@ portable fallback. The relevant entry points are:
 An x-bit width outside the specialized set remains supported through the
 generic bit-plane computation path.
 
-## Reorder scans only y supplement bits
+## Reusing filter distances during reorder
 
 The full unsigned code satisfies:
 
@@ -296,8 +324,8 @@ sum_i q_i * u_i
       + sum_i q_i * s_i
 ```
 
-For L2 with an x-bit lookup filter, HGraph passes the previously computed
-filter distance to reorder as a hint. `ComputeDistWithSplitCodeAndFilterDist`
+For L2 with `x = 2` or `x = 3`, both single-center and multi-center indexes can pass
+the filter distance to reorder as a hint. `ComputeDistWithSplitCodeAndFilterDist`
 recovers the first term from that hint and computes only the second term from
 the y supplement planes:
 
@@ -306,9 +334,9 @@ full contribution = shifted filter contribution + supplement contribution
 ```
 
 Thus a `3+5` index reuses the 3-bit filter result and scans only 5 new bit
-planes for each reordered candidate. If the hint is unavailable or cannot be
-used, the code falls back to `ComputeDistWithSplitCode`, which computes the
-same final distance directly from both split records.
+planes for each reordered candidate. For `x = 4` (including `4+4`) and any other
+case without a usable hint, `ComputeDistWithSplitCode` computes the full
+distance directly from both split records.
 
 ## Memory, disk, and hybrid IO
 
@@ -394,8 +422,9 @@ search-time `hgraph.rabitq_error_rate` does not.
 
 Use `ExportModel()` to create empty shards and an empty destination from the same
 trained Split index. Populate each shard and supply a label map for every
-`MergeUnit`. Matching bit counts alone cannot guarantee that two trained models
-use the same centroid and rotation.
+`MergeUnit`. Mapped labels must be unique across shards and must not collide with
+existing destination labels. Even with matching bit counts, two trained models
+can use different centers and rotations.
 
 Split merge copies codes, labels and graph edges in physical row order. It
 requires compatible HGraph layouts and dense rows. A separate raw vector store,
@@ -406,8 +435,7 @@ configurations, build the destination from the live input rows instead.
 ## Operational notes
 
 - Split storage is currently an HGraph feature and requires fp32 query codes.
-- `l2`, `ip`, and `cosine` are supported. The filter-hint reorder shortcut is
-  currently specialized for L2.
+- Single-center indexes support `l2`, `ip`, and `cosine`. Multi-center indexes require `l2`.
 - Keep `use_reorder: true` unless x-bit traversal accuracy alone has been
   validated for the dataset.
 - Changing x, y, metric, or transform parameters requires rebuilding the

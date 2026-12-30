@@ -590,6 +590,25 @@ RaBitQFloatTwoBitCenteredIPBatch4(const float* vector,
 }
 
 float
+RaBitQFloatFourBitCenteredIP(const float* vector, const uint8_t* bits, uint64_t dim) {
+    return simd::RaBitQFloatFourBitCenteredTail(vector, bits, dim, 0);
+}
+
+void
+RaBitQFloatFourBitCenteredIPBatch4(const float* vector,
+                                   const uint8_t* bits1,
+                                   const uint8_t* bits2,
+                                   const uint8_t* bits3,
+                                   const uint8_t* bits4,
+                                   uint64_t dim,
+                                   float* results) {
+    results[0] = RaBitQFloatFourBitCenteredIP(vector, bits1, dim);
+    results[1] = RaBitQFloatFourBitCenteredIP(vector, bits2, dim);
+    results[2] = RaBitQFloatFourBitCenteredIP(vector, bits3, dim);
+    results[3] = RaBitQFloatFourBitCenteredIP(vector, bits4, dim);
+}
+
+float
 RaBitQFloatThreeBitCenteredIP(const float* vector, const uint8_t* bits, uint64_t dim) {
     if (dim == 0) {
         return 0.0F;

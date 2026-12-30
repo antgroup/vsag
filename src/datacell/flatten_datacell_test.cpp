@@ -509,6 +509,48 @@ TEST_CASE("RaBitQSplitDataCell serialize and methods", "[ut][RaBitQSplitDataCell
     }
 }
 
+TEST_CASE("RaBitQSplitDataCell multi-center merge and export",
+          "[ut][RaBitQSplitDataCell][multicenter]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 64;
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromString(R"({
+        "codes_type":"rabitq_split", "io_params":{"type":"memory_io"},
+        "quantization_params":{"type":"rabitq","rabitq_version":"split",
+            "rabitq_bits_per_dim_base":8,"rabitq_bits_per_dim_filter":3,
+            "rabitq_split_cluster_count":16}
+    })");
+    auto a = FlattenInterface::MakeInstance(param, common);
+    auto b = FlattenInterface::MakeInstance(param, common);
+    auto data = fixtures::generate_vectors(64, common.dim_);
+    a->Train(data.data(), 32);
+    b->Train(data.data() + 32 * common.dim_, 32);
+    a->BatchInsertVector(data.data(), 32);
+    REQUIRE_THROWS(a->MergeOther(b, 32));
+    REQUIRE(a->TotalCount() == 32);
+    a->ExportModel(b);
+    b->BatchInsertVector(data.data() + 32 * common.dim_, 32);
+    a->MergeOther(b, 32);
+    REQUIRE(a->TotalCount() == 64);
+    auto split = std::dynamic_pointer_cast<RaBitQSplitDataCellBase>(a);
+    REQUIRE(split != nullptr);
+    auto view = split->MakeScalarBuildView(37);
+    REQUIRE(view != nullptr);
+    REQUIRE(view->ComputePairVectors(37, 38) == a->ComputePairVectors(37, 38));
+    REQUIRE(view->ComputePairVectors(37, 38) > 0.0F);
+    auto query = data.data() + 37 * common.dim_;
+    InnerIdType ids[] = {37, 38};
+    float distances[2];
+    auto computer = a->FactoryComputer(query);
+    a->Query(distances, computer, ids, 2);
+    REQUIRE(distances[0] < distances[1]);
+    REQUIRE(a->UpdateVector(query, 38));
+    REQUIRE(view->ComputePairVectors(37, 38) == 0.0F);
+    a->Query(distances, computer, ids, 2);
+    REQUIRE(distances[0] == distances[1]);
+}
+
 TEST_CASE("RaBitQSplitDataCell IP metric", "[ut][RaBitQSplitDataCell]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     constexpr uint64_t dim = 64;

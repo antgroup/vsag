@@ -233,10 +233,12 @@ HGraph::force_remove_one(int64_t label) {
         this->find_new_entry_point();
     }
 
-    graph_force_remove_one(inner_id, basic_flatten_codes_, bottom_graph_);
+    const auto& repair_codes =
+        is_rabitq_split() and create_new_raw_vector_ ? raw_vector_ : basic_flatten_codes_;
+    graph_force_remove_one(inner_id, repair_codes, bottom_graph_);
 
     for (const auto& route_graph : route_graphs_) {
-        graph_force_remove_one(inner_id, basic_flatten_codes_, route_graph);
+        graph_force_remove_one(inner_id, repair_codes, route_graph);
     }
     InnerIdType swap_id = this->total_count_.load() - 1;
 

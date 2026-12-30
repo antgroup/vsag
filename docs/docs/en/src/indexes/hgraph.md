@@ -82,6 +82,7 @@ most users need; the exhaustive list is in [Index Parameters](../resources/index
 | `pipnn_build_quantization_type` | string | `"fp32"` | Internal precision used during CPU PiPNN batch graph construction: `"fp32"` (lossless default) or `"sq8_local"` (opt-in per-vector asymmetric 8-bit quantization accelerated by CPU SIMD; requires `dim <= 65535`, affects initial `Build` only). |
 | `use_reorder` | bool | `false` | Keep a high-precision copy and re-rank after the coarse search |
 | `precise_quantization_type` | string | `"fp32"` | Quantizer used for reordering (takes effect only with `use_reorder: true`) |
+| `rabitq_split_cluster_count` | int | `1` | Use `16` for multi-center Split (FP32, L2, no PCA). |
 | `base_pq_dim` | int | `1` | Number of PQ subspaces. When using `pq` / `pqfs`, set this explicitly instead of relying on the default. |
 | `build_thread_count` | int | `100` | Threads used to parallelise build |
 | `support_duplicate` | bool | `false` | Group duplicate vectors while retaining their individual labels |
@@ -109,6 +110,13 @@ serialization paths. The persistent base storage may use a supported quantizer s
 including RaBitQ with SQ8 reorder. Build cache (`ExportCache`/`ImportCache` with `source_id`) is supported for PiPNN builds except when duplicate grouping (`support_duplicate` / `duplicate_distance_threshold`) is active.
 The `pipnn_*` parameters in the table above tune this builder;
 `ef_construction` does not. The existing `alpha` parameter controls PiPNN's final robust pruning.
+
+After pruning, HGraph checks whether all representative vertices in the bottom graph
+can reach each other along directed edges. It connects separate strongly connected
+components within the degree bound, replacing edges if necessary. This also runs on
+cache-assisted builds. The check adds a graph traversal and temporary storage linear
+in the number of vertices. Reachability holds at build time. A finite `ef_search`
+can still limit recall. Rebuild existing snapshots to obtain the new connections.
 
 `build_thread_count` parallelizes vector preparation, partitioning, candidate generation, and
 final pruning. Keep `OPENBLAS_NUM_THREADS=1` when benchmarking so BLAS threads do not obscure

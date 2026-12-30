@@ -1689,7 +1689,11 @@ TEST_CASE("HGraph MCI can append split RaBitQ codes without raw vectors",
 
     SECTION("Single Add after reloading a partial index") {
         const bool scalar = GENERATE(false, true);
-        CAPTURE(scalar);
+        // Training has fewer than 16 rows. Keep all center IDs valid across reload
+        // and exercise both scalar-cache and packed-code distances during Add.
+        const int centers = GENERATE(1, 16);
+        CAPTURE(scalar, centers);
+        build["rabitq_split_cluster_count"].SetInt(centers);
         build["mci_rabitq_scalar_cache"].SetBool(scalar);
         const auto json = config.Dump();
         auto index = vsag::Factory::CreateIndex("hgraph", json).value();

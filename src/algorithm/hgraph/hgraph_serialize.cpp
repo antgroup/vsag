@@ -311,6 +311,12 @@ HGraph::serialize_basic_info() const {
 void
 HGraph::deserialize_basic_info(const JsonType& jsonify_basic_info) {
     logger::debug("jsonify_basic_info:\n{}", dump_basic_info_for_log(jsonify_basic_info));
+    if (is_rabitq_split() and
+        (jsonify_basic_info["dim"].GetInt() != dim_ or
+         (jsonify_basic_info.Contains("metric") and
+          jsonify_basic_info["metric"].GetInt() != static_cast<int64_t>(metric_)))) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT, "incompatible Split dimension or metric");
+    }
     FROM_JSON(jsonify_basic_info, use_reorder, Bool);
     this->reorder_by_base_ = false;
     FROM_JSON(jsonify_basic_info, reorder_by_base, Bool);

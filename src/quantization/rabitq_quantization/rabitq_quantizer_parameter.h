@@ -60,6 +60,7 @@ public:
     uint64_t num_bits_per_dim_filter_{DEFAULT_RABITQ_BITS_PER_DIM_FILTER};
     std::string rabitq_version_{DEFAULT_RABITQ_VERSION};
     float rabitq_error_rate_{DEFAULT_RABITQ_ERROR_RATE};
+    uint64_t split_cluster_count_{1};
     bool use_fht_{false};
     bool fast_encode_rabitq_{DEFAULT_FAST_ENCODE_RABITQ};
     uint64_t fast_encode_rabitq_rounds_{DEFAULT_FAST_ENCODE_RABITQ_ROUNDS};

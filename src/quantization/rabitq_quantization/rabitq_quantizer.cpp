@@ -23,6 +23,7 @@
 #include <queue>
 #include <utility>
 
+#include "impl/cluster/kmeans_cluster.h"
 #include "impl/transform/transformer_headers.h"
 #include "quantization/caq_encoder.h"
 #include "simd/fp32_simd.h"
@@ -30,6 +31,7 @@
 #include "simd/rabitq_simd.h"
 #include "typing.h"
 #include "utils/byte_buffer.h"
+#include "utils/float_utils.h"
 #include "utils/util_functions.h"
 
 namespace vsag {
@@ -75,7 +77,8 @@ RaBitQuantizer<metric>::RaBitQuantizer(int dim,
                                        float rabitq_error_rate,
                                        uint64_t num_bits_per_dim_filter,
                                        bool fast_encode_rabitq,
-                                       uint64_t fast_encode_rabitq_rounds)
+                                       uint64_t fast_encode_rabitq_rounds,
+                                       uint64_t split_cluster_count)
     : Quantizer<RaBitQuantizer<metric>>(dim, allocator) {
     // dim
     use_mrq_ = use_mrq;
@@ -106,8 +109,16 @@ RaBitQuantizer<metric>::RaBitQuantizer(int dim,
                             "rabitq_bits_per_dim_filter must be in [1, rabitq_bits_per_dim_base]");
     }
 
-    // centroid
-    centroid_.resize(this->dim_, 0);
+    cluster_count_ = split_cluster_count;
+    if (cluster_count_ != 1 and
+        (cluster_count_ != 16 or metric != MetricType::METRIC_TYPE_L2SQR or
+         not RaBitQuantizerParameter::IsSplitVersion(rabitq_version) or
+         num_bits_per_dim_query_ != 32 or num_bits_per_dim_filter_ >= num_bits_per_dim_base_ or
+         pca_dim_ != original_dim_)) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT,
+                            "16 centers require L2 RaBitQ Split without PCA reduction");
+    }
+    centroid_.resize(cluster_count_ * this->dim_, 0);
 
     // random orthogonal matrix
     use_fht_ = use_fht;
@@ -219,6 +230,10 @@ RaBitQuantizer<metric>::RaBitQuantizer(int dim,
         offset_one_bit_error_ = this->code_size_;
         this->code_size_ += ((sizeof(error_type) + align_size - 1) / align_size) * align_size;
     }
+    code_without_cluster_ = this->code_size_;
+    this->code_size_ += ClusterFieldSize();
+    query_stride_ = this->query_code_size_;
+    this->query_code_size_ *= cluster_count_;
 }
 
 template <MetricType metric>
@@ -235,13 +250,34 @@ RaBitQuantizer<metric>::RaBitQuantizer(const RaBitQuantizerParamPtr& param,
                              param->rabitq_error_rate_,
                              param->num_bits_per_dim_filter_,
                              param->fast_encode_rabitq_,
-                             param->fast_encode_rabitq_rounds_){};
+                             param->fast_encode_rabitq_rounds_,
+                             param->split_cluster_count_) {
+    if (IsMultiCenter()) {
+        training_pool_ = common_param.thread_pool_;
+    }
+}
 
 template <MetricType metric>
 RaBitQuantizer<metric>::RaBitQuantizer(const QuantizerParamPtr& param,
                                        const IndexCommonParam& common_param)
     : RaBitQuantizer<metric>(std::dynamic_pointer_cast<RaBitQuantizerParameter>(param),
                              common_param){};
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::TrainCenters(const float* data, uint64_t count) {
+    const auto dim = this->dim_;
+    if (not std::all_of(data, data + count * dim, IsFiniteFloatBits)) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT, "non-finite RaBitQ training data");
+    }
+    const auto k = static_cast<uint32_t>(std::min(cluster_count_, count));
+    KMeansCluster trainer(static_cast<int32_t>(dim), this->allocator_, training_pool_);
+    trainer.Run(k, data, count);
+    rom_->Train(data, count);
+    for (uint64_t i = 0; i < cluster_count_; ++i) {
+        rom_->Transform(trainer.k_centroids_ + (i % k) * dim, centroid_.data() + i * dim);
+    }
+}
 
 template <MetricType metric>
 bool
@@ -253,9 +289,9 @@ RaBitQuantizer<metric>::UsesPcaNorms() const {
 template <MetricType metric>
 bool
 RaBitQuantizer<metric>::UsesVersionedNorms() const {
-    // Split and reduced PCA IP/cosine models both reconstruct scores from
-    // residual lengths. A unit substitute can overwhelm a small projected norm.
-    return SupportSplitCodeStorage() or UsesPcaNorms();
+    // Multi-center Split has always stored true residual lengths. Keep its
+    // existing centroid-first format, including across a load and save.
+    return (SupportSplitCodeStorage() and not IsMultiCenter()) or UsesPcaNorms();
 }
 
 template <MetricType metric>
@@ -300,6 +336,14 @@ RaBitQuantizer<metric>::TrainImpl(const float* data, uint64_t count) {
 
     // Only training a new model can change the convention of stored codes.
     legacy_norms_ = false;
+
+    if (IsMultiCenter()) {
+        TrainCenters(data, count);
+        this->is_trained_ = true;
+        return true;
+    }
+
+    // pca
     if (pca_dim_ != this->original_dim_) {
         pca_->Train(data, count);
         RefreshPcaOrigin();
@@ -676,6 +720,26 @@ RaBitQuantizer<metric>::EncodeExtendRaBitQ(const float* o_prime,
     }
 }
 
+// NormalizeWithCentroid substitutes norm 1 for tiny residuals. In a small
+// training set the vector can equal its center, so preserve the actual norm.
+static float
+normalize_cluster_residual(const float* data, const float* center, float* out, uint64_t dim) {
+    for (uint64_t i = 0; i < dim; ++i) {
+        out[i] = data[i] - center[i];
+    }
+    const float norm = std::sqrt(FP32ComputeIP(out, out, dim));
+    if (not IsFiniteFloatBits(norm)) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid RaBitQ residual");
+    }
+    if (norm > 0.0F) {
+        const float scale = 1.0F / norm;
+        for (uint64_t i = 0; i < dim; ++i) {
+            out[i] *= scale;
+        }
+    }
+    return norm;
+}
+
 template <MetricType metric>
 void
 RaBitQuantizer<metric>::FastEncodeRaBitQ(const float* o_prime, uint8_t* code, float& y_norm) const {
@@ -708,12 +772,31 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
     // 2. random projection
     rom_->Transform(pca_data.data(), transformed_data.data());
 
-    // 3. normalize
-    norm_type norm = normalize_rabitq_residual(transformed_data.data(),
-                                               centroid_.data(),
-                                               normed_data.data(),
-                                               this->dim_,
-                                               UsesVersionedNorms() and not legacy_norms_);
+    // The shared orthogonal transform preserves nearest-center assignment.
+    const float* center = centroid_.data();
+    if (IsMultiCenter()) {
+        float best = std::numeric_limits<float>::infinity();
+        for (uint64_t i = 0; i < cluster_count_; ++i) {
+            const float* candidate = centroid_.data() + i * this->dim_;
+            const float dist = FP32ComputeL2Sqr(transformed_data.data(), candidate, this->dim_);
+            if (dist < best) {
+                best = dist;
+                center = candidate;
+                codes[code_without_cluster_] = static_cast<uint8_t>(i);
+            }
+        }
+        if (not IsFiniteFloatBits(best)) {
+            throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid RaBitQ center distance");
+        }
+    }
+    const norm_type norm =
+        IsMultiCenter() ? normalize_cluster_residual(
+                              transformed_data.data(), center, normed_data.data(), this->dim_)
+                        : normalize_rabitq_residual(transformed_data.data(),
+                                                    center,
+                                                    normed_data.data(),
+                                                    this->dim_,
+                                                    UsesVersionedNorms() and not legacy_norms_);
 
     if (num_bits_per_dim_base_ != 1) {
         float norm_code = 0;
@@ -767,7 +850,8 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
         *(norm_type*)(codes + offset_norm_) = norm;
         *(error_type*)(codes + offset_error_) = error;
         if (SupportSplitCodeStorage()) {
-            one_bit_error = std::fabs(one_bit_error);
+            // With zero residual the cross term and its uncertainty are both zero.
+            one_bit_error = norm == 0.0F ? 1.0F : std::fabs(one_bit_error);
             const float safe_one_bit_error = std::clamp(one_bit_error, 1e-5F, 1.0F);
             error_type low_bound_error =
                 std::sqrt(std::max(0.0F, 1.0F - safe_one_bit_error * safe_one_bit_error) /
@@ -855,8 +939,9 @@ RaBitQuantizer<metric>::DecodeOneImpl(const uint8_t* codes, float* data) {
     // 3. inverse normalize
     norm_type norm = 0;
     memcpy(&norm, codes + offset_norm_, sizeof(norm));
+    const auto* center = centroid_.data() + ClusterId(codes, this->code_size_) * this->dim_;
     InverseNormalizeWithCentroid(
-        normed_data.data(), centroid_.data(), transformed_data.data(), this->dim_, norm);
+        normed_data.data(), center, transformed_data.data(), this->dim_, norm);
     // 4. inverse random projection
     // Note that the value may be much different between original since inv_sqrt_d is small
     rom_->InverseTransform(transformed_data.data(), data);
@@ -965,15 +1050,18 @@ RaBitQuantizer<metric>::AlignCodeField(uint64_t size) const {
 template <MetricType metric>
 bool
 RaBitQuantizer<metric>::HasFilterQueryLookupTable() const {
-    return SupportSplitCodeStorage() && (FilterBits() == 2 or FilterBits() == 3) &&
-           num_bits_per_dim_query_ == 32;
+    // Avoid a 256-entry table per byte per center. Multi-center queries use
+    // the centered SIMD filter kernels and the split-plane full scorer.
+    return not IsMultiCenter() && SupportSplitCodeStorage() &&
+           (FilterBits() == 2 or FilterBits() == 3) && num_bits_per_dim_query_ == 32;
 }
 
 template <MetricType metric>
 bool
 RaBitQuantizer<metric>::UseCenteredPcaSplit() const {
-    // Only 2/3-bit filters mix scalar encoding, centered SIMD and lookup sums.
-    return UsesPcaNorms() and not legacy_norms_ and HasFilterQueryLookupTable();
+    // Four-bit filters also use centered SIMD, but do not use the query lookup table.
+    return UsesPcaNorms() and not legacy_norms_ and SupportSplitCodeStorage() and
+           FilterBits() >= 2 and FilterBits() <= 4;
 }
 
 template <MetricType metric>
@@ -985,8 +1073,14 @@ RaBitQuantizer<metric>::CenteredSplitProjection(const float* query,
     if (code_norm <= 0.0F) {
         return 0.0F;
     }
-    const float high = FilterBits() == 2 ? RaBitQFloatTwoBitCenteredIP(query, filter, this->dim_)
-                                         : RaBitQFloatThreeBitCenteredIP(query, filter, this->dim_);
+    float high;
+    if (FilterBits() == 2) {
+        high = RaBitQFloatTwoBitCenteredIP(query, filter, this->dim_);
+    } else if (FilterBits() == 3) {
+        high = RaBitQFloatThreeBitCenteredIP(query, filter, this->dim_);
+    } else {
+        high = RaBitQFloatFourBitCenteredIP(query, filter, this->dim_);
+    }
     if (supplement == nullptr) {
         return high / code_norm;
     }
@@ -1057,7 +1151,8 @@ RaBitQuantizer<metric>::CanMergeSplitCodes(const RaBitQuantizer& other) const {
         not other.SupportSplitCodeStorage() or original_dim_ != other.original_dim_ or
         pca_dim_ != other.pca_dim_ or use_mrq_ != other.use_mrq_ or use_fht_ != other.use_fht_ or
         FilterBits() != other.FilterBits() or ReorderBits() != other.ReorderBits() or
-        legacy_norms_ != other.legacy_norms_ or centroid_ != other.centroid_) {
+        cluster_count_ != other.cluster_count_ or legacy_norms_ != other.legacy_norms_ or
+        centroid_ != other.centroid_) {
         return false;
     }
 
@@ -1163,7 +1258,8 @@ RaBitQuantizer<metric>::OneBitRecordOneBitErrorOffset() const {
 template <MetricType metric>
 uint64_t
 RaBitQuantizer<metric>::OneBitRecordSize() const {
-    return OneBitRecordOneBitErrorOffset() + AlignCodeField(sizeof(error_type));
+    return OneBitRecordOneBitErrorOffset() + AlignCodeField(sizeof(error_type)) +
+           ClusterFieldSize();
 }
 
 template <MetricType metric>
@@ -1181,7 +1277,7 @@ RaBitQuantizer<metric>::GetSupplementCodeSize() const {
     if (not SupportSplitCodeStorage()) {
         return 0;
     }
-    return SupplementMetaOffset() + (this->code_size_ - CodeMetaOffset());
+    return SupplementMetaOffset() + (code_without_cluster_ - CodeMetaOffset());
 }
 
 template <MetricType metric>
@@ -1195,6 +1291,9 @@ RaBitQuantizer<metric>::SplitCode(const uint8_t* full_code,
 
     memset(one_bit_code, 0, GetOneBitCodeSize());
     memset(supplement_code, 0, GetSupplementCodeSize());
+    if (IsMultiCenter()) {
+        one_bit_code[OneBitRecordSize() - ClusterFieldSize()] = full_code[code_without_cluster_];
+    }
 
     const auto filter_planes_size = FilterPlanesSize();
     memcpy(one_bit_code, full_code + offset_code_, filter_planes_size);
@@ -1224,7 +1323,7 @@ RaBitQuantizer<metric>::SplitCode(const uint8_t* full_code,
     memcpy(supplement_code, full_code + offset_code_ + filter_planes_size, SupplementPlanesSize());
     memcpy(supplement_code + SupplementMetaOffset(),
            full_code + CodeMetaOffset(),
-           this->code_size_ - CodeMetaOffset());
+           code_without_cluster_ - CodeMetaOffset());
 }
 
 template <MetricType metric>
@@ -1237,13 +1336,37 @@ RaBitQuantizer<metric>::MergeSplitCode(const uint8_t* one_bit_code,
     }
 
     memset(full_code, 0, this->code_size_);
+    if (IsMultiCenter()) {
+        full_code[code_without_cluster_] = one_bit_code[OneBitRecordSize() - ClusterFieldSize()];
+    }
 
     const auto filter_planes_size = FilterPlanesSize();
     memcpy(full_code + offset_code_, one_bit_code, filter_planes_size);
     memcpy(full_code + offset_code_ + filter_planes_size, supplement_code, SupplementPlanesSize());
     memcpy(full_code + CodeMetaOffset(),
            supplement_code + SupplementMetaOffset(),
-           this->code_size_ - CodeMetaOffset());
+           code_without_cluster_ - CodeMetaOffset());
+}
+
+template <MetricType metric>
+uint64_t
+RaBitQuantizer<metric>::ClusterId(const uint8_t* code, uint64_t code_size) const {
+    if (not IsMultiCenter()) {
+        return 0;
+    }
+    const uint8_t id = code[code_size - ClusterFieldSize()];
+    if (id >= cluster_count_) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid RaBitQ center ID");
+    }
+    return id;
+}
+
+template <MetricType metric>
+const uint8_t*
+RaBitQuantizer<metric>::SelectQuery(const uint8_t* query,
+                                    const uint8_t* code,
+                                    uint64_t code_size) const {
+    return query + ClusterId(code, code_size) * query_stride_;
 }
 
 template <MetricType metric>
@@ -1261,7 +1384,7 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
         return false;
     }
 
-    const auto* query = computer.buf_;
+    const auto* query = SelectQuery(computer.buf_, one_bit_code, OneBitRecordSize());
     const error_type one_bit_error =
         std::fabs(*((error_type*)(one_bit_code + OneBitRecordOneBitErrorOffset())));
     const bool has_correction = one_bit_error > 1e-5F;
@@ -1279,7 +1402,7 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
         sum_type query_raw_sum = *((sum_type*)(query + query_offset_sum_));
         memcpy(
             &base_norm_code, one_bit_code + OneBitRecordNormCodeOffset(), sizeof(base_norm_code));
-        if (FilterBits() == 2 or FilterBits() == 3) {
+        if (FilterBits() >= 2 and FilterBits() <= 4) {
             filter_ip_estimate = CenteredSplitProjection(
                 reinterpret_cast<const float*>(query), one_bit_code, nullptr, base_norm_code);
         } else {
@@ -1382,8 +1505,13 @@ RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
         return;
     }
 
-    if (FilterBits() != 1 and FilterBits() != 2 and FilterBits() != 3 and
-        not HasFilterQueryLookupTable()) {
+    const auto* query = SelectQuery(computer.buf_, one_bit_code1, OneBitRecordSize());
+    const bool mixed_centers =
+        IsMultiCenter() and
+        (SelectQuery(computer.buf_, one_bit_code2, OneBitRecordSize()) != query or
+         SelectQuery(computer.buf_, one_bit_code3, OneBitRecordSize()) != query or
+         SelectQuery(computer.buf_, one_bit_code4, OneBitRecordSize()) != query);
+    if (mixed_centers or (FilterBits() > 4 and not HasFilterQueryLookupTable())) {
         computed1 = this->ComputeDistWithOneBitLowerBound(
             computer, one_bit_code1, &dist1, lower_bound1, runtime_rabitq_error_rate);
         computed2 = this->ComputeDistWithOneBitLowerBound(
@@ -1395,7 +1523,6 @@ RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
         return;
     }
 
-    const auto* query = computer.buf_;
     const auto* query_data = reinterpret_cast<const float*>(query);
     const norm_type query_norm = *((norm_type*)(query + query_offset_norm_));
     const norm_type query_mrq_norm_sqr = pca_dim_ != this->original_dim_ and use_mrq_
@@ -1438,6 +1565,15 @@ RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
                                             one_bit_code4,
                                             this->dim_,
                                             filter_ip_values);
+        filter_ip_values_are_centered = true;
+    } else if (FilterBits() == 4) {
+        RaBitQFloatFourBitCenteredIPBatch4(query_data,
+                                           one_bit_code1,
+                                           one_bit_code2,
+                                           one_bit_code3,
+                                           one_bit_code4,
+                                           this->dim_,
+                                           filter_ip_values);
         filter_ip_values_are_centered = true;
     } else {
         RaBitQFloatMultiBitIPBatch4ByLookup(
@@ -1530,7 +1666,7 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& compu
         return false;
     }
 
-    const auto* query = computer.buf_;
+    const auto* query = SelectQuery(computer.buf_, one_bit_code, OneBitRecordSize());
     const auto* split_meta = supplement_code + SupplementMetaOffset();
     const auto code_meta_offset = CodeMetaOffset();
     auto meta_field = [split_meta, code_meta_offset](uint64_t offset) {
@@ -1617,12 +1753,12 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCodeAndFilterDist(Computer<RaBitQuan
         return false;
     }
 
-    if (not SupportSplitCodeStorage() or FilterBits() <= 1 or not HasFilterQueryLookupTable() or
+    if (not SupportSplitCodeStorage() or (FilterBits() != 2 and FilterBits() != 3) or
         not std::isfinite(filter_dist)) {
         return false;
     }
 
-    const auto* query = computer.buf_;
+    const auto* query = SelectQuery(computer.buf_, one_bit_code, OneBitRecordSize());
     const auto* split_meta = supplement_code + SupplementMetaOffset();
     const auto code_meta_offset = CodeMetaOffset();
     auto meta_field = [split_meta, code_meta_offset](uint64_t offset) {
@@ -1697,6 +1833,7 @@ template <MetricType metric>
 float
 RaBitQuantizer<metric>::ComputeQueryBaseImpl(const uint8_t* query_codes,
                                              const uint8_t* base_codes) const {
+    query_codes = SelectQuery(query_codes, base_codes, this->code_size_);
     // codes1 -> query (fp32, sq8, sq4...) + norm
     // codes2 -> base  (binary) + norm + error
     float ip_bq_estimate = 0;
@@ -1836,12 +1973,6 @@ RaBitQuantizer<metric>::ComputeScalarCodesDistance(const uint8_t* scalar_code1,
                                                    uint64_t code_sum1,
                                                    const uint8_t* scalar_code2,
                                                    uint64_t code_sum2) const {
-    const uint64_t raw_dot = RaBitQCodeCodeIP(scalar_code1, scalar_code2, this->dim_);
-    const auto max_code = static_cast<double>((1U << num_bits_per_dim_base_) - 1U);
-    const double centered_dot = static_cast<double>(raw_dot) -
-                                0.5 * max_code * static_cast<double>(code_sum1 + code_sum2) +
-                                0.25 * static_cast<double>(this->dim_) * max_code * max_code;
-
     const auto* metadata1 = scalar_code1 + this->dim_;
     const auto* metadata2 = scalar_code2 + this->dim_;
     auto metadata_field = [&](const uint8_t* metadata, uint64_t full_code_offset) {
@@ -1856,6 +1987,37 @@ RaBitQuantizer<metric>::ComputeScalarCodesDistance(const uint8_t* scalar_code1,
         memcpy(&norm_code1, metadata_field(metadata1, offset_norm_code_), sizeof(norm_code1));
         memcpy(&norm_code2, metadata_field(metadata2, offset_norm_code_), sizeof(norm_code2));
     }
+    norm_type norm1 = 0;
+    norm_type norm2 = 0;
+    memcpy(&norm1, metadata_field(metadata1, offset_norm_), sizeof(norm1));
+    memcpy(&norm2, metadata_field(metadata2, offset_norm_), sizeof(norm2));
+
+    if (IsMultiCenter()) {
+        // The scalar build cache preserves the full metadata, including the center ID.
+        // Compare both rows in the shared rotated space. Residuals alone are relative
+        // to different origins and cannot be compared by an integer dot product.
+        const auto width = GetScalarCodeSize();
+        const auto* c1 = centroid_.data() + ClusterId(scalar_code1, width) * this->dim_;
+        const auto* c2 = centroid_.data() + ClusterId(scalar_code2, width) * this->dim_;
+        const float scale1 = norm_code1 > 0.0F ? norm1 / norm_code1 : 0.0F;
+        const float scale2 = norm_code2 > 0.0F ? norm2 / norm_code2 : 0.0F;
+        const float mid = 0.5F * static_cast<float>((1U << num_bits_per_dim_base_) - 1U);
+        float distance = 0.0F;
+        for (uint64_t d = 0; d < this->dim_; ++d) {
+            const float x = (static_cast<float>(scalar_code1[d]) - mid) * scale1;
+            const float y = (static_cast<float>(scalar_code2[d]) - mid) * scale2;
+            const float delta = (c1[d] - c2[d]) + (x - y);
+            distance += delta * delta;
+        }
+        return distance;
+    }
+
+    const uint64_t raw_dot = RaBitQCodeCodeIP(scalar_code1, scalar_code2, this->dim_);
+    const auto max_code = static_cast<double>((1U << num_bits_per_dim_base_) - 1U);
+    const double centered_dot = static_cast<double>(raw_dot) -
+                                0.5 * max_code * static_cast<double>(code_sum1 + code_sum2) +
+                                0.25 * static_cast<double>(this->dim_) * max_code * max_code;
+
     float code_ip = 0.0F;
     if (norm_code1 > 0.0F and norm_code2 > 0.0F) {
         code_ip = std::clamp(
@@ -1864,10 +2026,6 @@ RaBitQuantizer<metric>::ComputeScalarCodesDistance(const uint8_t* scalar_code1,
             1.0F);
     }
 
-    norm_type norm1 = 0;
-    norm_type norm2 = 0;
-    memcpy(&norm1, metadata_field(metadata1, offset_norm_), sizeof(norm1));
-    memcpy(&norm2, metadata_field(metadata2, offset_norm_), sizeof(norm2));
     norm_type mrq_norm1 = 0;
     norm_type mrq_norm2 = 0;
     if (pca_dim_ != original_dim_ and use_mrq_) {
@@ -2085,6 +2243,24 @@ RaBitQuantizer<metric>::ProcessQueryImpl(const float* query,
         // 2. random projection
         rom_->Transform(pca_data.data(), transformed_data.data());
 
+        if (IsMultiCenter()) {
+            for (uint64_t i = 0; i < cluster_count_; ++i) {
+                auto* record = computer.buf_ + i * query_stride_;
+                auto* residual = reinterpret_cast<float*>(record);
+                const float norm = normalize_cluster_residual(transformed_data.data(),
+                                                              centroid_.data() + i * this->dim_,
+                                                              residual,
+                                                              this->dim_);
+                float sum = 0.0F;
+                for (uint64_t j = 0; j < this->dim_; ++j) {
+                    sum += residual[j];
+                }
+                memcpy(record + query_offset_sum_, &sum, sizeof(sum));
+                memcpy(record + query_offset_norm_, &norm, sizeof(norm));
+            }
+            return;
+        }
+
         // 3. norm
         float query_norm = normalize_rabitq_residual(transformed_data.data(),
                                                      centroid_.data(),
@@ -2198,8 +2374,9 @@ RaBitQuantizer<metric>::DeserializeImpl(StreamReader& reader) {
         }
         StreamReader::ReadObj(reader, size);
     }
-    if (size != centroid_.size() or size != this->dim_) {
-        throw VsagException(ErrorType::INVALID_BINARY, "invalid RaBitQ centroid length");
+    if (this->dim_ != pca_dim_ or size != centroid_.size() or size != cluster_count_ * this->dim_ or
+        this->code_size_ != code_without_cluster_ + ClusterFieldSize()) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT, "incompatible RaBitQ model layout");
     }
     reader.Read(reinterpret_cast<char*>(centroid_.data()), size * sizeof(float));
     legacy_norms_ = UsesVersionedNorms() and this->is_trained_ and not versioned;

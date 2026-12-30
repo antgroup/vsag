@@ -25,6 +25,10 @@ namespace {
 
 void
 map_rabitq_split_param(const JsonType& external_json, JsonType& inner_json) {
+    if (external_json.Contains(RABITQ_SPLIT_CLUSTER_COUNT)) {
+        CHECK_ARGUMENT(external_json.Contains(RABITQ_BITS_PER_DIM_PRECISE),
+                       "rabitq_split_cluster_count requires RaBitQ Split");
+    }
     if (not external_json.Contains(RABITQ_BITS_PER_DIM_PRECISE)) {
         return;
     }
@@ -390,6 +394,14 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
                 PRECISE_CODES_KEY,
                 QUANTIZATION_PARAMS_KEY,
                 RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY,
+            },
+        },
+        {
+            RABITQ_SPLIT_CLUSTER_COUNT,
+            {
+                BASE_CODES_KEY,
+                QUANTIZATION_PARAMS_KEY,
+                RABITQ_SPLIT_CLUSTER_COUNT_KEY,
             },
         },
         {
@@ -759,6 +771,14 @@ ParamPtr
 HGraph::CheckAndMappingExternalParam(const JsonType& external_param,
                                      const IndexCommonParam& common_param) {
     auto inner_json = map_hgraph_param(external_param);
+    if (external_param.Contains(RABITQ_SPLIT_CLUSTER_COUNT) and
+        external_param[RABITQ_SPLIT_CLUSTER_COUNT].IsNumberInteger() and
+        external_param[RABITQ_SPLIT_CLUSTER_COUNT].GetInt() == 16) {
+        CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                       "multi-center RaBitQ Split requires L2");
+        CHECK_ARGUMENT(common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT,
+                       "multi-center RaBitQ Split requires float32");
+    }
     if (common_param.data_type_ == DataTypes::DATA_TYPE_SPARSE) {
         inner_json[BASE_CODES_KEY][CODES_TYPE_KEY].SetString(SPARSE_CODES);
         inner_json[PRECISE_CODES_KEY][CODES_TYPE_KEY].SetString(SPARSE_CODES);

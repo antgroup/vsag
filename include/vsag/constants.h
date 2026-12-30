@@ -189,6 +189,7 @@ extern const char* const RABITQ_BITS_PER_DIM_BASE;
 extern const char* const RABITQ_BITS_PER_DIM_PRECISE;
 extern const char* const RABITQ_BITS_PER_DIM_FILTER;
 extern const char* const RABITQ_ERROR_RATE;
+extern const char* const RABITQ_SPLIT_CLUSTER_COUNT;
 extern const char* const RABITQ_USE_FHT;
 extern const char* const FAST_ENCODE_RABITQ;
 extern const char* const FAST_ENCODE_RABITQ_ROUNDS;
