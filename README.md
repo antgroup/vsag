@@ -777,6 +777,13 @@ VSAG draws on the following works for graph construction, vector quantization, f
                 </a>
             </td>
             <td align="center">
+                <a href="https://github.com/vsag-jackie">
+                    <img src="https://avatars.githubusercontent.com/u/375107161?v=4" width="100" alt="vsag-jackie"/>
+                    <br />
+                    <sub><b>Jackie</b></sub>
+                </a>
+            </td>
+            <td align="center">
                 <a href="https://github.com/wellkilo">
                     <img src="https://avatars.githubusercontent.com/u/150929960?v=4" width="100" alt="wellkilo"/>
                     <br />
