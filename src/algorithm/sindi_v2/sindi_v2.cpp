@@ -82,6 +82,25 @@ constexpr const char* SINDI_V2_TERM_LAYOUT_KIND = "term";
 constexpr const char* SINDI_V2_SKELETON_TERM_LAYOUT_KIND = "skeleton_tail_v1";
 constexpr uint64_t TERM_ID_MAPPER_ENTRY_MEMORY_BYTES = 54;
 
+bool
+route_requires_full_term_scan(const SindiMetadataFilter& metadata_filter,
+                              const SindiMetadataSearchRoute& route,
+                              uint32_t window_size,
+                              int64_t min_window_id,
+                              int64_t max_window_id) {
+    SindiMetadataFilter::ApplyWindowRoute(route, window_size, min_window_id, max_window_id);
+    for (auto cur = min_window_id; cur <= max_window_id; ++cur) {
+        cur = metadata_filter.NextMatchingWindow(route, window_size, cur, max_window_id);
+        if (cur > max_window_id) {
+            break;
+        }
+        if (metadata_filter.RequiresFullTermScan(route, static_cast<uint32_t>(cur), window_size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 class BinaryReader : public Reader {
 public:
     explicit BinaryReader(Binary binary) : binary_(std::move(binary)) {
@@ -1023,6 +1042,13 @@ SINDIV2::knn_search(const DatasetPtr& query,
                        : create_filter_callback_limiter(serial_filter, filter_callback_remaining));
 
     SindiQueryContext query_context(search_allocator);
+    if (metadata_route.time_route.enabled
+            ? metadata_route.time_route.kind == SindiHostRouteKind::WINDOW
+            : metadata_route.host_route.kind == SindiHostRouteKind::WINDOW) {
+        auto [min_w, max_w] = this->get_min_max_window_id(inner_param.is_inner_id_allowed);
+        query_context.disable_tail_pruning = route_requires_full_term_scan(
+            metadata_filter_, metadata_route, window_size_, min_w, max_w);
+    }
     auto query_term_ids = collect_query_term_ids(computer, search_allocator);
     {
         QueryProfileTimer timer(execution.enabled ? &execution.prepare_ns : nullptr);
@@ -1708,6 +1734,13 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     const SparseVector* rerank_query = remap_term_ids_ && use_reorder_ ? &sparse_query : nullptr;
 
     SindiQueryContext query_context(search_allocator);
+    if (metadata_route.time_route.enabled
+            ? metadata_route.time_route.kind == SindiHostRouteKind::WINDOW
+            : metadata_route.host_route.kind == SindiHostRouteKind::WINDOW) {
+        auto [min_w, max_w] = this->get_min_max_window_id(inner_param.is_inner_id_allowed);
+        query_context.disable_tail_pruning = route_requires_full_term_scan(
+            metadata_filter_, metadata_route, window_size_, min_w, max_w);
+    }
     auto query_term_ids = collect_query_term_ids(computer, search_allocator);
     {
         QueryProfileTimer timer(execution.enabled ? &execution.prepare_ns : nullptr);

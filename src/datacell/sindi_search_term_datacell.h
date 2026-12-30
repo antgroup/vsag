@@ -171,6 +171,7 @@ struct SindiQueryContext {
     bool profile_work{false};
     uint64_t scanned_postings{0};
     mutable SparseEvaluationTracker candidate_tracker;
+    bool disable_tail_pruning{false};
     std::shared_ptr<void> custom_query_state;
 };
 

@@ -26,6 +26,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "algorithm/sindi_metadata_filter.h"
+#include "algorithm/sindi_v2/sindi_v2.h"
 #include "algorithm/sindi_v2/sindi_v2_parameter.h"
 #include "impl/allocator/safe_allocator.h"
 #include "index_common_param.h"
@@ -416,7 +418,8 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
     std::vector<uint16_t> skel_ids2 = {1};  // valid (< 10)
     std::vector<uint8_t> skel_vals2 = {200};
     std::vector<uint32_t> first_group2 = {0, 1, 1};
-    std::vector<TailPageGroup> groups2 = {{0, 9, 150, 1}};  // 6B header + 1 posting (3B) = 9B
+    // 6B header + 1 posting (3B) + 1B alignment pad = 10B
+    std::vector<TailPageGroup> groups2 = {{0, 10, 150, 1}};
     std::vector<uint8_t> tail_page(4096, 0);
     const uint32_t win0 = 0;
     const uint16_t cnt1 = 1;
@@ -497,7 +500,7 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
         std::memcpy(page.data() + 4, &c1, 2);
         std::memcpy(page.data() + 6, &dup_lid, 2);
         page[8] = 100;
-        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 9, 100, 1}}, page);
+        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 10, 100, 1}}, page);
         load_with_buffer(s, "duplicate");
     }
 
@@ -518,7 +521,7 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
         std::memcpy(page.data() + 4, &c1, 2);
         std::memcpy(page.data() + 6, &lid, 2);
         page[8] = 100;
-        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 9, 100, 1}}, page);
+        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 10, 100, 1}}, page);
         load_with_buffer(s, "corrupted");
     }
 
@@ -529,7 +532,7 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
         const uint16_t big_cnt = 5;
         std::memcpy(page.data(), &w0, 4);
         std::memcpy(page.data() + 4, &big_cnt, 2);
-        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 9, 100, 1}}, page);
+        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 10, 100, 1}}, page);
         load_with_buffer(s, "corrupted");
     }
 
@@ -543,7 +546,7 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
         std::memcpy(page.data() + 4, &c1, 2);
         std::memcpy(page.data() + 6, &lid, 2);
         page[8] = 100;
-        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 9, 100, 1}}, page);
+        auto s = make_stream({0, 1, 1}, {1}, {200}, {0, 1, 1}, {{0, 10, 100, 1}}, page);
         auto reader_io_param =
             IOParameter::GetIOParameterByJson(JsonType::Parse(R"({"type":"reader_io"})"));
         IOStreamReader r(s);
@@ -568,5 +571,225 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
         SparseVector out_sv{};
         REQUIRE_THROWS_WITH(cell->GetSparseVector(2, &out_sv, common_param.allocator_.get()),
                             Catch::Matchers::ContainsSubstring("not been validated"));
+    }
+
+    // 8. Multi-window odd-count tail runs remain 2B-aligned across BufferIO and MMapIO
+    {
+        std::vector<uint16_t> w0_ids = {0, 1, 2, 3};  // 1 skeleton + 3 tail (odd)
+        std::vector<uint8_t> w0_vals = {250, 180, 140, 100};
+        std::vector<uint16_t> w1_ids = {0, 1};  // 1 skeleton + 1 tail (odd)
+        std::vector<uint8_t> w1_vals = {240, 160};
+        std::vector<uint16_t> w2_ids = {0, 1, 2, 3, 4, 5};  // 1 skeleton + 5 tail (odd)
+        std::vector<uint8_t> w2_vals = {230, 170, 150, 130, 110, 90};
+        std::vector<sindi_datacell_utils::TermPostingRecord> recs = {
+            {0, 0, {w0_ids.data(), w0_vals.data(), static_cast<uint32_t>(w0_ids.size())}},
+            {0, 1, {w1_ids.data(), w1_vals.data(), static_cast<uint32_t>(w1_ids.size())}},
+            {0, 2, {w2_ids.data(), w2_vals.data(), static_cast<uint32_t>(w2_ids.size())}},
+        };
+        std::stringstream packed;
+        IOStreamWriter pw(packed);
+        sindi_skeleton_utils::BuildAndSerializeSkeletonTailLayout(
+            pw, 1, 3, 100, 0.05F, 4096, std::move(recs));
+
+        for (const char* io_kind : {IO_TYPE_VALUE_BUFFER_IO, IO_TYPE_VALUE_MMAP_IO}) {
+            auto p = dir.GenerateRandomFile(true);
+            auto iop = IOParameter::GetIOParameterByJson(
+                JsonType::Parse(fmt::format(R"({{"type":"{}","file_path":"{}"}})", io_kind, p)));
+            std::stringstream in_s(packed.str());
+            IOStreamReader r(in_s);
+            auto cell = SkeletonDiskSindiTermDataCellInterface::MakeInstance(
+                1, common_param.allocator_.get(), qparams, 100, iop, common_param);
+            REQUIRE_NOTHROW(cell->DeserializeTermLayout(r, 3, 210));
+
+            uint32_t qid = 0;
+            float qval = 1.0F;
+            SparseVector qv{1, &qid, &qval};
+            SINDIV2SearchParameter sp;
+            sp.skeleton_anchor_lambda = 0.0F;
+            auto comp =
+                std::make_shared<SparseTermComputer>(qv, sp, common_param.allocator_.get(), 3);
+            Vector<uint32_t> qterms(common_param.allocator_.get());
+            qterms.push_back(0);
+            SindiQueryContext qctx(common_param.allocator_.get());
+            REQUIRE_NOTHROW(
+                cell->PrepareQueryContext(comp, qterms, sp, qctx, common_param.allocator_.get()));
+
+            std::vector<float> dists(100, 0.0F);
+            cell->QueryWindow(dists.data(), 1, comp, false, qctx);
+            REQUIRE(dists[1] < -0.1F);
+            std::fill(dists.begin(), dists.end(), 0.0F);
+            cell->QueryWindow(dists.data(), 2, comp, false, qctx);
+            REQUIRE(dists[5] < -0.1F);
+
+            QueryTermBuffers empty_qtb(common_param.allocator_.get());
+            REQUIRE(cell->CalcDistanceByInnerId(comp, 101, empty_qtb) < 0.9F);
+            REQUIRE(cell->CalcDistanceByInnerId(comp, 205, empty_qtb) < 0.9F);
+
+            SparseVector out_sv{};
+            cell->GetSparseVector(205, &out_sv, common_param.allocator_.get());
+            REQUIRE(out_sv.len_ == 1);
+            REQUIRE(out_sv.ids_[0] == 0);
+            common_param.allocator_->Deallocate(out_sv.ids_);
+            common_param.allocator_->Deallocate(out_sv.vals_);
+        }
+    }
+}
+
+TEST_CASE("SINDIV2 skeleton inclusive term_id_limit and time-filtered full scan",
+          "[ut][SkeletonDiskSindiTermDataCell]") {
+    fixtures::TempDir dir("skeleton_sindi_p1_regressions");
+
+    // 1. Inclusive maximum term_id == term_id_limit without remapping round-trips cleanly
+    {
+        auto terms_path = dir.GenerateRandomFile(true);
+        constexpr uint32_t kLimit = 64;
+        const std::string params = fmt::format(
+            R"({{
+                "dtype": "sparse",
+                "metric_type": "ip",
+                "index_param": {{
+                    "term_id_limit": {},
+                    "window_size": 10000,
+                    "remap_term_ids": false,
+                    "use_quantization": true,
+                    "use_reorder": false,
+                    "skeleton_ratio": 0.05,
+                    "tail_group_cap_bytes": 4096,
+                    "term_io": {{"type": "buffer_io", "file_path": "{}"}}
+                }}
+            }})",
+            kLimit,
+            terms_path);
+
+        uint32_t floor_term = 0;
+        uint32_t max_term = kLimit;
+        float floor_val = 0.01F;
+        float val1 = 3.5F;
+        float val2 = 1.5F;
+        std::vector<int64_t> ids = {100, 101, 102};
+        std::vector<SparseVector> vecs = {
+            {1, &floor_term, &floor_val},
+            {1, &max_term, &val1},
+            {1, &max_term, &val2},
+        };
+        auto ds = Dataset::Make()
+                      ->NumElements(3)
+                      ->Ids(ids.data())
+                      ->SparseVectors(vecs.data())
+                      ->Owner(false);
+        auto idx = Factory::CreateIndex("sindi_v2", params).value();
+        REQUIRE(idx->Build(ds).has_value());
+
+        std::stringstream ss;
+        REQUIRE(idx->Serialize(ss).has_value());
+        ss.seekg(0, std::ios::beg);
+        auto restored = Factory::CreateIndex("sindi_v2", params).value();
+        REQUIRE(restored->Deserialize(ss).has_value());
+
+        float qval = 1.0F;
+        SparseVector qv{1, &max_term, &qval};
+        auto qds = Dataset::Make()->NumElements(1)->SparseVectors(&qv)->Owner(false);
+        auto res = restored->KnnSearch(qds, 2, R"({"sindi_v2":{"n_candidate":10}})").value();
+        REQUIRE(res->GetDim() == 2);
+        REQUIRE(res->GetIds()[0] == 101);
+    }
+
+    // 2. Time-filtered queries disable tail pruning so low-impact tail docs are never omitted
+    {
+        auto allocator = SafeAllocator::FactoryDefaultAllocator();
+        IndexCommonParam common_param;
+        common_param.allocator_ = allocator;
+        common_param.metric_ = MetricType::METRIC_TYPE_IP;
+
+        constexpr int64_t kDay = SINDI_SECONDS_PER_DAY;
+        constexpr size_t kDay0Docs = 1434;
+        constexpr size_t kTotalDocs = kDay0Docs + 3;
+        uint32_t term = 1;
+        uint32_t min_term = 2;
+        std::vector<float> vals(kTotalDocs, 10.0F);
+        std::vector<int64_t> labels(kTotalDocs);
+        std::vector<int64_t> timestamps(kTotalDocs, 0);
+        std::vector<SparseVector> vecs(kTotalDocs);
+        for (size_t i = 0; i < kDay0Docs; ++i) {
+            labels[i] = static_cast<int64_t>(i);
+            vecs[i] = SparseVector{1, &term, &vals[i]};
+        }
+        // Anchor the SQ8 quantization floor below 0.5F so low-impact docs quantize to non-zero codes
+        vals[kDay0Docs] = 0.01F;
+        labels[kDay0Docs] = 9990;
+        timestamps[kDay0Docs] = 0;
+        vecs[kDay0Docs] = SparseVector{1, &min_term, &vals[kDay0Docs]};
+
+        // Two low-impact docs on day 10: at least doc 9999 sits in tail group 1 (peak 0.5F << 5.0F)
+        vals[kDay0Docs + 1] = 1.0F;
+        labels[kDay0Docs + 1] = 9998;
+        timestamps[kDay0Docs + 1] = 10 * kDay + 1;
+        vecs[kDay0Docs + 1] = SparseVector{1, &term, &vals[kDay0Docs + 1]};
+
+        vals[kDay0Docs + 2] = 0.5F;
+        labels[kDay0Docs + 2] = 9999;
+        timestamps[kDay0Docs + 2] = 10 * kDay + 2;
+        vecs[kDay0Docs + 2] = SparseVector{1, &term, &vals[kDay0Docs + 2]};
+
+        auto base = Dataset::Make()
+                        ->NumElements(kTotalDocs)
+                        ->SparseVectors(vecs.data())
+                        ->Ids(labels.data())
+                        ->Int64Metadata(SINDI_PUBLISH_TIME_METADATA_NAME, timestamps.data())
+                        ->Owner(false);
+
+        auto terms_path = dir.GenerateRandomFile(true);
+        auto param = std::make_shared<SINDIV2Parameter>();
+        param->term_id_limit = 16;
+        param->window_size = 10000;
+        param->use_quantization = true;
+        param->use_reorder = false;
+        param->skeleton_ratio = 0.05F;
+        param->tail_group_cap_bytes = 4096;
+        param->term_io_parameter = IOParameter::GetIOParameterByJson(
+            JsonType::Parse(fmt::format(R"({{"type":"buffer_io","file_path":"{}"}})", terms_path)));
+        param->rerank_io_parameter =
+            IOParameter::GetIOParameterByJson(JsonType::Parse(R"({"type":"block_memory_io"})"));
+
+        SINDIV2 build_index(param, common_param);
+        REQUIRE(build_index.Build(base).empty());
+        std::stringstream ss;
+        IOStreamWriter writer(ss);
+        build_index.Serialize(writer);
+        ss.seekg(0, std::ios::beg);
+
+        SINDIV2 disk_index(param, common_param);
+        disk_index.Deserialize(ss);
+
+        float qval = 1.0F;
+        SparseVector qv{1, &term, &qval};
+        int64_t qday = 10 * kDay + 100;
+        auto qds = Dataset::Make()
+                       ->NumElements(1)
+                       ->SparseVectors(&qv)
+                       ->Int64Metadata(SINDI_PUBLISH_TIME_METADATA_NAME, &qday)
+                       ->Owner(false);
+        const std::string aggressive_params =
+            R"({"sindi_v2":{"n_candidate":10,"skeleton_anchor_lambda":0.5,)"
+            R"("tail_io_budget_bytes":4096}})";
+
+        auto knn_res = disk_index.KnnSearch(qds, 2, aggressive_params, nullptr);
+        REQUIRE(knn_res->GetDim() == 2);
+        std::unordered_set<int64_t> knn_ids(knn_res->GetIds(),
+                                            knn_res->GetIds() + knn_res->GetDim());
+        REQUIRE(knn_ids.count(9998) == 1);
+        REQUIRE(knn_ids.count(9999) == 1);
+
+        SearchRequest req;
+        req.mode_ = SearchMode::KNN_SEARCH;
+        req.query_ = qds;
+        req.topk_ = 2;
+        req.params_str_ = aggressive_params;
+        auto req_res = disk_index.SearchWithRequest(req);
+        REQUIRE(req_res->GetDim() == 2);
+        std::unordered_set<int64_t> req_ids(req_res->GetIds(),
+                                            req_res->GetIds() + req_res->GetDim());
+        REQUIRE(req_ids.count(9998) == 1);
+        REQUIRE(req_ids.count(9999) == 1);
     }
 }

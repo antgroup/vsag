@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -157,11 +158,13 @@ public:
         float neg_query_weight{0.0F};
         uint16_t count{0};
         const uint16_t* ids{nullptr};
+        uint32_t aligned_id_offset{std::numeric_limits<uint32_t>::max()};
         const uint8_t* values{nullptr};
     };
 
     struct SkeletonQueryState {
         std::vector<uint8_t> tail_buffer;
+        std::vector<uint16_t> aligned_ids;
         std::vector<typename IOTmpl::Lease> mmap_leases;
         std::vector<std::vector<QueryTailRun>> runs_by_window;
         uint64_t read_bytes{0};

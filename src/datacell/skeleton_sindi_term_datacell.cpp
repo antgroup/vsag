@@ -41,6 +41,12 @@ pages_4k(uint64_t bytes) {
            sindi_skeleton_utils::kSkeletonPageSize;
 }
 
+inline uint64_t
+tail_run_payload_bytes(uint16_t count) {
+    // 2B local_id + 1B SQ8 value per posting, plus 1B pad when count is odd for 2B alignment.
+    return static_cast<uint64_t>(count) * 3ULL + (count & 1U);
+}
+
 template <class T>
 inline T
 decode_le(const uint8_t* p) {
@@ -208,12 +214,15 @@ BuildAndSerializeSkeletonTailLayout(StreamWriter& writer,
             win_list.clear();
             while (end < tail_buf.size()) {
                 const uint32_t w = tail_buf[end].window_id;
-                const uint32_t next_bytes = bytes + 3U + (win_counts[w] == 0 ? 6U : 0U);
+                const uint32_t old_cnt = win_counts[w];
+                // Packed run is 6 + 3*cnt + (cnt&1): 0->1 adds 10B, odd->even +2B, even->odd +4B
+                const uint32_t delta = (old_cnt == 0) ? 10U : ((old_cnt & 1U) != 0U ? 2U : 4U);
+                const uint32_t next_bytes = bytes + delta;
                 if (end > start && next_bytes > tail_group_cap_bytes) {
                     break;
                 }
                 // Guard against uint16_t run count overflow (max 65535 per window, always true since cap <= 65536)
-                if (win_counts[w] == 0) {
+                if (old_cnt == 0) {
                     win_list.push_back(w);
                 }
                 ++win_counts[w];
@@ -236,17 +245,22 @@ BuildAndSerializeSkeletonTailLayout(StreamWriter& writer,
                               tail_buf[start].value,
                               static_cast<uint8_t>(physical_pages)});
 
-            // Pack window-grouped runs: [4B window_id, 2B count, count*2B local_ids, count*1B values]
-            // Keeping ids[] and values[] contiguous per run enables direct SIMD SQ8SparseAccumulate!
+            // Pack 2B-aligned window runs:
+            // [4B window_id, 2B count, count*2B local_ids, count*1B values, (count&1)B zero pad]
+            // Keeping ids[] 2B-aligned and contiguous enables direct UB-free SIMD accumulation!
             std::sort(win_list.begin(), win_list.end());
             uint32_t off = 0;
             for (uint32_t w : win_list) {
                 const auto cnt = static_cast<uint16_t>(win_counts[w]);
+                const uint32_t pad = cnt & 1U;
                 std::memcpy(group_page_buf.data() + off, &w, sizeof(uint32_t));
                 std::memcpy(group_page_buf.data() + off + 4, &cnt, sizeof(uint16_t));
                 win_id_cursor[w] = off + 6;
                 win_val_cursor[w] = off + 6 + static_cast<uint32_t>(cnt) * 2U;
-                off += 6U + static_cast<uint32_t>(cnt) * 3U;
+                if (pad != 0U) {
+                    group_page_buf[off + 6U + static_cast<uint32_t>(cnt) * 3U] = 0;
+                }
+                off += 6U + static_cast<uint32_t>(cnt) * 3U + pad;
                 win_counts[w] = 0;
             }
             for (size_t j = start; j < end; ++j) {
@@ -485,7 +499,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::DeserializeTermLayout(StreamReader& reade
     CHECK_ARGUMENT(version == sindi_skeleton_utils::kSkeletonTailFormatVersion,
                    "unsupported SINDI_V2 skeleton tail layout version");
     StreamReader::ReadObj(reader, term_dict_count_);
-    CHECK_ARGUMENT(term_dict_count_ <= term_id_limit_,
+    CHECK_ARGUMENT(static_cast<uint64_t>(term_dict_count_) <=
+                       static_cast<uint64_t>(term_id_limit_) + 1ULL,
                    "SINDI_V2 skeleton term_dict_count exceeds term_id_limit");
     StreamReader::ReadObj(reader, tail_group_cap_bytes_);
     CHECK_ARGUMENT(tail_group_cap_bytes_ >= sindi_skeleton_utils::kSkeletonPageSize &&
@@ -577,14 +592,14 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::validate_bound_payloads() const {
                 const uint32_t w = decode_le<uint32_t>(ptr);
                 const uint16_t cnt = decode_le<uint16_t>(ptr + 4);
                 ptr += 6;
-                const uint64_t run_bytes = static_cast<uint64_t>(cnt) * 3ULL;
+                const uint64_t run_bytes = tail_run_payload_bytes(cnt);
                 CHECK_ARGUMENT(w < window_count_ && static_cast<uint64_t>(end - ptr) >= run_bytes,
                                "corrupted SINDI_V2 tail group window run");
                 const uint32_t w_docs = this->window_doc_count(w);
                 const uint64_t w_key = static_cast<uint64_t>(w) << 16U;
-                const auto* ids_ptr = reinterpret_cast<const uint16_t*>(ptr);
                 for (uint16_t j = 0; j < cnt; ++j) {
-                    const uint16_t lid = ids_ptr[j];
+                    const uint16_t lid =
+                        decode_le<uint16_t>(ptr + static_cast<size_t>(j) * sizeof(uint16_t));
                     CHECK_ARGUMENT(lid < w_docs, "SINDI_V2 tail posting local_id out of range");
                     term_seen.push_back(w_key | lid);
                 }
@@ -728,7 +743,10 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
     CHECK_ARGUMENT(payloads_validated_, "SINDI_V2 skeleton tail payloads have not been validated");
 
     // 1. Scale-invariant Skeleton Anchor A_skel(q) (epsilon = 0)
-    const double lambda = static_cast<double>(search_param.skeleton_anchor_lambda);
+    // Preserve full posting scans when metadata routing disables per-term pruning.
+    const bool prune_tail = not query_context.disable_tail_pruning;
+    const double lambda =
+        prune_tail ? static_cast<double>(search_param.skeleton_anchor_lambda) : 0.0;
     double theta = 0.0;
     if (lambda > 0.0) {
         const float anchor =
@@ -790,7 +808,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
 
     // Optional Minimax hard budget cap (Exact C4 + Cap): preserves contiguous per-term prefixes!
     const uint64_t bmax_pages =
-        search_param.tail_io_budget_bytes / sindi_skeleton_utils::kSkeletonPageSize;
+        prune_tail ? (search_param.tail_io_budget_bytes / sindi_skeleton_utils::kSkeletonPageSize)
+                   : 0ULL;
     if (bmax_pages > 0 && total_pages > bmax_pages) {
         struct GroupCandidate {
             float impact;
@@ -853,12 +872,30 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
                 const uint32_t w = decode_le<uint32_t>(ptr);
                 const uint16_t cnt = decode_le<uint16_t>(ptr + 4);
                 ptr += 6;
-                const uint64_t run_bytes = static_cast<uint64_t>(cnt) * 3ULL;
+                const uint64_t run_bytes = tail_run_payload_bytes(cnt);
                 CHECK_ARGUMENT(w < window_count_ && static_cast<uint64_t>(end - ptr) >= run_bytes,
                                "corrupted SINDI_V2 tail group window run");
-                const auto* ids_ptr = reinterpret_cast<const uint16_t*>(ptr);
                 const uint8_t* vals_ptr = ptr + static_cast<uint64_t>(cnt) * 2ULL;
-                state->runs_by_window[w].push_back({pf.neg_weight, cnt, ids_ptr, vals_ptr});
+                const bool ids_aligned =
+                    (reinterpret_cast<uintptr_t>(ptr) % alignof(uint16_t)) == 0;
+                if (ids_aligned) {
+                    state->runs_by_window[w].push_back(
+                        {pf.neg_weight,
+                         cnt,
+                         reinterpret_cast<const uint16_t*>(ptr),
+                         std::numeric_limits<uint32_t>::max(),
+                         vals_ptr});
+                } else {
+                    const auto id_off = static_cast<uint32_t>(state->aligned_ids.size());
+                    state->aligned_ids.resize(state->aligned_ids.size() + cnt);
+                    if (cnt > 0) {
+                        std::memcpy(state->aligned_ids.data() + id_off,
+                                    ptr,
+                                    static_cast<size_t>(cnt) * sizeof(uint16_t));
+                    }
+                    state->runs_by_window[w].push_back(
+                        {pf.neg_weight, cnt, nullptr, id_off, vals_ptr});
+                }
                 ptr += run_bytes;
             }
             off_in_req += static_cast<uint64_t>(grp.pages_4k) *
@@ -945,7 +982,9 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::QueryWindow(float* dists,
                 continue;
             }
             query_context.has_untracked_approximate_evaluations = true;
-            SQ8SparseAccumulate(dists, run.ids, run.values, run.neg_query_weight, run.count);
+            const uint16_t* ids_ptr =
+                run.ids != nullptr ? run.ids : (state->aligned_ids.data() + run.aligned_id_offset);
+            SQ8SparseAccumulate(dists, ids_ptr, run.values, run.neg_query_weight, run.count);
         }
     }
 }
@@ -1166,10 +1205,11 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::CalcDistanceByInnerId(
                 const uint16_t cnt = decode_le<uint16_t>(ptr + 4);
                 ptr += 6;
                 if (w == window_id) {
-                    const auto* ids_ptr = reinterpret_cast<const uint16_t*>(ptr);
                     const uint8_t* vals_ptr = ptr + static_cast<uint64_t>(cnt) * 2ULL;
                     for (uint16_t j = 0; j < cnt; ++j) {
-                        if (ids_ptr[j] == local_id) {
+                        const uint16_t lid =
+                            decode_le<uint16_t>(ptr + static_cast<size_t>(j) * sizeof(uint16_t));
+                        if (lid == local_id) {
                             ip += qw * this->decode_sq8(vals_ptr[j]);
                             found = true;
                             break;
@@ -1179,7 +1219,7 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::CalcDistanceByInnerId(
                         break;
                     }
                 }
-                ptr += static_cast<uint64_t>(cnt) * 3ULL;
+                ptr += tail_run_payload_bytes(cnt);
             }
             off_in_req += static_cast<uint64_t>(groups_[g].pages_4k) *
                           sindi_skeleton_utils::kSkeletonPageSize;
@@ -1243,10 +1283,11 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::GetSparseVector(uint32_t inner_id,
                     const uint16_t cnt = decode_le<uint16_t>(ptr + 4);
                     ptr += 6;
                     if (w == window_id) {
-                        const auto* ids_ptr = reinterpret_cast<const uint16_t*>(ptr);
                         const uint8_t* vals_ptr = ptr + static_cast<uint64_t>(cnt) * 2ULL;
                         for (uint16_t j = 0; j < cnt; ++j) {
-                            if (ids_ptr[j] == local_id) {
+                            const uint16_t lid = decode_le<uint16_t>(
+                                ptr + static_cast<size_t>(j) * sizeof(uint16_t));
+                            if (lid == local_id) {
                                 ids.push_back(t);
                                 vals.push_back(this->decode_sq8(vals_ptr[j]));
                                 found = true;
@@ -1257,7 +1298,7 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::GetSparseVector(uint32_t inner_id,
                             break;
                         }
                     }
-                    ptr += static_cast<uint64_t>(cnt) * 3ULL;
+                    ptr += tail_run_payload_bytes(cnt);
                 }
                 off_in_req += static_cast<uint64_t>(groups_[g].pages_4k) *
                               sindi_skeleton_utils::kSkeletonPageSize;
