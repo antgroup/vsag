@@ -35,6 +35,32 @@ namespace vsag {
 
 namespace {
 
+// Keep WriteVector's count + raw bytes format, but never resize from an unchecked count.
+template <typename T>
+void
+read_skeleton_vector(StreamReader& reader,
+                     std::vector<T>& values,
+                     uint64_t expected,
+                     const char* name) {
+    const auto length = reader.Length();
+    const auto cursor = reader.GetCursor();
+    CHECK_ARGUMENT(cursor <= length && length - cursor >= sizeof(uint64_t),
+                   fmt::format("truncated SINDI_V2 skeleton {} count", name));
+    uint64_t count = 0;
+    StreamReader::ReadObj(reader, count);
+    CHECK_ARGUMENT(count == expected, fmt::format("invalid SINDI_V2 skeleton {} count", name));
+    CHECK_ARGUMENT(
+        count <= values.max_size() && count <= std::numeric_limits<uint64_t>::max() / sizeof(T),
+        fmt::format("SINDI_V2 skeleton {} size overflow", name));
+    const auto remaining = length - cursor - sizeof(count);
+    CHECK_ARGUMENT(count <= remaining / sizeof(T),
+                   fmt::format("SINDI_V2 skeleton {} exceeds stream length", name));
+    values.resize(count);
+    if (count != 0) {
+        reader.Read(reinterpret_cast<char*>(values.data()), count * sizeof(T));
+    }
+}
+
 inline uint64_t
 pages_4k(uint64_t bytes) {
     return (bytes + sindi_skeleton_utils::kSkeletonPageSize - 1) /
@@ -513,11 +539,19 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::DeserializeTermLayout(StreamReader& reade
                        (tail_group_cap_bytes_ % sindi_skeleton_utils::kSkeletonPageSize) == 0,
                    "invalid SINDI_V2 tail_group_cap_bytes");
 
-    StreamReader::ReadVector(reader, skel_head_);
-    StreamReader::ReadVector(reader, skel_ids_);
-    StreamReader::ReadVector(reader, skel_values_);
-    StreamReader::ReadVector(reader, term_first_group_);
-    StreamReader::ReadVector(reader, groups_);
+    // Both dimensions are uint32_t, so the product and sentinel fit in uint64_t.
+    const uint64_t terms = term_dict_count_;
+    read_skeleton_vector(reader, skel_head_, terms * window_count_ + 1, "skel_head");
+    // Each (document, term) occurs at most once. Both terminal offsets are uint32_t.
+    const auto max_entries =
+        terms * std::min<uint64_t>(total_count_, std::numeric_limits<uint32_t>::max());
+    CHECK_ARGUMENT(skel_head_.back() <= max_entries, "invalid SINDI_V2 skeleton posting count");
+    read_skeleton_vector(reader, skel_ids_, skel_head_.back(), "skel_ids");
+    read_skeleton_vector(reader, skel_values_, skel_head_.back(), "skel_values");
+    read_skeleton_vector(reader, term_first_group_, terms + 1, "term_first_group");
+    CHECK_ARGUMENT(term_first_group_.back() <= max_entries,
+                   "invalid SINDI_V2 skeleton group count");
+    read_skeleton_vector(reader, groups_, term_first_group_.back(), "groups");
 
     this->init_io(io_param_);
     CHECK_ARGUMENT(payload_layout_.IsBound(), "SINDI_V2 skeleton term data cell has no IO");

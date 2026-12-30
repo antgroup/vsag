@@ -22,6 +22,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -375,6 +376,75 @@ TEST_CASE("SINDIV2 skeleton-anchored immutable build with and without term remap
         }
     }
     REQUIRE(hits == 10);
+}
+
+TEST_CASE("SINDIV2 skeleton rejects invalid metadata counts before resizing",
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto io = IOParameter::GetIOParameterByJson(JsonType::Parse(R"({"type":"reader_io"})"));
+    auto check = [&](const std::string& bytes,
+                     uint32_t windows,
+                     const std::string& error,
+                     uint64_t loaded_bytes) {
+        auto cell = SkeletonDiskSindiTermDataCellInterface::MakeInstance(
+            std::numeric_limits<uint32_t>::max(),
+            common.allocator_.get(),
+            std::make_shared<QuantizationParams>(),
+            10000,
+            io,
+            common);
+        const auto initial = cell->GetMemoryUsage();
+        std::stringstream stream(bytes);
+        IOStreamReader reader(stream);
+        REQUIRE_THROWS_WITH(cell->DeserializeTermLayout(reader, windows, 10),
+                            Catch::Matchers::ContainsSubstring(error));
+        // Only the complete vectors preceding the malformed one may have been resized.
+        REQUIRE(cell->GetMemoryUsage() == initial + loaded_bytes);
+    };
+    auto header = [](uint32_t terms) {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        StreamWriter::WriteObj(writer, sindi_skeleton_utils::kSkeletonTailFormatVersion);
+        StreamWriter::WriteObj(writer, terms);
+        StreamWriter::WriteObj(writer, uint32_t{4096});
+        return stream.str();
+    };
+    std::stringstream stream(header(2));
+    stream.seekp(0, std::ios::end);
+    IOStreamWriter writer(stream);
+    uint64_t loaded = 0;
+    auto test_vector = [&](const std::string& name, const auto& values) {
+        CAPTURE(name);
+        const auto prefix = stream.str();
+        check(prefix, 1, name + " count", loaded);
+        for (uint64_t count :
+             {uint64_t{0}, uint64_t{1} << 32, std::numeric_limits<uint64_t>::max()}) {
+            CAPTURE(count);
+            auto bad = prefix;
+            bad.append(reinterpret_cast<const char*>(&count), sizeof(count));
+            check(bad, 1, "invalid SINDI_V2 skeleton " + name + " count", loaded);
+        }
+        StreamWriter::WriteVector(writer, values);
+        auto truncated = stream.str();
+        truncated.pop_back();
+        check(truncated, 1, name + " exceeds stream length", loaded);
+        loaded += values.size() * sizeof(values[0]);
+    };
+    test_vector("skel_head", std::vector<uint32_t>{0, 1, 1});
+    test_vector("skel_ids", std::vector<uint16_t>{1});
+    test_vector("skel_values", std::vector<uint8_t>{200});
+    test_vector("term_first_group", std::vector<uint32_t>{0, 1, 1});
+    test_vector("groups", std::vector<TailPageGroup>{{0, 10, 100, 1}});
+
+    // Even matching dimensions may imply more bytes than the stream or vector can hold.
+    const auto max_dim = std::numeric_limits<uint32_t>::max();
+    for (uint32_t terms : {uint32_t{1}, max_dim}) {
+        auto bytes = header(terms);
+        const uint64_t count = static_cast<uint64_t>(max_dim) * terms + 1;
+        bytes.append(reinterpret_cast<const char*>(&count), sizeof(count));
+        check(bytes, max_dim, terms == 1 ? "exceeds stream length" : "size overflow", 0);
+    }
 }
 
 TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting local_id",
