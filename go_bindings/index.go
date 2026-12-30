@@ -68,6 +68,7 @@ type Index struct{ state *handle }
 type handle struct {
 	sync.RWMutex
 	ptr         *C.vsag_index_t
+	backend     string
 	dim         int
 	extraSize   int
 	resultLimit int
@@ -107,12 +108,8 @@ func metricAndExtra(fields map[string]json.RawMessage) (string, int, error) {
 	return metric, extra, nil
 }
 
-// New creates a dense float32 hgraph, ivf or brute_force index.
+// New creates an in-memory dense float32 hgraph, ivf or brute_force index.
 func New(name, config string) (*Index, error) {
-	return newIndex(name, config, false)
-}
-
-func newIndex(name, config string, restoring bool) (*Index, error) {
 	if name == "" || strings.ContainsRune(name, 0) {
 		return nil, ErrInvalid
 	}
@@ -140,15 +137,14 @@ func newIndex(name, config string, restoring bool) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	if restoring {
-		// Native construction alone can resize a producer's backing files.
-		var params any
-		if err := json.Unmarshal([]byte(config), &params); err != nil {
-			return nil, fmt.Errorf("%w: reading storage configuration: %w", ErrInvalid, err)
-		}
-		if !memoryOnly(params) {
-			return nil, fmt.Errorf("%w: Load requires in-memory storage", ErrUnsupported)
-		}
+	// Construction may resize backing files, and Save cannot safely detect
+	// every alias of a live mapping. Reject file storage before either can run.
+	var params any
+	if err := json.Unmarshal([]byte(config), &params); err != nil {
+		return nil, fmt.Errorf("%w: reading storage configuration: %w", ErrInvalid, err)
+	}
+	if !memoryOnly(params) {
+		return nil, fmt.Errorf("%w: Go indexes require in-memory storage", ErrUnsupported)
 	}
 	cn, cc := C.CString(name), C.CString(config)
 	defer C.free(unsafe.Pointer(cn))
@@ -157,7 +153,7 @@ func newIndex(name, config string, restoring bool) (*Index, error) {
 	if err := check(C.vsag_index_create(cn, cc, &p)); err != nil {
 		return nil, err
 	}
-	return &Index{&handle{ptr: p, dim: dim, extraSize: extra, resultLimit: DefaultResultLimit}}, nil
+	return &Index{&handle{ptr: p, backend: name, dim: dim, extraSize: extra, resultLimit: DefaultResultLimit}}, nil
 }
 
 // Close waits for in-flight calls. Repeated calls are safe.
@@ -350,7 +346,7 @@ func Load(name, config, path string) (*Index, error) {
 	if path == "" || strings.ContainsRune(path, 0) {
 		return nil, ErrInvalid
 	}
-	i, err := newIndex(name, config, true)
+	i, err := New(name, config)
 	if err != nil {
 		return nil, err
 	}

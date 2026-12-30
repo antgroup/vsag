@@ -113,6 +113,75 @@ func TestExtraInfoWrites(t *testing.T) {
 	}
 	defer loaded.Close()
 	checkWrites(loaded)
+	checkFilterConflict(t, loaded, `{"hgraph":{"ef_search":64,"use_extra_info_filter":true}}`)
+}
+
+func checkFilterConflict(t *testing.T, i *Index, params string) {
+	t.Helper()
+	ids, rows := data(2)
+	for _, f := range []*Filter{
+		{IDs: ids[:1]},
+		{IDs: ids[:1], Deny: true},
+		{Range: &[2]int64{ids[0], ids[1]}},
+	} {
+		if _, err := i.KNN(rows[:dim], 1, params, f); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("KNN %s with %+v: expected ErrUnsupported, got %v", params, f, err)
+		}
+		if _, err := i.BatchKNN(rows, 1, params, f); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("BatchKNN %s with %+v: expected ErrUnsupported, got %v", params, f, err)
+		}
+	}
+}
+
+func TestLoadedBruteForceFilter(t *testing.T) {
+	cfg := strings.Replace(baseConfig, "}", `,"extra_info_size":4}`, 1)
+	i, err := New("brute_force", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer i.Close()
+	path := filepath.Join(t.TempDir(), "index")
+	if err := i.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load("brute_force", cfg, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loaded.Close()
+	checkFilterConflict(t, loaded, `{"brute_force":{"use_extra_info_filter":true}}`)
+}
+
+func TestIDFilterModes(t *testing.T) {
+	i, ids, rows := built(t, "brute_force", baseConfig, 32)
+	for _, params := range []string{
+		`{"use_extra_info_filter":true}`,
+		`{"brute_force":{"use_extra_info_filter":true}}`,
+		`{"hgraph":{"use_extra_info_filter":true},"brute_force":{"use_extra_info_filter":false}}`,
+		`{"use_extra_info_\u0066ilter":true}`,
+	} {
+		checkFilterConflict(t, i, params)
+	}
+	deny := &Filter{IDs: ids[:1], Deny: true}
+	for _, params := range []string{
+		`{"use_extra_info_filter":false}`,
+		`{"hgraph":{"use_extra_info_filter":false},"use_extra_info_filter":true}`,
+		`{"USE_EXTRA_INFO_FILTER":true}`,
+	} {
+		got, err := i.KNN(rows[:dim], 1, params, deny)
+		if err != nil || len(got.IDs) != 1 || got.IDs[0] == ids[0] {
+			t.Fatalf("deny filter %s: %+v %v", params, got, err)
+		}
+	}
+	for _, params := range []string{`{`, `{"brute_force":null}`, `{"use_extra_info_filter":null}`, `{"use_extra_info_filter":"true"}`} {
+		if _, err := i.KNN(rows[:dim], 1, params, deny); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected invalid filter mode for %s, got %v", params, err)
+		}
+	}
+	got, err := i.KNN(rows[:dim], 1, `{"use_extra_info_filter":true}`, nil)
+	if err != nil || len(got.IDs) != 1 || got.IDs[0] != ids[0] {
+		t.Fatalf("unfiltered query: %+v %v", got, err)
+	}
 }
 
 func TestExtraInfoSize(t *testing.T) {
@@ -160,7 +229,7 @@ func TestRequiredMetric(t *testing.T) {
 	}
 }
 
-func TestLoadPreservesBackingFile(t *testing.T) {
+func TestMemoryOnlyStorage(t *testing.T) {
 	dir := t.TempDir()
 	backing := filepath.Join(dir, "producer")
 	const contents = "newer producer data"
@@ -169,20 +238,31 @@ func TestLoadPreservesBackingFile(t *testing.T) {
 	}
 	for _, storage := range []string{
 		fmt.Sprintf(`"base_io_type":"buffer_io","base_file_path":%q`, backing),
+		fmt.Sprintf(`"base_io_type":"mmap_io","base_file_path":%q`, backing),
 		`"graph_io_type":"mmap_io"`,
 		`"precise_io_type":"async_io"`,
 		`"raw_vector_file_path":"unused"`,
 		`"base_codes":{"io_params":{"type":"uring_io"}}`,
 		`"layers":[{"supplement_io_params":{"type":"buffer_io"}}]`,
 	} {
-		config := strings.Replace(hgraphConfig, `"index_param":{`, `"index_param":{`+storage+",", 1)
-		got, err := Load("hgraph", config, filepath.Join(dir, "missing"))
-		if got != nil {
-			got.Close()
-			t.Fatal("accepted file-backed config")
-		}
-		if !errors.Is(err, ErrUnsupported) {
-			t.Fatalf("%s: expected rejection before opening snapshot, got %v", storage, err)
+		for _, tc := range backends {
+			config := strings.Replace(tc.config, `"index_param":{`, `"index_param":{`+storage+",", 1)
+			if tc.name == "brute_force" {
+				config = strings.TrimSuffix(tc.config, "}") + `,"index_param":{` + storage + "}}"
+			}
+			for _, open := range []func() (*Index, error){
+				func() (*Index, error) { return New(tc.name, config) },
+				func() (*Index, error) { return Load(tc.name, config, filepath.Join(dir, "missing")) },
+			} {
+				got, err := open()
+				if got != nil {
+					got.Close()
+					t.Fatalf("%s accepted %s", tc.name, storage)
+				}
+				if !errors.Is(err, ErrUnsupported) {
+					t.Fatalf("%s %s: expected ErrUnsupported, got %v", tc.name, storage, err)
+				}
+			}
 		}
 	}
 	if data, err := os.ReadFile(backing); err != nil || string(data) != contents {
@@ -348,6 +428,7 @@ func TestBackends(t *testing.T) {
 				}
 			}
 			if tc.name == "ivf" {
+				checkFilterConflict(t, i, `{"ivf":{"disable_bucket_scan":true,"scan_buckets_count":3}}`)
 				routed, err := i.BatchKNN(x[:2*dim], 1, `{"ivf":{"disable_bucket_scan":true,"scan_buckets_count":3}}`, nil)
 				if err != nil {
 					t.Fatal(err)
