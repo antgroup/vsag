@@ -2633,6 +2633,11 @@ SINDIV2::CalcDistanceById(const DatasetPtr& vector,
     SINDIV2SearchParameter search_param;
     search_param.query_prune_ratio = 0;
     auto computer = std::make_shared<SparseTermComputer>(sparse_query, search_param, allocator_);
+    // A single ID may already be fully covered by the skeleton.
+    if (param_->skeleton_ratio > 0.0F) {
+        return term_datacell_->CalcDistanceByInnerId(
+            computer, static_cast<uint32_t>(inner_id), QueryTermBuffers(allocator_));
+    }
     auto query_term_ids = collect_query_term_ids(computer, allocator_);
     auto query_term_buffers = term_datacell_->LoadQueryTermBuffers(query_term_ids, allocator_);
     return term_datacell_->CalcDistanceByInnerId(

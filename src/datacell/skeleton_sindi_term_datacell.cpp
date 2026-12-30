@@ -469,6 +469,8 @@ void
 SkeletonDiskSindiTermDataCell<IOTmpl>::SerializeTermLayout(StreamWriter& writer,
                                                            uint32_t term_dict_count) const {
     std::shared_lock lock(layout_mutex_);
+    CHECK_ARGUMENT(groups_.empty() || payloads_validated_,
+                   "SINDI_V2 skeleton tail payloads have not been validated");
     CHECK_ARGUMENT(term_dict_count == term_dict_count_,
                    "SINDI_V2 skeleton term dict count mismatch");
     StreamWriter::WriteObj(writer, sindi_skeleton_utils::kSkeletonTailFormatVersion);
@@ -493,6 +495,7 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::DeserializeTermLayout(StreamReader& reade
                                                              uint32_t window_count,
                                                              uint64_t total_count) {
     std::unique_lock lock(layout_mutex_);
+    payloads_validated_ = false;
     window_count_ = window_count;
     total_count_ = total_count;
 
@@ -533,7 +536,6 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::DeserializeTermLayout(StreamReader& reade
             group_cum_pages_[g] = cum;
         }
     }
-    payloads_validated_ = false;
     if constexpr (not std::is_same_v<IOTmpl, ReaderIO>) {
         this->validate_bound_payloads();
         payloads_validated_ = true;
@@ -623,6 +625,7 @@ void
 SkeletonDiskSindiTermDataCell<IOTmpl>::SetIO(const std::shared_ptr<Reader>& reader) {
     if constexpr (std::is_same_v<IOTmpl, ReaderIO>) {
         std::unique_lock lock(layout_mutex_);
+        payloads_validated_ = false;
         auto reader_param = std::make_shared<ReaderIOParameter>();
         reader_param->reader = reader;
         io_param_ = reader_param;
@@ -644,9 +647,81 @@ template <typename IOTmpl>
 QueryTermBuffers
 SkeletonDiskSindiTermDataCell<IOTmpl>::LoadQueryTermBuffers(const Vector<uint32_t>& query_term_ids,
                                                             Allocator* query_allocator) const {
-    (void)query_term_ids;
+    std::shared_lock lock(layout_mutex_);
+    CHECK_ARGUMENT(groups_.empty() || payloads_validated_,
+                   "SINDI_V2 skeleton tail payloads have not been validated");
     auto* alloc = query_allocator == nullptr ? allocator_ : query_allocator;
-    return QueryTermBuffers(alloc);
+    QueryTermBuffers buffers(alloc);
+    Vector<uint32_t> terms(alloc);
+    Vector<uint64_t> offsets(alloc), sizes(alloc);
+    constexpr uint64_t page_size = sindi_skeleton_utils::kSkeletonPageSize;
+    uint64_t total = 0;
+    for (const auto t : query_term_ids) {
+        if (t >= term_dict_count_) {
+            continue;
+        }
+        const auto gb = term_first_group_[t];
+        const auto ge = term_first_group_[t + 1];
+        if (gb == ge || not buffers.try_emplace(t, alloc).second) {
+            continue;
+        }
+        terms.push_back(t);
+        offsets.push_back(groups_[gb].page * page_size);
+        sizes.push_back(group_cum_pages_[ge - 1] * page_size);
+        total += sizes.back();
+    }
+    if (terms.empty()) {
+        return buffers;
+    }
+    Vector<uint8_t> data(alloc);
+    data.resize(total);
+    if (not payload_layout_.MultiRead(offsets.data(), sizes.data(), terms.size(), data.data())) {
+        throw VsagException(ErrorType::INTERNAL_ERROR,
+                            "failed to batch read SINDI_V2 skeleton tails");
+    }
+
+    // Impact order can split one window across many groups. Count first, then scatter
+    // into contiguous per-window ranges without reading the tails again.
+    const uint8_t* base = data.data();
+    for (size_t i = 0; i < terms.size(); ++i) {
+        const auto t = terms[i];
+        auto& buf = buffers.at(t);
+        buf.window_offsets.resize(window_count_ + 1, 0);
+        const auto visit_runs = [&](auto visit) {
+            for (auto g = term_first_group_[t]; g < term_first_group_[t + 1]; ++g) {
+                const auto* ptr = base + (groups_[g].page * page_size - offsets[i]);
+                const auto* end = ptr + groups_[g].bytes;
+                while (ptr < end) {
+                    CHECK_ARGUMENT(end - ptr >= 6, "truncated SINDI_V2 tail group window header");
+                    const auto w = decode_le<uint32_t>(ptr);
+                    const auto count = decode_le<uint16_t>(ptr + 4);
+                    ptr += 6;
+                    const auto bytes = tail_run_payload_bytes(count);
+                    CHECK_ARGUMENT(w < window_count_ && static_cast<uint64_t>(end - ptr) >= bytes,
+                                   "corrupted SINDI_V2 tail group window run");
+                    visit(w, count, ptr);
+                    ptr += bytes;
+                }
+            }
+        };
+        visit_runs([&](uint32_t w, uint16_t count, const uint8_t*) {
+            buf.window_offsets[w + 1] += count;
+        });
+        auto& ranges = buf.window_offsets;
+        std::partial_sum(ranges.begin(), ranges.end(), ranges.begin());
+        buf.ids.resize(ranges.back());
+        buf.values.resize(ranges.back());
+        auto next = ranges;
+        visit_runs([&](uint32_t w, uint16_t count, const uint8_t* ptr) {
+            for (uint32_t j = 0; j < count; ++j) {
+                buf.ids[next[w] + j] = decode_le<uint16_t>(ptr + j * sizeof(uint16_t));
+            }
+            std::memcpy(buf.values.data() + next[w], ptr + count * sizeof(uint16_t), count);
+            next[w] += count;
+        });
+        base += sizes[i];
+    }
+    return buffers;
 }
 
 template <typename IOTmpl>
@@ -740,15 +815,16 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
                    "tail_io_budget_bytes instead");
     (void)query_term_ids;
     auto* alloc = query_allocator == nullptr ? allocator_ : query_allocator;
+    std::shared_lock lock(layout_mutex_);
+    CHECK_ARGUMENT(groups_.empty() || payloads_validated_,
+                   "SINDI_V2 skeleton tail payloads have not been validated");
     auto state = std::make_shared<SkeletonQueryState>();
     state->runs_by_window.resize(window_count_);
     query_context.custom_query_state = state;
 
-    std::shared_lock lock(layout_mutex_);
     if (not payload_layout_.IsBound() || groups_.empty() || computer->sorted_query_.empty()) {
         return;
     }
-    CHECK_ARGUMENT(payloads_validated_, "SINDI_V2 skeleton tail payloads have not been validated");
 
     // 1. Scale-invariant Skeleton Anchor A_skel(q) (epsilon = 0)
     const auto n_terms = std::min<uint64_t>(computer->pruned_len_, computer->sorted_query_.size());
@@ -962,6 +1038,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::QueryWindow(float* dists,
                                                    SindiQueryContext& query_context) const {
     (void)use_term_lists_heap_insert;
     std::shared_lock lock(layout_mutex_);
+    CHECK_ARGUMENT(groups_.empty() || payloads_validated_,
+                   "SINDI_V2 skeleton tail payloads have not been validated");
     if (window_id >= window_count_) {
         return;
     }
@@ -1207,7 +1285,6 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::CalcDistanceByInnerId(
     const SparseTermComputerPtr& computer,
     uint32_t base_id,
     const QueryTermBuffers& query_term_buffers) const {
-    (void)query_term_buffers;
     std::shared_lock lock(layout_mutex_);
     if (not groups_.empty()) {
         CHECK_ARGUMENT(payloads_validated_,
@@ -1241,7 +1318,19 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::CalcDistanceByInnerId(
         if (found || not payload_layout_.IsBound()) {
             continue;
         }
-        // Fallback: scan term tail groups on disk
+        const auto entry = query_term_buffers.find(t);
+        if (entry != query_term_buffers.end()) {
+            const auto& buf = entry->second;
+            const auto [begin, count] = buf.GetPostingRange(window_id);
+            for (uint32_t j = begin; j < begin + count; ++j) {
+                if (buf.ids[j] == local_id) {
+                    ip += qw * this->decode_sq8(buf.values[j]);
+                    break;
+                }
+            }
+            continue;
+        }
+        // Single-ID callers only need the tails of terms missing from the skeleton.
         const uint32_t gb = term_first_group_[t];
         const uint32_t ge = term_first_group_[t + 1];
         if (gb >= ge) {

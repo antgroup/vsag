@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <atomic>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
@@ -581,6 +582,47 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
         SparseVector out_sv{};
         REQUIRE_THROWS_WITH(cell->GetSparseVector(2, &out_sv, common_param.allocator_.get()),
                             Catch::Matchers::ContainsSubstring("not been validated"));
+        auto* alloc = common_param.allocator_.get();
+        const auto good = s.str();
+        auto bad = good;
+        bad[bad.size() - page.size() + 6] = 42;  // Outside the ten-document window.
+        auto bind = [&](const std::string& bytes) {
+            cell->SetIO(Factory::CreateReadFuncReader(
+                [&bytes](uint64_t off, uint64_t len, void* dst) {
+                    std::memcpy(dst, bytes.data() + off, len);
+                },
+                bytes.size()));
+        };
+        std::vector<float> scores(10000);
+        sp.skeleton_anchor_lambda = 0.0F;
+        auto check_good = [&]() {
+            bind(good);
+            cell->PrepareQueryContext(comp, qterms, sp, qctx, alloc);
+            std::fill(scores.begin(), scores.end(), 0.0F);
+            cell->QueryWindow(scores.data(), 0, comp, false, qctx);
+            // QueryWindow accumulates raw SQ8 codes, while ID distance decodes them.
+            REQUIRE(scores[2] == -100.0F);
+            REQUIRE(cell->CalcDistanceByInnerId(comp, 2, empty_qtb) ==
+                    1.0F - 100.0F / 255.0F * qparams->diff);
+        };
+        check_good();
+        qterms.push_back(0);
+        qterms.push_back(100);
+        auto cached = cell->LoadQueryTermBuffers(qterms, alloc);
+        REQUIRE(cached.size() == 1);
+        REQUIRE(cached.at(0).ids.size() == 1);
+        REQUIRE_THROWS(bind(bad));
+        const auto rejected = Catch::Matchers::ContainsSubstring("not been validated");
+        REQUIRE_THROWS_WITH(cell->QueryWindow(scores.data(), 0, comp, false, qctx), rejected);
+        REQUIRE_THROWS_WITH(cell->PrepareQueryContext(comp, qterms, sp, qctx, alloc), rejected);
+        REQUIRE_THROWS_WITH(cell->LoadQueryTermBuffers(qterms, alloc), rejected);
+        REQUIRE_THROWS_WITH(cell->CalcDistanceByInnerId(comp, 2, cached), rejected);
+        REQUIRE_THROWS_WITH(cell->CalcDistanceByInnerId(comp, 2, empty_qtb), rejected);
+        REQUIRE_THROWS_WITH(cell->GetSparseVector(2, &out_sv, alloc), rejected);
+        std::stringstream output;
+        IOStreamWriter writer(output);
+        REQUIRE_THROWS_WITH(cell->SerializeTermLayout(writer, 2), rejected);
+        check_good();
     }
 
     // 8. Multi-window odd-count tail runs remain 2B-aligned across BufferIO and MMapIO
@@ -952,6 +994,70 @@ TEST_CASE("SINDIV2 skeleton rejects per-window search pruning even without tail 
     }
 }
 
+TEST_CASE("SINDIV2 batch distances read each full skeleton tail once across windows",
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
+    fixtures::TempDir dir("skeleton_sindi_distances");
+    constexpr uint32_t n = 13000;
+    uint32_t terms[] = {1, 2};
+    std::vector<int64_t> labels(n);
+    std::iota(labels.begin(), labels.end(), 0);
+    std::vector<float> values(2 * n);
+    std::vector<SparseVector> docs(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        values[2 * i] = 10.0F - static_cast<float>(i % 10000) / 1200.0F;
+        values[2 * i + 1] = i == 0 ? 10.0F : 1.0F + static_cast<float>(i % 10000) / 1200.0F;
+        docs[i] = {2, terms, values.data() + 2 * i};
+    }
+    auto base = Dataset::Make()
+                    ->NumElements(n)
+                    ->Ids(labels.data())
+                    ->SparseVectors(docs.data())
+                    ->Owner(false);
+    auto params = [](const std::string& io) {
+        return fmt::format(R"({{"dtype":"sparse","metric_type":"ip","index_param":{{
+            "term_id_limit":64,"window_size":10000,"remap_term_ids":false,
+            "use_quantization":true,"use_reorder":false,"skeleton_ratio":0.05,
+            "tail_group_cap_bytes":4096,"term_io":{} }}}})",
+                           io);
+    };
+    auto index =
+        Factory::CreateIndex("sindi_v2",
+                             params(fmt::format(R"({{"type":"buffer_io","file_path":"{}"}})",
+                                                dir.GenerateRandomFile())))
+            .value();
+    REQUIRE(index->Build(base).has_value());
+    std::stringstream stream;
+    REQUIRE(index->Serialize(stream).has_value());
+    const auto bytes = stream.str();
+    std::atomic<uint64_t> reads{0};
+    ReaderSet readers;
+    readers.Set("sindi_v2",
+                Factory::CreateReadFuncReader(
+                    [&](uint64_t offset, uint64_t len, void* dst) {
+                        ++reads;
+                        std::memcpy(dst, bytes.data() + offset, len);
+                    },
+                    bytes.size()));
+    auto loaded = Factory::CreateIndex("sindi_v2", params(R"({"type":"reader_io"})")).value();
+    REQUIRE(loaded->Deserialize(readers).has_value());
+    int64_t ids[] = {0, 10, 1750, 5300, 9999, 10000, 11999, 12999, 5300};
+    float weights[] = {1.0F, -0.8F};
+    for (uint32_t len : {2U, 0U}) {
+        SparseVector q{len, terms, weights};
+        auto query = Dataset::Make()->NumElements(1)->SparseVectors(&q)->Owner(false);
+        reads = 0;
+        REQUIRE(loaded->CalcDistanceById(query, 0, false).has_value());
+        REQUIRE(reads.load() == 0);
+        auto batch = loaded->CalcDistancesById(query, ids, std::size(ids), false).value();
+        REQUIRE(reads.load() == len);
+        for (size_t i = 0; i < std::size(ids); ++i) {
+            CAPTURE(len, i);
+            REQUIRE(batch->GetDistances()[i] ==
+                    loaded->CalcDistanceById(query, ids[i], false).value());
+        }
+    }
+}
+
 TEST_CASE("SINDIV2 skeleton batch rejection matches scalar KNN selection across windows",
           "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
     // An allow-all filter forces the scalar path without changing eligibility.
@@ -999,12 +1105,35 @@ TEST_CASE("SINDIV2 skeleton batch rejection matches scalar KNN selection across 
         auto expected = scalar;
         REQUIRE(actual.size() == expected.size());
         while (not expected.empty()) {
-            REQUIRE(actual.top() == expected.top());
+            REQUIRE(actual.top().second == expected.top().second);
+            REQUIRE(std::memcmp(&actual.top().first, &expected.top().first, sizeof(float)) == 0);
             actual.pop();
             expected.pop();
         }
         offset += size;
     };
+
+    if (capacity == 37) {
+        for (bool full : {false, true}) {
+            for (uint32_t size : {15U, 16U, 17U}) {
+                for (uint32_t pos : {0U, 8U, std::min(15U, size - 1)}) {
+                    for (float special : {std::nanf(""), INFINITY, -INFINITY, -1.0F}) {
+                        CAPTURE(full, pos, special);
+                        batch = MaxHeap(alloc);
+                        scalar = MaxHeap(alloc);
+                        if (full) {
+                            compare_window(std::vector<float>(capacity, -1.0F));
+                        }
+                        std::vector<float> scores(size, -0.5F);
+                        scores[pos] = special;
+                        compare_window(scores);
+                    }
+                }
+            }
+        }
+        batch = MaxHeap(alloc);
+        scalar = MaxHeap(alloc);
+    }
 
     compare_window({0.0F, -1.0F, 1.0F});
     compare_window(std::vector<float>(capacity, -1.0F));
