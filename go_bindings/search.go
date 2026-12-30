@@ -77,9 +77,8 @@ func fitsResultLimit(n, k, limit int) bool {
 	return n > 0 && k > 0 && limit/n >= perRow && k <= (limit/n-perRow)/perNeighbor
 }
 
-// ID filters cannot evaluate payloads or bucket IDs. Match the native option
-// scope, including BruteForce's hgraph > brute_force > root precedence.
-func validateIDFilter(backend, params string) error {
+// Only check filter compatibility here. Native search validates required options.
+func (h *handle) validateIDFilter(params string) error {
 	if params == "" || params == "{}" {
 		return nil
 	}
@@ -87,30 +86,44 @@ func validateIDFilter(backend, params string) error {
 	if err := json.Unmarshal([]byte(params), &root); err != nil {
 		return fmt.Errorf("%w: reading search parameters: %w", ErrInvalid, err)
 	}
-	options := root
-	flag := "use_extra_info_filter"
-	switch backend {
-	case "ivf":
-		options, _ = root["ivf"].(map[string]any)
-		flag = "disable_bucket_scan"
-	case "hgraph":
-		options, _ = root["hgraph"].(map[string]any)
-	case "brute_force":
-		if section, ok := root["hgraph"]; ok {
-			options, _ = section.(map[string]any)
-		} else if section, ok := root["brute_force"]; ok {
-			options, _ = section.(map[string]any)
+	if root == nil {
+		return fmt.Errorf("%w: expected a search options object", ErrInvalid)
+	}
+	if h.backend == "ivf" {
+		// Routing returns bucket IDs before the native vector filter runs.
+		return checkFilterFlag(root, "ivf", "disable_bucket_scan", true)
+	}
+	// BruteForce checks hgraph, then brute_force, then the root.
+	section := "hgraph"
+	if _, hasGraph := root["hgraph"]; h.backend == "brute_force" && !hasGraph {
+		section = ""
+		if _, ok := root["brute_force"]; ok {
+			section = "brute_force"
 		}
 	}
-	if options == nil {
-		return fmt.Errorf("%w: expected a search options object for %s", ErrInvalid, backend)
+	// Without payloads the native implementation still filters vector IDs.
+	return checkFilterFlag(root, section, "use_extra_info_filter", h.extraSize > 0)
+}
+
+func checkFilterFlag(root map[string]any, section, flag string, incompatible bool) error {
+	options := root
+	if section != "" {
+		value, present := root[section]
+		if !present {
+			return nil
+		}
+		var ok bool
+		options, ok = value.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%w: expected a search options object for %s", ErrInvalid, section)
+		}
 	}
 	if value, present := options[flag]; present {
 		enabled, ok := value.(bool)
 		if !ok {
 			return fmt.Errorf("%w: %s must be a boolean", ErrInvalid, flag)
 		}
-		if enabled {
+		if enabled && incompatible {
 			return fmt.Errorf("%w: ID filters are incompatible with %s", ErrUnsupported, flag)
 		}
 	}
@@ -145,7 +158,7 @@ func (i *Index) search(q []float32, k int, params string, f *Filter, single bool
 		return nil, fmt.Errorf("%w: rows=%d k=%d limit=%d bytes", ErrResultTooLarge, n, k, h.resultLimit)
 	}
 	if f != nil {
-		if err := validateIDFilter(h.backend, params); err != nil {
+		if err := h.validateIDFilter(params); err != nil {
 			return nil, err
 		}
 	}

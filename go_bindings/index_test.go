@@ -149,21 +149,39 @@ func TestLoadedBruteForceFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer loaded.Close()
-	checkFilterConflict(t, loaded, `{"brute_force":{"use_extra_info_filter":true}}`)
-}
-
-func TestIDFilterModes(t *testing.T) {
-	i, ids, rows := built(t, "brute_force", baseConfig, 32)
 	for _, params := range []string{
 		`{"use_extra_info_filter":true}`,
 		`{"brute_force":{"use_extra_info_filter":true}}`,
 		`{"hgraph":{"use_extra_info_filter":true},"brute_force":{"use_extra_info_filter":false}}`,
 		`{"use_extra_info_\u0066ilter":true}`,
 	} {
-		checkFilterConflict(t, i, params)
+		checkFilterConflict(t, loaded, params)
 	}
+}
+
+func TestFilterOptionScope(t *testing.T) {
+	for _, backend := range []string{"hgraph", "ivf"} {
+		h := &handle{backend: backend, extraSize: 4}
+		for _, params := range []string{`{"nprobe":10}`, `{"ef_search":64}`, `{"ivf":{},"hgraph":{}}`} {
+			if err := h.validateIDFilter(params); err != nil {
+				t.Errorf("%s: absent flag in %s: %v", backend, params, err)
+			}
+		}
+		for _, params := range []string{`null`, `[]`, fmt.Sprintf(`{"%s":null}`, backend)} {
+			if err := h.validateIDFilter(params); !errors.Is(err, ErrInvalid) {
+				t.Errorf("%s: expected invalid options for %s, got %v", backend, params, err)
+			}
+		}
+	}
+}
+
+func TestIDFilterModes(t *testing.T) {
+	i, ids, rows := built(t, "brute_force", baseConfig, 32)
 	deny := &Filter{IDs: ids[:1], Deny: true}
 	for _, params := range []string{
+		`{"use_extra_info_filter":true}`,
+		`{"brute_force":{"use_extra_info_filter":true}}`,
+		`{"hgraph":{"use_extra_info_filter":true},"brute_force":{"use_extra_info_filter":false}}`,
 		`{"use_extra_info_filter":false}`,
 		`{"hgraph":{"use_extra_info_filter":false},"use_extra_info_filter":true}`,
 		`{"USE_EXTRA_INFO_FILTER":true}`,
@@ -428,6 +446,12 @@ func TestBackends(t *testing.T) {
 				}
 			}
 			if tc.name == "ivf" {
+				// A missing IVF section is a native parameter error, not a filter conflict.
+				_, err := i.KNN(x[:dim], 1, `{"nprobe":10}`, &Filter{IDs: ids[:1]})
+				var native *NativeError
+				if !errors.As(err, &native) {
+					t.Fatalf("expected native IVF validation, got %v", err)
+				}
 				checkFilterConflict(t, i, `{"ivf":{"disable_bucket_scan":true,"scan_buckets_count":3}}`)
 				routed, err := i.BatchKNN(x[:2*dim], 1, `{"ivf":{"disable_bucket_scan":true,"scan_buckets_count":3}}`, nil)
 				if err != nil {
@@ -457,6 +481,18 @@ func TestBackends(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer restored.Close()
+			if tc.name == "hgraph" || tc.name == "brute_force" {
+				params := `{"hgraph":{"ef_search":64,"use_extra_info_filter":true}}`
+				got, err := restored.BatchKNN(x[:2*dim], 1, params, &Filter{IDs: ids[:2], Deny: true})
+				if err != nil || len(got) != 2 {
+					t.Fatalf("payload-free search: %v %v", got, err)
+				}
+				for _, row := range got {
+					if len(row.IDs) != 1 || row.IDs[0] == ids[0] || row.IDs[0] == ids[1] {
+						t.Fatalf("ID filter was not applied: %v", row)
+					}
+				}
+			}
 			again, err := restored.BatchKNN(x[:2*dim], 5, tc.search, nil)
 			if err != nil || !reflect.DeepEqual(batch, again) {
 				t.Fatalf("reload: %v %v / %v", err, batch, again)

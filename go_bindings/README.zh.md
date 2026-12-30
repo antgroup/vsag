@@ -34,7 +34,8 @@ KNN 和 BatchKNN 每次调用默认最多为 Go 结果缓冲区分配 64 MiB。a
 - KNN 接收一行向量。BatchKNN 一次跨语言调用处理多行，原生端依次查询。nil 表示不过滤，可指定非空 ID 允许名单、拒绝名单或闭区间。IVF 路由的 Count 可能大于 k，切片仅包含前 k 个结果。
 - 首次调用 New 或 Load 时会核对动态库与编译时头文件的 C API 版本，每个进程只检查一次。如果 `errors.Is(err, vsag.ErrABI)` 为真，请检查动态库搜索路径。
 - New 和 Load 仅支持内存存储。两者都会在创建底层对象前拒绝含后备文件路径或非内存存储方式的配置，返回 `ErrUnsupported`，避免 Save 截断索引正在使用的存储文件。Save 仍会覆盖指定目标，请使用专用的快照路径。Load 需要原索引名和配置。
-- ID 过滤器只能筛选向量编号。如果 HGraph 或 BruteForce 启用了 `use_extra_info_filter`，或 IVF 启用了 `disable_bucket_scan`，同时传入非空过滤器会使 KNN 和 BatchKNN 返回 `ErrUnsupported`。仅查询分桶编号时请传入 nil 过滤器。
+- HGraph 和 BruteForce 没有附加数据时仍按向量 ID 过滤。只有当 `extra_info_size` 大于 0 时，ID 过滤器与 `use_extra_info_filter: true` 同时使用才会返回 `ErrUnsupported`。
+- IVF 开启 `disable_bucket_scan: true` 时只返回分桶编号，底层不会执行向量过滤。此时请传入 nil 过滤器，否则接口返回 `ErrUnsupported`。必填参数 `ivf.scan_buckets_count` 由底层 IVF 搜索校验。
 - Load 要求 Linux 的 `/proc/self/fd` 可用，且文件尾部可读。更新快照时应先写入另一个文件，再用原子重命名替换原路径。即使路径被替换，检查和加载仍使用同一个已打开的文件。加载时不要原地覆写快照。打开失败时返回 Go 文件错误，检查失败时停止加载并保留底层错误。
 - Load 会核对文件尾部记录的索引名称、向量维度、距离算法、数据类型和额外信息大小，跳过未提供的字段。可用 `errors.Is(err, vsag.ErrInvalid)` 判断配置是否不匹配。
 - 增删、过滤和持久化能力取决于索引类型。可用 errors.Is 检查 ErrUnsupported，或用 errors.As 读取原生错误码。
