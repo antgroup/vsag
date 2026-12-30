@@ -45,9 +45,9 @@ public:
         std::sort(pool.begin(), pool.end());  // Resolve equal distances by local ID.
         const uint64_t count =
             overflow ? pool.size() : std::min<uint64_t>(pool.size(), candidate_limit);
-        // Stop relaxing alpha earlier to leave room for reverse edges. Each pass can
-        // still select up to limit neighbors, and overflow pruning targets the full row.
-        const uint32_t target = overflow ? limit : limit / 2;
+        // Leave room for reverse edges at small degrees and keep the original target
+        // at large degrees. Each pass can still select up to limit neighbors.
+        const uint32_t target = overflow ? limit : std::min(limit / 2, uint32_t{35});
         const uint64_t pairs = count > 0 ? count * (count - 1) / 2 : 0;
         const bool tagged = pairs > cache_capacity;
         distances_.assign(std::min(pairs, cache_capacity), std::numeric_limits<float>::quiet_NaN());

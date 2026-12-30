@@ -2650,17 +2650,33 @@ TEST_CASE("PiPNN Alpha-CNG applies exact squared L2 and replaces overflow rows",
         CHECK(pool[pruner.Selected()[0]].second == 3);
         CHECK(pool[pruner.Selected()[1]].second == 9);
     }
-    SECTION("only forward pruning stops relaxing alpha at half the degree") {
-        const auto degree = GENERATE(4U, 5U);
+    SECTION("only forward pruning stops relaxing alpha at half the degree capped at 35") {
+        const auto [degree, target] = GENERATE(table<uint32_t, uint32_t>({
+            {4, 2},
+            {5, 2},
+            {32, 16},
+            {69, 34},
+            {70, 35},
+            {71, 35},
+            {72, 35},
+            {96, 35},
+            {128, 35},
+        }));
         Row pool(allocator);
         for (uint32_t i = 0; i <= degree; ++i) {
             pool.emplace_back(1.0F, i);
         }
-        // At the initial alpha only the first two candidates survive.
-        auto distance = [](auto, auto b) { return b < 2 ? 2.0F : 0.8F; };
+        // Only the first 'survivors' candidates pass at the initial alpha.
+        auto survivors = target;
+        auto distance = [&](auto, auto b) { return b < survivors ? 2.0F : 0.8F; };
         pruner.Select(pool, degree, false, distance);
-        CHECK(pruner.Selected().size() == 2);
+        CHECK(pruner.Selected().size() == target);
         pruner.Select(pool, degree, true, distance);
+        CHECK(pruner.Selected().size() == degree);
+
+        // One short of the target, the forward pass must keep relaxing alpha.
+        --survivors;
+        pruner.Select(pool, degree, false, distance);
         CHECK(pruner.Selected().size() == degree);
 
         // The forward pass can still fill the row without relaxing alpha.

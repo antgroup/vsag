@@ -293,7 +293,7 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 | `pipnn_hash_plane_count` | int | `12` | 方向哈希位数（范围 `[1, 15]`，要求 `max_degree <= 2^pipnn_hash_plane_count`）。 |
 | `pipnn_reservoir_size` | int | `64` | 最终剪枝前每节点保留的候选池容量（实际下限不低于 `max_degree`）。 |
 | `pipnn_build_quantization_type` | string | `"fp32"` | 候选生成精度：`"fp32"`、`"sq8_local"` 或 `"rabitq"`（量化模式要求 `dim <= 65535` 且关闭 `pipnn_incremental_add`）。 |
-| `pipnn_cng_reverse` | bool | `false` | 启用仅限 L2 的 Alpha-CNG 剪枝与反向插边（不可与 `pipnn_adaptive_pruning` 或 `pipnn_incremental_add` 同开）。前向剪枝在一轮选出至少 `floor(max_degree / 2)` 个邻居后停止增大 alpha，每轮仍可选满 `max_degree` 个邻居。 |
+| `pipnn_cng_reverse` | bool | `false` | 启用仅限 L2 的 Alpha-CNG 剪枝与反向插边（不可与 `pipnn_adaptive_pruning` 或 `pipnn_incremental_add` 同开）。前向剪枝在一轮选出至少 `min(floor(max_degree / 2), 35)` 个邻居后停止增大 alpha，每轮仍可选满 `max_degree` 个邻居。 |
 | `pipnn_incremental_add` | bool | `false` | 保存 PiPNN 分区状态以支持 `float32` 增量 `Add`（不支持流式序列化、MCI、fused RaBitQ 与物理删除）。 |
 | `pipnn_add_use_codes` | bool | `false` | 增量 PiPNN `Add` 改用已存储的对称量化码计算距离，释放历史 `float32` 副本。 |
 | `pipnn_adaptive_pruning` | bool | `false` | 在首次 PiPNN 批量构图的最终剪枝中启用仅限 L2 的逐点动态 `alpha`。 |
