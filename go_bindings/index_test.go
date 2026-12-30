@@ -1,6 +1,7 @@
 package vsag
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"math/rand"
@@ -94,6 +95,24 @@ func TestLoadRejectsIncompatibleFiles(t *testing.T) {
 	var native *NativeError
 	if !errors.As(err, &native) || !strings.Contains(err.Error(), "inspecting index file") {
 		t.Fatalf("expected native inspection error, got %v", err)
+	}
+}
+
+func TestMetadataConfigErrors(t *testing.T) {
+	footer := []byte(`{"has_footer":true}`)
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	for _, tc := range []struct {
+		config string
+		target any
+	}{
+		{`{"metric_type":`, &syntaxErr},
+		{`{"metric_type":42}`, &typeErr},
+	} {
+		err := validateMetadata(footer, "brute_force", tc.config, dim)
+		if !errors.Is(err, ErrInvalid) || !errors.As(err, tc.target) {
+			t.Errorf("expected ErrInvalid and JSON cause for %q, got %v", tc.config, err)
+		}
 	}
 }
 

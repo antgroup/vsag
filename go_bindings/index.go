@@ -229,7 +229,7 @@ func validateMetadata(data []byte, name, config string, dim int) error {
 		Extra  int    `json:"extra_info_size"`
 	}
 	if err := json.Unmarshal([]byte(config), &expected); err != nil {
-		return fmt.Errorf("%w: reading build configuration: %v", ErrInvalid, err)
+		return fmt.Errorf("%w: reading build configuration: %w", ErrInvalid, err)
 	}
 	if info.Name != nil && *info.Name != "" && !strings.EqualFold(*info.Name, name) {
 		return fmt.Errorf("%w: file index %q does not match %q", ErrInvalid, *info.Name, name)
