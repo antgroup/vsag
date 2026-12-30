@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"unsafe"
@@ -82,18 +83,44 @@ func validateABI(library, header uint32) error {
 	return nil
 }
 
-// New creates an empty index using native build JSON with dtype float32.
+// New creates a dense float32 hgraph, ivf or brute_force index.
 func New(name, config string) (*Index, error) {
+	return newIndex(name, config, false)
+}
+
+func newIndex(name, config string, restoring bool) (*Index, error) {
+	if name == "" || strings.ContainsRune(name, 0) {
+		return nil, ErrInvalid
+	}
+	switch name {
+	case "hgraph", "ivf", "brute_force":
+	default:
+		return nil, fmt.Errorf("%w: dense backend %q", ErrUnsupported, name)
+	}
 	if err := checkABI(); err != nil {
 		return nil, err
 	}
 	var fields map[string]json.RawMessage
 	var dim int
 	var dtype string
-	if name == "" || strings.ContainsRune(name, 0) || json.Unmarshal([]byte(config), &fields) != nil ||
+	if json.Unmarshal([]byte(config), &fields) != nil ||
 		json.Unmarshal(fields["dim"], &dim) != nil || dim <= 0 ||
 		json.Unmarshal(fields["dtype"], &dtype) != nil || dtype != "float32" {
-		return nil, fmt.Errorf("%w: expected index name, positive dim and float32 dtype", ErrInvalid)
+		return nil, fmt.Errorf("%w: expected positive dim and float32 dtype", ErrInvalid)
+	}
+	var repr string
+	if raw, ok := fields["repr"]; ok && (json.Unmarshal(raw, &repr) != nil || repr != "dense") {
+		return nil, fmt.Errorf("%w: expected dense repr", ErrUnsupported)
+	}
+	if restoring {
+		// Native construction alone can resize a producer's backing files.
+		var params any
+		if err := json.Unmarshal([]byte(config), &params); err != nil {
+			return nil, fmt.Errorf("%w: reading storage configuration: %w", ErrInvalid, err)
+		}
+		if !memoryOnly(params) {
+			return nil, fmt.Errorf("%w: Load requires in-memory storage", ErrUnsupported)
+		}
 	}
 	cn, cc := C.CString(name), C.CString(config)
 	defer C.free(unsafe.Pointer(cn))
@@ -250,24 +277,67 @@ func validateMetadata(data []byte, name, config string, dim int) error {
 	return nil
 }
 
-// Load restores a file using the original index name and build configuration.
-// It requires a readable footer and checks all known compatibility fields.
+// Check both flat build parameters and nested native IO descriptions.
+func memoryOnly(value any) bool {
+	switch v := value.(type) {
+	case []any:
+		for _, item := range v {
+			if !memoryOnly(item) {
+				return false
+			}
+		}
+	case map[string]any:
+		for key, item := range v {
+			switch {
+			case key == "file_path" || strings.HasSuffix(key, "_file_path"):
+				return false
+			case key == "io_type" || strings.HasSuffix(key, "_io_type"):
+				if item != "memory_io" && item != "block_memory_io" {
+					return false
+				}
+			case key == "io_params" || strings.HasSuffix(key, "_io_params"):
+				io, ok := item.(map[string]any)
+				if !ok || (io["type"] != "memory_io" && io["type"] != "block_memory_io") {
+					return false
+				}
+			}
+			if !memoryOnly(item) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Load restores an immutable snapshot into memory. Publish updates by rename,
+// never by writing to the open file. Linux procfs must be available.
 func Load(name, config, path string) (*Index, error) {
 	if path == "" || strings.ContainsRune(path, 0) {
 		return nil, ErrInvalid
 	}
-	i, err := New(name, config)
+	i, err := newIndex(name, config, true)
 	if err != nil {
 		return nil, err
 	}
-	p := C.CString(path)
-	defer C.free(unsafe.Pointer(p))
-	if err = checkFileMetadata(p, name, config, i.state.dim); err == nil {
-		err = check(C.vsag_index_deserialize_file(i.state.ptr, p))
-	}
+	file, err := os.Open(path)
 	if err != nil {
 		i.Close()
 		return nil, err
 	}
+	defer file.Close()
+	if err := i.restore(file, name, config); err != nil {
+		i.Close()
+		return nil, err
+	}
 	return i, nil
+}
+
+func (i *Index) restore(file *os.File, name, config string) error {
+	// Both C calls reopen by path. Pin the same inode across atomic replacement.
+	p := C.CString(fmt.Sprintf("/proc/self/fd/%d", file.Fd()))
+	defer C.free(unsafe.Pointer(p))
+	if err := checkFileMetadata(p, name, config, i.state.dim); err != nil {
+		return err
+	}
+	return check(C.vsag_index_deserialize_file(i.state.ptr, p))
 }

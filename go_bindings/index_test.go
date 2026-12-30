@@ -3,6 +3,7 @@ package vsag
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
@@ -57,6 +58,114 @@ func TestABIVersion(t *testing.T) {
 	}
 	if err := validateABI(2, 3); !errors.Is(err, ErrABI) {
 		t.Fatalf("expected ErrABI, got %v", err)
+	}
+}
+
+func TestDenseOnly(t *testing.T) {
+	const sparse = `{"dtype":"float32","metric_type":"ip","dim":16,"index_param":{"use_reorder":false,"term_id_limit":32}}`
+	for _, tc := range []struct{ name, config string }{
+		{"sindi", sparse},
+		{"sindi_v2", sparse},
+		{"hgraph", `{"dim":32,"dtype":"float32","metric_type":"ip","repr":"sparse"}`},
+		{"ivf", `{"dim":32,"dtype":"float32","metric_type":"ip","repr":"multi_vector"}`},
+	} {
+		for _, open := range []func() (*Index, error){
+			func() (*Index, error) { return New(tc.name, tc.config) },
+			func() (*Index, error) { return Load(tc.name, tc.config, "unused") },
+		} {
+			got, err := open()
+			if got != nil {
+				got.Close()
+				t.Fatalf("accepted %s %s", tc.name, tc.config)
+			}
+			if !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("%s: expected ErrUnsupported, got %v", tc.name, err)
+			}
+		}
+	}
+}
+
+func TestLoadPreservesBackingFile(t *testing.T) {
+	dir := t.TempDir()
+	backing := filepath.Join(dir, "producer")
+	const contents = "newer producer data"
+	if err := os.WriteFile(backing, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, storage := range []string{
+		fmt.Sprintf(`"base_io_type":"buffer_io","base_file_path":%q`, backing),
+		`"graph_io_type":"mmap_io"`,
+		`"precise_io_type":"async_io"`,
+		`"raw_vector_file_path":"unused"`,
+		`"base_codes":{"io_params":{"type":"uring_io"}}`,
+		`"layers":[{"supplement_io_params":{"type":"buffer_io"}}]`,
+	} {
+		config := strings.Replace(hgraphConfig, `"index_param":{`, `"index_param":{`+storage+",", 1)
+		got, err := Load("hgraph", config, filepath.Join(dir, "missing"))
+		if got != nil {
+			got.Close()
+			t.Fatal("accepted file-backed config")
+		}
+		if !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("%s: expected rejection before opening snapshot, got %v", storage, err)
+		}
+	}
+	if data, err := os.ReadFile(backing); err != nil || string(data) != contents {
+		t.Fatalf("producer file changed: %q, %v", data, err)
+	}
+	config := strings.Replace(hgraphConfig, `"index_param":{`, `"repr":"dense","index_param":{"base_io_type":"memory_io",`, 1)
+	if got, err := Load("hgraph", config, filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		if got != nil {
+			got.Close()
+		}
+		t.Fatalf("expected in-memory configuration to reach file open, got %v", err)
+	}
+}
+
+func TestRestorePinsSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path, next := filepath.Join(dir, "current"), filepath.Join(dir, "next")
+	src, ids, rows := built(t, "brute_force", baseConfig, 32)
+	if err := src.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	const small = `{"dtype":"float32","metric_type":"l2","dim":16}`
+	replacement, err := New("brute_force", small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	if rejected, err := replacement.Build(ids[:1], rows[:16]); err != nil || len(rejected) != 0 {
+		t.Fatalf("replacement build: %v %v", rejected, err)
+	}
+	if err := replacement.Save(next); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, path); err != nil {
+		t.Fatal(err)
+	}
+	dst, err := New("brute_force", baseConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if err := dst.restore(file, "brute_force", baseConfig); err != nil {
+		t.Fatal(err)
+	}
+	result, err := dst.KNN(rows[dim:2*dim], 1, "{}", nil)
+	if err != nil || len(result.IDs) != 1 || result.IDs[0] != ids[1] {
+		t.Fatalf("original snapshot: %v %v", result, err)
+	}
+	if got, err := Load("brute_force", baseConfig, path); got != nil || !errors.Is(err, ErrInvalid) {
+		if got != nil {
+			got.Close()
+		}
+		t.Fatalf("expected replacement dimension mismatch, got %v", err)
 	}
 }
 
