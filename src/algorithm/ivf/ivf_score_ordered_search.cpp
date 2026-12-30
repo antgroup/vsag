@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <exception>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -301,23 +302,37 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
             func(0);
             return;
         }
-        std::vector<std::future<void>> futures;
+        // Move the exception out as a value. Otherwise the packaged task can still
+        // own the exception while the caller handles it and the pool destroys the task.
+        auto invoke = [&](int64_t worker) -> std::exception_ptr {
+            try {
+                func(worker);
+                return nullptr;
+            } catch (...) {
+                return std::current_exception();
+            }
+        };
+        std::vector<std::future<std::exception_ptr>> futures;
         futures.reserve(worker_count);
         std::exception_ptr error;
         try {
             for (int64_t worker = 0; worker < worker_count; ++worker) {
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(func, worker));
+                futures.emplace_back(this->thread_pool_->GeneralEnqueue(invoke, worker));
             }
         } catch (...) {
             error = std::current_exception();
             cancel();
         }
         for (auto& future : futures) {
+            std::exception_ptr worker_error;
             try {
-                future.get();
+                worker_error = future.get();
             } catch (...) {
+                worker_error = std::current_exception();
+            }
+            if (worker_error != nullptr) {
                 if (error == nullptr) {
-                    error = std::current_exception();
+                    error = std::move(worker_error);
                 }
                 cancel();
             }
