@@ -159,6 +159,7 @@ public:
         uint16_t count{0};
         const uint16_t* ids{nullptr};
         uint32_t aligned_id_offset{std::numeric_limits<uint32_t>::max()};
+        uint32_t query_index{0};
         const uint8_t* values{nullptr};
     };
 
@@ -169,6 +170,7 @@ public:
         std::vector<std::vector<QueryTailRun>> runs_by_window;
         uint64_t read_bytes{0};
         uint64_t read_ranges{0};
+        bool signed_query{false};
     };
 
 private:

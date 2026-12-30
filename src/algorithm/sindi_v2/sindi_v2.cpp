@@ -1880,7 +1880,9 @@ SINDIV2::serialize_term_layout(StreamWriter& writer) const {
                     const uint32_t t =
                         remap_term_ids_ ? win.sorted_global_terms[i] : static_cast<uint32_t>(i);
                     postings.push_back(
-                        {t, w, {win.id_payloads.data() + beg, win.value_payloads.data() + beg, cnt}});
+                        {t,
+                         w,
+                         {win.id_payloads.data() + beg, win.value_payloads.data() + beg, cnt}});
                 }
             }
         } else {
@@ -1903,9 +1905,8 @@ SINDIV2::serialize_term_layout(StreamWriter& writer) const {
 MetadataPtr
 SINDIV2::collect_streaming_header() const {
     if (param_->skeleton_ratio > 0.0F) {
-        throw VsagException(
-            ErrorType::UNSUPPORTED_INDEX_OPERATION,
-            "SINDI_V2 skeleton_ratio > 0 does not support streaming serialization");
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "SINDI_V2 skeleton_ratio > 0 does not support streaming serialization");
     }
     auto metadata = std::make_shared<Metadata>();
     metadata->Set("format", "vsag_stream_v1");
@@ -2381,10 +2382,10 @@ SINDIV2::Deserialize(StreamReader& reader) {
     const char* expected_layout_kind = param_->skeleton_ratio > 0.0F
                                            ? SINDI_V2_SKELETON_TERM_LAYOUT_KIND
                                            : SINDI_V2_TERM_LAYOUT_KIND;
-    CHECK_ARGUMENT(jsonify_basic_info.Contains(SINDI_V2_TERM_LAYOUT_KIND_KEY) &&
-                       jsonify_basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].GetString() ==
-                           expected_layout_kind,
-                   "invalid SINDIV2 term layout kind");
+    CHECK_ARGUMENT(
+        jsonify_basic_info.Contains(SINDI_V2_TERM_LAYOUT_KIND_KEY) &&
+            jsonify_basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].GetString() == expected_layout_kind,
+        "invalid SINDIV2 term layout kind");
     const bool has_time_metadata =
         jsonify_basic_info.Contains(SINDI_TIME_METADATA_FORMAT_VERSION_KEY);
     const bool has_host_metadata = jsonify_basic_info.Contains(SINDI_HAS_HOST_METADATA_KEY) &&

@@ -250,9 +250,9 @@ SINDIV2Parameter::FromJson(const JsonType& json) {
     if (json.Contains("skeleton_ratio")) {
         CHECK_ARGUMENT(json["skeleton_ratio"].IsNumber(), "skeleton_ratio must be a number");
         skeleton_ratio = json["skeleton_ratio"].GetFloat();
-        CHECK_ARGUMENT(std::isfinite(skeleton_ratio) && 0.0F <= skeleton_ratio &&
-                           skeleton_ratio < 1.0F,
-                       fmt::format("skeleton_ratio must be in [0, 1), got {}", skeleton_ratio));
+        CHECK_ARGUMENT(
+            std::isfinite(skeleton_ratio) && 0.0F <= skeleton_ratio && skeleton_ratio < 1.0F,
+            fmt::format("skeleton_ratio must be in [0, 1), got {}", skeleton_ratio));
     }
     tail_group_cap_bytes = 32768;
     if (json.Contains("tail_group_cap_bytes")) {
@@ -260,8 +260,9 @@ SINDIV2Parameter::FromJson(const JsonType& json) {
         CHECK_ARGUMENT(
             tail_group_cap_bytes >= 4096 && tail_group_cap_bytes <= 65536 &&
                 (tail_group_cap_bytes % 4096) == 0,
-            fmt::format("tail_group_cap_bytes must be a 4096-byte multiple in [4096, 65536], got {}",
-                        tail_group_cap_bytes));
+            fmt::format(
+                "tail_group_cap_bytes must be a 4096-byte multiple in [4096, 65536], got {}",
+                tail_group_cap_bytes));
     }
 
     if (json.Contains(SINDI_V2_TERM_IO_KEY)) {
@@ -486,10 +487,9 @@ SINDIV2SearchParameter::FromJson(const JsonType& json) {
         CHECK_ARGUMENT(search_json["skeleton_anchor_lambda"].IsNumber(),
                        "skeleton_anchor_lambda must be a number");
         skeleton_anchor_lambda = search_json["skeleton_anchor_lambda"].GetFloat();
-        CHECK_ARGUMENT(
-            std::isfinite(skeleton_anchor_lambda) && skeleton_anchor_lambda >= 0.0F,
-            fmt::format("skeleton_anchor_lambda must be finite and >= 0, got {}",
-                        skeleton_anchor_lambda));
+        CHECK_ARGUMENT(std::isfinite(skeleton_anchor_lambda) && skeleton_anchor_lambda >= 0.0F,
+                       fmt::format("skeleton_anchor_lambda must be finite and >= 0, got {}",
+                                   skeleton_anchor_lambda));
     }
     tail_io_budget_bytes = 0;
     if (search_json.Contains("tail_io_budget_bytes")) {

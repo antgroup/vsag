@@ -154,6 +154,8 @@ int main() {
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `term_io` | object | `{"type":"reader_io"}` | `Deserialize` 加载倒排表时使用的后端。可选 `memory_io`、`reader_io`、`buffer_io`、`mmap_io`、`async_io`。 |
+| `skeleton_ratio` | float | `0.0` | 取值范围为 `[0, 1)`。设为正值后，加载时按此比例将每个窗口内各词项的高权重倒排项保留在内存中。需要 SQ8 和磁盘型 `term_io`。 |
+| `tail_group_cap_bytes` | uint32 | `32768` | 骨架布局的尾部页组字节上限，须为 4096 到 65536 之间的 4096 的倍数。每组填充对齐前的有效数据最多为 65535 字节。 |
 | `rerank_io` | object | `{"type":"block_memory_io"}` | 重排向量支持相同的文件和 Reader 后端。内存配置 `memory_io` 自动转为 `block_memory_io`。开启重排时，构建需使用可写后端。 |
 | `posting_cache_capacity_bytes` | uint64 | `0` | 已解析倒排表的运行时 LRU 缓存预算，单位为字节。设为 0 关闭。内存和 mmap 后端不使用此缓存。 |
 
@@ -187,10 +189,15 @@ int main() {
 | `query_prune_ratio` | float | `0.0` | 按词项个数跳过权重较低的查询词，有可用词项时至少保留一个。取值 `[0, 1)`。 |
 | `term_prune_ratio` | float | `0.0` | 本次查询在每个窗口内跳过各词项低权重倒排项的比例。取值 `[0, 1)`。 |
 | `term_retain_threshold` | uint64 | `0` | 本次查询每个词项的扫描预算，均分给各窗口。设为 0 表示不限。 |
+| `skeleton_anchor_lambda` | float | `0.06` | 骨架分数的非负阈值系数。设为 0 关闭阈值剪枝。 |
+| `tail_io_budget_bytes` | uint64 | `0` | 骨架布局的尾部读取预算，单位为字节，须为 4096 的倍数。设为 0 表示不限。 |
+| `skeleton_probe_terms` | uint32 | `0` | 估计骨架阈值时使用的高权重查询词数量。设为 0 使用全部保留词。 |
 | `filter_callback_limit` | uint64 | `0` | 每次检索调用 `Filter::CheckValid` 的次数上限。设为 0 表示不限。达到上限时可能只返回部分结果。 |
 | `timeout_ms` | int64 | 不限 | 超时预算，单位为毫秒。串行扫描超时可能返回部分结果，分区并行 KNN 超时返回 `INTERNAL_ERROR`。 |
 | `window_parallelism` | uint32 | `1` | KNN 请求的并行度，含调用线程，取值 `[1, 16]`。 |
 | `parallel_n_candidate_ratio` | double | `2.0` | 各分区候选容量之和相对 KNN 候选数的倍数，须为不小于 1 的有限数。合并后仍受候选数限制。 |
+
+**加载骨架索引后**，搜索参数 `term_prune_ratio` 和 `term_retain_threshold` 都须为 0，否则返回 `INVALID_ARGUMENT`。请改用 `skeleton_anchor_lambda` 和 `tail_io_budget_bytes`。只要保留的查询词中有负权重，搜索就会忽略这两项限制，读取所有保留的非零权重词的完整尾部。
 
 **调参时先关闭剪枝，记录召回率和延迟，再逐项调整。** 查询词多时先试 `query_prune_ratio`，高频词的倒排表过长时先试 `term_retain_threshold`。重排耗时较高时，可逐步调低 `n_candidate` 并复测召回率。
 

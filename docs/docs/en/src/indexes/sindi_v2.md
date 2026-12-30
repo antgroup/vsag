@@ -154,6 +154,8 @@ For SQ8 postings and FP32 reranking, add `"use_quantization": true, "use_reorder
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `term_io` | object | `{"type":"reader_io"}` | Posting backend for `Deserialize`. Choose `memory_io`, `reader_io`, `buffer_io`, `mmap_io` or `async_io`. |
+| `skeleton_ratio` | float | `0.0` | In `[0, 1)`. A positive fraction keeps high-weight postings per term and window in memory after loading. Requires SQ8 and disk-backed `term_io`. |
+| `tail_group_cap_bytes` | uint32 | `32768` | Skeleton tail group size limit in bytes. Use a multiple of 4096 from 4096 to 65536. Each group holds at most 65535 payload bytes before padding. |
 | `rerank_io` | object | `{"type":"block_memory_io"}` | Rerank backend. Accepts the same file and reader types. `memory_io` maps to `block_memory_io`. Use a writable backend for builds with reranking. |
 | `posting_cache_capacity_bytes` | uint64 | `0` | Runtime LRU budget in bytes for decoded postings. Zero disables caching. Memory and mmap bypass the cache. |
 
@@ -187,10 +189,15 @@ Pass `{"sindi_v2": {}}` for defaults. For KNN, place the optional maximum distan
 | `query_prune_ratio` | float | `0.0` | Drop low-weight query terms by count, keeping at least one available term. Range `[0, 1)`. |
 | `term_prune_ratio` | float | `0.0` | Skip a fraction of the lowest-weight postings per term per window for this query. Range `[0, 1)`. |
 | `term_retain_threshold` | uint64 | `0` | Per-term scan budget divided across windows. Zero disables the budget. |
+| `skeleton_anchor_lambda` | float | `0.06` | Nonnegative multiplier for the skeleton score threshold. Zero disables threshold pruning. |
+| `tail_io_budget_bytes` | uint64 | `0` | Skeleton tail read budget in multiples of 4096 bytes. Zero disables the cap. |
+| `skeleton_probe_terms` | uint32 | `0` | Number of highest-weight retained query terms used to estimate the skeleton threshold. Zero uses all retained terms. |
 | `filter_callback_limit` | uint64 | `0` | Limit calls to `Filter::CheckValid` per search. Zero means unlimited. Hitting the limit can yield partial results. |
 | `timeout_ms` | int64 | unset | Time budget in milliseconds. Serial scans may return partial results. Partitioned KNN returns `INTERNAL_ERROR` on timeout. |
 | `window_parallelism` | uint32 | `1` | Requested KNN execution slots including the caller, in `[1, 16]`. |
 | `parallel_n_candidate_ratio` | double | `2.0` | Finite multiplier ≥ 1 for the combined capacity of partition candidate pools. The merged pool still uses the KNN candidate limit. |
+
+**After loading a skeleton index**, keep both search parameters `term_prune_ratio` and `term_retain_threshold` at zero to avoid `INVALID_ARGUMENT`. Use `skeleton_anchor_lambda` and `tail_io_budget_bytes` instead. If any retained query weight is negative, the search reads the full tails of all retained nonzero terms regardless of either setting.
 
 **Tune one setting at a time.** Measure recall and latency without pruning. For long queries, try `query_prune_ratio` first. For frequent terms, try a scan budget. If reranking costs too much, lower `n_candidate` and recheck recall.
 

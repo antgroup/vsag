@@ -94,11 +94,13 @@ BuildAndSerializeSkeletonTailLayout(StreamWriter& writer,
                                     std::vector<sindi_datacell_utils::TermPostingRecord> postings) {
     CHECK_ARGUMENT(skeleton_ratio > 0.0F && skeleton_ratio < 1.0F,
                    "SINDI_V2 skeleton_ratio must be in (0, 1)");
-    CHECK_ARGUMENT(tail_group_cap_bytes >= kSkeletonPageSize &&
-                       tail_group_cap_bytes <= 65536 &&
+    CHECK_ARGUMENT(tail_group_cap_bytes >= kSkeletonPageSize && tail_group_cap_bytes <= 65536 &&
                        (tail_group_cap_bytes % kSkeletonPageSize) == 0,
                    "SINDI_V2 tail_group_cap_bytes must be a 4 KiB multiple in [4096, 65536]");
     (void)window_size;
+    // Physical groups may span 64 KiB, but the unpadded length is stored in uint16_t.
+    const auto payload_cap =
+        std::min<uint32_t>(tail_group_cap_bytes, std::numeric_limits<uint16_t>::max());
 
     const uint64_t total_cells =
         static_cast<uint64_t>(window_count) * static_cast<uint64_t>(term_dict_count);
@@ -132,8 +134,7 @@ BuildAndSerializeSkeletonTailLayout(StreamWriter& writer,
         const uint32_t keep = std::min<uint32_t>(
             rec.posting.count,
             std::max<uint32_t>(1U, static_cast<uint32_t>(rec.posting.count * skeleton_ratio)));
-        const uint64_t cell =
-            static_cast<uint64_t>(rec.window_id) * term_dict_count + rec.term_id;
+        const uint64_t cell = static_cast<uint64_t>(rec.window_id) * term_dict_count + rec.term_id;
         skel_head[cell + 1] = keep;
         total_skeleton += keep;
     }
@@ -170,8 +171,7 @@ BuildAndSerializeSkeletonTailLayout(StreamWriter& writer,
             for (uint32_t i = 0; i < rec.posting.count; ++i) {
                 cell_buf[i] = {rec.window_id, rec.posting.ids[i], rec.posting.values[i]};
             }
-            const uint64_t cell =
-                static_cast<uint64_t>(rec.window_id) * term_dict_count + t;
+            const uint64_t cell = static_cast<uint64_t>(rec.window_id) * term_dict_count + t;
             const uint32_t skel_beg = skel_head[cell];
             const uint32_t keep = skel_head[cell + 1] - skel_beg;
             auto higher = [](const RawPosting& a, const RawPosting& b) {
@@ -181,7 +181,8 @@ BuildAndSerializeSkeletonTailLayout(StreamWriter& writer,
                 return a.local_id < b.local_id;
             };
             if (keep < cell_buf.size()) {
-                std::partial_sort(cell_buf.begin(), cell_buf.begin() + keep, cell_buf.end(), higher);
+                std::partial_sort(
+                    cell_buf.begin(), cell_buf.begin() + keep, cell_buf.end(), higher);
             } else {
                 std::sort(cell_buf.begin(), cell_buf.end(), higher);
             }
@@ -218,7 +219,7 @@ BuildAndSerializeSkeletonTailLayout(StreamWriter& writer,
                 // Packed run is 6 + 3*cnt + (cnt&1): 0->1 adds 10B, odd->even +2B, even->odd +4B
                 const uint32_t delta = (old_cnt == 0) ? 10U : ((old_cnt & 1U) != 0U ? 2U : 4U);
                 const uint32_t next_bytes = bytes + delta;
-                if (end > start && next_bytes > tail_group_cap_bytes) {
+                if (end > start && next_bytes > payload_cap) {
                     break;
                 }
                 // Guard against uint16_t run count overflow (max 65535 per window, always true since cap <= 65536)
@@ -274,9 +275,10 @@ BuildAndSerializeSkeletonTailLayout(StreamWriter& writer,
             std::fill(group_page_buf.begin() + bytes,
                       group_page_buf.begin() + static_cast<std::ptrdiff_t>(physical_bytes),
                       static_cast<uint8_t>(0));
-            tail_payload.insert(tail_payload.end(),
-                                group_page_buf.begin(),
-                                group_page_buf.begin() + static_cast<std::ptrdiff_t>(physical_bytes));
+            tail_payload.insert(
+                tail_payload.end(),
+                group_page_buf.begin(),
+                group_page_buf.begin() + static_cast<std::ptrdiff_t>(physical_bytes));
             start = end;
         }
     }
@@ -308,16 +310,17 @@ SkeletonDiskSindiTermDataCellInterface::MakeInstance(uint32_t term_id_limit,
                                                      const IOParamPtr& io_param,
                                                      const IndexCommonParam& common_param) {
     CHECK_ARGUMENT(io_param != nullptr, "invalid term io parameter");
-    return VisitIOKind(io_param->Kind(), [&](auto tag) -> SkeletonDiskSindiTermDataCellInterfacePtr {
-        using IO = typename decltype(tag)::Type;
-        if constexpr (std::is_same_v<IO, AsyncIO>) {
+    return VisitIOKind(
+        io_param->Kind(), [&](auto tag) -> SkeletonDiskSindiTermDataCellInterfacePtr {
+            using IO = typename decltype(tag)::Type;
+            if constexpr (std::is_same_v<IO, AsyncIO>) {
 #if HAVE_LIBAIO
-            return make_skeleton_datacell<AsyncIO>(term_id_limit,
-                                                   allocator,
-                                                   std::move(quantization_params),
-                                                   window_size,
-                                                   io_param,
-                                                   common_param);
+                return make_skeleton_datacell<AsyncIO>(term_id_limit,
+                                                       allocator,
+                                                       std::move(quantization_params),
+                                                       window_size,
+                                                       io_param,
+                                                       common_param);
 #else
             return make_skeleton_datacell<BufferIO>(term_id_limit,
                                                     allocator,
@@ -326,21 +329,20 @@ SkeletonDiskSindiTermDataCellInterface::MakeInstance(uint32_t term_id_limit,
                                                     make_buffer_io_param_from_async(io_param),
                                                     common_param);
 #endif
-        } else if constexpr (std::is_same_v<IO, MMapIO> or std::is_same_v<IO, BufferIO> or
-                             std::is_same_v<IO, ReaderIO>) {
-            return make_skeleton_datacell<IO>(term_id_limit,
-                                              allocator,
-                                              std::move(quantization_params),
-                                              window_size,
-                                              io_param,
-                                              common_param);
-        } else {
-            throw VsagException(
-                ErrorType::INVALID_ARGUMENT,
-                fmt::format("unsupported SINDIV2 skeleton term io type: {}",
-                            io_param->GetTypeName()));
-        }
-    });
+            } else if constexpr (std::is_same_v<IO, MMapIO> or std::is_same_v<IO, BufferIO> or
+                                 std::is_same_v<IO, ReaderIO>) {
+                return make_skeleton_datacell<IO>(term_id_limit,
+                                                  allocator,
+                                                  std::move(quantization_params),
+                                                  window_size,
+                                                  io_param,
+                                                  common_param);
+            } else {
+                throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                    fmt::format("unsupported SINDIV2 skeleton term io type: {}",
+                                                io_param->GetTypeName()));
+            }
+        });
 }
 
 template <typename IOTmpl>
@@ -402,7 +404,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::validate_directory(uint64_t payload_size)
                        skel_ids_.size() == skel_values_.size(),
                    "inconsistent skeleton arrays");
     for (size_t i = 1; i < skel_head_.size(); ++i) {
-        CHECK_ARGUMENT(skel_head_[i] >= skel_head_[i - 1], "skeleton head offsets must be monotonic");
+        CHECK_ARGUMENT(skel_head_[i] >= skel_head_[i - 1],
+                       "skeleton head offsets must be monotonic");
     }
     // Validate skeleton posting local IDs are within each window's valid document range and unique per (w, t)
     if (not skel_ids_.empty()) {
@@ -435,8 +438,7 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::validate_directory(uint64_t payload_size)
         }
     }
     CHECK_ARGUMENT(term_first_group_.size() == static_cast<size_t>(term_dict_count_) + 1 &&
-                       term_first_group_.front() == 0 &&
-                       term_first_group_.back() == groups_.size(),
+                       term_first_group_.front() == 0 && term_first_group_.back() == groups_.size(),
                    "inconsistent tail group directory");
     CHECK_ARGUMENT(payload_size % sindi_skeleton_utils::kSkeletonPageSize == 0,
                    "tail payload size must be 4 KiB aligned");
@@ -499,9 +501,9 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::DeserializeTermLayout(StreamReader& reade
     CHECK_ARGUMENT(version == sindi_skeleton_utils::kSkeletonTailFormatVersion,
                    "unsupported SINDI_V2 skeleton tail layout version");
     StreamReader::ReadObj(reader, term_dict_count_);
-    CHECK_ARGUMENT(static_cast<uint64_t>(term_dict_count_) <=
-                       static_cast<uint64_t>(term_id_limit_) + 1ULL,
-                   "SINDI_V2 skeleton term_dict_count exceeds term_id_limit");
+    CHECK_ARGUMENT(
+        static_cast<uint64_t>(term_dict_count_) <= static_cast<uint64_t>(term_id_limit_) + 1ULL,
+        "SINDI_V2 skeleton term_dict_count exceeds term_id_limit");
     StreamReader::ReadObj(reader, tail_group_cap_bytes_);
     CHECK_ARGUMENT(tail_group_cap_bytes_ >= sindi_skeleton_utils::kSkeletonPageSize &&
                        tail_group_cap_bytes_ <= 65536 &&
@@ -572,8 +574,9 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::validate_bound_payloads() const {
         typename IOTmpl::Lease lease{};
         if constexpr (std::is_same_v<IOTmpl, MMapIO>) {
             lease = payload_layout_.Acquire(offset, len);
-            CHECK_ARGUMENT(static_cast<bool>(lease),
-                           "failed to acquire mmap SINDI_V2 skeleton tail payload during validation");
+            CHECK_ARGUMENT(
+                static_cast<bool>(lease),
+                "failed to acquire mmap SINDI_V2 skeleton tail payload during validation");
             data_ptr = lease.Data();
         } else {
             term_buf.resize(len);
@@ -606,8 +609,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::validate_bound_payloads() const {
                 ptr += run_bytes;
             }
             CHECK_ARGUMENT(ptr == end, "SINDI_V2 tail group trailing bytes mismatch");
-            off_in_term += static_cast<uint64_t>(grp.pages_4k) *
-                           sindi_skeleton_utils::kSkeletonPageSize;
+            off_in_term +=
+                static_cast<uint64_t>(grp.pages_4k) * sindi_skeleton_utils::kSkeletonPageSize;
         }
         std::sort(term_seen.begin(), term_seen.end());
         CHECK_ARGUMENT(std::adjacent_find(term_seen.begin(), term_seen.end()) == term_seen.end(),
@@ -639,8 +642,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::SetIO(const std::shared_ptr<Reader>& read
 
 template <typename IOTmpl>
 QueryTermBuffers
-SkeletonDiskSindiTermDataCell<IOTmpl>::LoadQueryTermBuffers(
-    const Vector<uint32_t>& query_term_ids, Allocator* query_allocator) const {
+SkeletonDiskSindiTermDataCell<IOTmpl>::LoadQueryTermBuffers(const Vector<uint32_t>& query_term_ids,
+                                                            Allocator* query_allocator) const {
     (void)query_term_ids;
     auto* alloc = query_allocator == nullptr ? allocator_ : query_allocator;
     return QueryTermBuffers(alloc);
@@ -653,7 +656,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::compute_skeleton_anchor(
     if (window_count_ == 0 || term_dict_count_ == 0 || computer->sorted_query_.empty()) {
         return 0.0F;
     }
-    const size_t total_terms = std::min<size_t>(computer->pruned_len_, computer->sorted_query_.size());
+    const size_t total_terms =
+        std::min<size_t>(computer->pruned_len_, computer->sorted_query_.size());
     const size_t limit_terms =
         (probe_terms == 0) ? total_terms : std::min<size_t>(probe_terms, total_terms);
 
@@ -730,6 +734,10 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
     const SINDIV2SearchParameter& search_param,
     SindiQueryContext& query_context,
     Allocator* query_allocator) const {
+    CHECK_ARGUMENT(search_param.term_prune_ratio == 0.0F && search_param.term_retain_threshold == 0,
+                   "SINDI_V2 skeleton layout does not support per-window term_prune_ratio or "
+                   "term_retain_threshold at search time; use skeleton_anchor_lambda and "
+                   "tail_io_budget_bytes instead");
     (void)query_term_ids;
     auto* alloc = query_allocator == nullptr ? allocator_ : query_allocator;
     auto state = std::make_shared<SkeletonQueryState>();
@@ -743,8 +751,12 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
     CHECK_ARGUMENT(payloads_validated_, "SINDI_V2 skeleton tail payloads have not been validated");
 
     // 1. Scale-invariant Skeleton Anchor A_skel(q) (epsilon = 0)
-    // Preserve full posting scans when metadata routing disables per-term pruning.
-    const bool prune_tail = not query_context.disable_tail_pruning;
+    const auto n_terms = std::min<uint64_t>(computer->pruned_len_, computer->sorted_query_.size());
+    // SparseTermComputer sorts by descending weight before negating. The last retained
+    // term is the minimum, so checking the prefix for negative weights takes O(1).
+    state->signed_query = n_terms != 0 && -computer->sorted_query_[n_terms - 1].second < 0.0F;
+    // A peak is not an impact bound for a negative weight. Bypass both pruning and the cap.
+    const bool prune_tail = not query_context.disable_tail_pruning && not state->signed_query;
     const double lambda =
         prune_tail ? static_cast<double>(search_param.skeleton_anchor_lambda) : 0.0;
     double theta = 0.0;
@@ -756,7 +768,7 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
 
     // 2. Independent per-term binary search over descending tail group peaks
     struct TermPrefix {
-        uint32_t term;
+        uint32_t query_index;
         float pos_weight;
         float neg_weight;
         uint32_t gb;
@@ -764,7 +776,6 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
         uint32_t pages;
     };
     std::vector<TermPrefix> prefixes;
-    const size_t n_terms = std::min<size_t>(computer->pruned_len_, computer->sorted_query_.size());
     prefixes.reserve(n_terms);
     uint64_t total_pages = 0;
     uint32_t total_groups = 0;
@@ -773,7 +784,7 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
         const uint32_t t = computer->sorted_query_[i].first;
         const float neg_qw = computer->sorted_query_[i].second;
         const float pos_qw = -neg_qw;
-        if (t >= term_dict_count_ || pos_qw <= 0.0F) {
+        if (t >= term_dict_count_ || pos_qw == 0.0F) {
             continue;
         }
         const uint32_t gb = term_first_group_[t];
@@ -800,7 +811,7 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
         }
         if (lt > 0) {
             const uint32_t pgs = group_cum_pages_[gb + lt - 1];
-            prefixes.push_back({t, pos_qw, neg_qw, gb, lt, pgs});
+            prefixes.push_back({static_cast<uint32_t>(i), pos_qw, neg_qw, gb, lt, pgs});
             total_pages += pgs;
             total_groups += lt;
         }
@@ -879,12 +890,12 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
                 const bool ids_aligned =
                     (reinterpret_cast<uintptr_t>(ptr) % alignof(uint16_t)) == 0;
                 if (ids_aligned) {
-                    state->runs_by_window[w].push_back(
-                        {pf.neg_weight,
-                         cnt,
-                         reinterpret_cast<const uint16_t*>(ptr),
-                         std::numeric_limits<uint32_t>::max(),
-                         vals_ptr});
+                    state->runs_by_window[w].push_back({pf.neg_weight,
+                                                        cnt,
+                                                        reinterpret_cast<const uint16_t*>(ptr),
+                                                        std::numeric_limits<uint32_t>::max(),
+                                                        pf.query_index,
+                                                        vals_ptr});
                 } else {
                     const auto id_off = static_cast<uint32_t>(state->aligned_ids.size());
                     state->aligned_ids.resize(state->aligned_ids.size() + cnt);
@@ -894,12 +905,12 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
                                     static_cast<size_t>(cnt) * sizeof(uint16_t));
                     }
                     state->runs_by_window[w].push_back(
-                        {pf.neg_weight, cnt, nullptr, id_off, vals_ptr});
+                        {pf.neg_weight, cnt, nullptr, id_off, pf.query_index, vals_ptr});
                 }
                 ptr += run_bytes;
             }
-            off_in_req += static_cast<uint64_t>(grp.pages_4k) *
-                          sindi_skeleton_utils::kSkeletonPageSize;
+            off_in_req +=
+                static_cast<uint64_t>(grp.pages_4k) * sindi_skeleton_utils::kSkeletonPageSize;
         }
     };
 
@@ -924,8 +935,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::PrepareQueryContext(
         for (size_t i = 0; i < prefixes.size(); ++i) {
             offsets[i] = static_cast<uint64_t>(groups_[prefixes[i].gb].page) *
                          sindi_skeleton_utils::kSkeletonPageSize;
-            sizes[i] = static_cast<uint64_t>(prefixes[i].pages) *
-                       sindi_skeleton_utils::kSkeletonPageSize;
+            sizes[i] =
+                static_cast<uint64_t>(prefixes[i].pages) * sindi_skeleton_utils::kSkeletonPageSize;
             buf_offs[i] = cursor;
             cursor += sizes[i];
         }
@@ -955,38 +966,55 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::QueryWindow(float* dists,
         return;
     }
 
-    // 1. Accumulate in-RAM 5% Window-First skeleton via SIMD SQ8SparseAccumulate
+    const auto state =
+        std::static_pointer_cast<SkeletonQueryState>(query_context.custom_query_state);
     const uint64_t win_base = static_cast<uint64_t>(window_id) * term_dict_count_;
-    while (computer->HasNextTerm()) {
-        const auto it = computer->NextTermIter();
+    const auto scan_skeleton = [&](uint32_t it) {
         const uint32_t term = computer->GetTerm(it);
         if (term >= term_dict_count_) {
-            continue;
+            return;
         }
         const uint64_t cell = win_base + term;
         const uint32_t kb = skel_head_[cell];
         const uint32_t count = skel_head_[cell + 1] - kb;
-        if (count == 0) {
-            continue;
+        if (count != 0) {
+            query_context.has_untracked_approximate_evaluations = true;
+            computer->ScanForAccumulateSQ8(
+                it, skel_ids_.data() + kb, skel_values_.data() + kb, count, dists);
         }
-        query_context.has_untracked_approximate_evaluations = true;
-        computer->ScanForAccumulateSQ8(it, skel_ids_.data() + kb, skel_values_.data() + kb, count, dists);
-    }
-    computer->ResetTerm();
-
-    // 2. Accumulate fetched tail runs for this window via SIMD SQ8SparseAccumulate
-    auto state = std::static_pointer_cast<SkeletonQueryState>(query_context.custom_query_state);
-    if (state != nullptr && window_id < state->runs_by_window.size()) {
-        for (const auto& run : state->runs_by_window[window_id]) {
-            if (run.count == 0) {
-                continue;
-            }
+    };
+    const auto scan_run = [&](const QueryTailRun& run) {
+        if (run.count != 0) {
             query_context.has_untracked_approximate_evaluations = true;
             const uint16_t* ids_ptr =
                 run.ids != nullptr ? run.ids : (state->aligned_ids.data() + run.aligned_id_offset);
             SQ8SparseAccumulate(dists, ids_ptr, run.values, run.neg_query_weight, run.count);
         }
+    };
+
+    if (state != nullptr && state->signed_query) {
+        // Match the ordinary disk layout's addition order, including cancellation.
+        // Prefixes are decoded in query order, with all runs of a term adjacent.
+        const auto& runs = state->runs_by_window[window_id];
+        auto run = runs.begin();
+        while (computer->HasNextTerm()) {
+            const auto it = computer->NextTermIter();
+            scan_skeleton(it);
+            while (run != runs.end() && run->query_index == it) {
+                scan_run(*run++);
+            }
+        }
+    } else {
+        while (computer->HasNextTerm()) {
+            scan_skeleton(computer->NextTermIter());
+        }
+        if (state != nullptr && window_id < state->runs_by_window.size()) {
+            for (const auto& run : state->runs_by_window[window_id]) {
+                scan_run(run);
+            }
+        }
     }
+    computer->ResetTerm();
 }
 
 template <typename IOTmpl>
@@ -1014,7 +1042,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::insert_heap_by_dists_impl(
     auto process_doc = [&](uint32_t id) -> bool {
         float& dist = dists[id];
         if (param.reasoning_ctx != nullptr) {
-            param.reasoning_ctx->RecordVisit(id + offset_id, 1.0F + dist, param.reasoning_ctx->CurrentHop());
+            param.reasoning_ctx->RecordVisit(
+                id + offset_id, 1.0F + dist, param.reasoning_ctx->CurrentHop());
         }
         if constexpr (mode == InnerSearchMode::KNN_SEARCH) {
             if (param.distance_threshold.has_value() &&
@@ -1037,9 +1066,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::insert_heap_by_dists_impl(
                         }
                     }
                     heap.emplace(dist, id + offset_id);
-                    cur_heap_top = heap.size() == n_candidate
-                                       ? heap.top().first
-                                       : std::numeric_limits<float>::max();
+                    cur_heap_top = heap.size() == n_candidate ? heap.top().first
+                                                              : std::numeric_limits<float>::max();
                 }
                 dist = 0.0F;
                 return type == InnerSearchType::WITH_FILTER_LIMIT &&
@@ -1067,8 +1095,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::insert_heap_by_dists_impl(
                 heap.size() == n_candidate ? heap.top().first : std::numeric_limits<float>::max();
         }
         dist = 0.0F;
-        return type == InnerSearchType::WITH_FILTER_LIMIT &&
-               filter_callback_remaining != nullptr && *filter_callback_remaining == 0;
+        return type == InnerSearchType::WITH_FILTER_LIMIT && filter_callback_remaining != nullptr &&
+               *filter_callback_remaining == 0;
     };
 
     for (uint32_t id = 0; id < dists_size; ++id) {
@@ -1136,7 +1164,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::InsertHeapByWindow(
     (void)query_context;
     uint32_t valid_size = 0;
     if (offset_id < total_count_) {
-        valid_size = static_cast<uint32_t>(std::min<uint64_t>(window_size_, total_count_ - offset_id));
+        valid_size =
+            static_cast<uint32_t>(std::min<uint64_t>(window_size_, total_count_ - offset_id));
     }
     return this->InsertHeapByDists(
         dists, valid_size, heap, param, offset_id, mode, with_filter, filter_callback_remaining);
@@ -1285,8 +1314,8 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::GetSparseVector(uint32_t inner_id,
                     if (w == window_id) {
                         const uint8_t* vals_ptr = ptr + static_cast<uint64_t>(cnt) * 2ULL;
                         for (uint16_t j = 0; j < cnt; ++j) {
-                            const uint16_t lid = decode_le<uint16_t>(
-                                ptr + static_cast<size_t>(j) * sizeof(uint16_t));
+                            const uint16_t lid = decode_le<uint16_t>(ptr + static_cast<size_t>(j) *
+                                                                               sizeof(uint16_t));
                             if (lid == local_id) {
                                 ids.push_back(t);
                                 vals.push_back(this->decode_sq8(vals_ptr[j]));

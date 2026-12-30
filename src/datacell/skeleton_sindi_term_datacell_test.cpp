@@ -21,6 +21,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <unordered_set>
@@ -114,7 +115,7 @@ struct SyntheticCorpus {
 
 }  // namespace
 
-TEST_CASE("SINDIV2 skeleton parameter validation", "[ut][SkeletonDiskSindiTermDataCell]") {
+TEST_CASE("SINDIV2 skeleton parameter validation", "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
     SINDIV2Parameter param;
     REQUIRE_NOTHROW(param.FromJson(JsonType::Parse(R"({
         "term_id_limit": 1000,
@@ -164,12 +165,13 @@ TEST_CASE("SINDIV2 skeleton parameter validation", "[ut][SkeletonDiskSindiTermDa
     REQUIRE(sp.tail_io_budget_bytes == 1048576);
     REQUIRE(sp.skeleton_probe_terms == 10);
 
-    REQUIRE_THROWS(sp.FromJson(JsonType::Parse(R"({"sindi_v2": {"skeleton_anchor_lambda": -0.1}})")));
+    REQUIRE_THROWS(
+        sp.FromJson(JsonType::Parse(R"({"sindi_v2": {"skeleton_anchor_lambda": -0.1}})")));
     REQUIRE_THROWS(sp.FromJson(JsonType::Parse(R"({"sindi_v2": {"tail_io_budget_bytes": 100}})")));
 }
 
 TEST_CASE("SINDIV2 skeleton-anchored end-to-end build, serialize, deserialize, and search",
-          "[ut][SkeletonDiskSindiTermDataCell]") {
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
     fixtures::TempDir dir("skeleton_sindi_v2_e2e");
     auto io_type = GENERATE(IO_TYPE_VALUE_BUFFER_IO, IO_TYPE_VALUE_MMAP_IO, IO_TYPE_VALUE_ASYNC_IO);
     auto terms_path = dir.GenerateRandomFile(true);
@@ -199,7 +201,10 @@ TEST_CASE("SINDIV2 skeleton-anchored end-to-end build, serialize, deserialize, a
 
     auto build_idx = Factory::CreateIndex("sindi_v2", build_params).value();
     auto ds = Dataset::Make();
-    ds->NumElements(kNumDocs)->Ids(corpus.ids.data())->SparseVectors(corpus.vecs.data())->Owner(false);
+    ds->NumElements(kNumDocs)
+        ->Ids(corpus.ids.data())
+        ->SparseVectors(corpus.vecs.data())
+        ->Owner(false);
     REQUIRE(build_idx->Build(ds).has_value());
 
     std::stringstream ss;
@@ -222,7 +227,8 @@ TEST_CASE("SINDIV2 skeleton-anchored end-to-end build, serialize, deserialize, a
 
     // 1. Full tail read (lambda = 0) with FP16 rerank must match exact Top-10
     const auto res_full =
-        search_idx->KnnSearch(qds, 10, R"({"sindi_v2":{"n_candidate":100,"skeleton_anchor_lambda":0.0}})")
+        search_idx
+            ->KnnSearch(qds, 10, R"({"sindi_v2":{"n_candidate":100,"skeleton_anchor_lambda":0.0}})")
             .value();
     REQUIRE(res_full->GetDim() == 10);
     int hits_full = 0;
@@ -304,7 +310,7 @@ TEST_CASE("SINDIV2 skeleton-anchored end-to-end build, serialize, deserialize, a
 }
 
 TEST_CASE("SINDIV2 skeleton-anchored immutable build with and without term remapping",
-          "[ut][SkeletonDiskSindiTermDataCell]") {
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
     fixtures::TempDir dir("skeleton_sindi_v2_immutable");
     auto remap = GENERATE(false, true);
     auto terms_path = dir.GenerateRandomFile(true);
@@ -336,7 +342,10 @@ TEST_CASE("SINDIV2 skeleton-anchored immutable build with and without term remap
 
     auto idx = Factory::CreateIndex("sindi_v2", params).value();
     auto ds = Dataset::Make();
-    ds->NumElements(kNumDocs)->Ids(corpus.ids.data())->SparseVectors(corpus.vecs.data())->Owner(false);
+    ds->NumElements(kNumDocs)
+        ->Ids(corpus.ids.data())
+        ->SparseVectors(corpus.vecs.data())
+        ->Owner(false);
     REQUIRE(idx->Build(ds).has_value());
 
     std::stringstream ss;
@@ -353,7 +362,8 @@ TEST_CASE("SINDIV2 skeleton-anchored immutable build with and without term remap
 
     const auto exact_top10 = corpus.ExactTopK(qvec, 10);
     const auto res =
-        loaded->KnnSearch(qds, 10, R"({"sindi_v2":{"n_candidate":100,"skeleton_anchor_lambda":0.0}})")
+        loaded
+            ->KnnSearch(qds, 10, R"({"sindi_v2":{"n_candidate":100,"skeleton_anchor_lambda":0.0}})")
             .value();
     REQUIRE(res->GetDim() == 10);
     int hits = 0;
@@ -367,7 +377,7 @@ TEST_CASE("SINDIV2 skeleton-anchored immutable build with and without term remap
 }
 
 TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting local_id",
-          "[ut][SkeletonDiskSindiTermDataCell]") {
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
     fixtures::TempDir dir("skeleton_sindi_v2_corrupt");
     auto terms_path = dir.GenerateRandomFile(true);
     IndexCommonParam common_param;
@@ -387,7 +397,7 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
     StreamWriter::WriteObj(writer, uint32_t{2});     // term_dict_count
     StreamWriter::WriteObj(writer, uint32_t{4096});  // tail_group_cap_bytes
     std::vector<uint32_t> skel_head = {0, 1, 1};
-    std::vector<uint16_t> skel_ids = {999};          // out of range for total_count = 10
+    std::vector<uint16_t> skel_ids = {999};  // out of range for total_count = 10
     std::vector<uint8_t> skel_values = {200};
     std::vector<uint32_t> first_group = {0, 0, 0};
     std::vector<TailPageGroup> groups;
@@ -636,7 +646,7 @@ TEST_CASE("SINDIV2 skeleton-anchored rejects corrupted out-of-range posting loca
 }
 
 TEST_CASE("SINDIV2 skeleton inclusive term_id_limit and time-filtered full scan",
-          "[ut][SkeletonDiskSindiTermDataCell]") {
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
     fixtures::TempDir dir("skeleton_sindi_p1_regressions");
 
     // 1. Inclusive maximum term_id == term_id_limit without remapping round-trips cleanly
@@ -743,6 +753,7 @@ TEST_CASE("SINDIV2 skeleton inclusive term_id_limit and time-filtered full scan"
         param->term_id_limit = 16;
         param->window_size = 10000;
         param->use_quantization = true;
+        param->sparse_value_quant_type = SparseValueQuantizationType::SQ8;
         param->use_reorder = false;
         param->skeleton_ratio = 0.05F;
         param->tail_group_cap_bytes = 4096;
@@ -791,5 +802,152 @@ TEST_CASE("SINDIV2 skeleton inclusive term_id_limit and time-filtered full scan"
                                             req_res->GetIds() + req_res->GetDim());
         REQUIRE(req_ids.count(9998) == 1);
         REQUIRE(req_ids.count(9999) == 1);
+    }
+}
+
+TEST_CASE("SINDIV2 skeleton round-trips a 64 KiB group at the uint16 length boundary",
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
+    // After retaining 5%, 22,992 postings leave a run of 21,843. Its header,
+    // payload and padding would occupy exactly 65,536 logical bytes.
+    const auto count = GENERATE(22991U, 22992U, 22993U);
+    CAPTURE(count);
+    fixtures::TempDir dir("skeleton_sindi_64k");
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto* alloc = common.allocator_.get();
+    auto io = IOParameter::GetIOParameterByJson(JsonType::Parse(
+        fmt::format(R"({{"type":"buffer_io","file_path":"{}"}})", dir.GenerateRandomFile())));
+    std::vector<uint16_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<uint8_t> codes(count, 125);
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    sindi_skeleton_utils::BuildAndSerializeSkeletonTailLayout(
+        writer, 1, 1, 50000, 0.05F, 65536, {{0, 0, {ids.data(), codes.data(), count}}});
+
+    stream.seekg(0);
+    IOStreamReader reader(stream);
+    auto cell = SkeletonDiskSindiTermDataCellInterface::MakeInstance(
+        1, alloc, std::make_shared<QuantizationParams>(), 50000, io, common);
+    cell->DeserializeTermLayout(reader, 1, count);
+    uint32_t term = 0;
+    float weight = 1.0F;
+    SparseVector query{1, &term, &weight};
+    SINDIV2SearchParameter params;
+    params.skeleton_anchor_lambda = 0.0F;
+    auto computer = std::make_shared<SparseTermComputer>(query, params, alloc);
+    Vector<uint32_t> terms(alloc);
+    terms.push_back(term);
+    SindiQueryContext ctx(alloc);
+    cell->PrepareQueryContext(computer, terms, params, ctx, alloc);
+    std::vector<float> scores(count, 0.0F);
+    cell->QueryWindow(scores.data(), 0, computer, false, ctx);
+    REQUIRE(std::count(scores.begin(), scores.end(), -125.0F) == count);
+}
+
+namespace {
+
+IndexPtr
+BuildDiskIndex(const DatasetPtr& base, const std::string& path, float ratio, bool reorder) {
+    const auto params = fmt::format(
+        R"({{"dtype":"sparse","metric_type":"ip","index_param":{{
+            "term_id_limit":64,"window_size":10000,"remap_term_ids":false,
+            "use_quantization":true,"use_reorder":{},"skeleton_ratio":{},
+            "term_io":{{"type":"buffer_io","file_path":"{}"}}
+        }}}})",
+        reorder,
+        ratio,
+        path);
+    auto index = Factory::CreateIndex("sindi_v2", params).value();
+    REQUIRE(index->Build(base).has_value());
+    std::stringstream stream;
+    REQUIRE(index->Serialize(stream).has_value());
+    stream.seekg(0);
+    auto loaded = Factory::CreateIndex("sindi_v2", params).value();
+    REQUIRE(loaded->Deserialize(stream).has_value());
+    return loaded;
+}
+
+}  // namespace
+
+TEST_CASE("SINDIV2 signed queries retain negative tail contributions even with a page budget",
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
+    fixtures::TempDir dir("skeleton_sindi_signed");
+    const bool reorder = GENERATE(false, true);
+    CAPTURE(reorder);
+    uint32_t terms[] = {1, 2, 3, 4};
+    float values[] = {10, 9, 10, 9, 10, 6, 0.01F};
+    int64_t ids[] = {100, 101, 102, 103};
+    // Term 2 is in the tail for 100. Omitting its penalty changes the winner to 100.
+    SparseVector docs[] = {{3, terms, values},
+                           {2, terms, values + 3},
+                           {1, terms, values + 5},
+                           {1, terms + 3, values + 6}};
+    auto base = Dataset::Make()->NumElements(4)->Ids(ids)->SparseVectors(docs)->Owner(false);
+    auto ordinary = BuildDiskIndex(base, dir.GenerateRandomFile(), 0.0F, reorder);
+    auto skeleton = BuildDiskIndex(base, dir.GenerateRandomFile(), 0.05F, reorder);
+    float weights[] = {1.0F, -0.8F};
+    SparseVector q{2, terms, weights};
+    auto query = Dataset::Make()->NumElements(1)->SparseVectors(&q)->Owner(false);
+    auto ref = ordinary->KnnSearch(query, 3, R"({"sindi_v2":{"n_candidate":10}})").value();
+    REQUIRE(ref->GetDim() == 3);
+    REQUIRE(ref->GetIds()[0] == 102);
+    // Each term has a separate page. A single-page cap cannot cover both tails.
+    for (
+        const auto* params :
+        {R"({"sindi_v2":{"n_candidate":10,"skeleton_anchor_lambda":0}})",
+         R"({"sindi_v2":{"n_candidate":10,"skeleton_anchor_lambda":0.5,"tail_io_budget_bytes":4096}})",
+         R"({"sindi_v2":{"n_candidate":10,"skeleton_anchor_lambda":100,"skeleton_probe_terms":1}})"}) {
+        CAPTURE(params);
+        auto result = skeleton->KnnSearch(query, 3, params).value();
+        REQUIRE(result->GetDim() == ref->GetDim());
+        for (int64_t i = 0; i < ref->GetDim(); ++i) {
+            REQUIRE(result->GetIds()[i] == ref->GetIds()[i]);
+            REQUIRE(result->GetDistances()[i] == ref->GetDistances()[i]);
+        }
+    }
+    auto batch = skeleton->CalcDistancesById(query, ids, 3, false).value();
+    REQUIRE(batch->GetDim() == 3);
+    for (int i = 0; i < 3; ++i) {
+        const auto expected = ordinary->CalcDistanceById(query, ids[i], false).value();
+        REQUIRE(skeleton->CalcDistanceById(query, ids[i], false).value() == expected);
+        REQUIRE(batch->GetDistances()[i] == expected);
+    }
+
+    // On doc 100, two skeleton contributions cancel around a smaller tail contribution.
+    // Scanning the entire skeleton first would change the rounding of the SQ8 score.
+    float cancellation[] = {1.0F, 0.1F, -1.0F};
+    SparseVector mixed{3, terms, cancellation};
+    auto mixed_query = Dataset::Make()->NumElements(1)->SparseVectors(&mixed)->Owner(false);
+    const auto* search = R"({"sindi_v2":{"n_candidate":10}})";
+    auto expected = ordinary->KnnSearch(mixed_query, 3, search).value();
+    auto actual = skeleton->KnnSearch(mixed_query, 3, search).value();
+    REQUIRE(expected->GetDim() == 3);
+    REQUIRE(actual->GetDim() == expected->GetDim());
+    for (int64_t i = 0; i < expected->GetDim(); ++i) {
+        REQUIRE(actual->GetIds()[i] == expected->GetIds()[i]);
+        REQUIRE(actual->GetDistances()[i] == expected->GetDistances()[i]);
+    }
+}
+
+TEST_CASE("SINDIV2 skeleton rejects per-window search pruning even without tail groups",
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
+    fixtures::TempDir dir("skeleton_sindi_pruning");
+    uint32_t term = 1;
+    float weight = 1.0F;
+    int64_t id = 100;
+    SparseVector vec{1, &term, &weight};
+    auto base = Dataset::Make()->NumElements(1)->Ids(&id)->SparseVectors(&vec)->Owner(false);
+    auto skeleton = BuildDiskIndex(base, dir.GenerateRandomFile(), 0.05F, false);
+    for (const auto* params : {R"({"sindi_v2":{"term_prune_ratio":0.1}})",
+                               R"({"sindi_v2":{"term_retain_threshold":1}})"}) {
+        CAPTURE(params);
+        const auto result = skeleton->KnnSearch(base, 1, params);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == ErrorType::INVALID_ARGUMENT);
+        REQUIRE_THAT(result.error().message,
+                     Catch::Matchers::ContainsSubstring("skeleton_anchor_lambda"));
+        REQUIRE_THAT(result.error().message,
+                     Catch::Matchers::ContainsSubstring("tail_io_budget_bytes"));
     }
 }
