@@ -31,8 +31,9 @@ Each KNN or BatchKNN call defaults to a 64 MiB budget for Go result buffers. On 
 
 - Pass the native index name and JSON to `New`. Use positive `dim`, `dtype: float32` and contiguous row-major vectors with one int64 ID per row. Build and Add return the backend's rejected IDs. Check both the error and the rejected list.
 - KNN accepts one vector. BatchKNN processes all rows in one C call, sequentially inside VSAG. A nil filter accepts all IDs. Use a nonempty ID list (optionally Deny) or an inclusive range. IVF routing can return Count greater than k. Only the first k entries are materialized.
-- New and Load check the loaded C API version against the build header once per process. On a mismatch, check the library search path.
-- Save and Load use the native format. Supply the original index name and configuration. Load returns `ErrInvalid` (wrapped) if the file footer reports a different dimension. For files without a usable dimension, validation depends on the native backend.
+- New and Load check the loaded C API version against the build header once per process. If `errors.Is(err, vsag.ErrABI)`, check the library search path.
+- Save and Load use the native format. Supply the original index name and configuration. Load requires a readable footer because the inspector cannot reliably distinguish older files without a footer from damaged files. Inspection errors wrap the native error and stop loading.
+- Load checks the index name, dimension, metric, data type and extra information size when reported. A mismatch returns an error matching `errors.Is(err, vsag.ErrInvalid)`. Unknown fields in a readable footer are skipped.
 - Check errors with `errors.Is(err, vsag.ErrUnsupported)` or inspect `*vsag.NativeError`. Add, filtering, removal and persistence depend on the selected backend.
 - Always defer Close after opening. Concurrent searches share a read lock. Writes, Save and Close are exclusive. Close waits for active calls and is idempotent. Subsequent calls return ErrClosed.
 - The dataset borrow ends inside the cgo call. Never mutate inputs during a call. Search output is Go-owned and survives Close. A retained row keeps its batch allocation alive.

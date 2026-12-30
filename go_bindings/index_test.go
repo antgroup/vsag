@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -53,8 +54,62 @@ func TestABIVersion(t *testing.T) {
 	if err := checkABI(); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateABI(2, 3); err == nil || !strings.Contains(err.Error(), "libvsag_c reports 2, header expects 3") {
-		t.Fatalf("expected both API versions in mismatch error, got %v", err)
+	if err := validateABI(2, 3); !errors.Is(err, ErrABI) {
+		t.Fatalf("expected ErrABI, got %v", err)
+	}
+}
+
+func TestLoadRejectsIncompatibleFiles(t *testing.T) {
+	i, _, _ := built(t, "brute_force", baseConfig, 32)
+	path := filepath.Join(t.TempDir(), "index")
+	if err := i.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, config string }{
+		{"hgraph", hgraphConfig},
+		{"brute_force", strings.Replace(baseConfig, "l2", "ip", 1)},
+	} {
+		got, err := Load(tc.name, tc.config, path)
+		if got != nil {
+			got.Close()
+			t.Fatalf("loaded incompatible index with %s %s", tc.name, tc.config)
+		}
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected ErrInvalid, got %v", err)
+		}
+	}
+	buf, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(buf[len(buf)-8:])
+	if err := os.WriteFile(path, buf, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load("brute_force", baseConfig, path)
+	if got != nil {
+		got.Close()
+		t.Fatal("loaded a damaged footer")
+	}
+	var native *NativeError
+	if !errors.As(err, &native) || !strings.Contains(err.Error(), "inspecting index file") {
+		t.Fatalf("expected native inspection error, got %v", err)
+	}
+}
+
+func TestMetadataCompatibility(t *testing.T) {
+	for _, data := range []string{
+		`{"has_footer":false}`,
+		`{"has_footer":true,"data_type":"int8"}`,
+		`{"has_footer":true,"extra_info_size":8}`,
+	} {
+		if err := validateMetadata([]byte(data), "brute_force", baseConfig, dim); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for %s, got %v", data, err)
+		}
+	}
+	unknown := `{"has_footer":true,"index_name":null,"dim":null,"data_type":null,"metric_type":null,"extra_info_size":null}`
+	if err := validateMetadata([]byte(unknown), "brute_force", baseConfig, dim); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -91,7 +146,9 @@ func TestBackends(t *testing.T) {
 			wrongDim := strings.Replace(tc.config, `"dim":32`, `"dim":16`, 1)
 			wrong, err := Load(tc.name, wrongDim, path)
 			if wrong != nil || !errors.Is(err, ErrInvalid) {
-				wrong.Close()
+				if wrong != nil {
+					wrong.Close()
+				}
 				t.Fatalf("expected dimension mismatch, got %v, %v", wrong, err)
 			}
 			restored, err := Load(tc.name, tc.config, path)

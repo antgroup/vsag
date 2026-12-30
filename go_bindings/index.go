@@ -37,6 +37,7 @@ import (
 )
 
 var (
+	ErrABI            = errors.New("vsag: C API version mismatch")
 	ErrClosed         = errors.New("vsag: closed index")
 	ErrInvalid        = errors.New("vsag: invalid input")
 	ErrResultTooLarge = errors.New("vsag: query result exceeds byte limit")
@@ -76,7 +77,7 @@ var checkABI = sync.OnceValue(func() error {
 
 func validateABI(library, header uint32) error {
 	if library != header {
-		return fmt.Errorf("vsag: C API version mismatch: libvsag_c reports %d, header expects %d", library, header)
+		return fmt.Errorf("%w: libvsag_c reports %d, header expects %d", ErrABI, library, header)
 	}
 	return nil
 }
@@ -198,31 +199,59 @@ func (i *Index) Save(path string) error {
 	return check(C.vsag_index_serialize_file(h.ptr, p))
 }
 
-func checkFileDimension(path *C.char, dim int) error {
+func checkFileMetadata(path *C.char, name, config string, dim int) error {
 	var raw *C.char
 	if err := check(C.vsag_inspect_index_file(path, &raw)); err != nil {
-		// Legacy files without a usable footer still use the native deserializer.
-		var native *NativeError
-		if errors.As(err, &native) && native.Code == C.VSAG_INVALID_BINARY {
-			return nil
-		}
-		return err
+		// The inspector cannot distinguish missing footers from corrupted ones.
+		return fmt.Errorf("vsag: inspecting index file: %w", err)
 	}
 	defer C.vsag_string_destroy(raw)
+	return validateMetadata([]byte(C.GoString(raw)), name, config, dim)
+}
+
+func validateMetadata(data []byte, name, config string, dim int) error {
 	var info struct {
-		Dim *int `json:"dim"`
+		HasFooter bool    `json:"has_footer"`
+		Name      *string `json:"index_name"`
+		Dim       *int    `json:"dim"`
+		Metric    *string `json:"metric_type"`
+		Dtype     *string `json:"data_type"`
+		Extra     *int    `json:"extra_info_size"`
 	}
-	if err := json.Unmarshal([]byte(C.GoString(raw)), &info); err != nil {
+	if err := json.Unmarshal(data, &info); err != nil {
 		return fmt.Errorf("vsag: reading index metadata: %w", err)
+	}
+	if !info.HasFooter {
+		return fmt.Errorf("%w: missing index footer", ErrInvalid)
+	}
+	var expected struct {
+		Metric string `json:"metric_type"`
+		Extra  int    `json:"extra_info_size"`
+	}
+	if err := json.Unmarshal([]byte(config), &expected); err != nil {
+		return fmt.Errorf("%w: reading build configuration: %v", ErrInvalid, err)
+	}
+	if info.Name != nil && *info.Name != "" && !strings.EqualFold(*info.Name, name) {
+		return fmt.Errorf("%w: file index %q does not match %q", ErrInvalid, *info.Name, name)
 	}
 	if info.Dim != nil && *info.Dim != dim {
 		return fmt.Errorf("%w: file dimension %d does not match configured dimension %d", ErrInvalid, *info.Dim, dim)
+	}
+	if info.Metric != nil && *info.Metric != expected.Metric {
+		return fmt.Errorf("%w: file metric %q does not match %q", ErrInvalid, *info.Metric, expected.Metric)
+	}
+	// New accepts only float32 vectors.
+	if info.Dtype != nil && *info.Dtype != "float32" {
+		return fmt.Errorf("%w: file data type %q does not match float32", ErrInvalid, *info.Dtype)
+	}
+	if info.Extra != nil && *info.Extra != expected.Extra {
+		return fmt.Errorf("%w: file extra_info_size %d does not match %d", ErrInvalid, *info.Extra, expected.Extra)
 	}
 	return nil
 }
 
 // Load restores a file using the original index name and build configuration.
-// It checks the dimension when available in the file footer.
+// It requires a readable footer and checks all known compatibility fields.
 func Load(name, config, path string) (*Index, error) {
 	if path == "" || strings.ContainsRune(path, 0) {
 		return nil, ErrInvalid
@@ -233,7 +262,7 @@ func Load(name, config, path string) (*Index, error) {
 	}
 	p := C.CString(path)
 	defer C.free(unsafe.Pointer(p))
-	if err = checkFileDimension(p, i.state.dim); err == nil {
+	if err = checkFileMetadata(p, name, config, i.state.dim); err == nil {
 		err = check(C.vsag_index_deserialize_file(i.state.ptr, p))
 	}
 	if err != nil {
