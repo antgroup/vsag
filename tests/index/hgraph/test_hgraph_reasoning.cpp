@@ -283,7 +283,9 @@ TEST_CASE("(PR) HGraph Reasoning Empty Expected Labels", "[ft][hgraph][reasoning
 TEST_CASE("(PR) HGraph Reasoning Zero Overhead When Disabled", "[ft][hgraph][reasoning][pr]") {
     using namespace fixtures;
 
-    auto [index, dataset, query] = BuildReasoningScenario(64, 1000);
+    const auto scenario = BuildReasoningScenario(64, 1000);
+    const auto& index = std::get<0>(scenario);
+    const auto& query = std::get<2>(scenario);
 
     constexpr uint64_t warmup_rounds = 20;
     constexpr uint64_t measure_rounds = 20;
