@@ -147,8 +147,16 @@ PCATransformer::Serialize(StreamWriter& writer) const {
 
 void
 PCATransformer::Deserialize(StreamReader& reader) {
-    StreamReader::ReadVector(reader, this->pca_matrix_);
-    StreamReader::ReadVector(reader, this->mean_);
+    // The caller may immediately project the origin to restore its cached norms.
+    // Both vectors must match the dimensions configured for this transformer.
+    auto read_component = [&](Vector<float>& component) {
+        uint64_t count;
+        StreamReader::ReadObj(reader, count);
+        CHECK_ARGUMENT(count == component.size(), "serialized PCA dimensions do not match");
+        reader.Read(reinterpret_cast<char*>(component.data()), count * sizeof(float));
+    };
+    read_component(pca_matrix_);
+    read_component(mean_);
 }
 
 void

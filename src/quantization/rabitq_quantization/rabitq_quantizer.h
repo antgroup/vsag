@@ -847,6 +847,33 @@ private:
     bool
     finish_training(const float* rotation_input, uint64_t count);
 
+    bool
+    uses_pca_norms() const;
+
+    bool
+    uses_versioned_norms() const;
+
+    bool
+    use_true_residual() const;
+
+    void
+    refresh_pca_origin();
+
+    float
+    reconstruction_norm(const float* input, const float* projected) const;
+
+    struct DistanceNorms {
+        float residual;
+        float raw{0.0F};
+        float mrq_sq{0.0F};
+    };
+
+    float
+    reconstruct_distance(const DistanceNorms& base,
+                         const DistanceNorms& query,
+                         float numerator,
+                         float correction) const;
+
     struct FastScan32Layout {
         uint64_t packed_size{0};
         uint64_t metadata_record_offset{0};
@@ -1037,6 +1064,8 @@ private:
     std::uint64_t original_dim_{0};
     std::uint64_t pca_dim_{0};
     bool use_mrq_{false};
+    bool legacy_norms_{false};
+    Vector<float> pca_origin_{this->allocator_};
 
     /***
      * query layout: sq-code(required) + lower_bound(sq4) + delta(sq4) + sum(sq4 or extend_rabitq) + norm(required) + mrq_norm(required)

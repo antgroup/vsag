@@ -61,6 +61,9 @@ pip install pyvsag==X.Y.Z
 - 升级前先阅读目标系列的兼容性说明。例如 VSAG 1.1 移除了 `hnsw` 与 `diskann` 索引，参见
   [VSAG 1.1 兼容性说明](release_notes/v1.1.md#从-v10-升级的兼容性说明)。
 - 序列化格式有变化时，先在测试环境用[二进制兼容性校验](../tuning/runtime_integration.md#二进制兼容性校验)验证旧索引产物。
+- 对于 [RaBitQ Split](../quantization/rabitq_split.md) 以及启用 PCA 降维且使用 `ip` 或 `cosine`
+  的标准 [RaBitQ](../quantization/rabitq.md)，请先升级所有读取端，再写入新训练模型的快照。
+  旧读取端无法加载新增的模型版本头。已有索引在重建前仍沿用原有评分规则。
 - 生产环境分批灰度，并用[性能评估工具](../tuning/autotune_and_eval.md#性能评估工具)对比召回率、延迟和资源消耗。
 
 完整的逐补丁发布历史请查看

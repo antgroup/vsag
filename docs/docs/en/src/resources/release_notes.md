@@ -70,6 +70,11 @@ Check the release series page and the repository examples for their support and 
   [VSAG 1.1 compatibility notes](release_notes/v1.1.md#compatibility-and-upgrade-notes-from-v10).
 - When the serialization format changes, check old artifacts in a staging environment first. Use
   [binary compatibility verification](../tuning/runtime_integration.md#binary-compatibility-verification).
+- For [RaBitQ Split](../quantization/rabitq_split.md) and standard
+  [RaBitQ](../quantization/rabitq.md) with PCA reduction and `ip` or `cosine`,
+  upgrade all readers before writing snapshots with newly trained models.
+  Older readers cannot load the new model header. Existing indexes keep their
+  original scoring convention until rebuilt.
 - Roll out to production gradually. Use the
   [performance evaluation tool](../tuning/autotune_and_eval.md#evaluation-tool) to compare recall,
   latency, and resource use.
