@@ -59,34 +59,17 @@ TestPerformEigenDecomposition() {
     const uint64_t target_dim = 2;
     std::vector<float> pca_matrix(target_dim * original_dim, 0);
 
-    // eigen_value = 3, 2, 1
-    std::vector<float> covariance_matrix = {
-        3.0f,
-        0.0f,
-        0.0f,  // eigen_vec[2] = [1, 0, 0]
-        0.0f,
-        2.0f,
-        0.0f,  // eigen_vec[1] = [0, 1, 0]
-        0.0f,
-        0.0f,
-        1.0f  // eigen_vec[0] = [0, 0, 1]
-    };
+    // The ascending eigenvectors are e1, e2, e0. This permutation is not symmetric.
+    std::vector<float> covariance_matrix = {3.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 2.0F};
 
     vsag::PCATransformer pca(allocator.get(), original_dim, target_dim);
-
-    pca.PerformEigenDecomposition(covariance_matrix.data());
-
+    REQUIRE(pca.PerformEigenDecomposition(covariance_matrix.data()));
     pca.CopyPCAMatrixForTest(pca_matrix.data());
 
-    std::vector<float> expected_pca_matrix = {1.0f,
-                                              0.0f,
-                                              0.0f,  // eigen_vec[2]
-                                              0.0f,
-                                              1.0f,
-                                              0.0f};  // eigen_vec[1]
-
+    // Eigenvector signs are arbitrary. The leading directions must be e0 and e2.
+    const std::vector<float> expected = {1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
     for (uint64_t i = 0; i < original_dim * target_dim; ++i) {
-        REQUIRE(std::abs(pca_matrix[i] - expected_pca_matrix[i]) < 1e-5);
+        REQUIRE(std::abs(std::abs(pca_matrix[i]) - expected[i]) < 1e-5F);
     }
 }
 
