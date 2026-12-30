@@ -39,8 +39,10 @@
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
 #include "storage/serialization.h"
+#include "storage/stream_reader.h"
 #include "storage/streaming_serialization_test_utils.h"
 #include "unittest.h"
+#include "vsag/bitset.h"
 #include "vsag/deserialize_reader.h"
 #include "vsag/options.h"
 #include "vsag/serialize_writer.h"
@@ -606,6 +608,9 @@ TEST_CASE("HGraph code compaction preserves coverage when a later move throws",
 
 TEST_CASE("HGraph Tune and brute force search finish concurrently",
           "[ut][hgraph][hgraph_tune_review]") {
+    // Keep repeated two-vector rebuilds from zero-filling 128 MiB per Tune call.
+    // The deadline should detect lock-order regressions, not allocator throughput.
+    BlockSizeLimitGuard block_size_limit_guard(256UL * 1024);
     auto parameters = MakeFp32HGraphJson(false);
     parameters["store_raw_vector"].SetBool(true);
     auto index = MakeHGraphIndex(parameters, MakeCommonParam(4));
@@ -1251,6 +1256,248 @@ TEST_CASE("HGraph deduplicate_storage deserialize keeps map extensible",
     std::vector<float> added_duplicate_query_vector = {2.0F, 0.0F};
     auto added_duplicate_query = MakeFloatQuery(added_duplicate_query_vector, dim);
     RequireRangeContains(restored, added_duplicate_query, {40, 50}, 2);
+}
+
+TEST_CASE("HGraph BinarySet detects a deletion between sizing and writing",
+          "[ut][hgraph][serialize][remove]") {
+    class MutatingHGraph : public vsag::HGraph {
+    public:
+        using vsag::HGraph::HGraph;
+
+        uint64_t
+        CalSerializeSize() const override {
+            const auto size = HGraph::CalSerializeSize();
+            after_sizing();
+            return size;
+        }
+
+        std::function<void()> after_sizing;
+    };
+
+    BlockSizeLimitGuard default_block_size(512 * 1024);
+    auto params = MakeFp32HGraphJson(false);
+    params["use_mci"].SetBool(false);
+    const auto common = MakeCommonParam(2);
+    auto inner = std::make_shared<MutatingHGraph>(
+        vsag::HGraph::CheckAndMappingExternalParam(params, common), common);
+    vsag::IndexImpl<vsag::HGraph> index(inner, common);
+    std::vector<float> vectors{0, 0, 1, 0, 2, 0};
+    std::vector<int64_t> ids{0, 1, 2};
+    REQUIRE(index.Build(MakeFloatDataset(vectors, ids, 2, ids.size())).has_value());
+    const bool already_marked = GENERATE(false, true);
+    CAPTURE(already_marked);
+    if (already_marked) {
+        REQUIRE(index.Remove({1}).value() == 1);
+    }
+    uint32_t removed = 0;
+    inner->after_sizing = [&] { removed = index.Remove({0}).value(); };
+    auto result = index.Serialize();
+    REQUIRE(removed == 1);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().type == vsag::ErrorType::WRONG_STATUS);
+    inner->after_sizing = [] {};
+    REQUIRE(index.Serialize().has_value());
+}
+
+TEST_CASE("HGraph duplicate snapshots exclude spare label slots",
+          "[ut][hgraph][serialize][remove][duplicate]") {
+    BlockSizeLimitGuard default_block_size(512 * 1024);
+    const bool streaming = GENERATE(false, true);
+    const bool marked = GENERATE(false, true);
+    CAPTURE(streaming, marked);
+    auto params = MakeFp32HGraphJson(false);
+    params["use_mci"].SetBool(false);
+    auto common = MakeCommonParam(2);
+    auto index = MakeHGraphIndex(params, common);
+    std::vector<float> vectors{0, 0, 1, 0, 2, 0};
+    std::vector<int64_t> ids{0, 1, 2};
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, 2, ids.size())).has_value());
+    if (marked) {
+        REQUIRE(index->Remove({0}).value() == 1);
+    }
+    auto restored = MakeHGraphIndex(params, common);
+    if (streaming) {
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        REQUIRE(restored->DeserializeStreaming(stream).has_value());
+    } else {
+        auto binary = index->Serialize();
+        REQUIRE(binary.has_value());
+        REQUIRE(restored->Deserialize(binary.value()).has_value());
+    }
+    REQUIRE(restored->CheckIdExist(0) != marked);
+    REQUIRE(restored->Remove({0}).value() == (marked ? 0 : 1));
+    REQUIRE(restored->GetNumberRemoved() == 1);
+    auto binary = restored->Serialize();
+    REQUIRE(binary.has_value());
+    auto reloaded = MakeHGraphIndex(params, common);
+    REQUIRE(reloaded->Deserialize(binary.value()).has_value());
+    REQUIRE_FALSE(reloaded->CheckIdExist(0));
+    REQUIRE(reloaded->CheckIdExist(1));
+}
+
+TEST_CASE("HGraph split RaBitQ preserves mixed removals across reload",
+          "[ut][hgraph][rabitq_split][serialize][remove]") {
+    BlockSizeLimitGuard default_block_size(512ULL * 1024);
+    constexpr int64_t dim = 128;
+    auto common = MakeCommonParam(dim);
+    auto params = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "rabitq",
+        "precise_quantization_type": "rabitq",
+        "rabitq_bits_per_dim_base": 3,
+        "rabitq_bits_per_dim_precise": 5,
+        "use_reorder": true,
+        "reorder_source": "base",
+        "graph_type": "nsw",
+        "graph_storage_type": "flat",
+        "max_degree": 8,
+        "ef_construction": 32,
+        "build_thread_count": 1,
+        "use_mci": false,
+        "use_reverse_edges": true,
+        "support_force_remove": true
+    })");
+    // Two rows isolate tail compaction from RaBitQ pairwise neighbor pruning.
+    std::vector<int64_t> ids{0, 1};
+    std::vector<float> vectors(2 * dim, 0.0F);
+    vectors[0] = 1.0F;
+    vectors[dim + 1] = 1.0F;
+    const bool mark_first = GENERATE(false, true);
+    auto index = MakeHGraphIndex(params, common);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, 2)).value().empty());
+    if (mark_first) {
+        REQUIRE(index->Remove({ids.front()}, vsag::RemoveMode::MARK_REMOVE).value() == 1);
+    }
+    REQUIRE(index->Remove({ids.back()}, vsag::RemoveMode::FORCE_REMOVE).value() == 1);
+    auto restored = MakeHGraphIndex(params, common);
+    SECTION("BinarySet") {
+        auto binary = index->Serialize();
+        REQUIRE(binary.has_value());
+        REQUIRE(restored->Deserialize(binary.value()).has_value());
+    }
+    SECTION("streaming") {
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        REQUIRE(restored->DeserializeStreaming(stream).has_value());
+    }
+    REQUIRE(restored->GetNumElements() == (mark_first ? 0 : 1));
+    REQUIRE(restored->GetNumberRemoved() == (mark_first ? 1 : 0));
+    REQUIRE(restored->CheckIdExist(ids.front()) != mark_first);
+    REQUIRE_FALSE(restored->CheckIdExist(ids.back()));
+}
+
+TEST_CASE("HGraph preserves marked deletions without MCI", "[ut][hgraph][serialize][remove]") {
+    BlockSizeLimitGuard default_block_size(512 * 1024);
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 256;
+    auto common_param = MakeCommonParam(dim);
+    auto params = MakeFp32HGraphJson(false);
+    params["support_duplicate"].SetBool(false);
+    params["use_mci"].SetBool(false);
+    params["graph_type"].SetString("nsw");
+    std::vector<float> vectors(count * dim, 0.0F);
+    std::vector<int64_t> ids(count);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i;
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    auto index = MakeHGraphIndex(params, common_param);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, count)).has_value());
+    REQUIRE(index->Remove({0, 1, 2, 3, 4, 5, 6, 7}).value() == 8);
+    auto restored = MakeHGraphIndex(params, common_param);
+    SECTION("BinarySet") {
+        auto binary = index->Serialize();
+        REQUIRE(binary.has_value());
+        REQUIRE(restored->Deserialize(binary.value()).has_value());
+    }
+    SECTION("stream") {
+        std::stringstream stream;
+        REQUIRE(index->Serialize(stream).has_value());
+        REQUIRE(restored->Deserialize(stream).has_value());
+    }
+    SECTION("streaming") {
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        REQUIRE(restored->DeserializeStreaming(stream).has_value());
+    }
+    SECTION("streaming preserves fully marked graphs") {
+        REQUIRE(index->Remove(ids).value() == count - 8);
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        std::istringstream header(stream.str());
+        auto metadata = vsag::Index::GetStreamingMetadata(header);
+        REQUIRE(metadata.has_value());
+        const auto& blocks = metadata->blocks;
+        REQUIRE(blocks.size() >= 2);
+        REQUIRE(blocks[0].name == "label_table");
+        REQUIRE(blocks[0].version == 1);
+        REQUIRE(blocks[1].name == "hgraph_deleted_ids");
+        REQUIRE(blocks[1].critical);
+        REQUIRE(restored->DeserializeStreaming(stream).has_value());
+        REQUIRE(restored->GetNumElements() == 0);
+        REQUIRE(restored->GetNumberRemoved() == count);
+        REQUIRE_FALSE(restored->CheckIdExist(0));
+        return;
+    }
+    SECTION("marked snapshots require a supported deletion block") {
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        constexpr auto tag = vsag::StreamSerializationTag::HGRAPH_DELETED_IDS;
+        std::istringstream missing(vsag::test::EraseStreamingBlock(stream.str(), tag));
+        auto result = restored->DeserializeStreaming(missing);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+        std::istringstream newer(vsag::test::SetStreamingBlockVersion(stream.str(), tag, 99));
+        result = MakeHGraphIndex(params, common_param)->DeserializeStreaming(newer);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        return;
+    }
+    SECTION("v0.14 cannot persist deletion marks") {
+        common_param.use_old_serial_format_ = true;
+        auto legacy = MakeHGraphIndex(params, common_param);
+        REQUIRE(legacy->Build(MakeFloatDataset(vectors, ids, dim, count)).has_value());
+        REQUIRE(legacy->Remove({0}).value() == 1);
+        auto result = legacy->Serialize();
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        return;
+    }
+    SECTION("reject out-of-range deleted IDs") {
+        std::stringstream stream;
+        REQUIRE(index->Serialize(stream).has_value());
+        vsag::IOStreamReader reader(stream);
+        auto footer = vsag::Footer::Parse(reader);
+        REQUIRE(footer != nullptr);
+        const vsag::InnerIdType invalid_id = count;
+        stream.seekp(-static_cast<std::streamoff>(footer->Length() + sizeof(invalid_id)),
+                     std::ios::end);
+        stream.write(reinterpret_cast<const char*>(&invalid_id), sizeof(invalid_id));
+        auto result = restored->Deserialize(stream);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+        return;
+    }
+
+    REQUIRE(restored->GetNumElements() == count - 8);
+    REQUIRE(restored->GetNumberRemoved() == 8);
+    for (int64_t i = 0; i < 8; ++i) {
+        REQUIRE_FALSE(restored->CheckIdExist(i));
+    }
+    REQUIRE(restored->CheckIdExist(8));
+    auto query = MakeFloatQuery(vectors, dim);
+    const std::string search = R"({"hgraph":{"ef_search":256}})";
+    auto result = restored->KnnSearch(query, 4, search);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() == 4);
+    REQUIRE(result.value()->GetIds()[0] == 8);
+
+    auto invalid = vsag::Bitset::Make();
+    invalid->Set(8);
+    auto filtered = restored->KnnSearch(query, 4, search, invalid);
+    REQUIRE(filtered.has_value());
+    REQUIRE(filtered.value()->GetDim() == 4);
+    REQUIRE(filtered.value()->GetIds()[0] == 9);
 }
 
 TEST_CASE("HGraph deduplicate_storage rejects v0.14 serialization",
@@ -2331,14 +2578,22 @@ TEST_CASE("HGraph restore validates reservation metadata and accepts legacy coun
           "[ut][hgraph][hgraph_review_lifecycle]") {
     const auto mode =
         GENERATE(std::string("ordinary"), std::string("streaming"), std::string("parallel"));
-    const auto mutation =
-        GENERATE(std::string("capacity"), std::string("overflow"), std::string("legacy"));
+    const auto mutation = GENERATE(std::string("capacity"),
+                                   std::string("overflow"),
+                                   std::string("legacy"),
+                                   std::string("count_type"),
+                                   std::string("flag_type"),
+                                   std::string("marked_missing"),
+                                   std::string("marked_type"));
     CAPTURE(mode, mutation);
     auto param = MakeFp32HGraphJson(false);
     auto index = MakeHGraphIndex(param, MakeCommonParam(4));
     std::vector<float> vectors{0, 0, 0, 0, 1, 1, 1, 1};
     std::vector<int64_t> labels{10, 20};
     REQUIRE(index->Build(MakeFloatDataset(vectors, labels, 4, 2)).has_value());
+    if (mutation == "marked_missing" or mutation == "marked_type" or mutation == "flag_type") {
+        REQUIRE(index->Remove({10}, vsag::RemoveMode::MARK_REMOVE).value() == 1);
+    }
     class Snapshot : public vsag::SerializeWriter, public vsag::DeserializeReader {
     public:
         void
@@ -2360,8 +2615,12 @@ TEST_CASE("HGraph restore validates reservation metadata and accepts legacy coun
     } snapshot;
     auto mutate = [&](const vsag::MetadataPtr& metadata) {
         auto info = metadata->Get(vsag::BASIC_INFO);
-        if (mutation == "legacy") {
-            info.GetInnerJson()->erase("total_count");
+        if (mutation == "legacy" or mutation == "marked_missing") {
+            info.Erase("total_count");
+        } else if (mutation == "count_type" or mutation == "marked_type") {
+            info["total_count"].SetString("invalid");
+        } else if (mutation == "flag_type") {
+            info["has_deleted_ids"].SetString("true");
         } else {
             const uint64_t count =
                 mutation == "capacity"

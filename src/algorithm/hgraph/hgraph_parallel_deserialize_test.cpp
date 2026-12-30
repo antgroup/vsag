@@ -174,11 +174,9 @@ private:
     int64_t delta_;
 };
 
-// rewrite the chunked layout recorded in a serialized index footer, so a
-// tampered layout can be fed to ParallelDeserialize
 std::string
-RewriteChunkedManifest(const std::string& buffer,
-                       const std::function<void(nlohmann::json&)>& mutate) {
+RewriteFooterMetadata(const std::string& buffer,
+                      const std::function<void(vsag::MetadataPtr&)>& mutate) {
     auto read_func = [&buffer](uint64_t offset, uint64_t len, void* dest) {
         if (len > 0) {
             std::memcpy(dest, buffer.data() + offset, len);
@@ -189,15 +187,25 @@ RewriteChunkedManifest(const std::string& buffer,
     REQUIRE(footer != nullptr);
 
     auto metadata = footer->GetMetadata();
-    auto layout_json = metadata->Get(vsag::CHUNKED_LAYOUT_KEY);
-    mutate(*layout_json.GetInnerJson());
-    metadata->Set(vsag::CHUNKED_LAYOUT_KEY, layout_json);
-
+    mutate(metadata);
+    auto new_footer = std::make_shared<vsag::Footer>(metadata);
     std::ostringstream footer_out(std::ios::out | std::ios::binary);
     vsag::IOStreamWriter footer_writer(footer_out);
-    footer->Write(footer_writer);
+    new_footer->Write(footer_writer);
 
     return buffer.substr(0, buffer.size() - footer->Length()) + footer_out.str();
+}
+
+// rewrite the chunked layout recorded in a serialized index footer, so a
+// tampered layout can be fed to ParallelDeserialize
+std::string
+RewriteChunkedManifest(const std::string& buffer,
+                       const std::function<void(nlohmann::json&)>& mutate) {
+    return RewriteFooterMetadata(buffer, [&](vsag::MetadataPtr& metadata) {
+        auto layout_json = metadata->Get(vsag::CHUNKED_LAYOUT_KEY);
+        mutate(*layout_json.GetInnerJson());
+        metadata->Set(vsag::CHUNKED_LAYOUT_KEY, layout_json);
+    });
 }
 
 vsag::IndexCommonParam
@@ -366,6 +374,78 @@ RequireSameKnnResults(const std::shared_ptr<vsag::IndexImpl<vsag::HGraph>>& expe
 }
 
 }  // namespace
+
+TEST_CASE("HGraph parallel restore preserves marked labels without MCI",
+          "[ut][hgraph][serialize][parallel_deserialize][remove]") {
+    const std::string mode = GENERATE("compressed", "chunked", "sequential", "probe");
+    CAPTURE(mode);
+    auto data = MakeTestData(8, 96);
+    auto params = MakeHGraphJson();
+    params["graph_type"].SetString("nsw");
+    params["use_mci"].SetBool(false);
+    auto index = MakeHGraphIndex(MakeCommonParam(data.dim), params);
+    REQUIRE(index->Build(MakeDataset(data)).has_value());
+    REQUIRE(index->Remove({0, 2, 4}, vsag::RemoveMode::MARK_REMOVE).value() == 3);
+    auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, MakeThreadPool(4)), params);
+    if (mode == "compressed") {
+        FrameSerializeWriter writer;
+        REQUIRE(index->Serialize(writer, 512).has_value());
+        FrameMemoryReader reader(writer.buffer_);
+        REQUIRE(loaded->ParallelDeserialize(reader).has_value());
+    } else if (mode == "probe") {
+        std::ostringstream writer;
+        REQUIRE(index->Serialize(writer).has_value());
+        PlainMemoryReader reader(writer.str());
+        REQUIRE(loaded->ParallelDeserialize(reader).has_value());
+    } else {
+        BufferSerializeWriter writer;
+        REQUIRE(index->Serialize(writer, 512).has_value());
+        if (mode == "sequential") {
+            std::istringstream reader(writer.buffer_);
+            REQUIRE(loaded->Deserialize(reader).has_value());
+        } else {
+            PlainMemoryReader reader(writer.buffer_);
+            REQUIRE(loaded->ParallelDeserialize(reader).has_value());
+        }
+    }
+    REQUIRE(loaded->GetNumElements() == data.count - 3);
+    REQUIRE(loaded->GetNumberRemoved() == 3);
+    REQUIRE(loaded->CheckIdExist(1));
+    REQUIRE_FALSE(loaded->CheckIdExist(0));
+    REQUIRE(loaded->Remove({0, 2, 4}, vsag::RemoveMode::MARK_REMOVE).value() == 0);
+    RequireSameKnnResults(index, loaded, data);
+}
+
+TEST_CASE("HGraph parallel restore rejects marked snapshots without a valid count",
+          "[ut][hgraph][serialize][parallel_deserialize][remove]") {
+    auto data = MakeTestData(8, 96);
+    auto params = MakeHGraphJson();
+    params["graph_type"].SetString("nsw");
+    params["use_mci"].SetBool(false);
+    auto index = MakeHGraphIndex(MakeCommonParam(data.dim), params);
+    REQUIRE(index->Build(MakeDataset(data)).has_value());
+    REQUIRE(index->Remove({0}, vsag::RemoveMode::MARK_REMOVE).value() == 1);
+    BufferSerializeWriter writer;
+    REQUIRE(index->Serialize(writer, 512).has_value());
+
+    for (bool missing : {true, false}) {
+        CAPTURE(missing);
+        auto bytes = RewriteFooterMetadata(writer.buffer_, [missing](vsag::MetadataPtr& meta) {
+            auto info = meta->Get(vsag::BASIC_INFO);
+            if (missing) {
+                info.Erase("total_count");
+            } else {
+                info["total_count"].SetString("invalid");
+            }
+            meta->Set(vsag::BASIC_INFO, info);
+        });
+        PlainMemoryReader reader(std::move(bytes));
+        auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, MakeThreadPool(4)), params);
+        const auto result = loaded->ParallelDeserialize(reader);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+    }
+}
 
 TEST_CASE("HGraph ParallelDeserialize Compressed Chunked Round-Trip",
           "[ut][hgraph][parallel_deserialize]") {

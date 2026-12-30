@@ -21,6 +21,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <tuple>
 
@@ -146,10 +147,10 @@ public:
     }
 
     void
-    RebuildActivePaddingLabelIds() {
+    RebuildActivePaddingLabelIds(std::optional<uint64_t> logical_count = std::nullopt) {
         std::scoped_lock wlock(delete_ids_mutex_);
         active_padding_label_ids_.clear();
-        for (InnerIdType id = 0; id < label_table_.size(); ++id) {
+        for (InnerIdType id = 0; id < logical_count.value_or(label_table_.size()); ++id) {
             if (label_table_[id] == -1 && deleted_ids_.count(id) == 0) {
                 active_padding_label_ids_.insert(id);
             }
@@ -251,7 +252,7 @@ public:
     }
 
     void
-    Deserialize(StreamReader& reader);
+    Deserialize(StreamReader& reader, std::optional<uint64_t> logical_count = std::nullopt);
 
     void
     Resize(uint64_t new_size) {

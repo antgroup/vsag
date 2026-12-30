@@ -153,8 +153,18 @@ HGraph::ParallelDeserialize(DeserializeReader& reader) {
     }
     auto metadata = footer->GetMetadata();
 
-    const auto serialized_total_count = this->apply_footer_metadata(metadata);
     const auto basic_info = metadata->Get(BASIC_INFO);
+    if (basic_info.Contains(K_HAS_DELETED_IDS) and
+        not metadata->Get(CHUNKED_LAYOUT_KEY).IsObject()) {
+        // A sequential snapshot has no independent frame for the deletion list.
+        footer_reader.Seek(0);
+        Deserialize(footer_reader);
+        return;
+    }
+    // Validate the label metadata before inspecting the flag or dispatching readers.
+    const auto serialized_total_count = this->apply_footer_metadata(metadata);
+    const bool has_deleted_ids =
+        basic_info.Contains(K_HAS_DELETED_IDS) and basic_info[K_HAS_DELETED_IDS].GetBool();
 
     auto layout_json = metadata->Get(CHUNKED_LAYOUT_KEY);
     if (layout_json.IsObject()) {
@@ -164,7 +174,26 @@ HGraph::ParallelDeserialize(DeserializeReader& reader) {
         // a tampered footer cannot alias frames or escape the body bounds
         const uint64_t physical_body = reader.Size() - footer->Length();
         chunked_manifest.Validate(physical_body);
+        // Wait for the label table before rebuilding its live reverse map.
+        auto& frames = chunked_manifest.components_;
+        auto marks = std::find_if(frames.begin(), frames.end(), [](const auto& frame) {
+            return frame.name == COMPONENT_DELETED_IDS;
+        });
+        if ((marks != frames.end()) != has_deleted_ids or
+            (has_deleted_ids and (marks->granularity != ComponentGranularity::Whole or
+                                  this->mci_parameters_.enabled))) {
+            throw VsagException(ErrorType::INVALID_BINARY, "invalid HGraph deleted ID frame");
+        }
+        std::optional<ComponentManifestEntry> deleted_frame;
+        if (has_deleted_ids) {
+            deleted_frame = std::move(*marks);
+            frames.erase(marks);
+        }
         this->parallel_deserialize_manifest(reader, pool, chunked_manifest, basic_info);
+        if (deleted_frame) {
+            this->deserialize_seekable_whole_component(
+                reader, *deleted_frame, chunked_manifest.codec_ != "none", basic_info);
+        }
     } else {
         // no recorded layout: probe an uncompressed sequential body
         const uint64_t physical_body = reader.Size() - footer->Length();
@@ -184,6 +213,10 @@ HGraph::ParallelDeserialize(DeserializeReader& reader) {
         // Label and MCI whole components can load concurrently; join all tasks before
         // validating their shared ID domain or restoring the label deletion set.
         this->restore_mci_label_state(basic_info);
+    }
+    if ((has_deleted_ids or (support_duplicate_ and basic_info.Contains("total_count"))) and
+        this->total_count_.load() != serialized_total_count) {
+        throw VsagException(ErrorType::INVALID_BINARY, "inconsistent HGraph logical count");
     }
     this->publish_physical_code_capacity();
     this->initialize_deserialized_runtime_state();
@@ -528,7 +561,13 @@ HGraph::deserialize_whole_component(const std::string& name,
                                     const JsonType& basic_info) {
     auto require_enabled = [&name](bool enabled) { require_component_enabled(name, enabled); };
     if (name == COMPONENT_LABEL_TABLE) {
-        this->deserialize_label_info(reader);
+        this->deserialize_label_info(
+            reader,
+            basic_info.Contains("total_count")
+                ? std::optional<uint64_t>(basic_info["total_count"].GetUint64())
+                : std::nullopt);
+    } else if (name == COMPONENT_DELETED_IDS) {
+        this->restore_deleted_ids(reader, reader.Length(), basic_info["total_count"].GetUint64());
     } else if (name == COMPONENT_CODE_SLOT_MAP) {
         require_enabled(this->using_dedup_storage());
         this->code_slot_map_->Deserialize(reader);
@@ -643,7 +682,11 @@ HGraph::parallel_deserialize_probe(DeserializeReader& reader,
     };
 
     // mirror the component order and conditions of Serialize(StreamWriter&)
-    this->deserialize_label_info(body);
+    this->deserialize_label_info(
+        body,
+        basic_info.Contains("total_count")
+            ? std::optional<uint64_t>(basic_info["total_count"].GetUint64())
+            : std::nullopt);
     if (this->using_dedup_storage()) {
         this->code_slot_map_->Deserialize(body);
     }

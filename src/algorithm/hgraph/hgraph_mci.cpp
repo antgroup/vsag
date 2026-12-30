@@ -558,6 +558,7 @@ HGraph::try_mci_search(const SearchRequest& request,
     MCIHybridSearchResult result(params, inner_filter);
     const bool bitset_seed_source = has_bitset_source(request.filter_);
     const bool can_use_mci = params.use_mci and this->mci_parameters_.enabled and
+                             not request.enable_bitset_filter_ and
                              search_param.executors.empty() and
                              (has_valid_id_source(request.filter_) or bitset_seed_source) and
                              this->mci_cliques_ != nullptr and

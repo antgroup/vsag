@@ -22,6 +22,9 @@
 #include "datacell/rabitq_split_datacell.h"
 #include "dataset_impl.h"
 #include "hgraph.h"  // IWYU pragma: keep
+#include "impl/filter/black_list_filter.h"
+#include "impl/filter/combined_filter.h"
+#include "impl/filter/inner_id_wrapper_filter.h"
 #include "impl/filter/iterator_filter.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/query_computer_pool.h"
@@ -31,7 +34,25 @@
 #include "utils/util_functions.h"
 
 namespace vsag {
+
 namespace {
+
+// Graph traversal executes attribute predicates itself. A scan needs the same
+// predicate before its bounded heap selects neighbors.
+FilterPtr
+scan_filter(const FilterPtr& filter, const InnerSearchParam& params) {
+    if (params.executors.empty()) {
+        return filter;
+    }
+    auto combined = std::make_shared<CombinedFilter>();
+    combined->AppendFilter(filter);
+    for (const auto& executor : params.executors) {
+        executor->Clear();
+        combined->AppendFilter(FilterPtr(executor, executor->Run()));
+    }
+    return combined;
+}
+
 // Pin one deletion generation while filtering; release it before any label lookup.
 void
 filter_deleted_candidates(const DistHeapPtr& result,
@@ -114,6 +135,7 @@ HGraph::KnnSearch(const DatasetPtr& query,
     SearchRequest req;
     req.query_ = query;
     req.topk_ = k;
+    req.enable_filter_ = filter != nullptr;
     req.filter_ = filter;
     req.params_str_ = parameters;
     req.threshold_ = ParseSearchThreshold(parameters);
@@ -566,6 +588,7 @@ HGraph::RangeSearch(const DatasetPtr& query,
     req.limited_size_ = limited_size;
     req.params_str_ = parameters;
     if (filter != nullptr) {
+        req.enable_filter_ = true;
         req.filter_ = filter;
     }
     return this->SearchWithRequest(req);
@@ -640,7 +663,11 @@ HGraph::search_range_with_request(const SearchRequest& request,
     if (params.brute_force_threshold > 0.0F &&
         mci_result.valid_ratio <= params.brute_force_threshold) {
         search_result = this->brute_force_search<InnerSearchMode::RANGE_SEARCH>(
-            raw_query, filter, request.limited_size_, request.radius_, &ctx);
+            raw_query,
+            scan_filter(filter, search_param),
+            request.limited_size_,
+            request.radius_,
+            &ctx);
         brute_force_used = true;
         mci_result.route = "brute_force";
     } else {
@@ -697,7 +724,15 @@ HGraph::search_range_with_request(const SearchRequest& request,
 }
 
 [[nodiscard]] DatasetPtr
-HGraph::SearchWithRequest(const SearchRequest& request) const {
+HGraph::SearchWithRequest(const SearchRequest& input) const {
+    // A request can be reused with a disabled callback. All routes, including MCI
+    // seeding, must see the same predicate without modifying the caller's request.
+    std::optional<SearchRequest> normalized;
+    if (not input.enable_filter_ and input.filter_ != nullptr) {
+        normalized.emplace(input);
+        normalized->filter_.reset();
+    }
+    const auto& request = normalized ? *normalized : input;
     ValidateSearchThreshold(request.threshold_);
     SearchStatistics stats;
     QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
@@ -880,6 +915,16 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
 
     FilterPtr ft = this->create_search_filter(request.filter_, params.use_extra_info_filter);
+    const bool has_bitset_filter =
+        request.enable_bitset_filter_ and request.bitset_filter_ != nullptr;
+    if (has_bitset_filter) {
+        // The request mask excludes external labels, even for extra-info callbacks.
+        auto combined = std::make_shared<CombinedFilter>();
+        combined->AppendFilter(ft);
+        combined->AppendFilter(std::make_shared<InnerIdWrapperFilter>(
+            std::make_shared<BlackListFilter>(request.bitset_filter_), *this->label_table_));
+        ft = combined;
+    }
 
     if (is_range) {
         return this->search_range_with_request(request, params, ft, ctx);
@@ -1037,7 +1082,10 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     // leave them disagreeing about which count the companion was published for. A stale
     // snapshot is still safe -- the searcher re-checks the companion against the flatten
     // count -- it just cannot make the three reads diverge.
-    const uint64_t hybrid_total_count = params.use_hybrid_traversal ? this->total_count_.load() : 0;
+    // The callback's valid IDs alone cannot seed a compound predicate.
+    const bool use_hybrid = params.use_hybrid_traversal and not has_bitset_filter and
+                            not request.enable_attribute_filter_;
+    const uint64_t hybrid_total_count = use_hybrid ? this->total_count_.load() : 0;
     if (hybrid_total_count > 0) {
         hybrid_seed_ids = this->collect_hybrid_seeds(request,
                                                      ft,
@@ -1106,15 +1154,15 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         // entry point the route graphs produced for the bottom graph, and needs an
         // MCI companion that is published for the current total count.
         const bool hybrid_available =
-            params.use_hybrid_traversal and not use_custom_distance and
-            search_param.executors.empty() and search_param.ep != INVALID_ENTRY_POINT and
-            this->mci_parameters_.enabled and this->mci_cliques_ != nullptr and
+            use_hybrid and not use_custom_distance and search_param.executors.empty() and
+            search_param.ep != INVALID_ENTRY_POINT and this->mci_parameters_.enabled and
+            this->mci_cliques_ != nullptr and
             this->mci_cliques_->HasCliqueIndex(hybrid_total_count);
         if (not use_custom_distance) {
             if (params.brute_force_threshold > 0.0F &&
                 mci_result.valid_ratio <= params.brute_force_threshold) {
                 search_result = this->brute_force_search<InnerSearchMode::KNN_SEARCH>(
-                    raw_query, ft, k, 0.0F, &ctx, request.threshold_);
+                    raw_query, scan_filter(ft, search_param), k, 0.0F, &ctx, request.threshold_);
                 brute_force_used = true;
                 mci_result.route = "brute_force";
             } else if (hybrid_available) {

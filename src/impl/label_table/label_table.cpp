@@ -208,14 +208,18 @@ LabelTable::MarkRemove(const std::vector<LabelType>& labels) {
 }
 
 void
-LabelTable::Deserialize(StreamReader& reader) {
+LabelTable::Deserialize(StreamReader& reader, std::optional<uint64_t> logical_count) {
     StreamReader::ReadVector(reader, label_table_);
     MarkLabelsMutated();
-    RebuildActivePaddingLabelIds();
+    // HGraph persists capacity-rounded storage. Spare slots must not shadow label zero.
+    const auto total = logical_count.value_or(label_table_.size());
+    if (total > label_table_.size() or total > INVALID_ID) {
+        throw VsagException(ErrorType::INVALID_BINARY, "invalid logical label count");
+    }
+    RebuildActivePaddingLabelIds(total);
     if (use_reverse_map_) {
-        this->label_remap_.Clear();
-        this->label_remap_.Reserve(label_table_.size());
-        for (InnerIdType id = 0; id < label_table_.size(); ++id) {
+        ResetRemap(total);
+        for (InnerIdType id = 0; id < total; ++id) {
             this->label_remap_.InsertOrAssign(label_table_[id], id);
         }
     }
@@ -225,7 +229,7 @@ LabelTable::Deserialize(StreamReader& reader) {
     }
     is_legacy_duplicate_format_ = false;
 
-    this->total_count_.store(static_cast<int64_t>(label_table_.size()));
+    this->total_count_.store(static_cast<int64_t>(total));
 }
 
 void
