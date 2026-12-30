@@ -280,6 +280,21 @@ print(pyvsag.__version__)
 - **OpenMP 共存与多进程：** `pyvsag` 对自带的 OpenMP 符号做了隔离，可与 PyTorch、scikit-learn 按任意顺序在同一进程内导入（已在 `torch==2.15.0`、`scikit-learn==1.9.1` 与 `KMP_DUPLICATE_LIB_OK=FALSE` 下验证）。使用 `multiprocessing` 时请务必采用 `spawn` 启动方式，切勿跨 `fork` 共享 `Index` 实例。
 - **浅拷贝语义：** `copy.copy(index)` 与原对象共享同一个原生索引句柄，底层资源在最后一个 Python 引用被回收时释放。
 
+## LangChain 集成
+
+LangChain 支持是可选 extra，`pip install pyvsag` 不会安装它：
+
+```bash
+pip install "pyvsag[langchain]"
+```
+
+```python
+from pyvsag.langchain import VSAGVectorStore
+```
+
+用法、分数语义和已知限制参见 [LangChain 集成](langchain.md)。要求 CPython 3.10+
+（这是 LangChain 的要求）以及 `langchain-core>=0.3.77,<2`。
+
 ## 下一步
 
 - [5 分钟快速上手](quickstart.md) 与[核心概念](core_concepts.md) — 回顾索引生命周期、距离度量公式与 JSON 参数结构。

@@ -65,6 +65,7 @@
   - [Resource Management](api/resource.md)
   - [Auxiliary Types](api/types.md)
 - [Python (pyvsag)](guide/pyvsag.md)
+  - [LangChain Integration](guide/langchain.md)
 - [C API](guide/c_api.md)
 - [Node.js / TypeScript (vsag)](api/typescript.md)
 - [VSAG Lite (Experimental)](development/lite_first.md)
