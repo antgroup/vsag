@@ -1099,6 +1099,36 @@ SkeletonDiskSindiTermDataCell<IOTmpl>::insert_heap_by_dists_impl(
                *filter_callback_remaining == 0;
     };
 
+    // Once the heap is full its cutoff can only decrease. Skip a batch only if
+    // every distance is strictly worse, preserving scalar order for ties and NaNs.
+    if constexpr (mode == InnerSearchMode::KNN_SEARCH && type == InnerSearchType::PURE) {
+        if (param.reasoning_ctx == nullptr && not param.distance_threshold.has_value() &&
+            n_candidate > 0) {
+            constexpr uint32_t batch_size = 16;
+            uint32_t i = 0;
+            for (; i < dists_size && heap.size() < n_candidate; ++i) {
+                process_doc(i);
+            }
+            for (; dists_size - i >= batch_size; i += batch_size) {
+                float* p = dists + i;
+                bool skip = true;
+                for (uint32_t j = 0; j < batch_size; ++j) {
+                    skip &= p[j] > cur_heap_top;
+                }
+                if (skip) {
+                    std::fill_n(p, batch_size, 0.0F);
+                } else {
+                    for (uint32_t j = 0; j < batch_size; ++j) {
+                        process_doc(i + j);
+                    }
+                }
+            }
+            for (; i < dists_size; ++i) {
+                process_doc(i);
+            }
+            return false;
+        }
+    }
     for (uint32_t id = 0; id < dists_size; ++id) {
         if (process_doc(id)) {
             return true;

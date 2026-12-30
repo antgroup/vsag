@@ -951,3 +951,77 @@ TEST_CASE("SINDIV2 skeleton rejects per-window search pruning even without tail 
                      Catch::Matchers::ContainsSubstring("tail_io_budget_bytes"));
     }
 }
+
+TEST_CASE("SINDIV2 skeleton batch rejection matches scalar KNN selection across windows",
+          "[ut][SkeletonDiskSindiTermDataCell][SINDIV2]") {
+    // An allow-all filter forces the scalar path without changing eligibility.
+    struct AllowAll final : Filter {
+        bool
+        CheckValid(int64_t) const override {
+            return true;
+        }
+    };
+
+    fixtures::TempDir dir("skeleton_sindi_batch");
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto* alloc = common.allocator_.get();
+    auto io = IOParameter::GetIOParameterByJson(JsonType::Parse(
+        fmt::format(R"({{"type":"buffer_io","file_path":"{}"}})", dir.GenerateRandomFile())));
+    auto cell = SkeletonDiskSindiTermDataCellInterface::MakeInstance(
+        1, alloc, std::make_shared<QuantizationParams>(), 50000, io, common);
+
+    const auto capacity = GENERATE(1U, 4U, 37U, 400U);
+    CAPTURE(capacity);
+    InnerSearchParam param;
+    param.ef = capacity;
+    auto scalar_param = param;
+    scalar_param.is_inner_id_allowed = std::make_shared<AllowAll>();
+    MaxHeap batch(alloc);
+    MaxHeap scalar(alloc);
+    uint32_t offset = 0;
+    auto compare_window = [&](std::vector<float> scores) {
+        const auto size = static_cast<uint32_t>(scores.size());
+        CAPTURE(offset, size);
+        auto reference = scores;
+        REQUIRE_FALSE(cell->InsertHeapByDists(
+            scores.data(), size, batch, param, offset, InnerSearchMode::KNN_SEARCH, false));
+        REQUIRE_FALSE(cell->InsertHeapByDists(reference.data(),
+                                              size,
+                                              scalar,
+                                              scalar_param,
+                                              offset,
+                                              InnerSearchMode::KNN_SEARCH,
+                                              true));
+        REQUIRE(std::all_of(scores.begin(), scores.end(), [](float d) { return d == 0.0F; }));
+        REQUIRE(scores == reference);
+        auto actual = batch;
+        auto expected = scalar;
+        REQUIRE(actual.size() == expected.size());
+        while (not expected.empty()) {
+            REQUIRE(actual.top() == expected.top());
+            actual.pop();
+            expected.pop();
+        }
+        offset += size;
+    };
+
+    compare_window({0.0F, -1.0F, 1.0F});
+    compare_window(std::vector<float>(capacity, -1.0F));
+    REQUIRE(batch.size() == capacity);
+    compare_window(std::vector<float>(16, -0.5F));
+    compare_window(std::vector<float>(16, -1.0F));
+    std::vector<float> mixed(49, 0.0F);
+    mixed[15] = -2.0F;
+    mixed[16] = -3.0F;
+    mixed[48] = -4.0F;
+    compare_window(mixed);
+    std::mt19937 rng(3817);
+    for (uint32_t size : {15U, 16U, 17U, 50000U}) {
+        std::vector<float> scores(size);
+        for (auto& score : scores) {
+            score = 2.0F - static_cast<float>(rng() % 32);
+        }
+        compare_window(scores);
+    }
+}
