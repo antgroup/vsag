@@ -31,7 +31,9 @@ KNN 和 BatchKNN 每次调用默认最多为 Go 结果缓冲区分配 64 MiB。a
 
 - New 接收原生索引名和 JSON。dim 必须为正，dtype 为 float32。向量按行连续排列，每行对应一个 int64 ID。Build 和 Add 需要同时检查错误及后端拒绝的 ID。
 - KNN 接收一行向量。BatchKNN 一次跨语言调用处理多行，原生端依次查询。nil 表示不过滤，可指定非空 ID 允许名单、拒绝名单或闭区间。IVF 路由的 Count 可能大于 k，切片仅包含前 k 个结果。
-- Save 和 Load 使用原生文件格式，重载时传入相同索引名和配置。增删、过滤和持久化能力取决于索引类型。可用 errors.Is 检查 ErrUnsupported，或用 errors.As 读取原生错误码。
+- 首次调用 New 或 Load 时会核对动态库与编译时头文件的 C API 版本，每个进程只检查一次。版本不一致时，请检查动态库搜索路径。
+- Save 和 Load 使用原生文件格式，重载时传入相同索引名和配置。如果文件尾部记录的维度与配置不同，Load 会返回可用 `errors.Is(err, vsag.ErrInvalid)` 识别的错误。文件未提供可用维度时，由底层索引实现负责校验。
+- 增删、过滤和持久化能力取决于索引类型。可用 errors.Is 检查 ErrUnsupported，或用 errors.As 读取原生错误码。
 - 创建后立即安排 defer index.Close()。查询可并发，写入、保存和关闭互斥。Close 等待在途调用，重复关闭安全，关闭后操作返回 ErrClosed。
 - 原生数据集在同一次 cgo 调用内销毁。调用期间不得修改输入。结果由 Go 持有，关闭后仍有效。单独保留一行会使该批次的底层数组继续存活。
 

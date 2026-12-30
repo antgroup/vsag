@@ -11,7 +11,11 @@ cmake -S "$root" -B "$build" -DENABLE_PYBINDS=ON -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$build" --target vsag_c --parallel "${JOBS:-3}"
 export CGO_LDFLAGS="-L$build/src ${CGO_LDFLAGS:-}"
 export LD_LIBRARY_PATH="$build/src${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-test -z "$(gofmt -l .)"
+unformatted="$(gofmt -l .)"
+if [[ -n "$unformatted" ]]; then
+    printf 'Run gofmt on:\n%s\n' "$unformatted" >&2
+    exit 1
+fi
 go vet ./...
 go test -count=1 ./...
 go test -count=1 -race ./...

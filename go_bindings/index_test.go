@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -48,6 +49,15 @@ var backends = []struct{ name, config, search string }{
 	{"ivf", ivfConfig, `{"ivf":{"scan_buckets_count":4}}`},
 }
 
+func TestABIVersion(t *testing.T) {
+	if err := checkABI(); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateABI(2, 3); err == nil || !strings.Contains(err.Error(), "libvsag_c reports 2, header expects 3") {
+		t.Fatalf("expected both API versions in mismatch error, got %v", err)
+	}
+}
+
 func TestBackends(t *testing.T) {
 	for _, tc := range backends {
 		t.Run(tc.name, func(t *testing.T) {
@@ -78,6 +88,12 @@ func TestBackends(t *testing.T) {
 				t.Fatal(err)
 			}
 			compareC(t, tc.name, tc.config, path, tc.search, x[:2*dim], batch)
+			wrongDim := strings.Replace(tc.config, `"dim":32`, `"dim":16`, 1)
+			wrong, err := Load(tc.name, wrongDim, path)
+			if wrong != nil || !errors.Is(err, ErrInvalid) {
+				wrong.Close()
+				t.Fatalf("expected dimension mismatch, got %v, %v", wrong, err)
+			}
 			restored, err := Load(tc.name, tc.config, path)
 			if err != nil {
 				t.Fatal(err)

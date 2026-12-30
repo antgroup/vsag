@@ -70,8 +70,22 @@ type handle struct {
 	resultLimit int
 }
 
+var checkABI = sync.OnceValue(func() error {
+	return validateABI(uint32(C.vsag_c_api_version()), C.VSAG_C_API_VERSION)
+})
+
+func validateABI(library, header uint32) error {
+	if library != header {
+		return fmt.Errorf("vsag: C API version mismatch: libvsag_c reports %d, header expects %d", library, header)
+	}
+	return nil
+}
+
 // New creates an empty index using native build JSON with dtype float32.
 func New(name, config string) (*Index, error) {
+	if err := checkABI(); err != nil {
+		return nil, err
+	}
 	var fields map[string]json.RawMessage
 	var dim int
 	var dtype string
@@ -184,7 +198,31 @@ func (i *Index) Save(path string) error {
 	return check(C.vsag_index_serialize_file(h.ptr, p))
 }
 
+func checkFileDimension(path *C.char, dim int) error {
+	var raw *C.char
+	if err := check(C.vsag_inspect_index_file(path, &raw)); err != nil {
+		// Legacy files without a usable footer still use the native deserializer.
+		var native *NativeError
+		if errors.As(err, &native) && native.Code == C.VSAG_INVALID_BINARY {
+			return nil
+		}
+		return err
+	}
+	defer C.vsag_string_destroy(raw)
+	var info struct {
+		Dim *int `json:"dim"`
+	}
+	if err := json.Unmarshal([]byte(C.GoString(raw)), &info); err != nil {
+		return fmt.Errorf("vsag: reading index metadata: %w", err)
+	}
+	if info.Dim != nil && *info.Dim != dim {
+		return fmt.Errorf("%w: file dimension %d does not match configured dimension %d", ErrInvalid, *info.Dim, dim)
+	}
+	return nil
+}
+
 // Load restores a file using the original index name and build configuration.
+// It checks the dimension when available in the file footer.
 func Load(name, config, path string) (*Index, error) {
 	if path == "" || strings.ContainsRune(path, 0) {
 		return nil, ErrInvalid
@@ -195,7 +233,10 @@ func Load(name, config, path string) (*Index, error) {
 	}
 	p := C.CString(path)
 	defer C.free(unsafe.Pointer(p))
-	if err = check(C.vsag_index_deserialize_file(i.state.ptr, p)); err != nil {
+	if err = checkFileDimension(p, i.state.dim); err == nil {
+		err = check(C.vsag_index_deserialize_file(i.state.ptr, p))
+	}
+	if err != nil {
 		i.Close()
 		return nil, err
 	}
