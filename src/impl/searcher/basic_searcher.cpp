@@ -565,7 +565,8 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
                 break;
             }
             if (check_func(duplicate_id)) {
-                top_candidates->Push(duplicate_dist, duplicate_id);
+                inner_search_param.PushDuplicate(
+                    *top_candidates, duplicate_count, duplicate_dist, duplicate_id);
                 ++duplicate_count;
             }
         }

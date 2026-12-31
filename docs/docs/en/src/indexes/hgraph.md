@@ -355,6 +355,15 @@ Search-time parameters live under the `hgraph` sub-object:
 | `rabitq_one_bit_search` | bool | `false` | Enables the RaBitQ filter/lower-bound path. On an x+y split index it uses all x filter bits; see [RaBitQ x+y Split](../quantization/rabitq_split.md). |
 | `rabitq_error_rate` | float | index default | Positive lower-bound error multiplier for this search. It can be tuned without rebuilding the split index. |
 
+When duplicate groups are built from identical precise codes, a large group can
+fill the coarse candidate heap. With reranking enabled, standard and parallel
+KNN keep up to `k` eligible siblings per group in that heap. Extra siblings
+share a second heap of the same capacity so an individually updated vector
+can still reach reranking. A smaller `max_duplicates_per_group` still applies.
+Bounded range searches use their requested result count for this optimization
+and apply the final limit after reranking. Iterators and threshold-based groups
+are unchanged.
+
 If labels change during a Bitset KNN query, HGraph rechecks the copied result
 labels against the mask and any label predicate before returning them. A concurrent
 rename can reduce the result count. Filter callbacks run outside the rename lock.

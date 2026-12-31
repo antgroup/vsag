@@ -2032,6 +2032,68 @@ HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Duplicate",
                                 "[ft][build][hgraph][duplicate]",
                                 TestHGraphDuplicate)
 
+TEST_CASE("HGraph keeps distinct candidates for precise reranking of duplicate groups",
+          "[ft][hgraph][duplicate][duplicate_reorder_regression][pr]") {
+    const std::string config = R"({
+        "dtype":"float32", "metric_type":"cosine", "dim":4,
+        "index_param":{"support_duplicate":true, "base_quantization_type":"sq4_uniform",
+                       "use_reorder":true, "precise_quantization_type":"fp32",
+                       "graph_type":"nsw", "build_thread_count":2}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config).value();
+    // SQ4 ranks the nine equal rows ahead of the exact match. Filling all four
+    // candidate slots with that group leaves FP32 no chance to recover row 9.
+    int64_t ids[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    std::vector<float> vectors;
+    for (int i = 0; i < 9; ++i) {
+        vectors.insert(vectors.end(), {9, 4, 1, 6});
+    }
+    vectors.insert(vectors.end(), {5, 5, 5, 9});
+    auto base =
+        vsag::Dataset::Make()->Owner(false)->Dim(4)->NumElements(10)->Ids(ids)->Float32Vectors(
+            vectors.data());
+    REQUIRE(index->Train(base).has_value());
+    // Insert row 0 first so it is always the group's representative.
+    REQUIRE(index->Add(base->NumElements(1)).value().empty());
+    REQUIRE(index->Add(base->NumElements(9)->Ids(ids + 1)->Float32Vectors(vectors.data() + 4))
+                .value()
+                .empty());
+    auto query = vsag::Dataset::Make()->Owner(false)->Dim(4)->NumElements(1)->Float32Vectors(
+        vectors.data() + 36);
+    const int parallelism = GENERATE(1, 2);
+    CAPTURE(parallelism);
+    auto params = fmt::format(R"({{"hgraph":{{"ef_search":4,"parallelism":{}}}}})", parallelism);
+    auto knn = index->KnnSearch(query, 1, params).value();
+    REQUIRE(knn->GetDim() == 1);
+    CHECK(knn->GetIds()[0] == 9);
+    auto range = index->RangeSearch(query, 0.5F, params, 1).value();
+    REQUIRE(range->GetDim() == 1);
+    CHECK(range->GetIds()[0] == 9);
+
+    // The group's representative is masked. Three eligible siblings must still
+    // fill k, and an explicit smaller expansion limit must still take precedence.
+    auto masked = [](int64_t label) { return label < 6 or label == 9; };
+    auto siblings = index->KnnSearch(query, 3, params, masked).value();
+    REQUIRE(siblings->GetDim() == 3);
+    for (int i = 0; i < 3; ++i) {
+        CHECK_FALSE(masked(siblings->GetIds()[i]));
+    }
+    auto limited = fmt::format(
+        R"({{"hgraph":{{"ef_search":4,"parallelism":{},"max_duplicates_per_group":1}}}})",
+        parallelism);
+    CHECK(index->KnnSearch(query, 3, limited, masked).value()->GetDim() == 1);
+
+    // A group member can acquire a distinct precise code after a vector update.
+    // A hard cap before reranking would discard it despite ample search budget.
+    float changed[] = {0, 0, 1, 0};
+    query->Float32Vectors(changed);
+    REQUIRE(index->UpdateVector(4, query, true).value());
+    auto wider = fmt::format(R"({{"hgraph":{{"ef_search":32,"parallelism":{}}}}})", parallelism);
+    auto updated = index->KnnSearch(query, 1, wider).value();
+    REQUIRE(updated->GetDim() == 1);
+    CHECK(updated->GetIds()[0] == 4);
+}
+
 TEST_CASE("(PR) HGraph Duplicate Serialize Compressed",
           "[ft][build][duplicate][serialize][hgraph][pr]") {
     auto test_index = std::make_shared<fixtures::HGraphTestIndex>();

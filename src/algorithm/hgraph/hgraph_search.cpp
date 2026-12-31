@@ -827,6 +827,27 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                         bitmap_size, static_cast<uint64_t>(this->label_table_->GetTotalCount()));
                 }
             }
+            // A large duplicate group can fill the coarse heap before another group
+            // reaches precise scoring. Keep up to the requested count of eligible
+            // siblings in the traversal heap even when the representative is masked.
+            // Rerank remaining siblings separately within one extra candidate budget.
+            const auto limit = is_range ? request.limited_size_ : k;
+            if (support_duplicate_ and has_precise_reorder() and search_param.enable_reorder and
+                not build_by_base_ and duplicate_distance_threshold_ == 0.0F and limit > 0) {
+                if (is_range) {
+                    // Apply the requested count after precise scoring, as for KNN.
+                    search_param.range_search_limit_size = static_cast<int>(
+                        std::min<uint64_t>(search_param.ef, std::numeric_limits<int>::max()));
+                }
+                if (search_param.max_duplicates_per_group < 0 or
+                    search_param.max_duplicates_per_group > limit) {
+                    search_param.duplicate_reorder_limit = limit;
+                    const auto capacity =
+                        is_range ? search_param.range_search_limit_size : search_param.topk;
+                    search_param.duplicate_reorder_candidates =
+                        DistanceHeap::MakeInstanceBySize<true, true>(ctx.alloc, capacity);
+                }
+            }
             search_result = this->search_one_graph(raw_query,
                                                    this->bottom_graph_,
                                                    this->basic_flatten_codes_,
@@ -834,6 +855,9 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                                                    vt,
                                                    &ctx,
                                                    rabitq_lower_bound_candidates_ptr);
+            if (search_param.duplicate_reorder_candidates != nullptr) {
+                search_result->Merge(*search_param.duplicate_reorder_candidates);
+            }
         }
     }
 

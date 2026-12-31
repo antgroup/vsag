@@ -323,6 +323,12 @@ base->NumElements(num_vectors)->Dim(dim)->Ids(ids)
 | `rabitq_one_bit_search` | bool | `false` | 启用 RaBitQ filter/lower-bound 路径；对 x+y split 索引会使用全部 x 个 filter bits，详见 [RaBitQ x+y Split](../quantization/rabitq_split.md)。 |
 | `rabitq_error_rate` | float | 索引默认值 | 本次搜索使用的正数 lower-bound 误差倍率；调整它不需要重建 split 索引。 |
 
+按相同精排编码分组时，大量重复向量可能在粗排阶段挤掉其他候选。开启精排后，
+普通和并行 KNN 在主候选堆中每组最多额外保留 `k` 个通过过滤的成员。
+各组其余成员共享一个同等容量的候选堆，让单独更新过的向量仍有机会进入精排。
+若 `max_duplicates_per_group` 更小，仍按该设置执行。有返回数量上限的范围检索
+按自身的上限保留每组成员，精排后再限制总数。迭代查询和按距离阈值分组的行为保持不变。
+
 如果 Bitset KNN 查询期间标签发生变化，HGraph 会在返回前用位图和标签过滤条件
 复核已复制的结果标签。并发改名可能减少返回数量。执行过滤回调时不持有改名锁。
 
