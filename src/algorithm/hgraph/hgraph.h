@@ -165,6 +165,16 @@ public:
     void
     GetVectorByInnerId(InnerIdType inner_id, float* data) const override;
 
+    DatasetPtr
+    GetVectorByIds(const int64_t* ids,
+                   int64_t count,
+                   Allocator* specified_allocator) const override;
+
+    DatasetPtr
+    GetDataByIdsWithFlag(const int64_t* ids,
+                         int64_t count,
+                         uint64_t selected_data_flag) const override;
+
     IndexType
     GetIndexType() const override {
         return IndexType::HGRAPH;
@@ -401,6 +411,13 @@ private:
 
     [[nodiscard]] const float*
     get_distance_query(const DatasetPtr& query) const;
+
+    // Keep the label-to-slot mapping stable from lookup through the last code read.
+    [[nodiscard]] std::shared_lock<std::shared_mutex>
+    pin_physical_ids() const;
+
+    [[nodiscard]] float
+    distance_with_pinned_ids(const float* query, int64_t id, bool calculate_precise_distance) const;
 
     void
     validate_split_input(const DatasetPtr& data, bool require_ids = false) const;

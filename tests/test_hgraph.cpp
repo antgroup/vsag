@@ -19,13 +19,16 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <limits>
 #include <random>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 #include "functest.h"
+#include "impl/allocator/default_allocator.h"
 #include "inner_string_params.h"
 #include "storage/serialization_tags.h"
 #include "storage/streaming_serialization_test_utils.h"
@@ -4387,6 +4390,81 @@ TEST_CASE("HGraph dataset distances match dense queries for live and missing lab
     check_query(base);
     check_query(vsag::Dataset::Make()->Owner(false)->NumElements(1)->Dim(4));
     check_query(query->Dim(3));
+}
+
+TEST_CASE("HGraph distance queries keep labels paired with codes during force removal",
+          "[ft][concurrent][hgraph][distance][remove][distance_force_remove_regression][pr]") {
+    constexpr int64_t dim = 32;
+    class QueryAllocator : public vsag::DefaultAllocator {
+    public:
+        void*
+        Allocate(uint64_t size) override {
+            // FP32 prepares its query buffer after resolving labels and before reading codes.
+            if (size == dim * sizeof(float) and on_query) {
+                std::exchange(on_query, nullptr)();
+            }
+            return DefaultAllocator::Allocate(size);
+        }
+        std::function<void()> on_query;
+    } allocator;
+
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"l2","dim":32,
+        "index_param":{"base_quantization_type":"fp32","store_raw_vector":true,
+                       "graph_type":"nsw","use_mci":false,"support_force_remove":true,
+                       "build_thread_count":1}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config, &allocator).value();
+    int64_t ids[] = {10, 20, 30};
+    float vectors[3 * dim] = {};
+    vectors[dim] = 1;
+    vectors[2 * dim] = 2;
+    auto base =
+        vsag::Dataset::Make()->Owner(false)->Dim(dim)->NumElements(3)->Ids(ids)->Float32Vectors(
+            vectors);
+    REQUIRE(index->Build(base).value().empty());
+    auto query =
+        vsag::Dataset::Make()->Owner(false)->Dim(dim)->NumElements(1)->Float32Vectors(vectors);
+
+    const bool batch = GENERATE(false, true);
+    const bool dataset = GENERATE(false, true);
+    CAPTURE(batch, dataset);
+    std::future<uint32_t> removed;
+    allocator.on_query = [&] {
+        removed = std::async(std::launch::async, [&] {
+            return index->Remove(ids[1], vsag::RemoveMode::FORCE_REMOVE).value();
+        });
+        // Give an unprotected removal time to move row 30 into row 20's slot.
+        // A protected removal can only finish once the query returns.
+        removed.wait_for(std::chrono::milliseconds(50));
+    };
+    // Both queried slots stay in bounds after compaction. Label 20 must never score as 30.
+    if (batch) {
+        auto result = dataset ? index->CalDistanceById(query, ids, 2).value()
+                              : index->CalDistanceById(vectors, ids, 2).value();
+        REQUIRE(result->GetValids()[0]);
+        CHECK(result->GetDistances()[0] == 0);
+        REQUIRE(result->GetValids()[1]);
+        CHECK(result->GetDistances()[1] == 1);
+    } else {
+        auto result = dataset ? index->CalcDistanceById(query, ids[1])
+                              : index->CalcDistanceById(vectors, ids[1]);
+        REQUIRE(result.has_value());
+        CHECK(result.value() == 1);
+    }
+    REQUIRE(removed.valid());
+    REQUIRE(removed.get() == 1);
+    CHECK(index->CalcDistanceById(query, ids[2]).value() == 4);
+    auto raw = index->GetRawVectorByIds(ids + 2, 1).value();
+    CHECK(std::equal(vectors + 2 * dim, vectors + 3 * dim, raw->GetFloat32Vectors()));
+    auto full = index->GetDataByIds(ids + 2, 1).value();
+    REQUIRE(full->GetFloat32Vectors() != nullptr);
+    CHECK(std::equal(vectors + 2 * dim, vectors + 3 * dim, full->GetFloat32Vectors()));
+
+    // Non-forced update already holds the force-removal guard while validating distances.
+    float next[dim] = {3};
+    REQUIRE(index->UpdateVector(ids[2], query->Float32Vectors(next), false).value());
+    CHECK(index->CalcDistanceById(vectors, ids[2]).value() == 9);
 }
 
 TEST_CASE("HGraph CalcDistanceById of a removed label", "[ft][hgraph][distance][remove][pr]") {
