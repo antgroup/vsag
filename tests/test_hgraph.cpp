@@ -4129,6 +4129,66 @@ TEST_CASE("HGraph Bitset scans read complete vectors during forced updates",
     REQUIRE(writer.get());
 }
 
+TEST_CASE("HGraph SQ8 reads complete raw vectors during forced updates",
+          "[ft][concurrent][hgraph][update][raw_read_update_regression][pr]") {
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"l2","dim":16384,
+        "index_param":{"base_quantization_type":"sq8","store_raw_vector":true,
+                       "use_reorder":false,"graph_type":"nsw","build_thread_count":1}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config).value();
+    constexpr int64_t dim = 16384;
+    int64_t ids[] = {0, 1};
+    std::vector<float> initial(2 * dim, 1.0F);
+    std::fill(initial.begin() + dim, initial.end(), 1.5F);
+    std::vector<float> replacement(dim, 2.0F);
+    std::vector<float> mixed(dim, 1.0F);
+    std::fill(mixed.begin() + dim / 2, mixed.end(), 2.0F);
+    std::vector<float> zeros(dim, 0.0F);
+    auto data = [&](const float* row, int64_t count) {
+        return vsag::Dataset::Make()
+            ->Dim(dim)
+            ->NumElements(count)
+            ->Ids(ids)
+            ->Float32Vectors(row)
+            ->Owner(false);
+    };
+    REQUIRE(index->Build(data(initial.data(), 2)).value().empty());
+    auto one = data(initial.data(), 1);
+    auto two = data(replacement.data(), 1);
+    auto proposal = data(mixed.data(), 1);
+
+    std::promise<void> start;
+    auto ready = start.get_future();
+    auto writer = std::async(std::launch::async, [&] {
+        ready.wait();
+        for (int i = 0; i < 2048; ++i) {
+            auto updated = index->UpdateVector(0, i % 2 == 0 ? two : one, true);
+            if (not updated.has_value() or not updated.value()) {
+                return false;
+            }
+        }
+        return true;
+    });
+    start.set_value();
+    for (int i = 0; i < 256; ++i) {
+        // Calls may see different versions, but each must read a complete row.
+        const auto single = index->CalcDistanceById(zeros.data(), 0, true).value();
+        REQUIRE((single == dim or single == 4 * dim));
+        auto batch = index->CalDistanceById(zeros.data(), ids, 2, true).value();
+        const auto distance = batch->GetDistances()[0];
+        REQUIRE((distance == dim or distance == 4 * dim));
+        auto raw = index->GetRawVectorByIds(ids, 1).value();
+        const auto* row = raw->GetFloat32Vectors();
+        REQUIRE((std::equal(row, row + dim, initial.data()) or
+                 std::equal(row, row + dim, replacement.data())));
+
+        // The proposal is closer to neighbor 1 (dim/4) than to either version of 0 (dim/2).
+        REQUIRE_FALSE(index->UpdateVector(0, proposal, false).value());
+    }
+    REQUIRE(writer.get());
+}
+
 TEST_CASE("HGraph SQ8 updates independent raw vectors and filtered results across reload",
           "[ft][hgraph][update][mci][raw_update_regression][pr]") {
     const std::string config = R"({

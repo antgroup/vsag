@@ -568,6 +568,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         const auto* const query_vector = get_data(query);
         const auto precise_flatten = this->get_precise_codes();
         auto computer = precise_flatten->FactoryComputer(query_vector);
+        auto codes_lock = make_search_read_lock(this->persistent_codes_mutex_);
         for (const auto& pair : label_to_inner_id) {
             float dist = 0.0F;
             const auto inner_id = pair.second;

@@ -549,14 +549,18 @@ protected:
     label_exists(int64_t label) const;
 
     float
-    calc_distance_by_id(const float* query, int64_t id, const FlattenInterfacePtr& data) const;
+    calc_distance_by_id(const float* query,
+                        int64_t id,
+                        const FlattenInterfacePtr& data,
+                        std::shared_mutex* codes_mutex = nullptr) const;
 
     DatasetPtr
     cal_distance_by_id(const float* query,
                        const int64_t* ids,
                        int64_t count,
                        const FlattenInterfacePtr& data,
-                       std::vector<bool>* validity = nullptr) const;
+                       std::vector<bool>* validity = nullptr,
+                       std::shared_mutex* codes_mutex = nullptr) const;
 
     // ========== Search Helper Methods ==========
     // Common filter composition: combines DeletedIdsFilter with user filter

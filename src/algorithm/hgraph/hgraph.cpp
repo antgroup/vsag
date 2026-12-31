@@ -474,7 +474,7 @@ HGraph::CalcDistanceById(const float* query, int64_t id, bool calculate_precise_
     if (lock.owns_lock() && not this->storage_state_->deduplicate_storage_) {
         lock.unlock();
     }
-    return InnerIndexInterface::calc_distance_by_id(query, id, flat);
+    return InnerIndexInterface::calc_distance_by_id(query, id, flat, &persistent_codes_mutex_);
 }
 
 DatasetPtr
@@ -498,7 +498,8 @@ HGraph::CalDistanceById(const float* query,
     if (lock.owns_lock() && not this->storage_state_->deduplicate_storage_) {
         lock.unlock();
     }
-    return InnerIndexInterface::cal_distance_by_id(query, ids, count, flat);
+    return InnerIndexInterface::cal_distance_by_id(
+        query, ids, count, flat, nullptr, &persistent_codes_mutex_);
 }
 
 std::pair<int64_t, int64_t>
@@ -591,6 +592,7 @@ HGraph::GetCodeByInnerId(InnerIdType inner_id, uint8_t* data) const {
         !this->immutable_.load(std::memory_order_acquire)) {
         lock = this->storage_state_->AcquireReadLock(this->global_mutex_);
     }
+    std::shared_lock codes_lock(this->persistent_codes_mutex_);
     if (raw_vector_ != nullptr) {
         raw_vector_->GetCodesById(inner_id, data);
         return;
@@ -754,6 +756,8 @@ HGraph::GetVectorByInnerId(InnerIdType inner_id, float* data) const {
     }
     auto codes = (has_precise_reorder()) ? high_precise_codes_ : basic_flatten_codes_;
     codes = (create_new_raw_vector_) ? raw_vector_ : codes;
+    // An in-memory datacell can lend its backing buffer until Decode finishes.
+    std::shared_lock codes_lock(this->persistent_codes_mutex_);
     bool release;
     const auto* buffer = codes->GetCodesById(inner_id, release);
     if (buffer == nullptr) {
@@ -949,15 +953,15 @@ HGraph::check_and_init_raw_vector(const FlattenInterfaceParamPtr& raw_vector_par
 
 bool
 HGraph::needs_add_storage_lock() const {
-    return this->storage_state_->deduplicate_storage_ or
+    return this->storage_state_->deduplicate_storage_ or create_new_raw_vector_ or
            (this->raw_vector_ == nullptr and dynamic_cast<const RaBitQSplitDataCellBase*>(
                                                  this->basic_flatten_codes_.get()) != nullptr);
 }
 
 bool
 HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
-    // Match Add's lock order. A split overwrite must not interleave with reads of the
-    // filter and supplement planes, even when the scalar build cache is disabled.
+    // Match Add's lock order. Keep independent raw rows stable through neighborhood
+    // validation and commit, and protect both planes of a split overwrite.
     std::unique_lock<std::shared_mutex> storage_lock(this->storage_state_->storage_mutation_mutex_,
                                                      std::defer_lock);
     if (this->needs_add_storage_lock()) {

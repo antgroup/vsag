@@ -717,7 +717,7 @@ HGraph::AddImpl::Run(const DatasetPtr& data) {
 
     // The first PiPNN Add delegates to Build before reaching incremental insertion.
     auto mci_mutation_lock = StorageState::LockMutableMCI(index_);
-    // Pin dedup slots and no-raw split records across probe, pruning and MCI construction.
+    // Pin dedup slots, independent raw rows and no-raw split records during insertion.
     // Workers need persistent_codes_mutex_ exclusively to insert new records, so guard
     // against UpdateVector at the batch boundary instead. Later Add calls can overlap.
     const bool pin_storage = index_.needs_add_storage_lock();
