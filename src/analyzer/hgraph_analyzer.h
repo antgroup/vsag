@@ -178,7 +178,9 @@ private:
     static std::optional<float>
     get_avg_distance(const Vector<InnerIdType>& sample_ids,
                      const UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth) {
-        float dist_sum = 0.0F;
+        // Reloading sorted ground truth can change heap order. Accumulate in double
+        // to reduce order-dependent rounding before returning the float mean.
+        double dist_sum = 0.0;
         uint64_t dist_count = 0;
         for (const auto& id : sample_ids) {
             const auto& result = ground_truth.at(id);
@@ -191,7 +193,7 @@ private:
         if (dist_count == 0) {
             return std::nullopt;
         }
-        return dist_sum / static_cast<float>(dist_count);
+        return static_cast<float>(dist_sum / static_cast<double>(dist_count));
     }
 
     /// Averages the recall of every row that has a non-empty reference; std::nullopt when no row

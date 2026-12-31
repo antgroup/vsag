@@ -1670,13 +1670,16 @@ def test_pyvsag_analyze_npy_base(workdir, tmp_path):
     assert _recall(json.loads(result.stdout)) > 0
 
 
-def test_pyvsag_analyze_sample_is_deterministic(workdir):
-    first = _sample_cli(workdir, "--sample", "5", "--seed", "7")
+def test_pyvsag_analyze_sample_is_deterministic(workdir, tmp_path):
+    env = {"PYVSAG_CACHE_DIR": str(tmp_path / "cache")}
+    first = _sample_cli(workdir, "--sample", "5", "--seed", "7", env=env)
     assert first.returncode == 0, first.stderr
-    second = _sample_cli(workdir, "--sample", "5", "--seed", "7")
+    second = _sample_cli(workdir, "--sample", "5", "--seed", "7", env=env)
     assert second.returncode == 0, second.stderr
     first_payload = json.loads(first.stdout)
     second_payload = json.loads(second.stdout)
+    assert first_payload["analysis_meta"]["groundtruth_cache"] == "miss"
+    assert second_payload["analysis_meta"]["groundtruth_cache"] == "hit"
     assert first_payload["analysis_meta"]["query_source"] == "base_sample"
     assert first_payload["analysis_meta"]["query_sample"] == {
         "count": 5,
