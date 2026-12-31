@@ -47,7 +47,8 @@ from .._hdf5 import HDF5_METRICS
 from .._index import _matching_identity, _parse_name, _SaveDestination
 from . import _gt_cache
 from ._inspect import inspect_file
-from .i18n import LANGS, normalize_lang
+from .ai import AIError, AIConfigError, build_request, encode_body, explain, load_config
+from .i18n import LANGS, label, normalize_lang
 from .readers import _normalize_kind as _canonical_kind
 from .readers import (
     detect_format,
@@ -347,6 +348,32 @@ def _build_parser(profile="legacy", prog=None):
         action="store_true",
         help="turn the native VSAG logger off",
     )
+    parser.add_argument(
+        "--ai",
+        dest="ai",
+        action="store_true",
+        help=(
+            "add an AI analysis of the report (opt-in; sends the sanitized report to the "
+            "configured OpenAI-compatible endpoint)"
+        ),
+    )
+    parser.add_argument(
+        "--ai-dry-run",
+        "--ai_dry_run",
+        dest="ai_dry_run",
+        action="store_true",
+        help=(
+            "write the request the AI analysis would send instead of the report; "
+            "contact nobody (implies --ai)"
+        ),
+    )
+    parser.add_argument(
+        "--yes",
+        "-y",
+        dest="yes",
+        action="store_true",
+        help="send the AI request without asking for confirmation",
+    )
     return parser
 
 
@@ -401,6 +428,9 @@ def _check_output_aliases(parser, args):
     outputs = [(option, path) for option, path in outputs if path is not None]
     inputs = [(option, getattr(args, key, None)) for key, option in _INPUT_OPTIONS]
     inputs = [(option, path) for option, path in inputs if path is not None]
+    config = getattr(args, "_ai_config", None)
+    if config is not None and config.path:
+        inputs.append(("the AI config file", config.path))
     for position, (option, path) in enumerate(outputs):
         for other_option, other in outputs[position + 1 :] + inputs:
             if _same_file(path, other):
@@ -421,6 +451,15 @@ def _record_input_identities(args):
         args.protected_inputs.append((option, path, info))
         if isinstance(args.save_groundtruth_path, _SaveDestination):
             args.save_groundtruth_path.protect(option, path)
+    config = getattr(args, "_ai_config", None)
+    if config is not None and config.path:
+        try:
+            config_info = os.stat(config.path)
+        except OSError:
+            config_info = None
+        args.protected_inputs.append(("the AI config file", config.path, config_info))
+        if isinstance(args.save_groundtruth_path, _SaveDestination):
+            args.save_groundtruth_path.protect("the AI config file", config.path)
 
 
 def _resolve_index(parser, args):
@@ -434,13 +473,109 @@ def _resolve_index(parser, args):
     args.index_path = option if option is not None else positional
 
 
-def _stdout_is_terminal():
-    """Return whether the process stdout is an interactive terminal."""
-    stream = getattr(sys, "stdout", None)
+def _stream_is_terminal(stream):
+    """Return whether ``stream`` is an interactive terminal."""
     try:
         return bool(stream.isatty())
     except (AttributeError, OSError, ValueError):
         return False
+
+
+def _stdout_is_terminal():
+    """Return whether the process stdout is an interactive terminal."""
+    return _stream_is_terminal(getattr(sys, "stdout", None))
+
+
+def _validate_ai(parser, args):
+    """Validate the AI options, check for a terminal and load the AI configuration."""
+    args._ai_config = None
+    if getattr(args, "ai_dry_run", False):
+        args.ai = True
+    if not getattr(args, "ai", False):
+        return
+    stdin_tty = getattr(args, "_stdin_is_terminal", None)
+    if stdin_tty is None:
+        stdin_tty = _stream_is_terminal(getattr(sys, "stdin", None))
+    stderr_tty = getattr(args, "_stderr_is_terminal", None)
+    if stderr_tty is None:
+        stderr_tty = _stream_is_terminal(getattr(sys, "stderr", None))
+    if not args.ai_dry_run and not getattr(args, "yes", False):
+        if not (stdin_tty and stderr_tty):
+            parser.error(
+                "--ai requires an interactive terminal for confirmation; pass --yes to "
+                "send without confirmation"
+            )
+    config = load_config(require=not args.ai_dry_run)
+    for warning in config.warnings:
+        sys.stderr.write("%s: warning: %s\n" % (parser.prog, warning))
+    args._ai_config = config
+
+
+def _known_paths(args):
+    """Return the paths the CLI knows about, for path redaction in the AI context."""
+    paths = []
+    for key in (
+        "index_path",
+        "query_path",
+        "base_path",
+        "groundtruth_path",
+        "dataset",
+        "output",
+        "save_groundtruth_path",
+    ):
+        value = getattr(args, key, None)
+        if value is None:
+            continue
+        try:
+            value = os.fspath(value)
+        except TypeError:
+            continue
+        if isinstance(value, str) and value:
+            paths.append(value)
+    return paths
+
+
+def _confirm_ai_request(request, config):
+    """Ask for confirmation on stderr; return whether the request may be sent."""
+    body = encode_body(config.model, request.get("messages"))
+    endpoint = request.get("endpoint") or "(endpoint not configured)"
+    model = request.get("model") or "(model not configured)"
+    sys.stderr.write(
+        "Send %d bytes to %s with model %s? [y/N] " % (len(body), endpoint, model)
+    )
+    sys.stderr.flush()
+    try:
+        answer = sys.stdin.readline()
+    except (AttributeError, OSError, ValueError):
+        answer = ""
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _record_ai_error(report, prog, error):
+    message = str(error)
+    report.ai = {"status": "error", "error": message}
+    sys.stderr.write("%s: warning: AI analysis failed: %s\n" % (prog, message))
+
+
+def _run_ai(report, args):
+    """Confirm and run the AI analysis, storing the result (or error) in ``report.ai``."""
+    prog = getattr(args, "_prog", _LEGACY_PROG)
+    config = args._ai_config
+    try:
+        request = build_request(report, config, known_paths=_known_paths(args))
+    except AIError as error:
+        _record_ai_error(report, prog, error)
+        return
+    if not getattr(args, "yes", False):
+        if not _confirm_ai_request(request, config):
+            sys.stderr.write("%s: %s\n" % (prog, label("AI analysis skipped.", report.lang)))
+            return
+    try:
+        report.ai = explain(report, config, request=request)
+    except AIError as error:
+        _record_ai_error(report, prog, error)
+    except AIConfigError as error:
+        _record_ai_error(report, prog, error)
 
 
 def _infer_format(path):
@@ -554,6 +689,7 @@ def _validate(parser, args):
     args._prog = parser.prog
     args._parser = parser
     _resolve_index(parser, args)
+    _validate_ai(parser, args)
     h5py_module = _require_h5py(parser) if args.dataset is not None else None
     args.build_parameter = _json_object(parser, "--build_parameter", args.build_parameter)
     args.search_parameter = _json_object(parser, "--search_parameter", args.search_parameter)
@@ -1660,7 +1796,13 @@ def _run(args, stdout_descriptor):
         index=info,
         lang=args.lang,
     )
-    text = render_report(report, args.format)
+    if getattr(args, "ai_dry_run", False):
+        request = build_request(report, args._ai_config, known_paths=_known_paths(args))
+        text = json.dumps(request, indent=2, ensure_ascii=False)
+    else:
+        if getattr(args, "ai", False):
+            _run_ai(report, args)
+        text = render_report(report, args.format)
     payload = (text.rstrip("\n") + "\n").encode("utf-8")
     if args.output is not None:
         _write_report(args, payload)
@@ -1702,6 +1844,8 @@ def main(argv=None, *, prog=None, profile="legacy"):
         args = parser.parse_args(argv)
         # Recorded before the swap: after it, descriptor 1 points at stderr.
         args._stdout_is_terminal = _stdout_is_terminal()
+        args._stdin_is_terminal = _stream_is_terminal(getattr(sys, "stdin", None))
+        args._stderr_is_terminal = _stream_is_terminal(getattr(sys, "stderr", None))
         stdout_descriptor = _redirect_native_stdout()
         args = _validate(parser, args)
         try:

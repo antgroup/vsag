@@ -31,6 +31,8 @@ import struct
 import sys
 import sysconfig
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 import pyvsag
@@ -2910,3 +2912,433 @@ def test_cyclic_index_interpreter_shutdown():
             timeout=60,
         )
         assert result.returncode == 0, result.stderr
+
+
+# ---------------------------------------------------------------------------
+# AI analysis (--ai, --ai-dry-run, --yes)
+# ---------------------------------------------------------------------------
+
+AI_KEY = "sk-cli-secret-key-987654"
+
+
+class _AIMockServer:
+    """Loopback OpenAI-compatible server recording every request it receives."""
+
+    def __init__(self):
+        self.requests = []
+        self.release = threading.Event()
+        self.redirect_target = "http://127.0.0.1:1/never"
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, payload):
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length)
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    body = None
+                owner.requests.append(
+                    {"path": self.path, "headers": dict(self.headers), "body": body}
+                )
+                route = self.path.strip("/").split("/")[0]
+                if route == "ok":
+                    self._send(
+                        200,
+                        {
+                            "model": "mock-returned-model",
+                            "choices": [
+                                {"message": {"content": "Suggest ef_search=200."}}
+                            ],
+                        },
+                    )
+                elif route == "error500":
+                    self._send(500, {"error": {"message": "server exploded"}})
+                elif route == "slow":
+                    owner.release.wait(10)
+                    self._send(200, {"choices": []})
+                elif route == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", owner.redirect_target)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send(404, {"error": {"message": "unknown route"}})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def url(self, route="ok"):
+        return "http://127.0.0.1:%d/%s/v1" % (self.server.server_address[1], route)
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+@pytest.fixture
+def ai_server():
+    mock = _AIMockServer()
+    try:
+        yield mock
+    finally:
+        mock.close()
+
+
+@pytest.fixture
+def ai_redirect_target():
+    mock = _AIMockServer()
+    try:
+        yield mock
+    finally:
+        mock.close()
+
+
+def _ai_env(config_dir, extra=None):
+    """Subprocess environment isolated from the caller's AI config, proxies and cache."""
+    env = {}
+    for key in list(os.environ):
+        if key.startswith("VSAG_AI_") or key.lower().endswith("_proxy"):
+            env[key] = ""
+    env["XDG_CONFIG_HOME"] = str(config_dir)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["no_proxy"] = "127.0.0.1,localhost"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _write_ai_config(config_dir, base_url, model="mock-model", api_key=AI_KEY, mode=0o600):
+    directory = config_dir / "pyvsag"
+    directory.mkdir(parents=True, exist_ok=True)
+    lines = ["[ai]", 'base_url = "%s"' % base_url, 'model = "%s"' % model]
+    if api_key is not None:
+        lines.append('api_key = "%s"' % api_key)
+    path = directory / "config.toml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(str(path), mode)
+    return path
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "markdown", "html"])
+def test_ai_e2e_all_formats(workdir, tmp_path, ai_server, fmt):
+    config_dir = tmp_path / "config"
+    _write_ai_config(config_dir, ai_server.url("ok"))
+    index = str(workdir / "index.bin")
+    result = _pyvsag(
+        "analyze",
+        index,
+        "--quiet",
+        "--ai",
+        "--yes",
+        "-f",
+        fmt,
+        env=_ai_env(config_dir),
+    )
+    assert result.returncode == 0, result.stderr
+    assert AI_KEY not in result.stdout
+    assert AI_KEY not in result.stderr
+    if fmt == "json":
+        payload = json.loads(result.stdout)
+        assert payload["ai"]["status"] == "ok"
+        assert payload["ai"]["model"] == "mock-returned-model"
+        assert "ef_search" in payload["ai"]["content"]
+    elif fmt == "text":
+        assert "AI analysis (generated by a model; verify independently)" in result.stdout
+        assert "Model: mock-returned-model" in result.stdout
+        assert "Suggest ef_search=200." in result.stdout
+    elif fmt == "markdown":
+        assert "## AI analysis" in result.stdout
+        assert "Model: mock-returned-model" in result.stdout
+        assert "Suggest ef_search=200." in result.stdout
+        assert "```json" not in result.stdout
+    else:
+        assert '<pre class="ai">' in result.stdout
+        assert "mock-returned-model" in result.stdout
+        assert "Suggest ef_search=200." in result.stdout
+    recorded = ai_server.requests[-1]
+    assert recorded["path"] == "/ok/v1/chat/completions"
+    assert recorded["headers"]["Authorization"] == "Bearer " + AI_KEY
+    assert recorded["body"]["model"] == "mock-model"
+    roles = [message["role"] for message in recorded["body"]["messages"]]
+    assert roles == ["system", "user"]
+    assert str(workdir) not in json.dumps(recorded["body"])
+
+
+def test_ai_failing_endpoint_writes_error_section(workdir, tmp_path, ai_server):
+    config_dir = tmp_path / "config"
+    _write_ai_config(config_dir, ai_server.url("error500"))
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "--quiet",
+        "--ai",
+        "--yes",
+        env=_ai_env(config_dir),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "warning: AI analysis failed:" in result.stderr
+    assert "HTTP 500" in result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["ai"]["status"] == "error"
+    assert "HTTP 500" in payload["ai"]["error"]
+    assert AI_KEY not in result.stdout
+    assert AI_KEY not in result.stderr
+
+
+def test_ai_non_terminal_without_yes_fails_before_analysis(tmp_path, ai_server):
+    config_dir = tmp_path / "config"
+    _write_ai_config(config_dir, ai_server.url("ok"))
+    result = _pyvsag(
+        "analyze",
+        str(tmp_path / "missing.bin"),
+        "--quiet",
+        "--ai",
+        env=_ai_env(config_dir),
+    )
+    assert result.returncode == 2
+    assert "interactive terminal" in result.stderr
+    assert ai_server.requests == []
+
+
+def test_ai_dry_run_prints_request_and_contacts_nobody(workdir, tmp_path, ai_server):
+    config_dir = tmp_path / "config"
+    _write_ai_config(config_dir, ai_server.url("ok"))
+    index = str(workdir / "index.bin")
+    result = _pyvsag(
+        "analyze", index, "--quiet", "--ai-dry-run", env=_ai_env(config_dir)
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert set(payload) == {"endpoint", "model", "messages"}
+    assert payload["endpoint"] == ai_server.url("ok") + "/chat/completions"
+    assert payload["model"] == "mock-model"
+    assert [message["role"] for message in payload["messages"]] == ["system", "user"]
+    assert AI_KEY not in result.stdout
+    assert AI_KEY not in result.stderr
+    assert index not in result.stdout
+    assert ai_server.requests == []
+
+
+def test_ai_dry_run_works_without_configuration(workdir, tmp_path):
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "--quiet",
+        "--ai_dry_run",
+        env=_ai_env(tmp_path / "empty"),
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["endpoint"] is None
+    assert payload["model"] is None
+    assert len(payload["messages"]) == 2
+
+
+def test_ai_missing_config_exits_1_before_analysis(workdir, tmp_path, ai_server):
+    config_dir = tmp_path / "empty"
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "--quiet",
+        "--ai",
+        "--yes",
+        env=_ai_env(config_dir),
+    )
+    assert result.returncode == 1
+    assert result.stderr.startswith("pyvsag analyze: ")
+    assert "VSAG_AI_BASE_URL" in result.stderr
+    assert "config.toml" in result.stderr
+    assert ai_server.requests == []
+
+
+def test_ai_redirect_is_refused(workdir, tmp_path, ai_server, ai_redirect_target):
+    ai_server.redirect_target = ai_redirect_target.url("ok")
+    config_dir = tmp_path / "config"
+    _write_ai_config(config_dir, ai_server.url("redirect"))
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "--quiet",
+        "--ai",
+        "--yes",
+        env=_ai_env(config_dir),
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["ai"]["status"] == "error"
+    assert "redirect (HTTP 302)" in payload["ai"]["error"]
+    assert ai_redirect_target.requests == []
+
+
+def test_ai_permission_warning_is_printed(workdir, tmp_path, ai_server):
+    config_dir = tmp_path / "config"
+    _write_ai_config(config_dir, ai_server.url("ok"), mode=0o644)
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "--quiet",
+        "--ai-dry-run",
+        env=_ai_env(config_dir),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "readable by other users" in result.stderr
+    assert AI_KEY not in result.stderr
+
+
+def test_ai_output_cannot_overwrite_the_config(workdir, tmp_path, ai_server):
+    config_dir = tmp_path / "config"
+    config_path = _write_ai_config(config_dir, ai_server.url("ok"))
+    before = config_path.read_bytes()
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "--quiet",
+        "--ai",
+        "--yes",
+        "-o",
+        str(config_path),
+        env=_ai_env(config_dir),
+    )
+    assert result.returncode == 2
+    assert "must not name the same file" in result.stderr
+    assert config_path.read_bytes() == before
+    assert ai_server.requests == []
+
+
+def _run_ai_confirmation(args, answer, env, on_prompt=None):
+    """Run the CLI with a PTY for stdin+stderr and a pipe for stdout."""
+    import pty
+    import select
+    import time
+
+    master, slave = pty.openpty()
+    process = None
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "pyvsag", *args],
+            stdin=slave,
+            stderr=slave,
+            stdout=subprocess.PIPE,
+            env=_pyvsag_env(env),
+        )
+        os.close(slave)
+        slave = None
+        transcript = b""
+        deadline = time.time() + 120
+        while b"[y/N]" not in transcript:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise AssertionError("no confirmation prompt: %r" % (transcript,))
+            ready, _, _ = select.select([master], [], [], min(1.0, remaining))
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            transcript += chunk
+        prompt_seen = b"[y/N]" in transcript
+        if prompt_seen:
+            if on_prompt is not None:
+                on_prompt()
+            os.write(master, answer)
+        while True:
+            ready, _, _ = select.select([master], [], [], 5.0)
+            if not ready:
+                if process.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            transcript += chunk
+        stdout, _ = process.communicate(timeout=120)
+        return (
+            process.returncode,
+            stdout.decode("utf-8", "replace"),
+            transcript.decode("utf-8", "replace"),
+            prompt_seen,
+        )
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=30)
+
+
+def test_ai_confirmation_accepts_after_prompt(workdir, tmp_path, ai_server):
+    config_dir = tmp_path / "config"
+    _write_ai_config(config_dir, ai_server.url("ok"))
+    index = str(workdir / "index.bin")
+
+    def check_before_sending():
+        assert ai_server.requests == []
+
+    status, stdout, stderr, prompt_seen = _run_ai_confirmation(
+        ("analyze", index, "--quiet", "--ai"),
+        b"y\n",
+        _ai_env(config_dir),
+        on_prompt=check_before_sending,
+    )
+    assert prompt_seen, stderr
+    assert status == 0, stderr
+    payload = json.loads(stdout)
+    assert payload["ai"]["status"] == "ok"
+    assert "Send " in stderr and "bytes to " in stderr
+    assert ai_server.url("ok") in stderr
+    assert AI_KEY not in stderr
+    assert len(ai_server.requests) == 1
+
+
+def test_ai_confirmation_decline_writes_report_without_ai(workdir, tmp_path, ai_server):
+    config_dir = tmp_path / "config"
+    _write_ai_config(config_dir, ai_server.url("ok"))
+    status, stdout, stderr, prompt_seen = _run_ai_confirmation(
+        ("analyze", str(workdir / "index.bin"), "--quiet", "--ai"),
+        b"n\n",
+        _ai_env(config_dir),
+    )
+    assert prompt_seen, stderr
+    assert status == 0, stderr
+    payload = json.loads(stdout)
+    assert "ai" not in payload
+    assert "AI analysis skipped." in stderr
+    assert ai_server.requests == []
+
+
+def test_legacy_profile_accepts_ai_dry_run(workdir, tmp_path):
+    result = _cli(
+        "-i",
+        str(workdir / "index.bin"),
+        "--ai-dry-run",
+        env=_ai_env(tmp_path / "empty"),
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["endpoint"] is None
