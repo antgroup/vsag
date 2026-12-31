@@ -183,12 +183,13 @@ SQ4UniformQuantizer<metric>::ComputeImpl(const uint8_t* codes1, const uint8_t* c
                          metric == MetricType::METRIC_TYPE_COSINE) {
         result = SQ4UniformComputeCodesIP(codes1, codes2, this->dim_);
 
-        sum_type sum1 = *((sum_type*)(codes1 + offset_sum_));
-        sum_type sum2 = *((sum_type*)(codes2 + offset_sum_));
-
-        result = lower_bound_ * (sum1 + sum2) + scalar_rate_ * result + lower_bound_ * lower_bound_;
-
-        result = 1 - result;
+        // Decode x = b + s * code. Both cross terms must use the integer
+        // levels that contributed to the dot product, including after clipping.
+        const double scale = diff_ / 15.0;
+        const double base = lower_bound_;
+        const double sums = GetCodesSum(codes1) + GetCodesSum(codes2);
+        const double ip = scale * scale * result + base * (scale * sums + this->dim_ * base);
+        result = static_cast<float>(1.0 - ip);
 
     } else {
         logger::error("unsupported metric type");

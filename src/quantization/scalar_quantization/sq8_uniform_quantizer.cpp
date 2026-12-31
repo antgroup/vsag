@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <numeric>
 
 #include "scalar_quantization_trainer.h"
 #include "scalar_quantization_utils.h"
@@ -26,6 +27,35 @@
 #include "utils/util_functions.h"
 
 namespace vsag {
+namespace {
+
+inline float
+decoded_sum(uint64_t levels, uint64_t dim, double scale, double base) {
+    return static_cast<float>(scale * static_cast<double>(levels) +
+                              base * static_cast<double>(dim));
+}
+
+inline float
+read_decoded_sum(const uint8_t* codes, uint64_t offset, uint64_t dim, double scale, double base) {
+    if (offset == 0) {
+        // Legacy rows only contain the unquantized sum. Recover the actual
+        // rounded levels, including for mixed old and newly updated rows.
+        const auto levels = std::accumulate(codes, codes + dim, uint64_t{0});
+        return decoded_sum(levels, dim, scale, base);
+    }
+    float sum = 0;
+    std::memcpy(&sum, codes + offset, sizeof(sum));
+    return sum;
+}
+
+// For decoded x = b + s * code, x.y = s^2 * dot + b * (sum(x) + sum(y) - dim * b).
+inline float
+uniform_ip_distance(float dot, double sum1, double sum2, double scale, double base, uint64_t dim) {
+    const double ip = scale * scale * dot + base * (sum1 + sum2 - static_cast<double>(dim) * base);
+    return static_cast<float>(1.0 - ip);
+}
+
+}  // namespace
 
 template <MetricType metric>
 SQ8UniformQuantizer<metric>::SQ8UniformQuantizer(int dim, Allocator* allocator)
@@ -54,6 +84,10 @@ SQ8UniformQuantizer<metric>::SQ8UniformQuantizer(int dim, Allocator* allocator)
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
                   metric == MetricType::METRIC_TYPE_COSINE) {
         offset_sum_ = this->code_size_;
+        // IP/cosine have no L2 norm. Its previously zero serialized offset
+        // records where to find a decoded sum, without changing row size or
+        // the original coordinate-sum offset. Old models retain zero on save.
+        offset_norm_ = offset_sum_;
         this->code_size_ += align_up(sizeof(sum_type), static_cast<int64_t>(align_size));
     }
 
@@ -103,7 +137,7 @@ SQ8UniformQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) co
     float delta = 0;
     uint8_t scaled = 0;
     norm_type norm = 0;
-    sum_type sum = 0;
+    uint64_t code_sum = 0;
 
     Vector<float> norm_data(this->allocator_);
     if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
@@ -120,7 +154,7 @@ SQ8UniformQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) co
         codes[offset_code_ + d] = scaled;
 
         norm += static_cast<uint64_t>(scaled) * static_cast<uint64_t>(scaled);
-        sum += data[d];
+        code_sum += scaled;
     }
 
     if constexpr (metric == MetricType::METRIC_TYPE_L2SQR) {
@@ -129,7 +163,10 @@ SQ8UniformQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) co
 
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
                   metric == MetricType::METRIC_TYPE_COSINE) {
-        *(sum_type*)(codes + offset_sum_) = sum;
+        // Keep the existing float sum slot, but sum the decoded coordinates
+        // so that rounding and clipping agree with the integer dot product.
+        const auto sum = decoded_sum(code_sum, this->dim_, diff_ / 255.0, lower_bound_);
+        std::memcpy(codes + offset_sum_, &sum, sizeof(sum));
     }
 
     return true;
@@ -160,13 +197,10 @@ SQ8UniformQuantizer<metric>::ComputeImpl(const uint8_t* codes1, const uint8_t* c
                          metric == MetricType::METRIC_TYPE_COSINE) {
         result = SQ8UniformComputeCodesIP(codes1, codes2, this->dim_);
 
-        sum_type sum1 = *((sum_type*)(codes1 + offset_sum_));
-        sum_type sum2 = *((sum_type*)(codes2 + offset_sum_));
-
-        result = lower_bound_ * (sum1 + sum2) + scalar_rate_ * result + lower_bound_ * lower_bound_;
-
-        result = 1 - result;
-
+        const double scale = diff_ / 255.0;
+        const auto sum1 = read_decoded_sum(codes1, offset_norm_, this->dim_, scale, lower_bound_);
+        const auto sum2 = read_decoded_sum(codes2, offset_norm_, this->dim_, scale, lower_bound_);
+        result = uniform_ip_distance(result, sum1, sum2, scale, lower_bound_, this->dim_);
     } else {
         logger::error("unsupported metric type");
         result = 0;
@@ -229,15 +263,15 @@ SQ8UniformQuantizer<metric>::ScanBatchDistImpl(Computer<SQ8UniformQuantizer>& co
         SQ8UniformComputeCodesIPBatch(
             computer.buf_, codes, this->dim_, count, this->code_size_, dists);
 
-        sum_type query_sum = 0;
-        std::memcpy(&query_sum, computer.buf_ + offset_sum_, sizeof(sum_type));
-        const float lb = lower_bound_;
-        const float lb2 = lb * lb;
+        const double scale = diff_ / 255.0;
+        const auto query_sum =
+            read_decoded_sum(computer.buf_, offset_norm_, this->dim_, scale, lower_bound_);
         for (uint64_t i = 0; i < count; ++i) {
-            sum_type code_sum = 0;
-            std::memcpy(&code_sum, codes + i * this->code_size_ + offset_sum_, sizeof(sum_type));
-            const float ip = lb * (query_sum + code_sum) + scalar_rate_ * dists[i] + lb2;
-            dists[i] = 1.F - ip;
+            const auto* row = codes + i * this->code_size_;
+            const auto code_sum =
+                read_decoded_sum(row, offset_norm_, this->dim_, scale, lower_bound_);
+            dists[i] =
+                uniform_ip_distance(dists[i], query_sum, code_sum, scale, lower_bound_, this->dim_);
         }
     } else {
         // Fallback for unsupported metric: per-pair compute. Skip the batch

@@ -19,6 +19,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_template_test_macros.hpp>
 #include <cmath>
+#include <cstring>
+#include <sstream>
 #include <type_traits>
 #include <vector>
 
@@ -58,6 +60,109 @@ TEMPLATE_TEST_CASE("Uniform SQ rounds base and query coordinates to the nearest 
     float distance = 0;
     computer->ComputeDist(codes.data(), &distance);
     REQUIRE(distance == Catch::Approx(1.0F + 65.0F / (max_code * max_code)));
+}
+
+TEMPLATE_TEST_CASE("Uniform SQ inner products match decoded vectors for scalar and batch paths",
+                   "[ut][SQ4UniformQuantizer][SQ8UniformQuantizer][uniform_ip_regression]",
+                   SQ4UniformQuantizer<MetricType::METRIC_TYPE_IP>,
+                   SQ4UniformQuantizer<MetricType::METRIC_TYPE_COSINE>,
+                   SQ8UniformQuantizer<MetricType::METRIC_TYPE_IP>,
+                   SQ8UniformQuantizer<MetricType::METRIC_TYPE_COSINE>) {
+    // Exercise odd dimensions, rounding and nonzero coordinate sums. The sums
+    // must use the same grid as the integer dot product.
+    constexpr uint64_t dim = 5;
+    constexpr uint64_t count = 5;
+    const float data[count][dim] = {{0.5F, -0.5F, 0.5F, -0.5F, 0},
+                                    {-0.5F, 0.5F, -0.5F, 0.5F, 0},
+                                    {0.1F, 0.2F, 0.3F, 0.4F, 0.5F},
+                                    {-0.2F, 0.11F, -0.31F, 0.03F, 0.5F},
+                                    {-0.5F, -0.5F, -0.5F, -0.5F, -0.5F}};
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    TestType quantizer(dim, allocator.get());
+    REQUIRE(quantizer.Train(data[0], count));
+    const auto stride = quantizer.GetCodeSize();
+    std::vector<uint8_t> codes(stride * count);
+    auto row = [&](uint64_t i) { return codes.data() + i * stride; };
+    float decoded[count][dim]{};
+    for (uint64_t i = 0; i < count; ++i) {
+        REQUIRE(quantizer.EncodeOne(data[i], row(i)));
+        REQUIRE(quantizer.DecodeOne(row(i), decoded[i]));
+    }
+
+    auto computer = quantizer.FactoryComputer();
+    for (uint64_t q = 0; q < count; ++q) {
+        computer->SetQuery(data[q]);
+        float scan[count]{};
+        float batch[4]{};
+        computer->ScanBatchDists(count, codes.data(), scan);
+        computer->ComputeDistsBatch4(
+            row(0), row(1), row(2), row(3), batch[0], batch[1], batch[2], batch[3]);
+        for (uint64_t i = 0; i < count; ++i) {
+            CAPTURE(q, i);
+            double expected = 1.0;
+            for (uint64_t d = 0; d < dim; ++d) {
+                expected -= static_cast<double>(decoded[q][d]) * decoded[i][d];
+            }
+            const auto distance = Catch::Approx(expected).margin(1e-5);
+            float single = 0;
+            computer->ComputeDist(row(i), &single);
+            CHECK(quantizer.Compute(row(q), row(i)) == distance);
+            CHECK(single == distance);
+            CHECK(scan[i] == distance);
+            if (i < 4) {
+                CHECK(batch[i] == distance);
+            }
+        }
+    }
+}
+
+TEMPLATE_TEST_CASE("SQ8 Uniform legacy sums survive updates and another reload",
+                   "[ut][SQ8UniformQuantizer][uniform_ip_regression]",
+                   SQ8UniformQuantizer<MetricType::METRIC_TYPE_IP>,
+                   SQ8UniformQuantizer<MetricType::METRIC_TYPE_COSINE>) {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 4;
+    const float values[] = {0.5F, -0.5F, 0.5F, -0.5F, 0.6F, 0.8F, 0, 0};
+    TestType quantizer(dim, allocator.get());
+    REQUIRE(quantizer.Train(values, 2));
+    const auto stride = quantizer.GetCodeSize();
+    std::vector<uint8_t> rows(stride * 2);
+    const float* query = values + dim;
+    REQUIRE(quantizer.EncodeOne(query, rows.data()));
+    // The old IP/cosine layout stored the original sum and a zero norm offset.
+    const float input_sum = 1.4F;
+    std::memcpy(rows.data() + dim, &input_sum, sizeof(input_sum));
+    std::stringstream snapshot;
+    IOStreamWriter writer(snapshot);
+    quantizer.Serialize(writer);
+    auto bytes = snapshot.str();
+    const uint64_t zero = 0;
+    REQUIRE(bytes.size() >= 2 * sizeof(uint64_t));
+    std::memcpy(bytes.data() + bytes.size() - 2 * sizeof(uint64_t), &zero, sizeof(zero));
+    std::stringstream legacy(bytes);
+    IOStreamReader reader(legacy);
+    quantizer.Deserialize(reader);
+    REQUIRE(quantizer.EncodeOne(query, rows.data() + stride));
+    std::stringstream saved;
+    IOStreamWriter output(saved);
+    quantizer.Serialize(output);
+    TestType restored(dim, allocator.get());
+    IOStreamReader input(saved);
+    restored.Deserialize(input);
+    float decoded[dim]{};
+    REQUIRE(restored.DecodeOne(rows.data(), decoded));
+    double expected = 1.0;
+    for (auto value : decoded) {
+        expected -= static_cast<double>(value) * value;
+    }
+    const auto distance = Catch::Approx(expected).margin(1e-5);
+    auto computer = restored.FactoryComputer();
+    computer->SetQuery(query);
+    float scan[2]{};
+    computer->ScanBatchDists(2, rows.data(), scan);
+    CHECK(scan[0] == distance);
+    CHECK(scan[1] == distance);
+    CHECK(restored.Compute(rows.data(), rows.data() + stride) == distance);
 }
 
 template <MetricType metric>
