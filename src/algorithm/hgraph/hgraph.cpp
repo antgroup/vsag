@@ -424,8 +424,56 @@ HGraph::generate_one_route_graph() {
     return std::make_shared<SparseGraphDataCell>(hierarchical_datacell_param_, this->allocator_);
 }
 
+const float*
+HGraph::get_distance_query(const DatasetPtr& query) const {
+    CHECK_ARGUMENT(query != nullptr, "distance query is null");
+    if (data_type_ != DataTypes::DATA_TYPE_FLOAT) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "HGraph dataset distance requires a float32 index");
+    }
+    validate_search_query(query);
+    const auto* vector = query->GetFloat32Vectors();
+    CHECK_ARGUMENT(vector != nullptr, "distance query has no float32 vector");
+    return vector;
+}
+
+float
+HGraph::CalcDistanceById(const DatasetPtr& query,
+                         int64_t id,
+                         bool calculate_precise_distance) const {
+    return CalcDistanceById(get_distance_query(query), id, calculate_precise_distance);
+}
+
+DatasetPtr
+HGraph::CalDistanceById(const DatasetPtr& query,
+                        const int64_t* ids,
+                        int64_t count,
+                        bool calculate_precise_distance) const {
+    CHECK_ARGUMENT(count >= 0, "distance ID count must be non-negative");
+    if (count > 0) {
+        CHECK_ARGUMENT(ids != nullptr, "distance IDs are null");
+    }
+    return CalDistanceById(get_distance_query(query), ids, count, calculate_precise_distance);
+}
+
+std::shared_lock<std::shared_mutex>
+HGraph::pin_physical_ids() const {
+    if (not support_force_remove() or immutable_.load(std::memory_order_acquire)) {
+        return {};
+    }
+    return std::shared_lock(force_remove_mutex_);
+}
+
 float
 HGraph::CalcDistanceById(const float* query, int64_t id, bool calculate_precise_distance) const {
+    auto ids_lock = pin_physical_ids();
+    return distance_with_pinned_ids(query, id, calculate_precise_distance);
+}
+
+float
+HGraph::distance_with_pinned_ids(const float* query,
+                                 int64_t id,
+                                 bool calculate_precise_distance) const {
     FlattenInterfacePtr flat;
     std::shared_lock<std::shared_mutex> lock;
     if (!this->immutable_.load(std::memory_order_acquire)) {
@@ -442,7 +490,7 @@ HGraph::CalcDistanceById(const float* query, int64_t id, bool calculate_precise_
     if (lock.owns_lock() && not this->storage_state_->deduplicate_storage_) {
         lock.unlock();
     }
-    return InnerIndexInterface::calc_distance_by_id(query, id, flat);
+    return InnerIndexInterface::calc_distance_by_id(query, id, flat, &persistent_codes_mutex_);
 }
 
 DatasetPtr
@@ -450,6 +498,7 @@ HGraph::CalDistanceById(const float* query,
                         const int64_t* ids,
                         int64_t count,
                         bool calculate_precise_distance) const {
+    auto ids_lock = pin_physical_ids();
     FlattenInterfacePtr flat;
     std::shared_lock<std::shared_mutex> lock;
     if (!this->immutable_.load(std::memory_order_acquire)) {
@@ -466,7 +515,9 @@ HGraph::CalDistanceById(const float* query,
     if (lock.owns_lock() && not this->storage_state_->deduplicate_storage_) {
         lock.unlock();
     }
-    return InnerIndexInterface::cal_distance_by_id(query, ids, count, flat);
+    // Use the non-virtual helper. The public overloads would pin physical IDs again.
+    return InnerIndexInterface::cal_distance_by_id(
+        query, ids, count, flat, nullptr, &persistent_codes_mutex_);
 }
 
 std::pair<int64_t, int64_t>
@@ -559,6 +610,7 @@ HGraph::GetCodeByInnerId(InnerIdType inner_id, uint8_t* data) const {
         !this->immutable_.load(std::memory_order_acquire)) {
         lock = this->storage_state_->AcquireReadLock(this->global_mutex_);
     }
+    std::shared_lock codes_lock(this->persistent_codes_mutex_);
     if (raw_vector_ != nullptr) {
         raw_vector_->GetCodesById(inner_id, data);
         return;
@@ -713,6 +765,18 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
     }
 }
 
+DatasetPtr
+HGraph::GetVectorByIds(const int64_t* ids, int64_t count, Allocator* specified_allocator) const {
+    auto ids_lock = pin_physical_ids();
+    return InnerIndexInterface::GetVectorByIds(ids, count, specified_allocator);
+}
+
+DatasetPtr
+HGraph::GetDataByIdsWithFlag(const int64_t* ids, int64_t count, uint64_t selected_data_flag) const {
+    auto ids_lock = pin_physical_ids();
+    return InnerIndexInterface::GetDataByIdsWithFlag(ids, count, selected_data_flag);
+}
+
 void
 HGraph::GetVectorByInnerId(InnerIdType inner_id, float* data) const {
     std::shared_lock<std::shared_mutex> lock;
@@ -722,6 +786,8 @@ HGraph::GetVectorByInnerId(InnerIdType inner_id, float* data) const {
     }
     auto codes = (has_precise_reorder()) ? high_precise_codes_ : basic_flatten_codes_;
     codes = (create_new_raw_vector_) ? raw_vector_ : codes;
+    // An in-memory datacell can lend its backing buffer until Decode finishes.
+    std::shared_lock codes_lock(this->persistent_codes_mutex_);
     bool release;
     const auto* buffer = codes->GetCodesById(inner_id, release);
     if (buffer == nullptr) {
@@ -917,15 +983,15 @@ HGraph::check_and_init_raw_vector(const FlattenInterfaceParamPtr& raw_vector_par
 
 bool
 HGraph::needs_add_storage_lock() const {
-    return this->storage_state_->deduplicate_storage_ or
+    return this->storage_state_->deduplicate_storage_ or create_new_raw_vector_ or
            (this->raw_vector_ == nullptr and dynamic_cast<const RaBitQSplitDataCellBase*>(
                                                  this->basic_flatten_codes_.get()) != nullptr);
 }
 
 bool
 HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
-    // Match Add's lock order. A split overwrite must not interleave with reads of the
-    // filter and supplement planes, even when the scalar build cache is disabled.
+    // Match Add's lock order. Keep independent raw rows stable through neighborhood
+    // validation and commit, and protect both planes of a split overwrite.
     std::unique_lock<std::shared_mutex> storage_lock(this->storage_state_->storage_mutation_mutex_,
                                                      std::defer_lock);
     if (this->needs_add_storage_lock()) {
@@ -935,10 +1001,8 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
             "initial PiPNN Add failed after reserving IDs; recreate the index before updating "
             "vectors");
     }
-    std::shared_lock<std::shared_mutex> force_remove_rlock;
-    if (this->support_force_remove()) {
-        force_remove_rlock = std::shared_lock<std::shared_mutex>(this->force_remove_mutex_);
-    }
+    // Validation uses the pinned helper below to avoid locking this shared_mutex twice.
+    auto ids_lock = pin_physical_ids();
     // check if id exists and get copied base data
     uint32_t inner_id = 0;
     {
@@ -959,11 +1023,12 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         // 1. check whether vectors are same
         Vector<int8_t> base_data(data_size, allocator_);
         GetVectorByInnerId(inner_id, (float*)base_data.data());
-        float old_self_dist = this->CalcDistanceById((float*)base_data.data(), id);
-        float self_dist = this->CalcDistanceById((float*)new_base_vec, id);
+        float old_self_dist = distance_with_pinned_ids((float*)base_data.data(), id, true);
+        float self_dist = distance_with_pinned_ids((float*)new_base_vec, id, true);
         // A small distance change is not proof that the raw vector is unchanged.
-        if (is_rabitq_split() ? std::memcmp(base_data.data(), new_base_vec, data_size) == 0
-                              : std::abs(old_self_dist - self_dist) < 1e-3) {
+        if ((is_rabitq_split() or create_new_raw_vector_)
+                ? std::memcmp(base_data.data(), new_base_vec, data_size) == 0
+                : std::abs(old_self_dist - self_dist) < 1e-3) {
             return true;
         }
 
@@ -983,8 +1048,8 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
                     std::shared_lock label_lock(this->label_lookup_mutex_);
                     neighbor_label = this->label_table_->GetLabelById(neighbor_inner_id);
                 }
-                neighbor_dist =
-                    this->CalcDistanceById(static_cast<float*>(new_base_vec), neighbor_label);
+                neighbor_dist = distance_with_pinned_ids(
+                    static_cast<float*>(new_base_vec), neighbor_label, true);
             } catch (const VsagException& e) {
                 // A removed neighbor keeps its graph slot but loses its label, so computing its
                 // distance fails with INVALID_ARGUMENT. Skip exactly that case and rethrow the
@@ -1027,7 +1092,8 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
     if (has_precise_reorder()) {
         update_status = update_status && high_precise_codes_->UpdateVector(new_base_vec, inner_id);
     }
-    if (update_status and is_rabitq_split() and create_new_raw_vector_) {
+    // Shared raw storage was already updated through the base or reorder codes.
+    if (update_status and create_new_raw_vector_) {
         update_status = raw_vector_->UpdateVector(new_base_vec, inner_id);
     }
     return update_status;

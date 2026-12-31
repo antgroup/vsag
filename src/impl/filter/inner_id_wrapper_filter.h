@@ -27,7 +27,7 @@ public:
 
     [[nodiscard]] bool
     CheckValid(int64_t inner_id) const override {
-        return filter_impl_->CheckValid(label_table_.GetLabelById(inner_id));
+        return filter_impl_->CheckValid(label_table_.GetFilterLabelById(inner_id));
     }
 
     [[nodiscard]] float

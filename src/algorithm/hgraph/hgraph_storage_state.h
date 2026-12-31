@@ -15,11 +15,14 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 
+#include "container_types.h"
 #include "datacell/code_slot_map.h"
 #include "hgraph.h"
 
@@ -31,7 +34,62 @@ class HGraph::StorageState {
 public:
     StorageState(bool enabled, Allocator* allocator)
         : code_slot_map_(enabled ? std::make_shared<CodeSlotMap>(allocator) : nullptr),
-          deduplicate_storage_(enabled) {
+          deduplicate_storage_(enabled),
+          pending_rows_(allocator) {
+    }
+
+    // Add batches can interleave and finish out of order. Keep their reservations
+    // in ID order so a scan can skip holes without hiding a completed later batch.
+    struct pending_range {
+        uint64_t first;
+        uint64_t end;
+        uint64_t batch;
+    };
+
+    class AddGuard {
+    public:
+        explicit AddGuard(StorageState& state) : state_(state) {
+            ++state_.active_adds_;
+        }
+
+        // Incremental Add holds add_mutex_ until total_count_ publishes this ID.
+        // The first PiPNN Add reserves its entire build under the storage writer lock.
+        void
+        Reserve(uint64_t first, uint64_t count = 1) {
+            std::scoped_lock lock(state_.pending_mutex_);
+            batch_ = std::min(batch_, first);
+            auto& rows = state_.pending_rows_;
+            if (not rows.empty() and rows.back().batch == batch_ and rows.back().end == first) {
+                rows.back().end += count;
+            } else {
+                rows.push_back({first, first + count, batch_});
+            }
+        }
+
+        ~AddGuard() {
+            std::scoped_lock lock(state_.pending_mutex_);
+            auto& rows = state_.pending_rows_;
+            rows.erase(
+                std::remove_if(rows.begin(),
+                               rows.end(),
+                               [this](const pending_range& row) { return row.batch == batch_; }),
+                rows.end());
+            --state_.active_adds_;
+        }
+
+        AddGuard(const AddGuard&) = delete;
+        AddGuard&
+        operator=(const AddGuard&) = delete;
+
+    private:
+        StorageState& state_;
+        uint64_t batch_{std::numeric_limits<uint64_t>::max()};
+    };
+
+    void
+    GetPendingRows(Vector<pending_range>& rows) const {
+        std::scoped_lock lock(pending_mutex_);
+        rows.assign(pending_rows_.begin(), pending_rows_.end());
     }
 
     // Only MCI candidate callbacks enter this scope, after graph/code construction.
@@ -112,10 +170,14 @@ public:
     mutable std::mutex physical_code_resize_mutex_;
     std::atomic<bool> physical_code_resize_pending_{false};
     std::atomic<bool> pipnn_initial_add_pending_{false};
+    // Incremental Add reserves inner IDs before workers publish their vector codes.
+    std::atomic<uint64_t> active_adds_{0};
     std::atomic<CodeSlotIdType> physical_code_capacity_{0};
     const bool deduplicate_storage_;
 
 private:
+    mutable std::mutex pending_mutex_;
+    Vector<pending_range> pending_rows_;
     inline static thread_local const StorageState* internal_search_state_ = nullptr;
 };
 

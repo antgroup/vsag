@@ -81,8 +81,25 @@ public:
     }
 
     [[nodiscard]] const uint8_t*
-    Read(InnerIdType id, bool& need_release) const {
-        return io_->Read(code_size_, static_cast<uint64_t>(id) * code_size_, need_release);
+    Read(InnerIdType id, bool& need_release, QueryContext* ctx) const {
+        const auto offset = static_cast<uint64_t>(id) * code_size_;
+        // Scalar reads bypass MultiRead. Measure each disk plane at the read site
+        // so filtering and reranking account only for the planes they actually use.
+        if constexpr (not IOTmpl::InMemory) {
+            if (ctx != nullptr and ctx->stats != nullptr) {
+                double io_cost_ms = 0.0;
+                const uint8_t* code = nullptr;
+                {
+                    Timer timer(io_cost_ms);
+                    code = io_->Read(code_size_, offset, need_release);
+                }
+                ctx->stats->io_cnt.fetch_add(1, std::memory_order_relaxed);
+                ctx->stats->io_time_ms.fetch_add(static_cast<uint32_t>(io_cost_ms),
+                                                 std::memory_order_relaxed);
+                return code;
+            }
+        }
+        return io_->Read(code_size_, offset, need_release);
     }
 
     void
@@ -311,7 +328,7 @@ public:
             }
 
             bool one_bit_need_release = false;
-            const uint8_t* one_bit_code = this->get_one_bit_code(idx[i], one_bit_need_release);
+            const uint8_t* one_bit_code = this->get_one_bit_code(idx[i], one_bit_need_release, ctx);
             float one_bit_dist = 0.0F;
             float lower_bound = std::numeric_limits<float>::max();
             bool computed = false;
@@ -336,7 +353,7 @@ public:
             bool supplement_need_release = false;
             const uint8_t* supplement_code = nullptr;
             try {
-                supplement_code = this->get_supplement_code(idx[i], supplement_need_release);
+                supplement_code = this->get_supplement_code(idx[i], supplement_need_release, ctx);
                 this->compute_full_dist(one_bit_code, supplement_code, comp, result_dists + i, ctx);
             } catch (...) {
                 this->release_one_bit_code(one_bit_code, one_bit_need_release);
@@ -390,10 +407,10 @@ public:
             };
 
             try {
-                code1 = this->get_one_bit_code(idx[i], release1);
-                code2 = this->get_one_bit_code(idx[i + 1], release2);
-                code3 = this->get_one_bit_code(idx[i + 2], release3);
-                code4 = this->get_one_bit_code(idx[i + 3], release4);
+                code1 = this->get_one_bit_code(idx[i], release1, ctx);
+                code2 = this->get_one_bit_code(idx[i + 1], release2, ctx);
+                code3 = this->get_one_bit_code(idx[i + 2], release3, ctx);
+                code4 = this->get_one_bit_code(idx[i + 3], release4, ctx);
                 bool computed1 = false, computed2 = false, computed3 = false, computed4 = false;
                 auto* lower_bound1 = lower_bounds == nullptr ? nullptr : lower_bounds + i;
                 auto* lower_bound2 = lower_bounds == nullptr ? nullptr : lower_bounds + i + 1;
@@ -447,7 +464,7 @@ public:
             }
 
             bool one_bit_need_release = false;
-            const uint8_t* one_bit_code = this->get_one_bit_code(idx[i], one_bit_need_release);
+            const uint8_t* one_bit_code = this->get_one_bit_code(idx[i], one_bit_need_release, ctx);
             auto* lower_bound = lower_bounds == nullptr ? nullptr : lower_bounds + i;
             bool computed = false;
             try {
@@ -914,8 +931,8 @@ private:
     }
 
     const uint8_t*
-    get_one_bit_code(InnerIdType id, bool& need_release) const {
-        return this->x_bit_cell_->Read(id, need_release);
+    get_one_bit_code(InnerIdType id, bool& need_release, QueryContext* ctx) const {
+        return this->x_bit_cell_->Read(id, need_release, ctx);
     }
 
     void
@@ -926,8 +943,8 @@ private:
     }
 
     const uint8_t*
-    get_supplement_code(InnerIdType id, bool& need_release) const {
-        return this->supplement_cell_->Read(id, need_release);
+    get_supplement_code(InnerIdType id, bool& need_release, QueryContext* ctx) const {
+        return this->supplement_cell_->Read(id, need_release, ctx);
     }
 
     void
@@ -1145,7 +1162,7 @@ private:
 
         for (InnerIdType i = 0; i < id_count; ++i) {
             bool one_bit_need_release = false;
-            const auto* one_bit_code = this->get_one_bit_code(idx[i], one_bit_need_release);
+            const auto* one_bit_code = this->get_one_bit_code(idx[i], one_bit_need_release, ctx);
             const auto* supplement_code = supplement_codes.data + i * supplement_code_size_;
             const float hint =
                 hint_dists == nullptr ? std::numeric_limits<float>::max() : hint_dists[i];
@@ -1187,7 +1204,7 @@ private:
         bool supplement_need_release = false;
         const uint8_t* supplement_code = nullptr;
         try {
-            supplement_code = this->get_supplement_code(id, supplement_need_release);
+            supplement_code = this->get_supplement_code(id, supplement_need_release, ctx);
             this->compute_full_dist(one_bit_code, supplement_code, computer, result_dist, ctx);
             if (lower_bound != nullptr) {
                 *lower_bound = std::numeric_limits<float>::max();
@@ -1235,8 +1252,8 @@ private:
                       float hint_dist = std::numeric_limits<float>::max()) const {
         bool one_bit_need_release = false;
         bool supplement_need_release = false;
-        const auto* one_bit_code = this->get_one_bit_code(id, one_bit_need_release);
-        const auto* supplement_code = this->get_supplement_code(id, supplement_need_release);
+        const auto* one_bit_code = this->get_one_bit_code(id, one_bit_need_release, ctx);
+        const auto* supplement_code = this->get_supplement_code(id, supplement_need_release, ctx);
         try {
             this->compute_full_dist(
                 one_bit_code, supplement_code, computer, result_dist, ctx, hint_dist);

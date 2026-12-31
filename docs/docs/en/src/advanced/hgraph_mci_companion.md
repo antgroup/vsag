@@ -485,10 +485,21 @@ one-hop neighborhood when most members still have sufficient clique coverage.
 `MARK_REMOVE` remains the default: logical deletion does not reclaim vector slots.
 
 Set `index_param.support_force_remove: true` to enable
-`index->Remove(ids, vsag::RemoveMode::FORCE_REMOVE)`. MCI automatically enables reverse graph
-edges and requires flat graph storage. Physical deletion remains incompatible with
-`deduplicate_storage`, duplicate groups, and attribute-inverted storage. Indexes built without
-force-remove support must be rebuilt to enable it.
+`index->Remove(ids, vsag::RemoveMode::FORCE_REMOVE)`. Physical deletion requires flat graph
+storage and automatically enables reverse edges in the bottom and upper layers, with or
+without MCI. HGraph rejects `deduplicate_storage: true` with force removal at index creation.
+With MCI, it also rejects force removal with `graph_storage_type: "compressed"`,
+`support_duplicate: true` or `use_attribute_filter: true` at creation. Without MCI,
+[HGraph](../indexes/hgraph.md) can reload these configurations with separate vector storage.
+Use `MARK_REMOVE` on those indexes. Physical removal of existing labels fails before any changes.
+Indexes built without force-remove support must be rebuilt to enable it.
+
+Standard RaBitQ requires pairwise distances for `FORCE_REMOVE` (with or without MCI) and
+for `MARK_REMOVE` with MCI. At build time, set `store_raw_vector=true` or enable a separate
+reorder store with `use_reorder=true` and `precise_quantization_type` set to `sq8` or `fp32`.
+If only standard RaBitQ codes are available, a request with a removable ID returns
+`UNSUPPORTED_INDEX_OPERATION` before changing the index. Split RaBitQ can use its full
+`x+y` codes for repair without raw vectors.
 
 Physical deletion repairs HGraph edges and fills removed slots with tail vectors, updating labels
 and graph references. MCI rebuilds both CSR directions using the same node-ID mapping, preserves

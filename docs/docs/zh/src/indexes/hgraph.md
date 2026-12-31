@@ -83,12 +83,21 @@ auto result = index->KnnSearch(
 | `deduplicate_storage` | bool | `false` | 让重复向量共享存储；需同时设置 `support_duplicate: true` |
 | `duplicate_distance_threshold` | float | `0.0` | 重复判定距离阈值。大于 `0` 时按最近候选的距离判重；等于 `0` 时先比较最近候选的编码，不匹配则继续检查构建搜索返回的其余候选，直到找到匹配 |
 | `support_remove` | bool | `false` | 是否启用 mark-remove 恢复路径所需的图删除追踪元数据 |
-| `support_force_remove` | bool | `false` | 是否启用 `RemoveMode::FORCE_REMOVE` 及其额外同步 |
+| `support_force_remove` | bool | `false` | 是否启用 `RemoveMode::FORCE_REMOVE` 及其额外同步。物理删除要求使用 flat 图存储，且未启用属性过滤或重复向量分组。 |
 | `store_raw_vector` | bool | `false` | 除量化副本外再保留原始向量（`cosine` 场景有用） |
 | `use_elp_optimizer` | bool | `false` | 构建完成后自动调优检索参数 |
 | `base_io_type` / `precise_io_type` | string | `"block_memory_io"` | 存储后端（`memory_io`、`block_memory_io`、`buffer_io`、`async_io`、`mmap_io`） |
 | `base_file_path` / `precise_file_path` | string | — | 磁盘后端时的文件路径（使用 `mmap_io` / `async_io` / `buffer_io` 时必填） |
 | `hgraph_init_capacity` | int | `100` | 初始容量提示（不会限制最终规模） |
+
+设置 `graph_storage_type: "compressed"`、`use_attribute_filter: true` 或
+`support_duplicate: true` 时，请使用 `MARK_REMOVE`。压缩图不支持将尾部向量移到被删除的槽位。
+使用 flat 图时，即使设置了 `deduplicate_storage: false`，搬移也可能破坏属性位图或重复向量分组。
+
+启用 MCI 时，若同时设置上述任一选项和 `support_force_remove: true`，创建索引会失败。
+未启用 MCI 且设置 `deduplicate_storage: false` 时，HGraph 仍接受这些组合，可重载并查询已有快照。
+对这类索引调用 `FORCE_REMOVE` 时，只要请求中有一个标签存在（包括已软删除的标签），
+操作就会在修改索引前返回 `UNSUPPORTED_INDEX_OPERATION`。如果所有标签都不存在，则返回零。
 
 可选的 [MCI 挂件](../advanced/hgraph_mci_companion.md) 支持过滤搜索。
 在 `index_param` 中设置 `mci_knng_source` 为 `hgraph`（默认）或 `odescent`，
@@ -314,6 +323,15 @@ base->NumElements(num_vectors)->Dim(dim)->Ids(ids)
 | `rabitq_one_bit_search` | bool | `false` | 启用 RaBitQ filter/lower-bound 路径；对 x+y split 索引会使用全部 x 个 filter bits，详见 [RaBitQ x+y Split](../quantization/rabitq_split.md)。 |
 | `rabitq_error_rate` | float | 索引默认值 | 本次搜索使用的正数 lower-bound 误差倍率；调整它不需要重建 split 索引。 |
 
+按相同精排编码分组时，大量重复向量可能在粗排阶段挤掉其他候选。开启精排后，
+普通和并行 KNN 在主候选堆中每组最多额外保留 `k` 个通过过滤的成员。
+各组其余成员共享一个同等容量的候选堆，让单独更新过的向量仍有机会进入精排。
+若 `max_duplicates_per_group` 更小，仍按该设置执行。有返回数量上限的范围检索
+按自身的上限保留每组成员，精排后再限制总数。迭代查询和按距离阈值分组的行为保持不变。
+
+如果 Bitset KNN 查询期间标签发生变化，HGraph 会在返回前用位图和标签过滤条件
+复核已复制的结果标签。并发改名可能减少返回数量。执行过滤回调时不持有改名锁。
+
 ```cpp
 auto result = index->KnnSearch(
     query, topk, R"({"hgraph": {"ef_search": 200}})").value();
@@ -336,15 +354,18 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 
 工作原理（实现位于 `src/algorithm/hgraph/hgraph_search.cpp`）：
 
-- 暴搜回退仅在**同时**满足以下条件时触发：
-    - `brute_force_threshold > 0.0`，**并且**
-    - 提供了 filter，**并且**
-    - `filter->ValidRatio() <= brute_force_threshold`。
+- 当 `brute_force_threshold > 0.0` 且有效比例小于或等于该阈值时使用暴搜。
+  无过滤条件时默认比例为 1，阈值为 1 时也可触发全量扫描。
 - `Filter::ValidRatio()` 的准确性会直接影响是否切换 —— 这是用户提供的提示值。
   详见 [带过滤的搜索](../advanced/filtered_search.md) 中关于该方法的约定。
 - 暴搜会遍历所有通过过滤的内部 id，并按 64 一批用当前最精确的 flatten 存储
   计算距离（顺序：若启用了 `store_raw_vector` 则用原始向量；否则若
   `use_reorder=true` 则用精排副本；否则用基础量化编码）。
+- 暴搜跳过尚未完成的 Add 批次所预留的行。如果后启动的批次先完成，
+  其已发布的行仍可参与本次扫描。
+- 结果统计中的 `dist_cmp` 记录通过过滤并实际计算距离的候选数。每个候选只计一次。
+  Top-k、半径与返回条数限制在计算距离后生效，所以即使范围搜索没有命中，
+  `dist_cmp` 也可能大于零。暴搜跳过上层图导航，`hops` 为 0。
 - 由于暴搜在有精排副本时本身就用了精确编码，**走暴搜分支的查询不会再做精排**。
 - 该机制对 `KnnSearch`（非迭代器重载，也即 `SearchWithRequest` 与标准的
   `KnnSearch(query, k, params, filter)` 走的入口）和 `RangeSearch` 生效；对
@@ -362,6 +383,22 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 
 可运行示例：
 [`322_feature_hgraph_brute_force_threshold.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/322_feature_hgraph_brute_force_threshold.cpp)。
+
+### 极稀疏 Bitset 下的 KNN 结果
+
+MCI 采样可能漏掉合法标签，图搜索也可能在访问这些标签前耗尽候选。标准 Bitset KNN
+查询返回不足 `k` 条时，HGraph 会按完整过滤条件重新核对存活候选，最多返回 `k` 条。
+已返回 `k` 条的查询保持原结果。
+
+若使用内置稀疏位图且外部标签等于内部 ID，未屏蔽的 ID 数量在搜索预算内时可直接枚举。
+标签重映射、自定义位图或候选列表过大时，可能需要检查全部内部 ID，只对通过过滤的向量
+计算距离。`mci_hybrid_route` 保留初始路线，`bitset_knn_fallback` 表示是否触发复查，
+`dist_cmp` 包含两阶段的实际打分次数。
+
+该机制独立于 `brute_force_threshold`。范围查询、迭代查询、直接暴扫、设置了生效的
+`hops_limit` 或重复组上限的查询以及已超时查询均跳过复查。若复查开始时有正在执行的
+Add 操作，HGraph 会跳过整次复查，保留原搜索结果。若复查过程中超时，也保留原搜索结果。
+Add 期间，混合遍历和 MCI 查询也会跳过 Bitset 种子采样，避免将预留行的标签传给过滤回调。
 
 ### PathSeer
 

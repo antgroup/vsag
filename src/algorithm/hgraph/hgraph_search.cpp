@@ -15,11 +15,13 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cstring>
 
 #include "attr/argparse.h"
 #include "dataset_impl.h"
 #include "hgraph.h"
 #include "hgraph_storage_state.h"  // IWYU pragma: keep
+#include "impl/bitset/sparse_bitset.h"
 #include "impl/filter/filter_headers.h"
 #include "impl/filter/iterator_filter.h"
 #include "impl/heap/standard_heap.h"
@@ -352,16 +354,21 @@ HGraph::brute_force_search(const void* query,
                            const InnerSearchParam& search_param,
                            int64_t topk,
                            float radius,
-                           QueryContext* ctx) const {
+                           QueryContext* ctx,
+                           const Bitset* recovery_mask,
+                           bool precise_mci) const {
     Allocator* alloc = (ctx != nullptr && ctx->alloc != nullptr) ? ctx->alloc : this->allocator_;
 
-    auto flatten = this->basic_flatten_codes_;
-    if (this->has_precise_reorder()) {
-        flatten = this->high_precise_codes_;
+    // A retry must score in the original route's distance space. Ordinary MCI
+    // and a direct scan prefer raw codes. The other routes honor reorder settings.
+    const bool precise = recovery_mask == nullptr or precise_mci;
+    auto flatten = this->get_precise_codes();
+    if (not precise) {
+        flatten = use_reorder_ and search_param.enable_reorder ? this->get_reorder_codes()
+                                                               : this->basic_flatten_codes_;
     }
-    if (this->create_new_raw_vector_ && this->raw_vector_ != nullptr) {
-        flatten = this->raw_vector_;
-    }
+    const bool one_bit = not precise and not search_param.enable_reorder and
+                         search_param.enable_rabitq_one_bit_search;
 
     DistHeapPtr result;
     if constexpr (mode == InnerSearchMode::RANGE_SEARCH) {
@@ -378,7 +385,29 @@ HGraph::brute_force_search(const void* query,
         return result;
     }
 
+    // Snapshot total before checking active writers. A later Add can only append
+    // beyond this bound. Never read a reserved row from a batch still in progress.
+    Vector<StorageState::pending_range> pending(alloc);
+    if (this->storage_state_->active_adds_.load() != 0) {
+        if (recovery_mask != nullptr) {
+            return nullptr;
+        }
+        // A direct scan still owes the caller all published matches. Snapshot
+        // reservations once, releasing the lock before any filter callbacks.
+        this->storage_state_->GetPendingRows(pending);
+    }
     auto computer = flatten->FactoryComputer(query);
+
+    // A blacklist is indexed by external labels. Only an identity mapping permits
+    // using its complement as inner IDs. Keep checking the full predicate below.
+    Vector<InnerIdType> candidates(alloc);
+    bool enumerated = false;
+    if (const auto* mask = dynamic_cast<const SparseBitset*>(recovery_mask)) {
+        auto label_lock = make_search_read_lock(this->label_lookup_mutex_);
+        enumerated = this->label_table_->IsIdentityMapping() and
+                     mask->TryGetUnsetBits(total, search_param.ef, candidates);
+    }
+    const auto end = enumerated ? static_cast<InnerIdType>(candidates.size()) : total;
 
     const auto& filter = search_param.is_inner_id_allowed;
     Filter* attr_filter = nullptr;
@@ -396,24 +425,51 @@ HGraph::brute_force_search(const void* query,
                                ? this->storage_state_->code_slot_map_.get()
                                : nullptr;
     InnerIdType cursor = 0;
-    while (cursor < total) {
+    auto gap = pending.begin();
+    uint32_t dist_cmp = 0;
+    while (cursor < end) {
         InnerIdType batch_count = 0;
-        while (cursor < total && batch_count < brute_force_batch_size) {
+        while (cursor < end && batch_count < brute_force_batch_size) {
+            if (recovery_mask != nullptr and search_param.time_cost != nullptr and
+                cursor % brute_force_batch_size == 0 and search_param.time_cost->CheckOvertime()) {
+                // The caller keeps the initial results on timeout.
+                cursor = end;
+                batch_count = 0;
+                break;
+            }
+            // Only direct scans can have gaps. They visit IDs in ascending order.
+            if (gap != pending.end() and cursor == gap->first) {
+                cursor = static_cast<InnerIdType>(std::min<uint64_t>(gap->end, end));
+                ++gap;
+                continue;
+            }
+            const auto id = enumerated ? candidates[cursor] : cursor;
             // total_count_ includes reservations made before a parallel Add publishes codes.
-            if ((slot_map == nullptr or slot_map->IsPublished(cursor)) and
-                (filter == nullptr or filter->CheckValid(cursor)) and
-                (attr_filter == nullptr or attr_filter->CheckValid(cursor))) {
-                batch_ids[batch_count++] = cursor;
+            if ((slot_map == nullptr or slot_map->IsPublished(id)) and
+                (filter == nullptr or filter->CheckValid(id)) and
+                (attr_filter == nullptr or attr_filter->CheckValid(id))) {
+                batch_ids[batch_count++] = id;
             }
             ++cursor;
         }
         if (batch_count == 0) {
             continue;
         }
-        flatten->Query(batch_dists.data(), computer, batch_ids.data(), batch_count, ctx);
+        {
+            // MCI releases its read lock before a retry. Protect each scan batch from
+            // UpdateVector without holding the codes lock across filter callbacks.
+            auto codes_lock = make_search_read_lock(this->persistent_codes_mutex_);
+            query_traversal_distances(
+                flatten, one_bit, batch_dists.data(), computer, batch_ids.data(), batch_count, ctx);
+        }
+        // Every scored ID counts, including candidates later dropped by radius or top-k.
+        dist_cmp += batch_count;
         for (InnerIdType i = 0; i < batch_count; ++i) {
             float dist = batch_dists[i];
             InnerIdType inner_id = batch_ids[i];
+            if (recovery_mask != nullptr and not is_result_distance_eligible(dist)) {
+                continue;
+            }
             if constexpr (mode == InnerSearchMode::RANGE_SEARCH) {
                 if (dist <= radius) {
                     result->Push(dist, inner_id);
@@ -422,6 +478,9 @@ HGraph::brute_force_search(const void* query,
                 result->Push(dist, inner_id);
             }
         }
+    }
+    if (ctx != nullptr and ctx->stats != nullptr) {
+        ctx->stats->dist_cmp.fetch_add(dist_cmp, std::memory_order_relaxed);
     }
     return result;
 }
@@ -492,6 +551,17 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     const bool has_callback = request.enable_filter_ and request.filter_ != nullptr;
     const bool has_bitset = request.enable_bitset_filter_ and request.bitset_filter_ != nullptr;
 
+    // KnnSearch wraps the bitset in a BlackListFilter. SearchWithRequest can
+    // also pass it directly alongside a callback on labels or extra information.
+    const auto* blacklist =
+        has_callback ? dynamic_cast<const BlackListFilter*>(request.filter_.get()) : nullptr;
+    const auto* wrapped_mask = blacklist == nullptr ? nullptr : blacklist->GetBitset();
+    const auto* bitset = has_bitset ? request.bitset_filter_.get() : wrapped_mask;
+    const auto label_version = bitset == nullptr ? 0 : label_table_->GetLabelsVersion();
+    if (wrapped_mask != nullptr) {
+        params.use_extra_info_filter = false;
+    }
+
     // Setup reasoning context (KNN only)
     std::shared_ptr<ReasoningContext> reasoning_ctx;
     if (not is_range and not request.expected_labels_.empty()) {
@@ -513,6 +583,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         const auto* const query_vector = get_data(query);
         const auto precise_flatten = this->get_precise_codes();
         auto computer = precise_flatten->FactoryComputer(query_vector);
+        auto codes_lock = make_search_read_lock(this->persistent_codes_mutex_);
         for (const auto& pair : label_to_inner_id) {
             float dist = 0.0F;
             const auto inner_id = pair.second;
@@ -656,11 +727,11 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
     // Per-query entry point search through hierarchical graphs. Routing keeps its own greedy
     // parameters (single nearest neighbor, no filter) so the final search configuration never
-    // changes the upper-layer walk; only the resulting entry point is propagated. A successful
-    // routed MCI query needs no navigation and takes no visited list.
+    // changes the upper-layer walk; only the resulting entry point is propagated.
+    // Neither a scan nor a routed MCI query consumes that entry point.
     const bool use_split_filter =
         use_resident_split_filter(this->basic_flatten_codes_, params.rabitq_one_bit_search);
-    if (mci_result.route != "mci") {
+    if (not brute_force_route and mci_result.route != "mci") {
         // Route navigation keeps the pre-MCI greedy policy: a single nearest neighbor per
         // layer, KNN mode, no filter, one routing thread. The remaining fields keep the
         // InnerSearchParam defaults, exactly as before the MCI early route.
@@ -769,6 +840,27 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                         bitmap_size, static_cast<uint64_t>(this->label_table_->GetTotalCount()));
                 }
             }
+            // A large duplicate group can fill the coarse heap before another group
+            // reaches precise scoring. Keep up to the requested count of eligible
+            // siblings in the traversal heap even when the representative is masked.
+            // Rerank remaining siblings separately within one extra candidate budget.
+            const auto limit = is_range ? request.limited_size_ : k;
+            if (support_duplicate_ and has_precise_reorder() and search_param.enable_reorder and
+                not build_by_base_ and duplicate_distance_threshold_ == 0.0F and limit > 0) {
+                if (is_range) {
+                    // Apply the requested count after precise scoring, as for KNN.
+                    search_param.range_search_limit_size = static_cast<int>(
+                        std::min<uint64_t>(search_param.ef, std::numeric_limits<int>::max()));
+                }
+                if (search_param.max_duplicates_per_group < 0 or
+                    search_param.max_duplicates_per_group > limit) {
+                    search_param.duplicate_reorder_limit = limit;
+                    const auto capacity =
+                        is_range ? search_param.range_search_limit_size : search_param.topk;
+                    search_param.duplicate_reorder_candidates =
+                        DistanceHeap::MakeInstanceBySize<true, true>(ctx.alloc, capacity);
+                }
+            }
             search_result = this->search_one_graph(raw_query,
                                                    this->bottom_graph_,
                                                    this->basic_flatten_codes_,
@@ -776,6 +868,9 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                                                    vt,
                                                    &ctx,
                                                    rabitq_lower_bound_candidates_ptr);
+            if (search_param.duplicate_reorder_candidates != nullptr) {
+                search_result->Merge(*search_param.duplicate_reorder_candidates);
+            }
         }
     }
 
@@ -820,6 +915,31 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         return result;
     }
 
+    // A sampled MCI seed or an exhausted graph frontier cannot certify that
+    // there are fewer than k matches. Only retry short, unrestricted Bitset KNN.
+    if (bitset != nullptr and not brute_force_used and
+        search_result->Size() < static_cast<uint64_t>(k) and
+        not stats.is_timeout.load(std::memory_order_relaxed) and
+        search_param.hops_limit == std::numeric_limits<uint32_t>::max() and
+        (not support_duplicate_ or params.max_duplicates_per_group < 0)) {
+        if (mci_result.route == "hybrid") {
+            search_param.enable_rabitq_one_bit_search = use_split_filter;
+        }
+        const bool precise_mci =
+            mci_result.route == "mci" and not params.mci_use_memory_quantization;
+        auto recovered = this->brute_force_search<InnerSearchMode::KNN_SEARCH>(
+            raw_query, search_param, k, 0.0F, &ctx, bitset, precise_mci);
+        if (recovered != nullptr) {
+            mci_result.bitset_knn_fallback = true;
+            if (search_param.time_cost != nullptr and search_param.time_cost->CheckOvertime()) {
+                stats.is_timeout.store(true, std::memory_order_relaxed);
+            } else {
+                filter_deleted_candidates(recovered, this->label_table_, ctx.alloc);
+                search_result = std::move(recovered);
+            }
+        }
+    }
+
     // KNN mode: trim by k
     while (search_result->Size() > static_cast<uint64_t>(k)) {
         search_result->Pop();
@@ -850,12 +970,46 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     for (int64_t j = count - 1; j >= 0; --j) {
         const auto& top = search_result->Top();
         dists[j] = top.first;
-        ids[j] = this->label_table_->GetLabelById(top.second);
         result_inner_ids[j] = top.second;
         if (extra_infos != nullptr) {
             this->extra_infos_->GetExtraInfoById(top.second, extra_infos + extra_info_size_ * j);
         }
         search_result->Pop();
+    }
+    // Copy one label generation, then release the lock before calling user code.
+    // A rename between an eligibility check and scoring must not leak a masked ID.
+    bool recheck_labels = false;
+    {
+        auto lock = make_search_read_lock(label_lookup_mutex_);
+        for (int64_t j = 0; j < count; ++j) {
+            ids[j] = label_table_->GetLabelById(result_inner_ids[j]);
+        }
+        recheck_labels = bitset != nullptr and label_version != label_table_->GetLabelsVersion();
+    }
+    if (recheck_labels) {
+        const BlackListFilter mask(bitset);
+        int64_t kept = 0;
+        for (int64_t j = 0; j < count; ++j) {
+            if (not mask.CheckValid(ids[j]) or
+                (has_bitset and has_callback and
+                 not(params.use_extra_info_filter and extra_infos_ != nullptr) and
+                 not request.filter_->CheckValid(ids[j]))) {
+                continue;
+            }
+            if (kept != j) {
+                ids[kept] = ids[j];
+                dists[kept] = dists[j];
+                result_inner_ids[kept] = result_inner_ids[j];
+                if (extra_infos != nullptr) {
+                    std::memcpy(extra_infos + extra_info_size_ * kept,
+                                extra_infos + extra_info_size_ * j,
+                                extra_info_size_);
+                }
+            }
+            ++kept;
+        }
+        result_inner_ids.resize(kept);
+        dataset_results->Dim(kept);
     }
     dataset_results->Statistics(mci_result.MakeStatistics(stats).Dump());
 

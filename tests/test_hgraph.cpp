@@ -19,17 +19,22 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <limits>
 #include <random>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 #include "functest.h"
+#include "impl/allocator/default_allocator.h"
 #include "inner_string_params.h"
 #include "storage/serialization_tags.h"
 #include "storage/streaming_serialization_test_utils.h"
 #include "test_index.h"
 #include "typing.h"
+#include "utils/float_utils.h"
 #include "vsag/filter.h"
 #include "vsag/options.h"
 #include "vsag/search_request.h"
@@ -2026,6 +2031,68 @@ TestHGraphDuplicateSerializeCompressed(const fixtures::HGraphTestIndexPtr& test_
 HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Duplicate",
                                 "[ft][build][hgraph][duplicate]",
                                 TestHGraphDuplicate)
+
+TEST_CASE("HGraph keeps distinct candidates for precise reranking of duplicate groups",
+          "[ft][hgraph][duplicate][duplicate_reorder_regression][pr]") {
+    const std::string config = R"({
+        "dtype":"float32", "metric_type":"cosine", "dim":4,
+        "index_param":{"support_duplicate":true, "base_quantization_type":"sq4_uniform",
+                       "use_reorder":true, "precise_quantization_type":"fp32",
+                       "graph_type":"nsw", "build_thread_count":2}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config).value();
+    // SQ4 ranks the nine equal rows ahead of the exact match. Filling all four
+    // candidate slots with that group leaves FP32 no chance to recover row 9.
+    int64_t ids[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    std::vector<float> vectors;
+    for (int i = 0; i < 9; ++i) {
+        vectors.insert(vectors.end(), {9, 4, 1, 6});
+    }
+    vectors.insert(vectors.end(), {5, 5, 5, 9});
+    auto base =
+        vsag::Dataset::Make()->Owner(false)->Dim(4)->NumElements(10)->Ids(ids)->Float32Vectors(
+            vectors.data());
+    REQUIRE(index->Train(base).has_value());
+    // Insert row 0 first so it is always the group's representative.
+    REQUIRE(index->Add(base->NumElements(1)).value().empty());
+    REQUIRE(index->Add(base->NumElements(9)->Ids(ids + 1)->Float32Vectors(vectors.data() + 4))
+                .value()
+                .empty());
+    auto query = vsag::Dataset::Make()->Owner(false)->Dim(4)->NumElements(1)->Float32Vectors(
+        vectors.data() + 36);
+    const int parallelism = GENERATE(1, 2);
+    CAPTURE(parallelism);
+    auto params = fmt::format(R"({{"hgraph":{{"ef_search":4,"parallelism":{}}}}})", parallelism);
+    auto knn = index->KnnSearch(query, 1, params).value();
+    REQUIRE(knn->GetDim() == 1);
+    CHECK(knn->GetIds()[0] == 9);
+    auto range = index->RangeSearch(query, 0.5F, params, 1).value();
+    REQUIRE(range->GetDim() == 1);
+    CHECK(range->GetIds()[0] == 9);
+
+    // The group's representative is masked. Three eligible siblings must still
+    // fill k, and an explicit smaller expansion limit must still take precedence.
+    auto masked = [](int64_t label) { return label < 6 or label == 9; };
+    auto siblings = index->KnnSearch(query, 3, params, masked).value();
+    REQUIRE(siblings->GetDim() == 3);
+    for (int i = 0; i < 3; ++i) {
+        CHECK_FALSE(masked(siblings->GetIds()[i]));
+    }
+    auto limited = fmt::format(
+        R"({{"hgraph":{{"ef_search":4,"parallelism":{},"max_duplicates_per_group":1}}}})",
+        parallelism);
+    CHECK(index->KnnSearch(query, 3, limited, masked).value()->GetDim() == 1);
+
+    // A group member can acquire a distinct precise code after a vector update.
+    // A hard cap before reranking would discard it despite ample search budget.
+    float changed[] = {0, 0, 1, 0};
+    query->Float32Vectors(changed);
+    REQUIRE(index->UpdateVector(4, query, true).value());
+    auto wider = fmt::format(R"({{"hgraph":{{"ef_search":32,"parallelism":{}}}}})", parallelism);
+    auto updated = index->KnnSearch(query, 1, wider).value();
+    REQUIRE(updated->GetDim() == 1);
+    CHECK(updated->GetIds()[0] == 4);
+}
 
 TEST_CASE("(PR) HGraph Duplicate Serialize Compressed",
           "[ft][build][duplicate][serialize][hgraph][pr]") {
@@ -4064,6 +4131,277 @@ TEST_CASE("HGraph Concurrent Tune(disable_future_tuning=false) and CalDistanceBy
     REQUIRE(cal_count.load() > 0);
 }
 
+TEST_CASE("HGraph Bitset scans read complete vectors during forced updates",
+          "[ft][concurrent][hgraph][mci][bitset_update_regression][pr]") {
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"l2","dim":16384,
+        "index_param":{"base_quantization_type":"fp32","use_mci":true,
+                       "graph_type":"nsw","build_thread_count":1}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config).value();
+    constexpr int64_t dim = 16384;
+    int64_t ids[] = {0, 1};
+    std::vector<float> initial(2 * dim, 1.0F);
+    std::fill(initial.begin() + dim, initial.end(), 3.0F);
+    std::vector<float> replacement(dim, 2.0F);
+    std::vector<float> zeros(dim, 0.0F);
+    auto data = [&](const float* row, int64_t count) {
+        return vsag::Dataset::Make()
+            ->Dim(dim)
+            ->NumElements(count)
+            ->Ids(ids)
+            ->Float32Vectors(row)
+            ->Owner(false);
+    };
+    REQUIRE(index->Build(data(initial.data(), 2)).value().empty());
+    auto one = data(initial.data(), 1);
+    auto two = data(replacement.data(), 1);
+    auto query = data(zeros.data(), 1);
+
+    // One eligible row for k=2 always forces a retry after MCI.
+    auto mask = vsag::Bitset::Make();
+    mask->Set(1);
+    const bool direct = GENERATE(false, true);
+    const std::string params =
+        direct ? R"({"hgraph":{"ef_search":16,"brute_force_threshold":1.0}})"
+               : R"({"hgraph":{"ef_search":16,"hgraph_valid_ratio_threshold":1.0}})";
+    auto search = [&] { return index->KnnSearch(query, 2, params, mask).value(); };
+    const auto stats = search()->GetStatistics({"mci_hybrid_route", "bitset_knn_fallback"});
+    REQUIRE(stats[0] == (direct ? R"("brute_force")" : R"("mci")"));
+    REQUIRE(stats[1] == (direct ? "false" : "true"));
+
+    std::promise<void> start;
+    auto ready = start.get_future();
+    auto writer = std::async(std::launch::async, [&] {
+        ready.wait();
+        for (int i = 0; i < 2048; ++i) {
+            auto updated = index->UpdateVector(0, i % 2 == 0 ? two : one, true);
+            if (not updated.has_value() or not updated.value()) {
+                return false;
+            }
+        }
+        return true;
+    });
+    start.set_value();
+    for (int i = 0; i < 256; ++i) {
+        auto result = search();
+        REQUIRE(result->GetDim() == 1);
+        REQUIRE(result->GetIds()[0] == 0);
+        // Against zero, a complete row of ones or twos has an exact squared L2 distance.
+        const auto distance = result->GetDistances()[0];
+        REQUIRE((distance == dim or distance == 4 * dim));
+    }
+    REQUIRE(writer.get());
+}
+
+TEST_CASE("HGraph Bitset recovery never returns a label masked by a concurrent rename",
+          "[ft][concurrent][hgraph][mci][bitset_update_id_regression][pr]") {
+    class RenameBitset : public vsag::Bitset {
+    public:
+        void
+        Set(int64_t pos, bool value) override {
+            bits_->Set(pos, value);
+        }
+        bool
+        Test(int64_t pos) const override {
+            const bool masked = bits_->Test(pos);
+            if (pos == 2 and on_match) {
+                std::exchange(on_match, nullptr)();
+            }
+            return masked;
+        }
+        uint64_t
+        Count() override {
+            return bits_->Count();
+        }
+        std::string
+        Dump() override {
+            return bits_->Dump();
+        }
+        mutable std::function<void()> on_match;
+
+    private:
+        vsag::BitsetPtr bits_{vsag::Bitset::Make()};
+    };
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"l2","dim":4,
+        "index_param":{"base_quantization_type":"fp32","use_mci":true,
+                       "graph_type":"nsw","build_thread_count":1}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config).value();
+    int64_t ids[] = {0, 1, 2};
+    float vectors[] = {0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
+    auto rows =
+        vsag::Dataset::Make()->Owner(false)->Dim(4)->NumElements(3)->Ids(ids)->Float32Vectors(
+            vectors);
+    REQUIRE(index->Build(rows).value().empty());
+    auto query =
+        vsag::Dataset::Make()->Owner(false)->Dim(4)->NumElements(1)->Float32Vectors(vectors);
+    auto mask = std::make_shared<RenameBitset>();
+    mask->Set(1, true);
+    mask->Set(9, true);
+    // Only seed 0 is visited by MCI. The retry first checks label 2 before scoring it.
+    const std::string params = R"({"hgraph":{"ef_search":16,"mci_seed_ratio":0.1,
+                         "mci_hops_limit":1,"hgraph_valid_ratio_threshold":1.0}})";
+    std::future<bool> renamed;
+    mask->on_match = [&] {
+        renamed = std::async(std::launch::async, [&] { return index->UpdateId(2, 9).value(); });
+        // A reader may keep the old label pinned until it has packed the result.
+        renamed.wait_for(std::chrono::milliseconds(50));
+    };
+    auto result = index->KnnSearch(query, 3, params, mask).value();
+    REQUIRE(renamed.valid());
+    REQUIRE(renamed.get());
+    REQUIRE(result->GetStatistics({"bitset_knn_fallback"})[0] == "true");
+    // Either a snapshot of the original labels or a revalidated subset is valid.
+    REQUIRE((result->GetDim() == 1 or result->GetDim() == 2));
+    CHECK(result->GetIds()[0] == 0);
+    if (result->GetDim() == 2) {
+        CHECK(result->GetIds()[1] == 2);
+    }
+    auto after = index->KnnSearch(query, 3, params, mask).value();
+    REQUIRE(after->GetDim() == 1);
+    CHECK(after->GetIds()[0] == 0);
+}
+
+TEST_CASE("HGraph SQ8 reads complete raw vectors during forced updates",
+          "[ft][concurrent][hgraph][update][raw_read_update_regression][pr]") {
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"l2","dim":16384,
+        "index_param":{"base_quantization_type":"sq8","store_raw_vector":true,
+                       "use_reorder":false,"graph_type":"nsw","build_thread_count":1}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config).value();
+    constexpr int64_t dim = 16384;
+    int64_t ids[] = {0, 1};
+    std::vector<float> initial(2 * dim, 1.0F);
+    std::fill(initial.begin() + dim, initial.end(), 1.5F);
+    std::vector<float> replacement(dim, 2.0F);
+    std::vector<float> mixed(dim, 1.0F);
+    std::fill(mixed.begin() + dim / 2, mixed.end(), 2.0F);
+    std::vector<float> zeros(dim, 0.0F);
+    auto data = [&](const float* row, int64_t count) {
+        return vsag::Dataset::Make()
+            ->Dim(dim)
+            ->NumElements(count)
+            ->Ids(ids)
+            ->Float32Vectors(row)
+            ->Owner(false);
+    };
+    REQUIRE(index->Build(data(initial.data(), 2)).value().empty());
+    auto one = data(initial.data(), 1);
+    auto two = data(replacement.data(), 1);
+    auto proposal = data(mixed.data(), 1);
+
+    std::promise<void> start;
+    auto ready = start.get_future();
+    auto writer = std::async(std::launch::async, [&] {
+        ready.wait();
+        for (int i = 0; i < 2048; ++i) {
+            auto updated = index->UpdateVector(0, i % 2 == 0 ? two : one, true);
+            if (not updated.has_value() or not updated.value()) {
+                return false;
+            }
+        }
+        return true;
+    });
+    start.set_value();
+    for (int i = 0; i < 256; ++i) {
+        // Calls may see different versions, but each must read a complete row.
+        const auto single = index->CalcDistanceById(zeros.data(), 0, true).value();
+        REQUIRE((single == dim or single == 4 * dim));
+        auto batch = index->CalDistanceById(zeros.data(), ids, 2, true).value();
+        const auto distance = batch->GetDistances()[0];
+        REQUIRE((distance == dim or distance == 4 * dim));
+        auto raw = index->GetRawVectorByIds(ids, 1).value();
+        const auto* row = raw->GetFloat32Vectors();
+        REQUIRE((std::equal(row, row + dim, initial.data()) or
+                 std::equal(row, row + dim, replacement.data())));
+
+        // The proposal is closer to neighbor 1 (dim/4) than to either version of 0 (dim/2).
+        REQUIRE_FALSE(index->UpdateVector(0, proposal, false).value());
+    }
+    REQUIRE(writer.get());
+}
+
+TEST_CASE("HGraph SQ8 updates independent raw vectors and filtered results across reload",
+          "[ft][hgraph][update][mci][raw_update_regression][pr]") {
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"cosine","dim":4,
+        "index_param":{"base_quantization_type":"sq8","store_raw_vector":true,
+                       "use_mci":true,"build_thread_count":1}
+    })";
+    auto create = [&]() {
+        auto made = vsag::Factory::CreateIndex("hgraph", config);
+        REQUIRE(made.has_value());
+        return made.value();
+    };
+    auto index = create();
+    int64_t ids[] = {0, 1, 2, 3};
+    float initial[] = {1, 0, 0, 0, 0.6F, 0.8F, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    auto dataset = [&](const float* vectors, int64_t count) {
+        return vsag::Dataset::Make()
+            ->Dim(4)
+            ->NumElements(count)
+            ->Ids(ids)
+            ->Float32Vectors(vectors)
+            ->Owner(false);
+    };
+    auto built = index->Build(dataset(initial, 4));
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+
+    // The previous exact match is excluded. ID 0 should overtake ID 1 after the update.
+    auto invalid = vsag::Bitset::Make();
+    invalid->Set(2);
+    float replacement[] = {0, 1, 0, 0};
+    auto query = dataset(replacement, 1);
+    auto check_top = [&](int64_t expected_id) {
+        const std::string params = R"({"hgraph":{"ef_search":16,"mci_seed_ratio":10,
+                                                  "hgraph_valid_ratio_threshold":1.0}})";
+        auto result = index->KnnSearch(query, 1, params, invalid);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 1);
+        CHECK(result.value()->GetIds()[0] == expected_id);
+        CHECK(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+    };
+    check_top(1);
+
+    // A small angular change must still reach the independent raw store.
+    float nearby[] = {1, 0.01F, 0, 0};
+    auto small_update = index->UpdateVector(ids[0], dataset(nearby, 1), false);
+    REQUIRE(small_update.has_value());
+    REQUIRE(small_update.value());
+    {
+        auto near_raw = index->GetRawVectorByIds(ids, 1);
+        REQUIRE(near_raw.has_value());
+        CHECK(std::abs(near_raw.value()->GetFloat32Vectors()[1] - 0.01F) < 1e-5F);
+    }
+
+    auto updated = index->UpdateVector(ids[0], query, true);
+    REQUIRE(updated.has_value());
+    REQUIRE(updated.value());
+    auto check_updated = [&]() {
+        auto raw = index->GetRawVectorByIds(ids, 1);
+        REQUIRE(raw.has_value());
+        const auto* values = raw.value()->GetFloat32Vectors();
+        REQUIRE(values != nullptr);
+        for (int64_t i = 0; i < 4; ++i) {
+            CHECK(std::abs(values[i] - replacement[i]) < 1e-6F);
+        }
+        auto distance = index->CalcDistanceById(replacement, ids[0], true);
+        REQUIRE(distance.has_value());
+        CHECK(std::abs(distance.value()) < 1e-6F);
+        check_top(0);
+    };
+    check_updated();
+    auto snapshot = index->Serialize();
+    REQUIRE(snapshot.has_value());
+    index = create();
+    REQUIRE(index->Deserialize(snapshot.value()).has_value());
+    check_updated();
+}
+
 TEST_CASE("HGraph UpdateVector skips removed neighbors", "[ft][hgraph][update][remove][pr]") {
     using namespace fixtures;
     constexpr int64_t dim = 32;
@@ -4104,6 +4442,161 @@ TEST_CASE("HGraph UpdateVector skips removed neighbors", "[ft][hgraph][update][r
         REQUIRE(after.has_value());
         REQUIRE(after.value() < 1e-3F);
     }
+}
+
+TEST_CASE("HGraph dataset distances match dense queries for live and missing labels",
+          "[ft][hgraph][distance][dataset_distance_regression][pr]") {
+    const auto use_mci = GENERATE(false, true);
+    const std::string quantization = GENERATE("fp32", "sq8");
+    CAPTURE(use_mci, quantization);
+    const auto config = std::string(R"({"dtype":"float32","metric_type":"l2","dim":4,
+        "index_param":{"store_raw_vector":true,"build_thread_count":1,"use_mci":)") +
+                        (use_mci ? "true" : "false") + R"(,"base_quantization_type":")" +
+                        quantization + R"("}})";
+    auto made = vsag::Factory::CreateIndex("hgraph", config);
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    int64_t labels[] = {17, 29, 41};
+    float vectors[] = {0, 0, 0, 0, 1, 1, 1, 1, 0.2F, 0.3F, 0.4F, 0.7F};
+    auto base =
+        vsag::Dataset::Make()->Owner(false)->NumElements(3)->Dim(4)->Ids(labels)->Float32Vectors(
+            vectors);
+    auto inserted = index->Build(base);
+    REQUIRE(inserted.has_value());
+    REQUIRE(inserted.value().empty());
+    auto removed = index->Remove(29);
+    REQUIRE(removed.has_value());
+    REQUIRE(removed.value() == 1);
+
+    auto query =
+        vsag::Dataset::Make()->Owner(false)->NumElements(1)->Dim(4)->Float32Vectors(vectors);
+    const int64_t ids[] = {41, 29, 17, 99, 41};
+    for (bool precise : {false, true}) {
+        CAPTURE(precise);
+        auto single = index->CalcDistanceById(query, 41, precise);
+        auto reference = index->CalcDistanceById(vectors, 41, precise);
+        REQUIRE(single.has_value());
+        REQUIRE(reference.has_value());
+        CHECK(std::abs(single.value() - reference.value()) < 1e-6F);
+        if (precise) {
+            CHECK(std::abs(single.value() - 0.78F) < 1e-6F);
+        }
+        auto batch = index->CalDistanceById(query, ids, 5, precise);
+        auto expected = index->CalDistanceById(vectors, ids, 5, precise);
+        REQUIRE(batch.has_value());
+        REQUIRE(expected.has_value());
+        REQUIRE(batch.value()->GetDim() == 5);
+        const auto* valids = batch.value()->GetValids();
+        const auto* distances = batch.value()->GetDistances();
+        REQUIRE(valids != nullptr);
+        REQUIRE(distances != nullptr);
+        for (int64_t i = 0; i < 5; ++i) {
+            const bool live = ids[i] == 17 or ids[i] == 41;
+            CHECK(valids[i] == live);
+            if (live) {
+                CHECK(std::abs(distances[i] - expected.value()->GetDistances()[i]) < 1e-6F);
+            } else {
+                CHECK((vsag::BitCast<uint32_t>(distances[i]) & 0x7FFFFFFFU) > 0x7F800000U);
+                auto missing = index->CalcDistanceById(query, ids[i], precise);
+                REQUIRE_FALSE(missing.has_value());
+                CHECK(missing.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+            }
+        }
+    }
+
+    auto empty = index->CalDistanceById(query, nullptr, 0);
+    REQUIRE(empty.has_value());
+    CHECK(empty.value()->GetDim() == 0);
+    CHECK(empty.value()->GetValids() == nullptr);
+    auto invalid = [](const auto& result) {
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    };
+    invalid(index->CalDistanceById(query, nullptr, 1));
+    invalid(index->CalDistanceById(query, ids, -1));
+    auto check_query = [&](const vsag::DatasetPtr& bad) {
+        invalid(index->CalcDistanceById(bad, 17));
+        invalid(index->CalDistanceById(bad, ids, 1));
+    };
+    check_query(nullptr);
+    check_query(base);
+    check_query(vsag::Dataset::Make()->Owner(false)->NumElements(1)->Dim(4));
+    check_query(query->Dim(3));
+}
+
+TEST_CASE("HGraph distance queries keep labels paired with codes during force removal",
+          "[ft][concurrent][hgraph][distance][remove][distance_force_remove_regression][pr]") {
+    constexpr int64_t dim = 32;
+    class QueryAllocator : public vsag::DefaultAllocator {
+    public:
+        void*
+        Allocate(uint64_t size) override {
+            // FP32 prepares its query buffer after resolving labels and before reading codes.
+            if (size == dim * sizeof(float) and on_query) {
+                std::exchange(on_query, nullptr)();
+            }
+            return DefaultAllocator::Allocate(size);
+        }
+        std::function<void()> on_query;
+    } allocator;
+
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"l2","dim":32,
+        "index_param":{"base_quantization_type":"fp32","store_raw_vector":true,
+                       "graph_type":"nsw","use_mci":false,"support_force_remove":true,
+                       "build_thread_count":1}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config, &allocator).value();
+    int64_t ids[] = {10, 20, 30};
+    float vectors[3 * dim] = {};
+    vectors[dim] = 1;
+    vectors[2 * dim] = 2;
+    auto base =
+        vsag::Dataset::Make()->Owner(false)->Dim(dim)->NumElements(3)->Ids(ids)->Float32Vectors(
+            vectors);
+    REQUIRE(index->Build(base).value().empty());
+    auto query =
+        vsag::Dataset::Make()->Owner(false)->Dim(dim)->NumElements(1)->Float32Vectors(vectors);
+
+    const bool batch = GENERATE(false, true);
+    const bool dataset = GENERATE(false, true);
+    CAPTURE(batch, dataset);
+    std::future<uint32_t> removed;
+    allocator.on_query = [&] {
+        removed = std::async(std::launch::async, [&] {
+            return index->Remove(ids[1], vsag::RemoveMode::FORCE_REMOVE).value();
+        });
+        // Give an unprotected removal time to move row 30 into row 20's slot.
+        // A protected removal can only finish once the query returns.
+        removed.wait_for(std::chrono::milliseconds(50));
+    };
+    // Both queried slots stay in bounds after compaction. Label 20 must never score as 30.
+    if (batch) {
+        auto result = dataset ? index->CalDistanceById(query, ids, 2).value()
+                              : index->CalDistanceById(vectors, ids, 2).value();
+        REQUIRE(result->GetValids()[0]);
+        CHECK(result->GetDistances()[0] == 0);
+        REQUIRE(result->GetValids()[1]);
+        CHECK(result->GetDistances()[1] == 1);
+    } else {
+        auto result = dataset ? index->CalcDistanceById(query, ids[1])
+                              : index->CalcDistanceById(vectors, ids[1]);
+        REQUIRE(result.has_value());
+        CHECK(result.value() == 1);
+    }
+    REQUIRE(removed.valid());
+    REQUIRE(removed.get() == 1);
+    CHECK(index->CalcDistanceById(query, ids[2]).value() == 4);
+    auto raw = index->GetRawVectorByIds(ids + 2, 1).value();
+    CHECK(std::equal(vectors + 2 * dim, vectors + 3 * dim, raw->GetFloat32Vectors()));
+    auto full = index->GetDataByIds(ids + 2, 1).value();
+    REQUIRE(full->GetFloat32Vectors() != nullptr);
+    CHECK(std::equal(vectors + 2 * dim, vectors + 3 * dim, full->GetFloat32Vectors()));
+
+    // Non-forced update already holds the force-removal guard while validating distances.
+    float next[dim] = {3};
+    REQUIRE(index->UpdateVector(ids[2], query->Float32Vectors(next), false).value());
+    CHECK(index->CalcDistanceById(vectors, ids[2]).value() == 9);
 }
 
 TEST_CASE("HGraph CalcDistanceById of a removed label", "[ft][hgraph][distance][remove][pr]") {

@@ -603,6 +603,7 @@ HGraph::MCIHybridSearchResult::MakeStatistics(const SearchStatistics& stats) con
     json["mci_seed_ratio"].SetFloat(this->seed_ratio);
     json["mci_raw_float_csr"].SetBool(this->used_precise_float_csr);
     json["mci_bitmap_fast_path"].SetBool(this->used_bitmap_fast_path);
+    json["bitset_knn_fallback"].SetBool(this->bitset_knn_fallback);
     json["hybrid_expanded_nodes"].SetUint64(this->hybrid_stats.expanded_nodes);
     json["hybrid_expansion_skipped"].SetBool(this->hybrid_stats.expansion_skipped);
     json["hybrid_seed_budget"].SetUint64(this->hybrid_seed_budget);
@@ -625,11 +626,11 @@ HGraph::try_mci_search(const FilterPtr& user_filter,
                        QueryContext* ctx) const {
     MCIHybridSearchResult result(params, inner_filter);
     const bool bitset_seed_source = has_bitset_source(user_filter);
-    const bool can_use_mci = params.use_mci and this->mci_parameters_.enabled and
-                             search_param.executors.empty() and
-                             (has_valid_id_source(user_filter) or bitset_seed_source) and
-                             this->mci_cliques_ != nullptr and
-                             this->mci_cliques_->HasCliqueIndex(this->total_count_.load());
+    const auto total_count = this->total_count_.load();
+    const bool can_use_mci =
+        params.use_mci and this->mci_parameters_.enabled and search_param.executors.empty() and
+        (has_valid_id_source(user_filter) or bitset_seed_source) and
+        this->mci_cliques_ != nullptr and this->mci_cliques_->HasCliqueIndex(total_count);
     if (not can_use_mci) {
         return result;
     }
@@ -641,7 +642,6 @@ HGraph::try_mci_search(const FilterPtr& user_filter,
     }
 
     MCISearcherParam mci_param;
-    const auto total_count = this->total_count_.load();
     const auto scaled_seed_count = std::ceil(std::sqrt(static_cast<double>(total_count)) *
                                              static_cast<double>(params.mci_seed_ratio));
     mci_param.seed_count = scaled_seed_count >= static_cast<double>(total_count)
@@ -805,6 +805,12 @@ HGraph::collect_hybrid_seeds(const FilterPtr& user_filter,
     // sampler below instead needs that wrapper, because it probes ids through CheckValid()
     // and therefore requires an inner-id-indexed view. try_mci_search splits them the same way.
     const bool bitset_seed_source = has_bitset_source(user_filter);
+    // Add reserves IDs before publishing labels and codes. Check after the caller's
+    // count snapshot so any later Add can only append outside the sampled range.
+    // Fall back to graph entry points without holding a label lock across Test().
+    if (bitset_seed_source and this->storage_state_->active_adds_.load() != 0) {
+        return seeds;
+    }
     if (params.mci_seed_coverage > 0.0F and not bitset_seed_source and user_filter != nullptr) {
         const int64_t* valid_labels = nullptr;
         int64_t valid_label_count = 0;
@@ -829,15 +835,14 @@ HGraph::collect_hybrid_seeds(const FilterPtr& user_filter,
         return seeds;
     }
 
-    // Both samplers read the label table: id-based sampling maps labels to inner ids, and
-    // the bitmap sampler relies on the filter being indexed by inner id. Label mutations
-    // take label_lookup_mutex_ exclusively, so exclude them while those reads happen.
-    auto label_lock = make_search_read_lock(this->label_lookup_mutex_);
     if (bitset_seed_source) {
+        // The inner filter copies each label under the rename lock. A custom
+        // Bitset may call UpdateId, so never hold the label lock over Test().
         // The bitset sampler strides over the id space and stops at the budget, so it cannot
         // prove exhaustiveness here. Reporting false only forgoes the skip, never correctness.
         seeds = collect_bitset_seed_inner_ids(inner_filter, total_count, seed_budget, alloc);
     } else {
+        auto label_lock = make_search_read_lock(this->label_lookup_mutex_);
         seeds = collect_seed_inner_ids(
             user_filter, this->label_table_, seed_budget, alloc, seeds_are_exhaustive_out);
     }

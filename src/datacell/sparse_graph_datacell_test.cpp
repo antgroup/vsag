@@ -17,10 +17,14 @@
 
 #include <fmt/format.h>
 
+#include <sstream>
+
 #include "graph_interface_test.h"
 #include "impl/allocator/safe_allocator.h"
 #include "index_common_param.h"
 #include "sparse_graph_datacell_parameter.h"
+#include "storage/stream_reader.h"
+#include "storage/stream_writer.h"
 #include "unittest.h"
 using namespace vsag;
 
@@ -197,4 +201,127 @@ TEST_CASE("SparseGraphDataCell decodes stored neighbors for reverse-edge updates
     graph->GetIncomingNeighbors(3, incoming);
     REQUIRE(incoming.size() == 1);
     REQUIRE(incoming[0] == 1);
+}
+
+TEST_CASE("SparseGraphDataCell writes one version per row after a tail move",
+          "[ut][SparseGraphDataCell][sparse_move_versions]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto param = std::make_shared<SparseGraphDatacellParameter>();
+    param->max_degree_ = 8;
+    param->support_delete_ = true;
+    param->remove_flag_bit_ = 4;
+    param->use_reverse_edges_ = true;
+    SparseGraphDataCell graph(param, allocator.get());
+    const bool existing_destination = GENERATE(false, true);
+    const bool reload_before_move = GENERATE(false, true);
+    const bool stale_edge = GENERATE(false, true);
+    CAPTURE(existing_destination, reload_before_move, stale_edge);
+
+    constexpr InnerIdType from = 97;
+    constexpr InnerIdType to = 11;
+    Vector<InnerIdType> empty(allocator.get());
+    Vector<InnerIdType> edge(allocator.get());
+    if (existing_destination) {
+        graph.InsertNeighborsById(to, empty);
+        graph.DeleteNeighborsById(to);
+        graph.DeleteNeighborsById(to);
+    }
+    graph.InsertNeighborsById(from, empty);
+    edge.push_back(from);
+    graph.InsertNeighborsById(23, stale_edge ? edge : empty);
+    if (stale_edge) {
+        graph.DeleteNeighborsById(from);
+    }
+    graph.InsertNeighborsById(41, edge);
+    edge[0] = 41;
+    graph.InsertNeighborsById(from, edge);
+    if (reload_before_move) {
+        std::stringstream before;
+        IOStreamWriter out(before);
+        graph.Serialize(out);
+        IOStreamReader in(before);
+        graph.Deserialize(in);
+    }
+    if (stale_edge) {
+        // A reload must preserve both generations. Changing only the target
+        // version switches the visible incoming edge without rewriting either row.
+        Vector<InnerIdType> incoming(allocator.get());
+        graph.GetIncomingNeighbors(from, incoming);
+        REQUIRE(incoming == edge);
+        graph.RecoverDeleteNeighborsById(from);
+        graph.GetIncomingNeighbors(from, incoming);
+        REQUIRE(incoming.size() == 1);
+        REQUIRE(incoming[0] == 23);
+        graph.DeleteNeighborsById(from);
+        graph.GetIncomingNeighbors(from, incoming);
+        REQUIRE(incoming == edge);
+    }
+    graph.Move(from, to);
+
+    // The next serialized layer must start at the exact byte the reader expects.
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    graph.Serialize(writer);
+    const auto boundary = writer.GetCursor();
+    constexpr uint64_t marker = 0x123456789abcdef0ULL;
+    StreamWriter::WriteObj(writer, marker);
+    SparseGraphDataCell loaded(param, allocator.get());
+    IOStreamReader reader(stream);
+    loaded.Deserialize(reader);
+    REQUIRE(reader.GetCursor() == boundary);
+    uint64_t next = 0;
+    StreamReader::ReadObj(reader, next);
+    REQUIRE(next == marker);
+
+    for (auto* cell : {&graph, &loaded}) {
+        REQUIRE(cell->TotalCount() == 3);
+        REQUIRE_FALSE(cell->CheckIdExists(from));
+        cell->DeleteNeighborsById(from);
+        REQUIRE_THROWS(cell->RecoverDeleteNeighborsById(from));
+        cell->InsertNeighborsById(from, empty);
+        Vector<InnerIdType> result(allocator.get());
+        cell->GetIncomingNeighbors(from, result);
+        REQUIRE(result.empty());
+        cell->GetNeighbors(to, result);
+        REQUIRE(result == edge);
+        cell->GetIncomingNeighbors(to, result);
+        REQUIRE(result == edge);
+        cell->GetNeighbors(23, result);
+        REQUIRE(result.empty());
+        cell->GetNeighbors(41, result);
+        REQUIRE(result.size() == 1);
+        REQUIRE(result[0] == to);
+        cell->DeleteNeighborsById(to);
+        cell->GetNeighbors(41, result);
+        REQUIRE(result.empty());
+        cell->RecoverDeleteNeighborsById(to);
+        cell->GetNeighbors(41, result);
+        REQUIRE(result.size() == 1);
+        REQUIRE(result[0] == to);
+    }
+}
+
+TEST_CASE("SparseGraphDataCell forward references do not serialize extra versions",
+          "[ut][SparseGraphDataCell][sparse_move_versions]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto param = std::make_shared<SparseGraphDatacellParameter>();
+    param->max_degree_ = 8;
+    param->support_delete_ = true;
+    SparseGraphDataCell graph(param, allocator.get());
+    Vector<InnerIdType> edge(allocator.get());
+    edge.emplace_back(97);
+    graph.InsertNeighborsById(11, edge);
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    graph.Serialize(writer);
+    SparseGraphDataCell loaded(param, allocator.get());
+    IOStreamReader reader(stream);
+    loaded.Deserialize(reader);
+    REQUIRE(reader.GetCursor() == writer.GetCursor());
+    REQUIRE(loaded.TotalCount() == 1);
+    REQUIRE_FALSE(loaded.CheckIdExists(97));
+    Vector<InnerIdType> result(allocator.get());
+    loaded.InsertNeighborsById(97, result);
+    loaded.GetNeighbors(11, result);
+    REQUIRE(result == edge);
 }

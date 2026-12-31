@@ -94,9 +94,20 @@ public:
     Tune(const std::string& parameters, bool disable_future_tuning) override;
 
     float
+    CalcDistanceById(const DatasetPtr& query,
+                     int64_t id,
+                     bool calculate_precise_distance = true) const override;
+
+    float
     CalcDistanceById(const float* query,
                      int64_t id,
                      bool calculate_precise_distance = true) const override;
+
+    DatasetPtr
+    CalDistanceById(const DatasetPtr& query,
+                    const int64_t* ids,
+                    int64_t count,
+                    bool calculate_precise_distance = true) const override;
 
     DatasetPtr
     CalDistanceById(const float* query,
@@ -153,6 +164,16 @@ public:
 
     void
     GetVectorByInnerId(InnerIdType inner_id, float* data) const override;
+
+    DatasetPtr
+    GetVectorByIds(const int64_t* ids,
+                   int64_t count,
+                   Allocator* specified_allocator) const override;
+
+    DatasetPtr
+    GetDataByIdsWithFlag(const int64_t* ids,
+                         int64_t count,
+                         uint64_t selected_data_flag) const override;
 
     IndexType
     GetIndexType() const override {
@@ -388,6 +409,18 @@ private:
     [[nodiscard]] bool
     is_rabitq_split() const;
 
+    [[nodiscard]] const float*
+    get_distance_query(const DatasetPtr& query) const;
+
+    // Keep the label-to-slot mapping stable from lookup through the last code read.
+    // While pinned, delegate to non-pinning helpers only. Re-entering a public
+    // distance or vector lookup would acquire the same shared_mutex recursively.
+    [[nodiscard]] std::shared_lock<std::shared_mutex>
+    pin_physical_ids() const;
+
+    [[nodiscard]] float
+    distance_with_pinned_ids(const float* query, int64_t id, bool calculate_precise_distance) const;
+
     void
     validate_split_input(const DatasetPtr& data, bool require_ids = false) const;
 
@@ -458,7 +491,9 @@ private:
                        const InnerSearchParam& search_param,
                        int64_t topk,
                        float radius,
-                       QueryContext* ctx) const;
+                       QueryContext* ctx,
+                       const Bitset* recovery_mask = nullptr,
+                       bool precise_mci = false) const;
 
 private:
     /// Reorder the candidate heap using precise codes, updating in-place.
@@ -648,6 +683,7 @@ private:
         uint64_t seed_count{0};
         bool used_precise_float_csr{false};
         bool used_bitmap_fast_path{false};
+        bool bitset_knn_fallback{false};
         // Counters of the dynamic neighbor traversal (route == "hybrid").
         HybridSearchStats hybrid_stats{};
         // Seed budget the traversal resolved for the current filter, before sampling.

@@ -21,6 +21,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <tuple>
@@ -140,6 +141,8 @@ public:
                                 fmt::format("new label {} has been in Index", new_label));
         }
 
+        // Filter callbacks can rename a label. Protect the value copy, never the callback.
+        std::unique_lock rename_lock(rename_mutex_);
         // 2. update label_table_
         // Important: there may be multiple occurrences of old_label, so we need to update every one
         bool found = false;
@@ -175,6 +178,20 @@ public:
                 fmt::format("id is too large {} >= {}", inner_id, label_table_.size()));
         }
         return this->label_table_[inner_id];
+    }
+
+    // Traversal already pins the label array against resize and physical removal.
+    // Its predicate can run under a deletion view or the codes lock, so it must
+    // not reacquire the index label lock in the opposite order.
+    [[nodiscard]] LabelType
+    GetFilterLabelById(InnerIdType inner_id) const {
+        auto lock = make_search_read_lock(rename_mutex_);
+        return GetLabelById(inner_id);
+    }
+
+    [[nodiscard]] uint64_t
+    GetLabelsVersion() const {
+        return labels_version_.load(std::memory_order_acquire);
     }
 
     inline const LabelType*
@@ -491,6 +508,7 @@ public:
     }
 
 private:
+    mutable std::shared_mutex rename_mutex_;
     UnorderedSet<InnerIdType> deleted_ids_;       // Record deleted ids.
     FilterPtr deleted_ids_filter_{nullptr};       // Filter to filter out deleted ids.
     mutable std::shared_mutex delete_ids_mutex_;  // Mutex to protect deleted_ids_.

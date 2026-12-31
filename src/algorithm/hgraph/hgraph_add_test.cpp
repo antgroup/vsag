@@ -1888,6 +1888,43 @@ TEST_CASE("HGraph deduplicate_storage rejects unsupported graph type",
     REQUIRE_THROWS(MakeHGraphIndex(hgraph_json, common_param));
 }
 
+TEST_CASE("HGraph direct scan sees a completed Add beyond a pending row",
+          "[ut][hgraph][add][concurrent][scan_add_publication_regression]") {
+    BlockSizeLimitGuard blocks(512ULL * 1024);
+    auto common = MakeCommonParam(2);
+    auto pool = std::make_shared<PausedAddPool>();
+    common.thread_pool_ = std::make_shared<vsag::SafeThreadPool>(pool);
+    auto params = MakeFp32HGraphJson(false, 4);
+    params["support_duplicate"].SetBool(false);
+    auto index = MakeHGraphIndex(params, common);
+    std::vector<float> seed{0, 0};
+    std::vector<int64_t> ids{10};
+    REQUIRE(index->Build(MakeFloatDataset(seed, ids, 2, 1)).has_value());
+    auto query = MakeFloatQuery(seed, 2);
+    pool->Arm();
+    auto reached = pool->Reached();
+    auto add = [&](int64_t label) {
+        std::vector<float> row{static_cast<float>(label), 0};
+        std::vector<int64_t> labels{label};
+        return index->Add(MakeFloatDataset(row, labels, 2, 1));
+    };
+    auto first = std::async(std::launch::async, add, 20);
+    const auto paused = reached.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    auto second = std::async(std::launch::async, add, 30);
+    const auto completed = second.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    auto during = index->KnnSearch(query, 3, kBruteForceSearchParams);
+    pool->Release();
+    REQUIRE(first.get().has_value());
+    REQUIRE(second.get().has_value());
+    REQUIRE(paused);
+    REQUIRE(completed);
+    REQUIRE(during.has_value());
+    REQUIRE(during.value()->GetDim() == 2);
+    REQUIRE(ResultContainsId(during.value(), 10));
+    REQUIRE(ResultContainsId(during.value(), 30));
+    RequireRangeContains(index, query, {10, 20, 30}, 3, 1000.0F, kBruteForceSearchParams);
+}
+
 TEST_CASE("HGraph reserved dedup batches stay invisible and first Adds do not overlap",
           "[ut][hgraph][duplicate][concurrent][review_storage]") {
     BlockSizeLimitGuard blocks(512ULL * 1024);

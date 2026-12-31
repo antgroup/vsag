@@ -18,6 +18,7 @@
 #include <limits>
 #include <mutex>
 
+#include "impl/heap/distance_heap.h"
 #include "typing.h"
 #include "utils/filter_search_skip_strategy.h"
 #include "utils/pointer_define.h"
@@ -73,6 +74,23 @@ public:
     // use in search process with duplicate ids
     bool consider_duplicate{false};
     int64_t max_duplicates_per_group{-1};
+
+    // Keep excess siblings out of the traversal heap without losing them for
+    // precise scoring. A member may have been updated since the group was built.
+    int64_t duplicate_reorder_limit{0};
+    DistHeapPtr duplicate_reorder_candidates{nullptr};
+
+    void
+    PushDuplicate(DistanceHeap& candidates,
+                  int64_t accepted,
+                  float distance,
+                  InnerIdType id) const {
+        if (duplicate_reorder_candidates != nullptr and accepted >= duplicate_reorder_limit) {
+            duplicate_reorder_candidates->Push(distance, id);
+        } else {
+            candidates.Push(distance, id);
+        }
+    }
 
     // time record
     std::shared_ptr<Timer> time_cost{nullptr};

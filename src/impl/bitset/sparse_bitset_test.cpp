@@ -25,6 +25,32 @@
 using namespace roaring;
 using namespace vsag;
 
+TEST_CASE("SparseBitset enumerates only unmasked positions in the requested range",
+          "[ut][bitset][bitset_complement]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    SparseBitset mask;
+    Vector<uint32_t> ids(allocator.get());
+    REQUIRE(mask.TryGetUnsetBits(0, 0, ids));
+    CHECK(ids.empty());
+    constexpr uint32_t end = 65538;
+    for (uint32_t id = 1; id < end; ++id) {
+        if (id != 65536) {
+            mask.Set(id, true);
+        }
+    }
+    mask.Set(end + 10, true);
+    REQUIRE_FALSE(mask.TryGetUnsetBits(end, 1, ids));
+    REQUIRE(mask.TryGetUnsetBits(end, 2, ids));
+    REQUIRE(ids.size() == 2);
+    CHECK(ids[0] == 0);
+    CHECK(ids[1] == 65536);
+    CHECK(mask.Count() == end - 1);
+    mask.Set(0, true);
+    mask.Set(65536, true);
+    REQUIRE(mask.TryGetUnsetBits(end, 0, ids));
+    CHECK(ids.empty());
+}
+
 TEST_CASE("SparseBitset Test", "[ut][bitset]") {
     SparseBitset bitset;
     // empty

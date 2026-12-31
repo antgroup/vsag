@@ -14,9 +14,11 @@
 
 #include <new>
 
+#include "datacell/graph_interface_parameter.h"
 #include "hgraph.h"  // IWYU pragma: keep
 #include "hgraph_storage_state.h"
 #include "impl/pruning_strategy.h"
+#include "inner_string_params.h"
 #include "utils/util_functions.h"
 
 namespace vsag {
@@ -24,6 +26,42 @@ namespace vsag {
 uint32_t
 HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
     auto mci_mutation_lock = StorageState::LockMutableMCI(*this);
+    const bool force = mode == RemoveMode::FORCE_REMOVE;
+    const char* unsupported_reason = nullptr;
+    if (force) {
+        CHECK_ARGUMENT(this->support_force_remove(),
+                       "force remove requires index_param.support_force_remove to be true");
+        // Older non-MCI indexes accept these options. Reject physical ID moves here
+        // so those indexes can still load, search and mark labels for deletion.
+        const auto config = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
+        if (config->bottom_graph_param->graph_storage_type_ !=
+            GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT) {
+            unsupported_reason = "force remove requires a flat graph";
+        } else if (this->use_attribute_filter_) {
+            unsupported_reason = "force remove cannot remap attribute storage";
+        } else if (this->support_duplicate_) {
+            unsupported_reason = "force remove cannot remap duplicate groups";
+        }
+    }
+    // Standard RaBitQ has no stored-code pair distance for graph or clique repair.
+    const bool repair_cliques = mode == RemoveMode::MARK_REMOVE and mci_parameters_.enabled;
+    if (unsupported_reason == nullptr and (force or repair_cliques) and
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ and
+        not is_rabitq_split() and
+        get_precise_codes()->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ) {
+        unsupported_reason =
+            "standard RaBitQ removal requires raw vectors or an "
+            "independent reorder store supporting pair distances";
+    }
+    if (unsupported_reason != nullptr) {
+        std::shared_lock lock(label_lookup_mutex_);
+        for (const auto label : ids) {
+            if (label_table_->TryGetIdByLabel(label, force).first) {
+                throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION, unsupported_reason);
+            }
+        }
+        return 0;
+    }
     uint32_t delete_count = 0;
     if (mode == RemoveMode::MARK_REMOVE) {
         Vector<InnerIdType> removed_inner_ids(this->allocator_);
@@ -58,9 +96,7 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
         return delete_count;
     }
 
-    if (mode == RemoveMode::FORCE_REMOVE) {
-        CHECK_ARGUMENT(this->support_force_remove(),
-                       "force remove requires index_param.support_force_remove to be true");
+    if (force) {
         if (this->mci_parameters_.enabled) {
             return this->force_remove_with_mci(ids);
         }
@@ -69,6 +105,7 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
             delete_count += this->force_remove_one(id);
         }
         if (delete_count != 0) {
+            this->bottom_graph_->SetTotalCount(this->total_count_.load());
             try {
                 this->shrink_to_fit();
             } catch (const VsagException& e) {
@@ -233,8 +270,12 @@ HGraph::force_remove_one(int64_t label) {
         this->find_new_entry_point();
     }
 
-    const auto& repair_codes =
-        is_rabitq_split() and create_new_raw_vector_ ? raw_vector_ : basic_flatten_codes_;
+    // Split uses its full codes unless a separate raw store is present. Standard
+    // RaBitQ must use raw or independent reorder codes for the same pair comparisons.
+    const auto repair_codes =
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ
+            ? get_precise_codes()
+            : basic_flatten_codes_;
     graph_force_remove_one(inner_id, repair_codes, bottom_graph_);
 
     for (const auto& route_graph : route_graphs_) {

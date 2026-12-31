@@ -13,10 +13,18 @@
 // limitations under the License.
 
 #include "test_index_common.h"
+#include "utils/float_utils.h"
 
 namespace fixtures {
 
 namespace {
+
+// Release builds use -Ofast, which can fold std::isnan to false. A NaN
+// has an all-ones exponent and a nonzero mantissa, unlike either infinity.
+bool
+is_nan_distance(float value) {
+    return (vsag::BitCast<uint32_t>(value) & 0x7FFFFFFFU) > 0x7F800000U;
+}
 
 /// Batch distance results must describe their shape so callers can index the flat
 /// Distances()/Valids() arrays: NumElements() * Dim() == count.
@@ -103,11 +111,26 @@ TestIndex::TestBatchCalcDistanceById(const IndexPtr& index,
         } else {
             result = index->CalDistanceById(
                 query->GetFloat32Vectors(), gts->GetIds() + (i * gt_topK), gt_topK);
-            // Dense indexes do not support DatasetPtr queries: existing ids fail with an error;
-            // ids that are all missing (e.g. an empty index) are only reported as invalid.
             auto dataset_result =
                 index->CalDistanceById(query, gts->GetIds() + (i * gt_topK), gt_topK);
-            if (dataset_result.has_value()) {
+            if (index->GetIndexType() == vsag::IndexType::HGRAPH) {
+                REQUIRE(result.has_value());
+                REQUIRE(dataset_result.has_value());
+                const auto& dense = result.value();
+                const auto& wrapped = dataset_result.value();
+                RequireBatchDistanceShape(wrapped, gt_topK);
+                REQUIRE(dense->GetValids() != nullptr);
+                REQUIRE(wrapped->GetValids() != nullptr);
+                for (int64_t j = 0; j < gt_topK; ++j) {
+                    REQUIRE(wrapped->GetValids()[j] == dense->GetValids()[j]);
+                    if (dense->GetValids()[j]) {
+                        REQUIRE(wrapped->GetDistances()[j] == dense->GetDistances()[j]);
+                    } else {
+                        REQUIRE(is_nan_distance(wrapped->GetDistances()[j]));
+                    }
+                }
+            } else if (dataset_result.has_value()) {
+                // Other dense indexes may only accept a batch of entirely missing IDs.
                 const auto* dataset_valids = dataset_result.value()->GetValids();
                 REQUIRE(dataset_valids != nullptr);
                 for (auto j = 0; j < gt_topK; ++j) {
@@ -144,7 +167,7 @@ TestIndex::TestBatchCalcDistanceById(const IndexPtr& index,
         const auto* valids = result.value()->GetValids();
         REQUIRE(valids != nullptr);
         for (int i = 0; i < test_num; ++i) {
-            REQUIRE(std::isnan(result.value()->GetDistances()[i]));
+            REQUIRE(is_nan_distance(result.value()->GetDistances()[i]));
             REQUIRE_FALSE(valids[i]);
         }
         queries->NumElements(query_count);
@@ -172,7 +195,7 @@ TestIndex::TestBatchCalcDistanceById(const IndexPtr& index,
         REQUIRE(valids != nullptr);
         for (int64_t i = 0; i < count; ++i) {
             REQUIRE(valids[i] == expected_valid[i]);
-            REQUIRE(std::isnan(dists[i]) == not expected_valid[i]);
+            REQUIRE(is_nan_distance(dists[i]) == not expected_valid[i]);
         }
         REQUIRE(std::abs(dists[1] - gts->GetDistances()[0]) < error);
     }
@@ -243,7 +266,7 @@ TestIndex::TestCalcDistanceByIdRemovedLabel(const IndexPtr& index,
         REQUIRE(dists != nullptr);
         REQUIRE(valids != nullptr);
         REQUIRE_FALSE(valids[0]);
-        REQUIRE(std::isnan(dists[0]));
+        REQUIRE(is_nan_distance(dists[0]));
         REQUIRE(valids[1]);
         REQUIRE(std::isfinite(dists[1]));
     }

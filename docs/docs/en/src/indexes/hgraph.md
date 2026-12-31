@@ -89,12 +89,23 @@ most users need; the exhaustive list is in [Index Parameters](../resources/index
 | `deduplicate_storage` | bool | `false` | Share vector storage between duplicates; requires `support_duplicate: true` |
 | `duplicate_distance_threshold` | float | `0.0` | Duplicate-detection distance threshold. When greater than `0`, deduplicate by the nearest candidate distance; when `0`, compare codes with the nearest candidate first, then check the remaining returned build candidates until a match is found |
 | `support_remove` | bool | `false` | Enable graph delete-tracking metadata used by mark-remove recovery paths |
-| `support_force_remove` | bool | `false` | Enable `RemoveMode::FORCE_REMOVE` and its extra synchronization on the built index |
+| `support_force_remove` | bool | `false` | Enable `RemoveMode::FORCE_REMOVE` and its extra synchronization. Physical deletion requires flat graph storage without attribute filters or duplicate groups. |
 | `store_raw_vector` | bool | `false` | Keep the raw vector in addition to the quantized copy (useful for `cosine`) |
 | `use_elp_optimizer` | bool | `false` | Auto-tune search parameters after build |
 | `base_io_type` / `precise_io_type` | string | `"block_memory_io"` | Storage backend (`memory_io`, `block_memory_io`, `buffer_io`, `async_io`, `mmap_io`) |
 | `base_file_path` / `precise_file_path` | string | — | File path; required when the corresponding `*_io_type` is disk-backed (`buffer_io`, `async_io`, `mmap_io`) |
 | `hgraph_init_capacity` | int | `100` | Initial capacity hint (doesn't cap the final size) |
+
+Use `MARK_REMOVE` with `graph_storage_type: "compressed"`, `use_attribute_filter: true`
+or `support_duplicate: true`. Compressed graphs cannot move the last vector into a deleted
+slot. On flat graphs, this move can break attribute bitmaps or duplicate groups even when
+`deduplicate_storage: false`.
+
+MCI rejects `support_force_remove: true` with any of these three options at creation.
+Without MCI, HGraph still accepts these combinations when `deduplicate_storage: false`,
+so existing snapshots can be reloaded and searched. For those indexes, `FORCE_REMOVE` returns
+`UNSUPPORTED_INDEX_OPERATION` before changing the index if any requested label exists,
+including a label marked for deletion. If all requested labels are missing, it returns zero.
 
 The optional [MCI companion](../advanced/hgraph_mci_companion.md) supports filtered
 search. Set `mci_knng_source` in `index_param` to `hgraph` (default) or `odescent`
@@ -344,6 +355,19 @@ Search-time parameters live under the `hgraph` sub-object:
 | `rabitq_one_bit_search` | bool | `false` | Enables the RaBitQ filter/lower-bound path. On an x+y split index it uses all x filter bits; see [RaBitQ x+y Split](../quantization/rabitq_split.md). |
 | `rabitq_error_rate` | float | index default | Positive lower-bound error multiplier for this search. It can be tuned without rebuilding the split index. |
 
+When duplicate groups are built from identical precise codes, a large group can
+fill the coarse candidate heap. With reranking enabled, standard and parallel
+KNN keep up to `k` eligible siblings per group in that heap. Extra siblings
+share a second heap of the same capacity so an individually updated vector
+can still reach reranking. A smaller `max_duplicates_per_group` still applies.
+Bounded range searches use their requested result count for this optimization
+and apply the final limit after reranking. Iterators and threshold-based groups
+are unchanged.
+
+If labels change during a Bitset KNN query, HGraph rechecks the copied result
+labels against the mask and any label predicate before returning them. A concurrent
+rename can reduce the result count. Filter callbacks run outside the rename lock.
+
 ```cpp
 auto result = index->KnnSearch(
     query, topk, R"({"hgraph": {"ef_search": 200}})").value();
@@ -369,10 +393,9 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 
 How it works (`src/algorithm/hgraph/hgraph_search.cpp`):
 
-- The fallback only fires when **all** of the following hold:
-    - `brute_force_threshold > 0.0`, **and**
-    - a filter is supplied, **and**
-    - `filter->ValidRatio() <= brute_force_threshold`.
+- HGraph scans when `brute_force_threshold > 0.0` and the valid ratio is at most
+  that threshold. Without a filter the default ratio is 1, so a threshold of 1
+  also selects a full scan.
 - The accuracy of `Filter::ValidRatio()` matters — it is the user-supplied hint
   the dispatcher checks against the threshold. See
   [Filtered Search](../advanced/filtered_search.md) for the API contract.
@@ -380,6 +403,12 @@ How it works (`src/algorithm/hgraph/hgraph_search.cpp`):
   64 using the most precise flatten storage available (raw vectors if
   `store_raw_vector` was set, otherwise the high-precision reorder codes when
   `use_reorder=true`, otherwise the base quantized codes).
+- A direct scan skips rows reserved by unfinished Add batches. If a later
+  batch finishes first, its published rows are still eligible for the scan.
+- The result statistic `dist_cmp` counts each candidate scored after filtering
+  once, before applying top-k, radius or result limits. A range search with no
+  hits can therefore have a positive count. Scans skip upper-layer navigation
+  and report zero `hops`.
 - Because the scan already uses precise codes when present, the post-search
   reorder pass is **skipped** for queries that took the brute-force branch.
 - Applies to `KnnSearch` (the non-iterator overload, which is what
@@ -402,6 +431,27 @@ Picking a value:
 See
 [`322_feature_hgraph_brute_force_threshold.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/322_feature_hgraph_brute_force_threshold.cpp)
 for a runnable brute-force fallback example.
+
+### Sparse Bitset KNN results
+
+An MCI seed sample can miss eligible labels. A graph search can also exhaust its
+frontier before it reaches them. If a standard Bitset KNN query returns fewer than
+`k` candidates, HGraph rechecks the live candidates against the full filter and
+returns up to `k` matches. Queries that already filled `k` keep their original results.
+
+For the built-in sparse bitset with identity labels, HGraph can enumerate unmasked
+IDs within the index when the list fits the search budget. With remapped labels,
+custom bitsets or larger lists it may check all internal IDs. Only matching vectors
+are scored. The original route remains in `mci_hybrid_route`. The
+`bitset_knn_fallback` flag indicates a retry and `dist_cmp` includes both stages.
+
+This retry is independent of `brute_force_threshold`. It skips range and iterator
+queries, direct scans, queries with an effective `hops_limit` or a duplicate-group cap,
+and timed-out searches. If an Add operation is in progress when the retry starts,
+HGraph skips the entire retry and keeps the original results. It also keeps the
+original results if the retry times out. During Add, hybrid and MCI queries
+skip Bitset seed sampling so the filter never sees a reserved label through
+that path.
 
 ### PathSeer
 

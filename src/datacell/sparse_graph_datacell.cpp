@@ -15,12 +15,25 @@
 
 #include "sparse_graph_datacell.h"
 
+#include <algorithm>
+
 #include "index_common_param.h"
 #include "sparse_graph_datacell_parameter.h"
 #include "utils/search_lock.h"
 #include "vsag_exception.h"
 
 namespace vsag {
+namespace {
+
+// An edge can precede its target row during construction or merge. Its initial
+// version is zero, but only a materialized row owns a serialized version entry.
+uint32_t
+neighbor_version(const UnorderedMap<InnerIdType, uint8_t>& versions, InnerIdType id) {
+    auto it = versions.find(id);
+    return it == versions.end() ? 0 : it->second;
+}
+
+}  // namespace
 
 SparseGraphDataCell::SparseGraphDataCell(const SparseGraphDatacellParamPtr& graph_param,
                                          Allocator* allocator)
@@ -88,20 +101,17 @@ SparseGraphDataCell::InsertNeighborsById(InnerIdType id, const Vector<InnerIdTyp
     if (iter == this->neighbors_.end()) {
         iter =
             this->neighbors_.emplace(id, std::make_unique<Vector<InnerIdType>>(allocator_)).first;
+        ++total_count_;
+        if (is_support_delete_) {
+            node_version_[id] = 0;
+        }
     }
 
     if (is_support_delete_) {
         iter->second->resize(size);
-        for (int i = 0; i < size; ++i) {
-#if defined(_DEBUG) || defined(DEBUG)
-            if (neighbor_ids[i] >= node_version_.size()) {
-                throw VsagException(ErrorType::INTERNAL_ERROR,
-                                    "incorrect id {} >= node_version.size()",
-                                    neighbor_ids[i],
-                                    node_version_.size());
-            }
-#endif
-            iter->second->at(i) = (neighbor_ids[i] | (node_version_[neighbor_ids[i]] << id_bit_));
+        for (uint32_t i = 0; i < size; ++i) {
+            const auto version = neighbor_version(node_version_, neighbor_ids[i]);
+            iter->second->at(i) = neighbor_ids[i] | (version << id_bit_);
         }
     } else {
         iter->second->assign(neighbor_ids.begin(), neighbor_ids.begin() + size);
@@ -129,7 +139,7 @@ SparseGraphDataCell::GetNeighbors(InnerIdType id, Vector<InnerIdType>& neighbor_
             for (unsigned int& neighbor_id : *ngbrs) {
                 uint8_t cur_version = neighbor_id >> id_bit_;
                 uint32_t real_id = neighbor_id & remove_flag_mask_;
-                if (node_version_.at(real_id) == cur_version) {
+                if (neighbor_version(node_version_, real_id) == cur_version) {
                     neighbor_ids.push_back(real_id);
                 }
             }
@@ -150,9 +160,10 @@ SparseGraphDataCell::Serialize(StreamWriter& writer) {
         StreamWriter::WriteVector(writer, *(pair.second));
     }
     if (is_support_delete_) {
-        for (const auto& item : this->node_version_) {
-            StreamWriter::WriteObj(writer, item.first);
-            StreamWriter::WriteObj(writer, item.second);
+        // The legacy format has no version count. The reader consumes one pair per row.
+        for (const auto& row : this->neighbors_) {
+            StreamWriter::WriteObj(writer, row.first);
+            StreamWriter::WriteObj(writer, node_version_.at(row.first));
         }
     }
 }
@@ -163,6 +174,8 @@ SparseGraphDataCell::Deserialize(StreamReader& reader) {
     StreamReader::ReadObj(reader, this->code_line_size_);
     uint64_t size;
     StreamReader::ReadObj(reader, size);
+    neighbors_.clear();
+    node_version_.clear();
     for (uint64_t i = 0; i < size; ++i) {
         InnerIdType key;
         StreamReader::ReadObj(reader, key);
@@ -180,18 +193,12 @@ SparseGraphDataCell::Deserialize(StreamReader& reader) {
         }
     }
     if (reverse_edges_) {
-        // Sparse upper-level IDs are not a dense [0, total_count_) range. Reconstruct
-        // incoming edges from the loaded rows using decoded, version-valid neighbors.
-        // GetNeighbors releases its map lock before AddReverseEdge takes the new object's lock;
-        // loading is exclusive to the caller and no graph/reverse-edge lock is nested here.
-        // Its uncontended shared lock preserves the usual decoding/version checks on this
-        // cold path without adding a separate unlocked neighbor API.
+        // Match InsertNeighborsById: index every physical reference, including stale
+        // versions. RecoverDelete can reactivate them and Move must remove them all.
         auto restored = std::make_unique<ReverseEdge>(allocator_);
-        Vector<InnerIdType> neighbors(allocator_);
         for (const auto& row : neighbors_) {
-            neighbors.clear();
-            this->GetNeighbors(row.first, neighbors);
-            for (auto neighbor : neighbors) {
+            for (auto encoded : *row.second) {
+                const auto neighbor = is_support_delete_ ? (encoded & remove_flag_mask_) : encoded;
                 restored->AddReverseEdge(row.first, neighbor);
             }
         }
@@ -303,11 +310,24 @@ SparseGraphDataCell::GetMemoryUsage() const {
 
 void
 SparseGraphDataCell::GetIncomingNeighbors(InnerIdType id, Vector<InnerIdType>& neighbors) const {
-    if (reverse_edges_) {
-        reverse_edges_->GetIncomingNeighbors(id, neighbors);
-    } else {
-        neighbors.clear();
+    GraphInterface::GetIncomingNeighbors(id, neighbors);
+    if (not is_support_delete_ or neighbors.empty()) {
+        return;
     }
+
+    // The reverse index lock has been released. Check only the candidate rows
+    // against the current version, which can also decrease after a recovery.
+    auto rlock = make_search_read_lock(neighbors_map_mutex_);
+    const auto target = id | (neighbor_version(node_version_, id) << id_bit_);
+    auto stale = [&](InnerIdType source) {
+        const auto row = neighbors_.find(source);
+        if (row == neighbors_.end()) {
+            return true;
+        }
+        const auto& edges = *row->second;
+        return std::find(edges.begin(), edges.end(), target) == edges.end();
+    };
+    neighbors.erase(std::remove_if(neighbors.begin(), neighbors.end(), stale), neighbors.end());
 }
 
 void
@@ -316,31 +336,49 @@ SparseGraphDataCell::Move(InnerIdType from, InnerIdType to) {
         return;
     }
 
+    Vector<InnerIdType> reverse_neighbors(allocator_);
     {
         auto rlock = make_search_read_lock(this->neighbors_map_mutex_);
         if (neighbors_.count(from) == 0) {
             return;
         }
+        // HGraph force removal always enables reverse edges on every layer.
+        if (not reverse_edges_) {
+            for (const auto& row : neighbors_) {
+                for (auto encoded : *row.second) {
+                    const auto id = is_support_delete_ ? (encoded & remove_flag_mask_) : encoded;
+                    if (id == from) {
+                        reverse_neighbors.push_back(row.first);
+                        break;
+                    }
+                }
+            }
+        }
     }
-
-    Vector<InnerIdType> reverse_neighbors(allocator_);
-    this->GetIncomingNeighbors(from, reverse_neighbors);
+    if (reverse_edges_) {
+        // Stale incoming edges must also be removed before reusing the source ID.
+        reverse_edges_->GetIncomingNeighbors(from, reverse_neighbors);
+    }
 
     Vector<InnerIdType> neighbors(allocator_);
     this->InsertNeighborsById(to, neighbors);
     for (const auto& reverse_nb : reverse_neighbors) {
         this->GetNeighbors(reverse_nb, neighbors);
         Vector<InnerIdType> new_neighbors(allocator_);
+        bool has_from = false;
         bool has_to = false;
         for (const auto& nb : neighbors) {
-            if (nb != from) {
+            if (nb == from) {
+                has_from = true;
+            } else {
                 new_neighbors.emplace_back(nb);
             }
             if (nb == to) {
                 has_to = true;
             }
         }
-        if (not has_to) {
+        // A reverse edge may refer to an older, deleted version of the source.
+        if (has_from and not has_to) {
             new_neighbors.emplace_back(to);
         }
         this->InsertNeighborsById(reverse_nb, new_neighbors);
@@ -356,6 +394,10 @@ SparseGraphDataCell::Move(InnerIdType from, InnerIdType to) {
 
     std::unique_lock<std::shared_mutex> wlock(this->neighbors_map_mutex_);
     this->neighbors_.erase(from);
+    if (is_support_delete_) {
+        node_version_.erase(from);
+    }
+    total_count_ = static_cast<InnerIdType>(neighbors_.size());
 }
 
 }  // namespace vsag
