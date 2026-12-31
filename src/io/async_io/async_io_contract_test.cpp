@@ -14,6 +14,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <random>
@@ -48,6 +49,34 @@ RequireAsyncContent(const AsyncIO& io, const std::vector<uint8_t>& expected) {
 }
 
 }  // namespace
+
+#if HAVE_LIBAIO
+TEST_CASE("libaio checks signed completion before copying", "[ut][AsyncIO][libaio_completion]") {
+    DirectReadBuffer buffer(4, 513, 4096);
+    std::memset(buffer.Data(), 0xAB, buffer.RequestedSize());
+    std::array<uint8_t, 4> output{};
+    const auto untouched = output;
+    io_event event{};
+    for (const auto result : {-EINVAL, -EIO, 0, 516, 4097}) {
+        event.res = static_cast<decltype(event.res)>(result);
+        REQUIRE_THROWS_AS(LibAioBatchRead::CompleteRead(event, buffer, output.data()),
+                          VsagException);
+        REQUIRE(output == untouched);
+    }
+    event.res = buffer.SubmitSize();
+    event.res2 = 1;
+    REQUIRE_THROWS_AS(LibAioBatchRead::CompleteRead(event, buffer, output.data()), VsagException);
+    REQUIRE(output == untouched);
+
+    event.res2 = 0;
+    for (auto size : {buffer.MinimumResultSize(), buffer.SubmitSize()}) {
+        output.fill(0);
+        event.res = size;
+        LibAioBatchRead::CompleteRead(event, buffer, output.data());
+        REQUIRE(std::memcmp(output.data(), buffer.Data(), output.size()) == 0);
+    }
+}
+#endif
 
 TEST_CASE("AsyncIO direct single and sliced scatter batch", "[ut][AsyncIO]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();

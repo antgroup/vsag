@@ -2252,7 +2252,6 @@ Pyramid::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) 
     disable_pipnn_incremental_add();  // Streaming snapshots contain no PiPNN state.
     label_table_->TrimUnusedSlots(base_codes_->TotalCount());
     resize(max_capacity);
-    this->current_memory_usage_ = static_cast<int64_t>(this->CalSerializeSize());
 }
 
 void
@@ -2429,7 +2428,6 @@ Pyramid::Deserialize(StreamReader& reader) {
         disable_pipnn_incremental_add();
     }
     resize(max_capacity);
-    this->current_memory_usage_ = this->CalSerializeSize();
 }
 
 InnerIndexPtr
@@ -2458,7 +2456,6 @@ Pyramid::ExportModel(const IndexCommonParam& param) const {
         }
         this->raw_vector_->ExportModel(index->raw_vector_);
     }
-    index->current_memory_usage_ = index->CalSerializeSize();
     return index;
 }
 
