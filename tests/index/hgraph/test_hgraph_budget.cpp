@@ -124,6 +124,26 @@ TEST_CASE("Daily coverage bounds only expensive HGraph functional workloads",
     REQUIRE(resource->query_count == 100);
 }
 
+TEST_CASE("HGraph NonstandardID large graph is bounded only under daily Coverage",
+          "[ft][hgraph][daily_plan][test_budget]") {
+    const bool coverage = GENERATE(false, true);
+    auto resource = std::make_shared<HGraphTestResource>();
+    resource->sample = true;
+    resource->identity.name = "HGraph Test NonstandardID";
+    resource->identity.source_file = __FILE__;
+    resource->report_budget = false;
+    resource->dims = {64};
+    resource->metric_types = {"ip"};
+    resource->test_cases = {{"sq8", 0.95F}, {"pq,fp32", 0.95F}};
+    ApplyHGraphBudget(resource, coverage);
+    REQUIRE(resource->base_count == (coverage ? 1000 : 10000));
+    REQUIRE(resource->budget_plan->Runs().size() == 4);  // Two quantizers plus their base checks.
+    for (const auto& run : resource->budget_plan->Runs()) {
+        REQUIRE(run.workload.num == resource->base_count);
+        REQUIRE(run.workload.train_num >= run.workload.min_train_num);
+    }
+}
+
 TEST_CASE("Daily coverage caps respect PQ training floors and preserve non-PR scopes",
           "[ft][hgraph][daily_plan][test_budget]") {
     SECTION("PR and empty-index cases honor PQ floors under Coverage") {

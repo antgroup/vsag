@@ -264,6 +264,10 @@ BoundDailyCoverage(const HGraphResourcePtr& resource, bool coverage) {
     uint64_t cap = 0;
     if (resource->identity.name == title && title == "HGraph Search Empty Index") {
         cap = 128;
+    } else if (resource->identity.name == "HGraph Test NonstandardID") {
+        // The nightly large graph reuses this identity for deterministic sampling.
+        // Keep it larger than the 600-row smoke test under Coverage.
+        cap = 1000;
     } else if (resource->identity.name == "(PR) " + title) {
         if (title == "HGraph Build & ContinueAdd Test" || title == "HGraph Mark Remove") {
             cap = 128;
