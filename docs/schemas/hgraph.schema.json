@@ -141,6 +141,7 @@
             "rabitq",
             "saq",
             "tq",
+            "gdaq",
             "int8"
           ],
           "default": "fp32",

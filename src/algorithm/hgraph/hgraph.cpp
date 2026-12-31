@@ -30,6 +30,8 @@
 #include "attr/argparse.h"
 #include "common.h"
 #include "datacell/flatten_interface.h"
+#include "datacell/gdaq_file_reservation.h"
+#include "datacell/graph_datacell_parameter.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "datacell/sparse_graph_datacell.h"
@@ -45,8 +47,10 @@
 #include "impl/reorder/flatten_reorder.h"
 #include "impl/searcher/hgraph_rabitq_searcher.h"
 #include "index/index_impl.h"
+#include "inner_string_params.h"
 #include "io/reader_io/reader_io_parameter.h"
 #include "io/user_defined_io/user_defined_io_parameter.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "typing.h"
 #include "utils/util_functions.h"
 #include "utils/visited_list.h"
@@ -65,14 +69,14 @@ HGraph::check_fused_mutation_supported(std::string_view operation) const {
 }
 
 void
-HGraph::check_user_defined_precise_io_supported(std::string_view operation) const {
-    // Cloning or exporting a model re-creates datacells from the same IO parameters, which
-    // for user-defined IO re-binds this index's Reader/Writer pair into the copy: the copy
-    // would share (Clone) or resize (ExportModel + build) the source backing store. Reject
-    // until user-defined storage can supply independent bytes for lifecycle copies.
+HGraph::check_copy_storage_supported(std::string_view operation) const {
+    const auto hgraph_param = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
+    if (hgraph_param && hgraph_param->HasExternalGDAQStorage()) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            fmt::format("file-backed GDAQ does not support {}", operation));
+    }
+    // User-defined IO would likewise rebind the same Reader/Writer pair.
     if (this->has_precise_reorder() and this->high_precise_codes_ != nullptr) {
-        const auto hgraph_param =
-            std::dynamic_pointer_cast<HGraphParameter>(this->create_param_ptr_);
         if (hgraph_param != nullptr and hgraph_param->precise_codes_param != nullptr and
             std::dynamic_pointer_cast<UserDefinedIOParameter>(
                 hgraph_param->precise_codes_param->io_parameter) != nullptr) {
@@ -111,6 +115,26 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
       mci_parameters_(hgraph_param->mci_parameters),
       use_old_serial_format_(common_param.use_old_serial_format_),
       use_conjugate_graph_(hgraph_param->use_conjugate_graph) {
+    if (hgraph_param->HasExternalGDAQStorage()) {
+        // Parameter parsing also runs on serialized source metadata. Only reserve
+        // the effective destinations here, after any streaming path remapping.
+        auto reserve = [this](const auto& component) {
+            if (!component)
+                return;
+            const auto json = component->ToJson();
+            if (!json.Contains(IO_PARAMS_KEY))
+                return;
+            const auto& io = json[IO_PARAMS_KEY];
+            const auto type = io[TYPE_KEY].GetString();
+            if (type != IO_TYPE_VALUE_MEMORY_IO && type != IO_TYPE_VALUE_BLOCK_MEMORY_IO &&
+                io.Contains(IO_FILE_PATH_KEY)) {
+                gdaq_files_.push_back(
+                    std::make_unique<GDAQFileReservation>(io[IO_FILE_PATH_KEY].GetString()));
+            }
+        };
+        reserve(hgraph_param->bottom_graph_param);
+        reserve(hgraph_param->raw_vector_param);
+    }
     // No-op unless adaptive pruning is enabled.
     adaptive_pruning_.Validate(alpha_);
     if (adaptive_pruning_.enabled) {
@@ -176,7 +200,10 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
     }
     neighbors_mutex_ = std::make_shared<PointsMutex>(0, common_param.allocator_.get());
     this->basic_flatten_codes_ =
-        FlattenInterface::MakeInstance(hgraph_param->base_codes_param, common_param);
+        FlattenInterface::MakeHGraphBase(hgraph_param->base_codes_param, common_param);
+    if (basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        gdaq_live_.store(0);
+    }
     if (pipnn_param_.UsesRaBitQ()) {
         CHECK_ARGUMENT(!using_dedup_storage(),
                        "PiPNN RaBitQ requires split storage without slot deduplication");
@@ -267,6 +294,12 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
 bool
 HGraph::Tune(const std::string& parameters, bool disable_future_tuning) {
     this->check_fused_mutation_supported("Tune");
+    // PiPNN Add releases add_mutex_ between reservation, encoding and graph
+    // publication. Keep its backend stable for the entire batch, in Add lock order.
+    std::unique_lock pipnn_lock(pipnn_initial_build_mutex_, std::defer_lock);
+    if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+        pipnn_lock.lock();
+    }
     std::scoped_lock lock(this->add_mutex_);
     if (this->immutable_.load(std::memory_order_acquire) or
         not this->index_feature_list_->CheckFeature(IndexFeature::SUPPORT_TUNE)) {
@@ -291,6 +324,12 @@ HGraph::Tune(const std::string& parameters, bool disable_future_tuning) {
     // construct param obj
     auto hgraph_parameter = std::make_shared<HGraphParameter>();
     hgraph_parameter->FromJson(inner_json);
+    // GDAQ reservations survive failed writes and are tied to the original
+    // streams. A generic cell swap cannot transfer their publication state.
+    CHECK_ARGUMENT(gdaq_live_.load() < 0 &&
+                       hgraph_parameter->base_codes_param->quantizer_parameter->GetTypeName() !=
+                           QUANTIZATION_TYPE_VALUE_GDAQ,
+                   "Tune does not support GDAQ as source or target");
     auto inner_parameter = std::make_shared<InnerIndexParameter>();
     inner_parameter->FromJson(inner_json);
 
@@ -652,7 +691,9 @@ HGraph::calc_native_distance_by_id(const void* native_query,
     if (lock.owns_lock() and not this->using_dedup_storage() and not reads_fused_codes) {
         lock.unlock();
     }
-    return InnerIndexInterface::calc_distance_by_id(query, id, flat);
+    const bool use_joint_score =
+        calculate_precise_distance && flat->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ;
+    return InnerIndexInterface::calc_distance_by_id(query, id, flat, use_joint_score);
 }
 
 DatasetPtr
@@ -686,7 +727,10 @@ HGraph::CalcDistancesById(const float* query,
         lock.unlock();
     }
     std::vector<bool> validity;
-    auto result = InnerIndexInterface::calc_distance_by_id(query, ids, count, flat, &validity);
+    const bool use_joint_score =
+        calculate_precise_distance && flat->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ;
+    auto result = InnerIndexInterface::calc_distance_by_id(
+        query, ids, count, flat, &validity, use_joint_score);
     if (topk == -1) {
         return result;
     }
@@ -715,7 +759,7 @@ HGraph::GetMinAndMaxId() const {
 InnerIndexPtr
 HGraph::ExportModel(const IndexCommonParam& param) const {
     this->check_fused_mutation_supported("ExportModel");
-    this->check_user_defined_precise_io_supported("ExportModel");
+    this->check_copy_storage_supported("ExportModel");
     auto index = std::make_shared<HGraph>(this->create_param_ptr_, param);
     this->basic_flatten_codes_->ExportModel(index->basic_flatten_codes_);
     if (has_precise_reorder()) {
@@ -727,7 +771,7 @@ HGraph::ExportModel(const IndexCommonParam& param) const {
 InnerIndexPtr
 HGraph::Clone(const IndexCommonParam& param) {
     this->check_fused_mutation_supported("Clone");
-    this->check_user_defined_precise_io_supported("Clone");
+    this->check_copy_storage_supported("Clone");
     return InnerIndexInterface::Clone(param);
 }
 
@@ -1167,6 +1211,15 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         inner_id = this->label_table_->GetIdByLabel(id);
     }
 
+    bool joint = false;
+    {
+        std::shared_lock lock(global_mutex_);
+        joint = basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ;
+        if (joint) {
+            check_copy_storage_supported("vector updates");
+            validate_gdaq_input(new_base, dim_);
+        }
+    }
     // the validation of the new vector
     void* new_base_vec = nullptr;
     uint64_t data_size = 0;
@@ -1182,7 +1235,8 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         std::shared_lock label_lock(this->label_lookup_mutex_);
 
         float self_dist = 0.0F;
-        if (this->rabitq_fused_datacell_ == nullptr) {
+        // A decoded GDAQ prefix cannot establish equality with the joint code.
+        if (!joint && this->rabitq_fused_datacell_ == nullptr) {
             // 1. check whether vectors are same
             // Decode() writes through a shared float* ABI whose payload width is per-cell:
             // half-input adapter cells emit packed 16-bit words while an FP32 writer emits

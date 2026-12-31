@@ -703,14 +703,18 @@ protected:
     }
 
     float
-    calc_distance_by_id(const float* query, int64_t id, const FlattenInterfacePtr& data) const;
+    calc_distance_by_id(const float* query,
+                        int64_t id,
+                        const FlattenInterfacePtr& data,
+                        bool use_joint_score = false) const;
 
     DatasetPtr
     calc_distance_by_id(const float* query,
                         const int64_t* ids,
                         int64_t count,
                         const FlattenInterfacePtr& data,
-                        std::vector<bool>* validity = nullptr) const;
+                        std::vector<bool>* validity = nullptr,
+                        bool use_joint_score = false) const;
 
     // ========== Search Helper Methods ==========
     // Common filter composition: combines DeletedIdsFilter with user filter

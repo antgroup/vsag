@@ -86,6 +86,12 @@ checked_lazy_hgraph_param(const ParamPtr& param) {
 const LazyHGraphParameterPtr&
 checked_lazy_hgraph_param(const LazyHGraphParameterPtr& param) {
     CHECK_ARGUMENT(param != nullptr, "lazy_hgraph parameter must be LazyHGraphParameter");
+    // EstimateMemory creates a temporary graph with the same backend parameters.
+    // Reject before promotion or any temporary instance can reopen live files.
+    if (param->graph_param && param->graph_param->HasExternalGDAQStorage()) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "lazy_hgraph requires in-memory GDAQ storage");
+    }
     // Constructor callers pass an owned parameter lvalue and consume this reference immediately.
     // NOLINTNEXTLINE(bugprone-return-const-ref-from-parameter)
     return param;

@@ -40,6 +40,7 @@
 #include "impl/odescent/odescent_graph_builder.h"
 #include "impl/odescent/odescent_graph_parameter.h"
 #include "index_common_param.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "simd/fp32_simd.h"
 #include "utils/byte_buffer.h"
 #include "utils/search_lock.h"
@@ -757,6 +758,12 @@ HGraph::try_mci_search(const SearchRequest& request,
             std::max<int64_t>(search_param.topk, static_cast<int64_t>(search_param.ef));
     }
     mci_search_param.is_inner_id_allowed = query_filter;
+    // MCI returns final scores and bypasses the regular HGraph reorder pass.
+    std::optional<ScopedDistancePhase> phase;
+    if (params.enable_reorder and precise_flatten != nullptr and
+        precise_flatten->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        phase.emplace(*ctx, DistanceEvaluationPhase::RERANK);
+    }
     result.result = this->mci_searcher_->Search(
         this->mci_cliques_, precise_flatten, query, mci_search_param, mci_param, ctx);
     if (result.result == nullptr or result.result->Empty()) {

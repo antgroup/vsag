@@ -74,6 +74,9 @@ public:
 
     HGraphParameter();
 
+    bool
+    HasExternalGDAQStorage() const;
+
     void
     FromJson(const JsonType& json) override;
 

@@ -124,6 +124,17 @@ public:
         return deleted_ids_.count(id) != 0;
     }
 
+    // A reserved slot may not have an external label yet. Do not resolve a
+    // padding value or accidentally retire a later incarnation of that label.
+    bool
+    RetireReservation(InnerIdType id) {
+        std::scoped_lock wlock(delete_ids_mutex_);
+        std::scoped_lock slock(storage_mutex_);
+        InvalidateIdentityMapping();
+        active_padding_label_ids_.erase(id);
+        return deleted_ids_.insert(id).second;
+    }
+
     void
     EraseFromDeletedIds(InnerIdType id) {
         // Reads label_table_[id] as well as deleted_ids_, so it needs both locks in the

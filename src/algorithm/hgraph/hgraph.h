@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "../inner_index_interface.h"
 #include "algorithm/build_cache.h"
@@ -61,6 +62,7 @@
 #include "vsag/index_features.h"
 
 namespace vsag {
+class GDAQFileReservation;
 
 class ChunkedManifest;
 struct ComponentManifestEntry;
@@ -187,12 +189,16 @@ public:
         return INDEX_TYPE_HGRAPH;
     }
 
+    DatasetPtr
+    ExportIDs() const override;
+
     /// Number of searchable elements. Ids reserved by prepare_add_batch but not published yet are
     /// excluded, so this can under-report while a batched Add is in flight; that is intended,
     /// because those nodes are deliberately not searchable.
     int64_t
     GetNumElements() const override {
-        return static_cast<int64_t>(this->PublishedCount()) - delete_count_;
+        const auto live = gdaq_live_.load(std::memory_order_acquire);
+        return live >= 0 ? live : static_cast<int64_t>(this->PublishedCount()) - delete_count_;
     }
 
     /// Order-sensitive FNV-1a hash over every bottom-graph neighbour list.
@@ -250,6 +256,9 @@ public:
     PublishThroughTotalCount() {
         this->published_count_.store(this->total_count_.load(std::memory_order_acquire),
                                      std::memory_order_release);
+        if (gdaq_live_.load() >= 0) {
+            gdaq_live_.store(static_cast<int64_t>(PublishedCount()) - delete_count_.load());
+        }
     }
 
     /// Mark one node visible, once its codes and links are both written.
@@ -588,7 +597,7 @@ private:
     check_fused_mutation_supported(std::string_view operation) const;
 
     void
-    check_user_defined_precise_io_supported(std::string_view operation) const;
+    check_copy_storage_supported(std::string_view operation) const;
 
     std::vector<int64_t>
     add_impl(const DatasetPtr& data);
@@ -664,6 +673,7 @@ private:
         int64_t input_idx{0};
         InnerIdType inner_id{0};
         int level{-1};
+        bool codes_ready{false};
     };
 
     /// Assign the level of every row up front, in input order.
@@ -711,6 +721,9 @@ private:
     void
     validate_add_data(const DatasetPtr& data) const;
 
+    static void
+    validate_gdaq_input(const DatasetPtr& data, int64_t dim);
+
     std::unique_ptr<FusedBatchCodes>
     prepare_fused_codes(const DatasetPtr& data) const;
 
@@ -722,6 +735,18 @@ private:
 
     AddBatch
     prepare_add_batch(const DatasetPtr& data, bool defer_labels = false);
+
+    void
+    prepare_add_batch(const DatasetPtr& data, bool defer_labels, AddBatch& batch);
+
+    void
+    retire_gdaq_batch(const AddBatch& batch);
+
+    void
+    retire_gdaq_row(InnerIdType id);
+
+    std::vector<int64_t>
+    build_batch_graph_impl(const DatasetPtr& data, bool use_pipnn);
 
     void
     prepare_graph_read_codes(const DatasetPtr& data, AddContext& context);
@@ -834,6 +859,9 @@ private:
     /// shared post-deserialization steps (dedup validation, memory accounting)
     void
     finish_deserialize();
+
+    void
+    restore_unfinished_inserts();
 
     /// validate and publish the logical state derived from the code-slot map
     void
@@ -1297,6 +1325,8 @@ private:
                                  uint64_t visible_total);
 
 private:
+    // Reserve before opening writable backends; release after their destruction.
+    std::vector<std::unique_ptr<GDAQFileReservation>> gdaq_files_;
     FlattenInterfacePtr basic_flatten_codes_{nullptr};  // coarse/quantized codes for graph search
     std::shared_ptr<FlattenOptimizedBuildInterface> optimized_build_codes_{nullptr};
     FlattenInterfacePtr high_precise_codes_{nullptr};  // precise codes for reorder (optional)
@@ -1376,7 +1406,7 @@ private:
     // must never acquire global_mutex_ while holding persistent_codes_mutex_.
     mutable std::shared_mutex persistent_codes_mutex_;  // pins flatten storage during MCI search
     // Only unfinished ordinary-storage Add writes are retained. Protected by persistent_codes_mutex_.
-    enum CodeWrite : uint8_t { BASE_CODE = 1, PRECISE_CODE = 2, RAW_CODE = 4 };
+    enum CodeWrite : uint8_t { BASE_CODE = 1, PRECISE_CODE = 2, RAW_CODE = 4, INSERT_PENDING = 8 };
     UnorderedMap<InnerIdType, uint8_t> pending_code_writes_;
 
     void
@@ -1390,7 +1420,10 @@ private:
     // pinning codes exclusively to shrink. The release is required because repair enters public
     // search, which reacquires force_remove itself (shared_mutex is non-recursive); mutation still
     // excludes all ID-moving operations. CSR storage/view locks are internal to CliqueDataCell.
-    mutable std::mutex mci_mutation_mutex_;         // serializes MCI Add, Remove and compaction
+    mutable std::mutex mci_mutation_mutex_;  // serializes MCI Add, Remove and compaction
+    // Guarded by label_lookup_mutex_; only one incremental Add owns reservations.
+    std::unordered_set<int64_t> pending_pipnn_labels_;
+    bool initial_pipnn_labels_pending_{false};
     mutable std::mutex pipnn_initial_build_mutex_;  // serializes PiPNN's first Add batch
     mutable MutexArrayPtr neighbors_mutex_;         // per-node locks for neighbor lists
     mutable std::shared_mutex add_mutex_;           // serializes Add() operations
@@ -1422,6 +1455,14 @@ private:
     /// Monotonically non-decreasing. Kept equal to total_count_ wherever nodes are created in
     /// bulk; insert paths advance it per node once that node is complete.
     std::atomic<InnerIdType> published_count_{0};
+    // The scan watermark can cross unfinished rows. Count only successful GDAQ
+    // publications; -1 selects ordinary counting for non-GDAQ indexes.
+    std::atomic<int64_t> gdaq_live_{-1};
+    // Under label_lookup_mutex_: a label can precede worker completion.
+    std::unordered_set<InnerIdType> unpublished_gdaq_labels_;
+
+    void
+    complete_gdaq_row(InnerIdType id);
     std::atomic<CodeSlotIdType> physical_code_capacity_{0};  // physical flatten slot capacity
 
     uint64_t resize_increase_count_bit_{
