@@ -242,6 +242,20 @@ TEST_CASE("SparseGraphDataCell writes one version per row after a tail move",
         IOStreamReader in(before);
         graph.Deserialize(in);
     }
+    if (stale_edge) {
+        // A reload must preserve both generations. Changing only the target
+        // version switches the visible incoming edge without rewriting either row.
+        Vector<InnerIdType> incoming(allocator.get());
+        graph.GetIncomingNeighbors(from, incoming);
+        REQUIRE(incoming == edge);
+        graph.RecoverDeleteNeighborsById(from);
+        graph.GetIncomingNeighbors(from, incoming);
+        REQUIRE(incoming.size() == 1);
+        REQUIRE(incoming[0] == 23);
+        graph.DeleteNeighborsById(from);
+        graph.GetIncomingNeighbors(from, incoming);
+        REQUIRE(incoming == edge);
+    }
     graph.Move(from, to);
 
     // The next serialized layer must start at the exact byte the reader expects.
@@ -266,6 +280,8 @@ TEST_CASE("SparseGraphDataCell writes one version per row after a tail move",
         REQUIRE_THROWS(cell->RecoverDeleteNeighborsById(from));
         cell->InsertNeighborsById(from, empty);
         Vector<InnerIdType> result(allocator.get());
+        cell->GetIncomingNeighbors(from, result);
+        REQUIRE(result.empty());
         cell->GetNeighbors(to, result);
         REQUIRE(result == edge);
         cell->GetIncomingNeighbors(to, result);

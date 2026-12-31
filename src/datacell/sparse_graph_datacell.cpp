@@ -15,6 +15,8 @@
 
 #include "sparse_graph_datacell.h"
 
+#include <algorithm>
+
 #include "index_common_param.h"
 #include "sparse_graph_datacell_parameter.h"
 #include "utils/search_lock.h"
@@ -191,18 +193,12 @@ SparseGraphDataCell::Deserialize(StreamReader& reader) {
         }
     }
     if (reverse_edges_) {
-        // Sparse upper-level IDs are not a dense [0, total_count_) range. Reconstruct
-        // incoming edges from the loaded rows using decoded, version-valid neighbors.
-        // GetNeighbors releases its map lock before AddReverseEdge takes the new object's lock;
-        // loading is exclusive to the caller and no graph/reverse-edge lock is nested here.
-        // Its uncontended shared lock preserves the usual decoding/version checks on this
-        // cold path without adding a separate unlocked neighbor API.
+        // Match InsertNeighborsById: index every physical reference, including stale
+        // versions. RecoverDelete can reactivate them and Move must remove them all.
         auto restored = std::make_unique<ReverseEdge>(allocator_);
-        Vector<InnerIdType> neighbors(allocator_);
         for (const auto& row : neighbors_) {
-            neighbors.clear();
-            this->GetNeighbors(row.first, neighbors);
-            for (auto neighbor : neighbors) {
+            for (auto encoded : *row.second) {
+                const auto neighbor = is_support_delete_ ? (encoded & remove_flag_mask_) : encoded;
                 restored->AddReverseEdge(row.first, neighbor);
             }
         }
@@ -314,11 +310,24 @@ SparseGraphDataCell::GetMemoryUsage() const {
 
 void
 SparseGraphDataCell::GetIncomingNeighbors(InnerIdType id, Vector<InnerIdType>& neighbors) const {
-    if (reverse_edges_) {
-        reverse_edges_->GetIncomingNeighbors(id, neighbors);
-    } else {
-        neighbors.clear();
+    GraphInterface::GetIncomingNeighbors(id, neighbors);
+    if (not is_support_delete_ or neighbors.empty()) {
+        return;
     }
+
+    // The reverse index lock has been released. Check only the candidate rows
+    // against the current version, which can also decrease after a recovery.
+    auto rlock = make_search_read_lock(neighbors_map_mutex_);
+    const auto target = id | (neighbor_version(node_version_, id) << id_bit_);
+    auto stale = [&](InnerIdType source) {
+        const auto row = neighbors_.find(source);
+        if (row == neighbors_.end()) {
+            return true;
+        }
+        const auto& edges = *row->second;
+        return std::find(edges.begin(), edges.end(), target) == edges.end();
+    };
+    neighbors.erase(std::remove_if(neighbors.begin(), neighbors.end(), stale), neighbors.end());
 }
 
 void
@@ -328,18 +337,13 @@ SparseGraphDataCell::Move(InnerIdType from, InnerIdType to) {
     }
 
     Vector<InnerIdType> reverse_neighbors(allocator_);
-    bool use_reverse_edges = reverse_edges_ != nullptr;
     {
         auto rlock = make_search_read_lock(this->neighbors_map_mutex_);
         if (neighbors_.count(from) == 0) {
             return;
         }
-        // A restored reverse index contains only live edges. When moving a versioned
-        // slot, also remove stale references before its ID can be reused at version zero.
-        if (is_support_delete_ and node_version_.at(from) != 0) {
-            use_reverse_edges = false;
-        }
-        if (not use_reverse_edges) {
+        // HGraph force removal always enables reverse edges on every layer.
+        if (not reverse_edges_) {
             for (const auto& row : neighbors_) {
                 for (auto encoded : *row.second) {
                     const auto id = is_support_delete_ ? (encoded & remove_flag_mask_) : encoded;
@@ -351,8 +355,9 @@ SparseGraphDataCell::Move(InnerIdType from, InnerIdType to) {
             }
         }
     }
-    if (use_reverse_edges) {
-        this->GetIncomingNeighbors(from, reverse_neighbors);
+    if (reverse_edges_) {
+        // Stale incoming edges must also be removed before reusing the source ID.
+        reverse_edges_->GetIncomingNeighbors(from, reverse_neighbors);
     }
 
     Vector<InnerIdType> neighbors(allocator_);
