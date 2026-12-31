@@ -403,6 +403,8 @@ How it works (`src/algorithm/hgraph/hgraph_search.cpp`):
   64 using the most precise flatten storage available (raw vectors if
   `store_raw_vector` was set, otherwise the high-precision reorder codes when
   `use_reorder=true`, otherwise the base quantized codes).
+- A direct scan skips rows reserved by unfinished Add batches. If a later
+  batch finishes first, its published rows are still eligible for the scan.
 - The result statistic `dist_cmp` counts each candidate scored after filtering
   once, before applying top-k, radius or result limits. A range search with no
   hits can therefore have a positive count. Scans skip upper-layer navigation
@@ -447,7 +449,9 @@ This retry is independent of `brute_force_threshold`. It skips range and iterato
 queries, direct scans, queries with an effective `hops_limit` or a duplicate-group cap,
 and timed-out searches. If an Add operation is in progress when the retry starts,
 HGraph skips the entire retry and keeps the original results. It also keeps the
-original results if the retry times out.
+original results if the retry times out. During Add, hybrid and MCI queries
+skip Bitset seed sampling so the filter never sees a reserved label through
+that path.
 
 ### PathSeer
 

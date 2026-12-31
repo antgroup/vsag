@@ -185,7 +185,7 @@ private:
     prepare_add_context(const DatasetPtr& data);
 
     add_batch
-    prepare_add_batch(const DatasetPtr& data);
+    prepare_add_batch(const DatasetPtr& data, StorageState::AddGuard& guard);
 
     void
     prepare_graph_read_codes(const DatasetPtr& data, add_context& context);
@@ -701,20 +701,6 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
 
 std::vector<int64_t>
 HGraph::AddImpl::Run(const DatasetPtr& data) {
-    // Concurrent batches may overlap. A Bitset retry must not scan their reserved slots.
-    struct add_guard {
-        explicit add_guard(std::atomic<uint64_t>& active) : active_(active) {
-            ++active_;
-        }
-        ~add_guard() {
-            --active_;
-        }
-        add_guard(const add_guard&) = delete;
-        add_guard&
-        operator=(const add_guard&) = delete;
-        std::atomic<uint64_t>& active_;
-    } guard(index_.storage_state_->active_adds_);
-
     // The first PiPNN Add delegates to Build before reaching incremental insertion.
     auto mci_mutation_lock = StorageState::LockMutableMCI(index_);
     // Pin dedup slots, independent raw rows and no-raw split records during insertion.
@@ -747,6 +733,8 @@ HGraph::AddImpl::Run(const DatasetPtr& data) {
                 std::scoped_lock lock(index_.global_mutex_);
             }
             try {
+                StorageState::AddGuard guard(*index_.storage_state_);
+                guard.Reserve(0, std::numeric_limits<InnerIdType>::max());
                 auto failed_ids = index_.Build(data);
                 if (hide_build) {
                     index_.storage_state_->pipnn_initial_add_pending_.store(
@@ -815,7 +803,8 @@ HGraph::AddImpl::Run(const DatasetPtr& data) {
     if (had_mci_clique_index) {
         index_.mci_cliques_->MarkUnavailable();
     }
-    auto batch = this->prepare_add_batch(data);
+    StorageState::AddGuard guard(*index_.storage_state_);
+    auto batch = this->prepare_add_batch(data, guard);
     this->prepare_temporary_graph_read_codes(data, context, batch);
     this->insert_add_batch(data, context, batch);
     if (index_.mci_parameters_.enabled) {
@@ -1110,7 +1099,7 @@ HGraph::AddImpl::prepare_add_context(const DatasetPtr& data) {
 }
 
 HGraph::AddImpl::add_batch
-HGraph::AddImpl::prepare_add_batch(const DatasetPtr& data) {
+HGraph::AddImpl::prepare_add_batch(const DatasetPtr& data, StorageState::AddGuard& guard) {
     add_batch batch(index_.allocator_);
 
     auto total = data->GetNumElements();
@@ -1132,6 +1121,7 @@ HGraph::AddImpl::prepare_add_batch(const DatasetPtr& data) {
             inner_id = index_.get_unique_inner_ids(1).at(0);
             if (inner_id >= index_.total_count_) {
                 index_.resize(index_.total_count_.load() + 1);
+                guard.Reserve(inner_id);
                 ++index_.total_count_;
             }
         }

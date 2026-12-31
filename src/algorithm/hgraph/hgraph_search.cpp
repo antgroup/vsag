@@ -387,8 +387,14 @@ HGraph::brute_force_search(const void* query,
 
     // Snapshot total before checking active writers. A later Add can only append
     // beyond this bound. Never read a reserved row from a batch still in progress.
-    if (recovery_mask != nullptr and this->storage_state_->active_adds_.load() != 0) {
-        return nullptr;
+    Vector<StorageState::pending_range> pending(alloc);
+    if (this->storage_state_->active_adds_.load() != 0) {
+        if (recovery_mask != nullptr) {
+            return nullptr;
+        }
+        // A direct scan still owes the caller all published matches. Snapshot
+        // reservations once, releasing the lock before any filter callbacks.
+        this->storage_state_->GetPendingRows(pending);
     }
     auto computer = flatten->FactoryComputer(query);
 
@@ -419,6 +425,7 @@ HGraph::brute_force_search(const void* query,
                                ? this->storage_state_->code_slot_map_.get()
                                : nullptr;
     InnerIdType cursor = 0;
+    auto gap = pending.begin();
     uint32_t dist_cmp = 0;
     while (cursor < end) {
         InnerIdType batch_count = 0;
@@ -429,6 +436,12 @@ HGraph::brute_force_search(const void* query,
                 cursor = end;
                 batch_count = 0;
                 break;
+            }
+            // Only direct scans can have gaps. They visit IDs in ascending order.
+            if (gap != pending.end() and cursor == gap->first) {
+                cursor = static_cast<InnerIdType>(std::min<uint64_t>(gap->end, end));
+                ++gap;
+                continue;
             }
             const auto id = enumerated ? candidates[cursor] : cursor;
             // total_count_ includes reservations made before a parallel Add publishes codes.

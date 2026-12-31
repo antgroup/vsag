@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <numeric>
 #include <set>
@@ -26,6 +27,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "algorithm/hgraph/hgraph.h"
@@ -37,8 +39,10 @@
 #include "analyzer/hgraph_analyzer.h"
 #include "datacell/clique_datacell.h"
 #include "hgraph.h"
+#include "hgraph_storage_state.h"
 #include "impl/allocator/default_allocator.h"
 #include "impl/allocator/safe_allocator.h"
+#include "impl/bitset/sparse_bitset.h"
 #include "index/index_impl.h"
 #include "storage/serialization.h"
 #include "unittest.h"
@@ -50,6 +54,21 @@
 
 namespace vsag {
 struct HGraphMCITestAccess {
+    static void
+    WithReservedAddRow(const IndexPtr& index, const std::function<void()>& search) {
+        const auto wrapper = std::dynamic_pointer_cast<IndexImpl<HGraph>>(index);
+        const auto graph = std::dynamic_pointer_cast<HGraph>(wrapper->GetInnerIndex());
+        // Pause prepare_add_batch after reserving the ID but before LabelTable::Insert.
+        HGraph::StorageState::AddGuard guard(*graph->storage_state_);
+        guard.Reserve(graph->total_count_.load());
+        graph->mci_cliques_->MarkUnavailable();
+        graph->resize(graph->total_count_.load() + 1);
+        ++graph->total_count_;
+        search();
+        --graph->total_count_;
+        graph->mci_cliques_->MarkAvailable(graph->total_count_.load());
+    }
+
     static void
     ConnectLine(const IndexPtr& index, InnerIdType total) {
         const auto wrapper = std::dynamic_pointer_cast<IndexImpl<HGraph>>(index);
@@ -4854,6 +4873,87 @@ TEST_CASE("HGraph hybrid seed budget follows the coverage rule", "[ut][hgraph][m
     REQUIRE(budget_of("1.0", "0.1", "32768") == 8);
     // Both terms zero leave the max(1, ...) floor of the sqrt term.
     REQUIRE(budget_of("0.0", "0.0", "32768") == 1);
+}
+
+TEST_CASE("HGraph hybrid Bitset seeds only inspect published labels",
+          "[ut][hgraph][mci][hybrid][hybrid_seed_publication_regression]") {
+    class RecordingBitset : public vsag::SparseBitset {
+    public:
+        bool
+        Test(int64_t label) const override {
+            seen.insert(label);
+            if (on_first_test) {
+                std::exchange(on_first_test, nullptr)();
+            }
+            return SparseBitset::Test(label);
+        }
+        mutable std::set<int64_t> seen;
+        mutable std::function<void()> on_first_test;
+    };
+    constexpr int64_t dim = 4;
+    constexpr int64_t total = 8;
+    std::vector<int64_t> ids(total);
+    std::iota(ids.begin(), ids.end(), 100);
+    std::vector<float> vectors(total * dim);
+    std::iota(vectors.begin(), vectors.end(), 0.0F);
+    auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+    config["index_param"]["graph_type"].SetString("nsw");
+    config["index_param"]["build_thread_count"].SetInt(1);
+    auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
+    REQUIRE(index->Build(make_dataset(ids, vectors, 0, total, dim)).value().empty());
+    auto query = make_dataset(ids, vectors, 0, 1, dim);
+    auto mask = std::make_shared<RecordingBitset>();
+    mask->Set(ids[1], true);
+    // Budget enough seeds to sample every slot, including a reserved tail on the old path.
+    const std::string params = R"({"hgraph":{"ef_search":16,"use_hybrid_traversal":true,
+                                             "mci_seed_ratio":100}})";
+
+    SECTION("an unavailable companion does not expose the reserved row to Test") {
+        vsag::HGraphMCITestAccess::WithReservedAddRow(index, [&] {
+            auto result = index->KnnSearch(query, 1, params, mask).value();
+            REQUIRE(result->GetDim() == 1);
+            CHECK(mask->seen.count(result->GetIds()[0]) == 1);
+            for (const auto label : mask->seen) {
+                CHECK(std::find(ids.begin(), ids.end(), label) != ids.end());
+            }
+            CHECK(result->GetStatistics({"hybrid_seeded_entries"})[0] == "0");
+        });
+    }
+    SECTION("explicit brute force scores only published rows during Add") {
+        const bool range = GENERATE(false, true);
+        CAPTURE(range);
+        auto scan = vsag::JsonType::Parse(params);
+        scan["hgraph"]["brute_force_threshold"].SetFloat(1.0F);
+        const std::set<int64_t> published(ids.begin(), ids.end());
+        auto eligible = published;
+        eligible.erase(ids[1]);
+        vsag::HGraphMCITestAccess::WithReservedAddRow(index, [&] {
+            auto result = range ? index->RangeSearch(query, 4096.0F, scan.Dump(), mask).value()
+                                : index->KnnSearch(query, total, scan.Dump(), mask).value();
+            CHECK(mask->seen == published);
+            const auto stats = vsag::JsonType::Parse(result->GetStatistics());
+            CHECK(stats["mci_hybrid_route"].GetString() == "brute_force");
+            CHECK(stats["dist_cmp"].GetUint64() == eligible.size());
+            REQUIRE(result->GetDim() == eligible.size());
+            const auto* labels = result->GetIds();
+            CHECK(std::set<int64_t>(labels, labels + result->GetDim()) == eligible);
+        });
+    }
+    SECTION("the seed callback can rename a published label") {
+        std::future<bool> renamed;
+        bool completed_in_callback = false;
+        mask->on_first_test = [&] {
+            renamed = std::async(std::launch::async,
+                                 [&] { return index->UpdateId(ids.back(), 200).value(); });
+            completed_in_callback =
+                renamed.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        };
+        auto result = index->KnnSearch(query, 1, params, mask).value();
+        REQUIRE(renamed.valid());
+        REQUIRE(renamed.get());
+        CHECK(completed_in_callback);
+        CHECK(result->GetStatistics({"mci_hybrid_route"})[0] == R"("hybrid")");
+    }
 }
 
 TEST_CASE("HGraph hybrid traversal preserves 1.0 fallback and reranking",

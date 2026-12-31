@@ -626,11 +626,11 @@ HGraph::try_mci_search(const FilterPtr& user_filter,
                        QueryContext* ctx) const {
     MCIHybridSearchResult result(params, inner_filter);
     const bool bitset_seed_source = has_bitset_source(user_filter);
-    const bool can_use_mci = params.use_mci and this->mci_parameters_.enabled and
-                             search_param.executors.empty() and
-                             (has_valid_id_source(user_filter) or bitset_seed_source) and
-                             this->mci_cliques_ != nullptr and
-                             this->mci_cliques_->HasCliqueIndex(this->total_count_.load());
+    const auto total_count = this->total_count_.load();
+    const bool can_use_mci =
+        params.use_mci and this->mci_parameters_.enabled and search_param.executors.empty() and
+        (has_valid_id_source(user_filter) or bitset_seed_source) and
+        this->mci_cliques_ != nullptr and this->mci_cliques_->HasCliqueIndex(total_count);
     if (not can_use_mci) {
         return result;
     }
@@ -642,7 +642,6 @@ HGraph::try_mci_search(const FilterPtr& user_filter,
     }
 
     MCISearcherParam mci_param;
-    const auto total_count = this->total_count_.load();
     const auto scaled_seed_count = std::ceil(std::sqrt(static_cast<double>(total_count)) *
                                              static_cast<double>(params.mci_seed_ratio));
     mci_param.seed_count = scaled_seed_count >= static_cast<double>(total_count)
@@ -806,6 +805,12 @@ HGraph::collect_hybrid_seeds(const FilterPtr& user_filter,
     // sampler below instead needs that wrapper, because it probes ids through CheckValid()
     // and therefore requires an inner-id-indexed view. try_mci_search splits them the same way.
     const bool bitset_seed_source = has_bitset_source(user_filter);
+    // Add reserves IDs before publishing labels and codes. Check after the caller's
+    // count snapshot so any later Add can only append outside the sampled range.
+    // Fall back to graph entry points without holding a label lock across Test().
+    if (bitset_seed_source and this->storage_state_->active_adds_.load() != 0) {
+        return seeds;
+    }
     if (params.mci_seed_coverage > 0.0F and not bitset_seed_source and user_filter != nullptr) {
         const int64_t* valid_labels = nullptr;
         int64_t valid_label_count = 0;
