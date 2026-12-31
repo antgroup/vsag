@@ -1237,6 +1237,14 @@ private:
         bool supplement_need_release = false;
         const auto* one_bit_code = this->get_one_bit_code(id, one_bit_need_release);
         const auto* supplement_code = this->get_supplement_code(id, supplement_need_release);
+        // A one-candidate rerank bypasses MultiRead. Count only disk-backed planes.
+        constexpr uint32_t disk_reads =
+            (OneBitIOTmpl::InMemory ? 0U : 1U) + (SupplementIOTmpl::InMemory ? 0U : 1U);
+        if constexpr (disk_reads != 0) {
+            if (ctx != nullptr and ctx->stats != nullptr) {
+                ctx->stats->io_cnt.fetch_add(disk_reads, std::memory_order_relaxed);
+            }
+        }
         try {
             this->compute_full_dist(
                 one_bit_code, supplement_code, computer, result_dist, ctx, hint_dist);

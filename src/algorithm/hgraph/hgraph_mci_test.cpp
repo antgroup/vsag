@@ -2032,6 +2032,25 @@ TEST_CASE("HGraph and MCI scan the resident RaBitQ split filter and refine from 
         REQUIRE(bound <= full[center]);
     }
 
+    // A final iterator page can contain just one candidate. Exercise that path
+    // independently of how many candidates the traversal happens to discard.
+    {
+        vsag::SearchStatistics stats;
+        vsag::QueryContext ctx{&allocator, &stats};
+        const vsag::InnerIdType id = 20;
+        float distance = 0.0F;
+        float hint = 0.0F;
+        float bound = 0.0F;
+        base->QueryWithDistanceLowerBound(&hint, &bound, computer, &id, 1, &ctx);
+        CHECK(stats.io_cnt.load() == 0);
+        base->Query(&distance, computer, &id, 1, &ctx);
+        CHECK(stats.io_cnt.load() == 1);
+        CHECK(distance == Catch::Approx(full[id]).margin(1e-5F));
+        base->QueryWithDistanceHint(&distance, &hint, computer, &id, 1, &ctx);
+        CHECK(stats.io_cnt.load() == 2);
+        CHECK(distance == Catch::Approx(full[id]).margin(1e-5F));
+    }
+
     auto search = vsag::JsonType::Parse(R"({"hgraph":{"ef_search":24,"use_mci":true,
         "mci_use_memory_quantization":true,"mci_seed_coverage":0.0,"mci_seed_ratio":0.4,
         "rabitq_one_bit_search":true,"skip_strategy":"deterministic_accumulative"}})");
