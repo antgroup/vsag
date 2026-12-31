@@ -62,14 +62,7 @@ func run() error {
 		return err
 	}
 	fmt.Println("Filtered rows:", filtered)
-	removed, err := index.Remove([]int64{128})
-	if errors.Is(err, vsag.ErrUnsupported) {
-		fmt.Println("Removal unavailable:", err)
-	} else if err != nil {
-		return err
-	} else {
-		fmt.Println("Removed:", removed)
-	}
+	// Snapshot before Remove: deletion marks are in-memory only.
 	if err = index.Save(path); err != nil {
 		return err
 	}
@@ -86,6 +79,14 @@ func run() error {
 		return err
 	}
 	fmt.Println("Reloaded:", result)
+	removed, err := loaded.Remove([]int64{128})
+	if errors.Is(err, vsag.ErrUnsupported) {
+		fmt.Println("Removal unavailable:", err)
+	} else if err != nil {
+		return err
+	} else {
+		fmt.Println("Removed in memory:", removed)
+	}
 	return nil
 }
 func main() {

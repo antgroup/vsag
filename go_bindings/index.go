@@ -73,6 +73,7 @@ type handle struct {
 	dim         int
 	extraSize   int
 	resultLimit int
+	saveBlocked bool
 }
 
 var checkABI = sync.OnceValue(func() error {
@@ -241,7 +242,8 @@ func (i *Index) write(ids []int64, rows []float32, build C.int) ([]int64, error)
 	return append([]int64(nil), data...), nil
 }
 
-// Remove returns the number of IDs removed when supported by the index.
+// Remove marks IDs in memory. A positive count or a native removal error
+// disables Save on this index and all copies of it.
 func (i *Index) Remove(ids []int64) (int, error) {
 	h, done, err := i.acquire(false)
 	if err != nil {
@@ -253,10 +255,16 @@ func (i *Index) Remove(ids []int64) (int, error) {
 	}
 	var n C.uint64_t
 	err = check(C.vsag_index_remove(h.ptr, idPtr(ids), C.uint64_t(len(ids)), &n))
+	// Snapshots can omit deletion marks. On error the C API does not
+	// report how many marks were applied before the failure.
+	if n > 0 || err != nil {
+		h.saveBlocked = true
+	}
 	return int(n), err
 }
 
-// Save writes a native VSAG index file.
+// Save writes a native VSAG index file. If deletion marks may be lost,
+// it returns ErrUnsupported without opening the destination.
 func (i *Index) Save(path string) error {
 	h, done, err := i.acquire(false)
 	if err != nil {
@@ -265,6 +273,9 @@ func (i *Index) Save(path string) error {
 	defer done()
 	if path == "" || strings.ContainsRune(path, 0) {
 		return ErrInvalid
+	}
+	if h.saveBlocked {
+		return fmt.Errorf("%w: snapshot may lose deletion marks; rebuild a new index from live rows before saving", ErrUnsupported)
 	}
 	p := C.CString(path)
 	defer C.free(unsafe.Pointer(p))

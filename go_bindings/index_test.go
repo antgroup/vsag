@@ -1,6 +1,7 @@
 package vsag
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -547,6 +548,89 @@ func TestBackendMutationsAndFilters(t *testing.T) {
 			i.Close()
 			if !reflect.DeepEqual(copyIDs, before.IDs) {
 				t.Error("output changed after close")
+			}
+		})
+	}
+}
+
+func TestRemovalNativeError(t *testing.T) {
+	const cfg = `{"dtype":"float32","metric_type":"l2","dim":4,"index_param":{"base_quantization_type":"fp32","use_attribute_filter":true}}`
+	i, err := New("brute_force", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer i.Close()
+	var native *NativeError
+	if _, err := i.Remove([]int64{0}); !errors.As(err, &native) {
+		t.Fatalf("expected native removal error, got %v", err)
+	}
+	if err := i.Save(filepath.Join(t.TempDir(), "unsafe")); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Save after native removal error: %v", err)
+	}
+}
+
+func TestRemovalSnapshot(t *testing.T) {
+	for _, tc := range backends {
+		t.Run(tc.name, func(t *testing.T) {
+			i, ids, x := built(t, tc.name, tc.config, 512)
+			if _, err := i.Remove(nil); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("empty remove: %v", err)
+			}
+			if n, err := i.Remove([]int64{123}); err != nil || n != 0 {
+				t.Fatalf("missing ID: %d %v", n, err)
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "before.vsag")
+			if err := i.Save(path); err != nil {
+				t.Fatal(err)
+			}
+			readSnapshot := func() []byte {
+				t.Helper()
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			before := readSnapshot()
+			alias := *i
+			if n, err := alias.Remove([]int64{ids[0], ids[0], 123}); err != nil || n != 1 {
+				t.Fatalf("mixed remove: %d %v", n, err)
+			}
+			if n, err := i.Remove(ids[:1]); err != nil || n != 0 {
+				t.Fatalf("repeat remove: %d %v", n, err)
+			}
+			if rejected, err := i.Add([]int64{123}, x[:dim]); err != nil || len(rejected) != 0 {
+				t.Fatalf("add after removal: %v %v", rejected, err)
+			}
+			if err := i.Save(path); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("overwrite after removal: %v", err)
+			}
+			if !bytes.Equal(before, readSnapshot()) {
+				t.Fatal("rejected Save changed the original snapshot")
+			}
+			loaded, err := Load(tc.name, tc.config, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer loaded.Close()
+			result, err := loaded.KNN(x[:dim], 1, tc.search, nil)
+			if err != nil || len(result.IDs) != 1 || result.IDs[0] != ids[0] {
+				t.Fatalf("original snapshot: %v %v", result, err)
+			}
+			fresh := filepath.Join(dir, "new.vsag")
+			if err := loaded.Save(fresh); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := loaded.Remove(ids[:2]); err != nil || n != 2 {
+				t.Fatalf("remove after load: %d %v", n, err)
+			}
+			missing := filepath.Join(dir, "missing.vsag")
+			if err := loaded.Save(missing); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("new snapshot after removal: %v", err)
+			}
+			if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected Save touched destination: %v", err)
 			}
 		})
 	}
