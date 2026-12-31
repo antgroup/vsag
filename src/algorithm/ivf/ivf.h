@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include "algorithm/inner_index_interface.h"
 #include "datacell/attribute_bucket_inverted_datacell.h"
 #include "datacell/bucket_datacell.h"
@@ -279,6 +281,9 @@ private:
     void
     build_bucket_graphs();
 
+    void
+    build_global_graph(const DatasetPtr& base);
+
     /**
      * @brief Decode the packed (bucket_id, local_inner_id) pair from
      *        location_map_[inner_id].
@@ -315,6 +320,25 @@ private:
     Vector<GraphInterfacePtr> bucket_graphs_;
     GraphInterfaceParamPtr graph_param_{nullptr};
     int64_t graph_build_threshold_{0};
+    // Optional, in-memory topology keyed by original IDs, not bucket posting IDs.
+    // Protect publication only. Searches retain a snapshot after releasing the lock.
+    mutable std::mutex global_graph_mutex_;
+    GraphInterfacePtr global_graph_{nullptr};
+
+    GraphInterfacePtr
+    snapshot_global_graph() const {
+        std::lock_guard<std::mutex> lock(global_graph_mutex_);
+        return global_graph_;
+    }
+
+    void
+    replace_global_graph(GraphInterfacePtr graph) {
+        std::lock_guard<std::mutex> lock(global_graph_mutex_);
+        // Destroy the previous graph outside the critical section.
+        global_graph_.swap(graph);
+    }
+
+    int64_t global_graph_degree_{0};
     IndexCommonParam common_param_;
 
     IVFPartitionStrategyPtr partition_strategy_{nullptr};  // centroid / partition logic

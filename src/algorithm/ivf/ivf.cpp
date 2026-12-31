@@ -21,6 +21,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <random>
 #include <set>
@@ -355,6 +356,8 @@ IVF::CheckAndMappingExternalParam(const JsonType& external_param,
             inner_json[BUILD_THREAD_COUNT_KEY].SetJson(value);
         } else if (key == TRAIN_SAMPLE_COUNT_KEY) {
             inner_json[TRAIN_SAMPLE_COUNT_KEY].SetJson(value);
+        } else if (key == "global_graph_degree") {
+            inner_json[key].SetJson(value);
         } else if (key == GRAPH_BUILD_THRESHOLD_KEY) {
             inner_json[GRAPH_BUILD_THRESHOLD_KEY].SetJson(value);
         } else if (key == IVF_BASE_ENABLE_READ_CACHE) {
@@ -435,6 +438,18 @@ IVF::IVF(const IVFParameterPtr& param, const IndexCommonParam& common_param)
           param,
           [&] {
               check_ivf_data_type(common_param.data_type_);
+              if (param->global_graph_degree > 0) {
+                  // The graph uses FP32 even with compressed buckets. Reserve a norm
+                  // for cosine and check before any training or storage allocation.
+                  constexpr uint64_t max_floats =
+                      std::numeric_limits<uint32_t>::max() / sizeof(float);
+                  const auto metadata =
+                      common_param.metric_ == MetricType::METRIC_TYPE_COSINE ? 1U : 0U;
+                  CHECK_ARGUMENT(
+                      common_param.dim_ > 0 and
+                          static_cast<uint64_t>(common_param.dim_) <= max_floats - metadata,
+                      "global graph FP32 record exceeds the supported 32-bit code size");
+              }
               return common_param;
           }(),
           PrivateTrainingRowsPilot{}) {
@@ -503,6 +518,7 @@ IVF::IVF(const IVFParameterPtr& param,
         this->bucket_->SetStrategy(partition_strategy_);
     }
 
+    this->global_graph_degree_ = param->global_graph_degree;
     this->graph_param_ = param->graph_param;
     this->graph_build_threshold_ = param->graph_build_threshold;
     if (this->graph_build_threshold_ > 0) {
@@ -568,6 +584,7 @@ IVF::ExportModel(const IndexCommonParam& param) const {
 void
 IVF::merge_one_unit(const MergeUnit& unit) {
     check_merge_illegal(unit);
+    replace_global_graph(nullptr);
     const auto other_index = std::dynamic_pointer_cast<IVF>(
         std::dynamic_pointer_cast<IndexImpl<IVF>>(unit.index)->GetInnerIndex());
     auto bucket_bias = static_cast<InnerIdType>(this->total_elements_ * this->buckets_per_data_);
@@ -973,6 +990,9 @@ IVF::GetMemoryUsage() const {
     {
         std::shared_lock lock(this->memory_usage_mutex_);
         memory = this->current_memory_usage_.load();
+    }
+    if (auto graph = snapshot_global_graph()) {
+        memory += graph->GetMemoryUsage();
     }
     if (this->attr_filter_index_ != nullptr) {
         memory += this->attr_filter_index_->GetMemoryUsage();
