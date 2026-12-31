@@ -257,7 +257,8 @@ HGraph 查询时开启下界过滤路径（在拆分索引上，`"rabitq_one_bit
 - **全内存构建 + 加载期按策略绑定 IO（`LoadParameters`）**：除非开启 `build_by_base: true`，否则直接基于磁盘组件建图会显著拖慢吞吐。C++ 服务可在 `block_memory_io` 下全内存高速建图并通过 `SerializeStreaming` 导出单文件快照，上线加载时向 `Index::Load` 传入 `vsag::LoadParameters`（`include/vsag/load_parameters.h`）动态覆盖 `precise_io_type` / `precise_file_path` 或注入 `precise_reader`（见 `examples/cpp/325_feature_uring_io.cpp`、`examples/cpp/408_feature_reader_prefetch.cpp` 与[持久化与加载](persistence.md)）。
 - **核算内存与磁盘容量并预热页缓存**：单条向量编码约占 `4 * dim`（`fp32`）、`2 * dim`（`fp16`）、`1 * dim`（`sq8`）或 `ceil(dim * b / 8)`（`b`-bit `rabitq`，另加范数与误差元数据）字节，平坦 HGraph 邻接表约占每节点 `4 * max_degree` 字节。使用 `mmap_io` 或 `buffer_io` 时，加载完成后应先顺序扫描后端文件或执行预热查询，避免切流初期出现冷页缺页毛刺。
 - **常见排错与避坑**：
-  - **多个索引共用默认的 `"./default_file_path"`**：所有磁盘组件默认路径均为 `"./default_file_path"`，务必为每个索引实例和组件分配唯一 `*_file_path`，并在重建前清理旧文件。
+  - **磁盘文件路径。** 为每个索引实例的每个组件指定独立路径，避免共用默认的 `"./default_file_path"`。构建或加载索引可能覆盖该文件，请勿与快照共用路径。索引打开期间请保持路径不变。
+  - **`async_io` 文件清理。** 关闭索引时，VSAG 只删除本次打开时新建的文件。打开前已存在的文件会保留，包括上次运行中断后遗留的文件。请在重建前手动清理不再使用的旧文件。
   - **直接落盘建图却遗漏 `build_by_base: true`**：`precise_io_type` 落盘且 `build_by_base: false` 会导致建图每跳都随机读盘；请开启 `build_by_base: true`，或先在内存建图再在加载期重绑 IO（见[持久化与加载](persistence.md)）。
   - **`*_cache_total_size` 小于单页 128 KiB**：块读缓存按 `131072` 字节整页切分，若 `precise_cache_total_size` 或 `base_cache_total_size` 小于 `131072`，即使 `*_enable_read_cache: true` 也不会缓存任何页面。
   - **在 `Build` 或 `Add` 阶段选用 `reader_io`**：`reader_io` 仅支持已持久化快照的只读外部数据源访问（`include/vsag/readerset.h`）；只读冻结与在线更新边界请参考[索引生命周期与增量更新](index_lifecycle.md)。

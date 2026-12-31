@@ -40,6 +40,7 @@
   - [BruteForce](indexes/brute_force.md)
   - [WARP](indexes/warp.md)
   - [SINDI（旧版）](indexes/sindi.md)
+  - [SINDI Tiered（实验性）](indexes/sindi_tiered.md)
   - [自适应邻居剪枝（实验性）](indexes/adaptive_pruning.md)
   - [HGraph MCI 伴随索引（实验性）](indexes/hgraph_mci_companion.md)
   - [图索引增强（实验性）](indexes/enhance_graph.md)

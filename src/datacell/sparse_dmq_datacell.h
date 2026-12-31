@@ -49,6 +49,15 @@ public:
                       InnerIdType count,
                       InnerIdType* idx_vec = nullptr) override;
 
+    void
+    BatchInsertDmq(const void* vectors,
+                   InnerIdType count,
+                   InnerIdType* idx_vec,
+                   const std::string& encoding,
+                   const std::string& path,
+                   SafeThreadPool* pool = nullptr,
+                   uint32_t threads = 1);
+
     float
     ComputePairVectors(InnerIdType id1, InnerIdType id2) override;
 

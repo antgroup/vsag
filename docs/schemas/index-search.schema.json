@@ -18,6 +18,9 @@
     "sindi_v2": {
       "$ref": "sindi_v2.schema.json#/$defs/search_params"
     },
+    "sindi_tiered": {
+      "$ref": "sindi_tiered.schema.json#/$defs/search_params"
+    },
     "simq": {
       "$ref": "simq.schema.json#/$defs/search_params"
     },
@@ -56,6 +59,7 @@
     { "$ref": "hgraph.schema.json#/$defs/search" },
     { "$ref": "ivf.schema.json#/$defs/search" },
     { "$ref": "sindi_v2.schema.json#/$defs/search" },
+    { "$ref": "sindi_tiered.schema.json#/$defs/search" },
     { "$ref": "simq.schema.json#/$defs/search" },
     { "$ref": "pyramid.schema.json#/$defs/search" },
     { "$ref": "sindi.schema.json#/$defs/search" },

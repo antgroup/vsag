@@ -15,6 +15,7 @@
 #include "sparse_dmq_datacell.h"
 
 #include <cstring>
+#include <fstream>
 #include <limits>
 
 #include "common.h"
@@ -64,7 +65,30 @@ SparseDmqDataCell::Query(float* result_dists,
         profile->io_strategy = "resident_dmq";
     }
     QueryProfileTimer timer(profile != nullptr ? &profile->compute_ns : nullptr);
+    // Large rerank stores require two independent reads: offset, then packed row.
+    constexpr InnerIdType ahead = 6;
+    const auto count = this->total_count_.load(std::memory_order_acquire);
+    auto prefetch_offset = [&](InnerIdType id) {
+        if (id < count)
+            __builtin_prefetch(offsets_.data() + id, 0, 1);
+    };
+    for (InnerIdType i = 0; i < id_count && i < 2 * ahead; ++i) prefetch_offset(idx[i]);
     for (InnerIdType index = 0; index < id_count; ++index) {
+        if (id_count - index > 2 * ahead)
+            prefetch_offset(idx[index + 2 * ahead]);
+        if (id_count - index > ahead) {
+            const auto id = idx[index + ahead];
+            if (id < count) {
+                const auto begin = offsets_[id];
+                const auto bytes = offsets_[id + 1] - begin;
+                const auto* row = codes_.data() + begin;
+                __builtin_prefetch(row, 0, 1);
+                if (bytes > 64)
+                    __builtin_prefetch(row + 64, 0, 1);
+                if (bytes > 128)
+                    __builtin_prefetch(row + 128, 0, 1);
+            }
+        }
         dmq_computer->ComputeDist(GetCode(idx[index]), result_dists + index);
     }
     if (ctx != nullptr and ctx->stats != nullptr and ctx->track_distance_evaluations) {
@@ -100,6 +124,17 @@ SparseDmqDataCell::InsertVector(const void* vector, InnerIdType idx) {
 
 void
 SparseDmqDataCell::BatchInsertVector(const void* vectors, InnerIdType count, InnerIdType* idx_vec) {
+    BatchInsertDmq(vectors, count, idx_vec, "native", "");
+}
+
+void
+SparseDmqDataCell::BatchInsertDmq(const void* vectors,
+                                  InnerIdType count,
+                                  InnerIdType* idx_vec,
+                                  const std::string& encoding,
+                                  const std::string& path,
+                                  SafeThreadPool* pool,
+                                  uint32_t threads) {
     CHECK_ARGUMENT(vectors != nullptr, "SparseDmqDataCell insertion vectors are null");
     CHECK_ARGUMENT(count > 0, "SparseDmqDataCell insertion count must be positive");
     const auto* sparse_vectors = static_cast<const SparseVector*>(vectors);
@@ -109,7 +144,15 @@ SparseDmqDataCell::BatchInsertVector(const void* vectors, InnerIdType count, Inn
                             "SparseDmqDataCell does not support incremental insertion");
     }
     quantizer_->TrainImpl(reinterpret_cast<const float*>(vectors), count);
-    offsets_.reserve(offsets_.size() + count);
+    const bool fit = encoding != "native";
+    std::ifstream input;
+    if (fit && encoding != "uniform") {
+        input.open(path);
+        CHECK_ARGUMENT(input.good(), "Could not open retrieval DMQ calibration file");
+    }
+    // Plan the entire resident payload before allocating it. Incremental vector
+    // growth otherwise leaves up to a second copy's worth of unused capacity.
+    offsets_.resize(static_cast<uint64_t>(count) + 1);
     for (InnerIdType index = 0; index < count; ++index) {
         const InnerIdType expected_id = this->total_count_.load(std::memory_order_relaxed) + index;
         if (idx_vec != nullptr) {
@@ -117,11 +160,19 @@ SparseDmqDataCell::BatchInsertVector(const void* vectors, InnerIdType count, Inn
                            "SparseDmqDataCell only supports sequential insertion");
         }
         const uint64_t code_size = quantizer_->GetEncodedSize(sparse_vectors[index]);
-        const uint64_t offset = codes_.size();
-        codes_.resize(offset + code_size);
-        quantizer_->EncodeOneImpl(reinterpret_cast<const float*>(sparse_vectors + index),
-                                  codes_.data() + offset);
-        offsets_.push_back(codes_.size());
+        CHECK_ARGUMENT(code_size <= codes_.max_size() - offsets_[index],
+                       "SparseDmqDataCell payload exceeds maximum size");
+        offsets_[index + 1] = offsets_[index] + code_size;
+    }
+    codes_.resize(offsets_.back());
+    if (fit) {
+        quantizer_->EncodeRetrievalBatch(
+            sparse_vectors, count, offsets_.data(), codes_.data(), input, encoding, pool, threads);
+    } else {
+        for (InnerIdType index = 0; index < count; ++index) {
+            quantizer_->EncodeOneImpl(reinterpret_cast<const float*>(sparse_vectors + index),
+                                      codes_.data() + offsets_[index]);
+        }
     }
     this->total_count_.fetch_add(count, std::memory_order_release);
     this->max_capacity_ =
