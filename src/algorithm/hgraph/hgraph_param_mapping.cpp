@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 
 #include <nlohmann/json.hpp>
+#include <optional>
 
 #include "common.h"
 #include "datacell/graph_datacell_parameter.h"
@@ -28,6 +29,39 @@
 namespace vsag {
 
 namespace {
+
+// Expand once, before choosing the quantizers and IO. Snapshots and searches use
+// exactly the same parameters as an explicitly configured fused index.
+void
+apply_ginger_preset(JsonType& config) {
+    auto& options = *config.GetInnerJson();
+    const auto require = [&options](const char* key, const nlohmann::json& value) {
+        const auto [it, inserted] = options.emplace(key, value);
+        CHECK_ARGUMENT(inserted or *it == value,
+                       fmt::format("use_ginger requires {}={}", key, value.dump()));
+    };
+    require(HGRAPH_GRAPH_TYPE, GRAPH_TYPE_VALUE_PIPNN);
+    require(HGRAPH_GRAPH_STORAGE_TYPE, GRAPH_STORAGE_TYPE_VALUE_FLAT);
+    require(PIPNN_PARAMETER_CNG_REVERSE, true);
+    require(HGRAPH_BASE_QUANTIZATION_TYPE, QUANTIZATION_TYPE_VALUE_RABITQ);
+    require(HGRAPH_PRECISE_QUANTIZATION_TYPE, QUANTIZATION_TYPE_VALUE_RABITQ);
+    require(RABITQ_BITS_PER_DIM_BASE, 4);
+    require(RABITQ_BITS_PER_DIM_PRECISE, 4);
+    require(HGRAPH_USE_REORDER, true);
+    require(HGRAPH_RABITQ_FUSED_LAYOUT_KEY, "external_supplement");
+    require(HGRAPH_BASE_SUPPLEMENT_IO_TYPE, IO_TYPE_VALUE_MEMORY_IO);
+    require(STORE_RAW_VECTOR, false);
+    require(PARAMETER_USE_CONJUGATE_GRAPH, false);
+    require(HGRAPH_USE_REVERSE_EDGES, false);
+    require("use_d2graph", false);
+
+    // Keep workload-specific tuning independent of the storage layout.
+    options.emplace(PIPNN_PARAMETER_FANOUT, nlohmann::json::array({10, 3}));
+    options.emplace(HGRAPH_BUILD_THREAD_COUNT, 32);
+    options.emplace(RABITQ_USE_FHT, true);
+    options.emplace(HGRAPH_BASE_IO_TYPE, IO_TYPE_VALUE_MEMORY_IO);
+    options.emplace(HGRAPH_GRAPH_IO_TYPE, IO_TYPE_VALUE_MEMORY_IO);
+}
 
 JsonType
 build_default_io_param(const std::string& io_type = IO_TYPE_VALUE_BLOCK_MEMORY_IO) {
@@ -162,27 +196,52 @@ build_default_hgraph_inner_param(const JsonType& external_json) {
 
 JsonType
 HGraph::map_hgraph_param(const JsonType& hgraph_json) {
-    CHECK_ARGUMENT(not hgraph_json.Contains(HGRAPH_MCI_KEY),
+    const auto enabled = [&hgraph_json](const char* key) {
+        if (not hgraph_json.Contains(key)) {
+            return false;
+        }
+        const auto value = hgraph_json[key];
+        CHECK_ARGUMENT(value.IsBool(), fmt::format("{} must be a boolean", key));
+        return value.GetBool();
+    };
+    // Ginger augments fused split only. Never change the layout of an ordinary index.
+    const bool fused = enabled(HGRAPH_RABITQ_FUSED_DATACELL);
+    const bool use_ginger = enabled("use_ginger") and fused;
+    std::optional<JsonType> expanded;
+    if (use_ginger) {
+        apply_ginger_preset(expanded.emplace(hgraph_json));
+    }
+    const auto& options = expanded ? *expanded : hgraph_json;
+    CHECK_ARGUMENT(not options.Contains(HGRAPH_MCI_KEY),
                    "nested hgraph mci parameters are not supported; use flat mci_* parameters");
-    const auto base_quantization_type = hgraph_json.Contains(HGRAPH_BASE_QUANTIZATION_TYPE)
-                                            ? hgraph_json[HGRAPH_BASE_QUANTIZATION_TYPE].GetString()
+    const auto base_quantization_type = options.Contains(HGRAPH_BASE_QUANTIZATION_TYPE)
+                                            ? options[HGRAPH_BASE_QUANTIZATION_TYPE].GetString()
                                             : std::string(QUANTIZATION_TYPE_VALUE_FP32);
     if (base_quantization_type != QUANTIZATION_TYPE_VALUE_TQ) {
-        CHECK_ARGUMENT(not hgraph_json.Contains(INDEX_TQ_CHAIN),
+        CHECK_ARGUMENT(not options.Contains(INDEX_TQ_CHAIN),
                        fmt::format("{} requires {}={}",
                                    INDEX_TQ_CHAIN,
                                    HGRAPH_BASE_QUANTIZATION_TYPE,
                                    QUANTIZATION_TYPE_VALUE_TQ));
-        CHECK_ARGUMENT(not hgraph_json.Contains(INDEX_MRLE_DIM),
+        CHECK_ARGUMENT(not options.Contains(INDEX_MRLE_DIM),
                        fmt::format("{} requires {}={}",
                                    INDEX_MRLE_DIM,
                                    HGRAPH_BASE_QUANTIZATION_TYPE,
                                    QUANTIZATION_TYPE_VALUE_TQ));
     }
-    auto inner_json = build_default_hgraph_inner_param(hgraph_json);
-    for (const auto& [key, ignored] : hgraph_json.GetInnerJson()->items()) {
+    auto inner_json = build_default_hgraph_inner_param(options);
+    for (const auto& [key, ignored] : options.GetInnerJson()->items()) {
         (void)ignored;
-        auto value = hgraph_json[key];
+        if (key == "use_ginger") {
+            // These fields describe the stored layout. Keep them out of the public key set.
+            if (use_ginger) {
+                inner_json[HGRAPH_RABITQ_FUSED_PCA_TYPE_KEY].SetString("ginger");
+                inner_json[HGRAPH_RABITQ_FUSED_GRAPH_STORAGE_KEY].SetString("ginger_csr");
+                inner_json[HGRAPH_RABITQ_FUSED_GRAPH_REORDER_KEY].SetBool(true);
+            }
+            continue;
+        }
+        auto value = options[key];
         if (key == HGRAPH_USE_REORDER) {
             inner_json[USE_REORDER_KEY].SetJson(value);
         } else if (key == HGRAPH_REORDER_SOURCE) {
@@ -197,8 +256,6 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
             inner_json[HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY].SetJson(value);
         } else if (key == HGRAPH_RABITQ_FUSED_DATACELL) {
             inner_json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetJson(value);
-        } else if (key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY) {
-            inner_json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetJson(value);
         } else if (key == USE_ATTRIBUTE_FILTER) {
             inner_json[USE_ATTRIBUTE_FILTER_KEY].SetJson(value);
         } else if (key == HGRAPH_BASE_QUANTIZATION_TYPE) {
@@ -352,7 +409,8 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
             inner_json[PARAMETER_USE_CONJUGATE_GRAPH].SetJson(value);
         } else if (key == HGRAPH_LABEL_REMAP_TYPE) {
             inner_json[LABEL_REMAP_TYPE_KEY].SetJson(value);
-        } else if (key == HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY || key == "merge_strategy" ||
+        } else if (key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY ||
+                   key == HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY || key == "merge_strategy" ||
                    key == "fgim_refinement_iterations" || key == HGRAPH_ADAPTIVE_PRUNING ||
                    key == "adaptive_pruning_adjust_step" ||
                    key == "adaptive_pruning_apply_to_reverse" ||
@@ -378,7 +436,7 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
                                 fmt::format("invalid config param: {}", key));
         }
     }
-    ApplyRaBitQSplitConfig(ParseRaBitQSplitConfig(hgraph_json), inner_json);
+    ApplyRaBitQSplitConfig(ParseRaBitQSplitConfig(options), inner_json);
     return inner_json;
 }
 
@@ -400,6 +458,21 @@ HGraph::CheckAndMappingExternalParam(const JsonType& external_param,
     auto hgraph_parameter = std::make_shared<HGraphParameter>();
     hgraph_parameter->data_type = common_param.data_type_;
     hgraph_parameter->FromJson(inner_json);
+    if (hgraph_parameter->fused_graph_reorder) {
+        CHECK_ARGUMENT(common_param.extra_info_size_ == 0,
+                       "CSR reordering does not support extra information");
+    }
+    if (hgraph_parameter->UsesFusedPca()) {
+        CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                       "use_ginger requires L2");
+        CHECK_ARGUMENT(common_param.dim_ > 1, "use_ginger requires dim >= 2");
+        // Split storage normalizes reorder_source to base. Reject conflicting user input.
+        if (external_param.Contains(HGRAPH_REORDER_SOURCE)) {
+            const auto& source = external_param[HGRAPH_REORDER_SOURCE];
+            CHECK_ARGUMENT(source.IsString() and source.GetString() == HGRAPH_REORDER_SOURCE_BASE,
+                           "fused PCA requires reorder_source=base");
+        }
+    }
     if (hgraph_parameter->rabitq_fused_datacell) {
         CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
             common_param.metric_ == MetricType::METRIC_TYPE_L2SQR or

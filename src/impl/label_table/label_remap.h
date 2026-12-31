@@ -25,6 +25,7 @@
  * - Batch traversal operations
  */
 
+#include <limits>
 #include <memory>
 
 #include "common.h"
@@ -63,6 +64,15 @@ public:
      */
     void
     Reset();
+
+    // Opt in for a known label domain [0, count). Identity prefixes need no array.
+    // Labels outside the domain use the original hash table, including negative labels.
+    void
+    ResetCompact(uint64_t count);
+
+    // Called under the owning table's storage lock before changing any forward labels.
+    void
+    PrepareRelabel(LabelType old_label, LabelType new_label);
 
     /**
      * @brief Reserve capacity for the hash table
@@ -120,16 +130,9 @@ public:
     bool
     Find(LabelType label, InnerIdType& inner_id) const;
 
-    /**
-     * @brief Get the estimated memory usage of the hash table
-     * @return Estimated memory usage in bytes
-     * @note This includes hash table overhead (buckets, pointers, load factor)
-     *       The estimate uses a multiplier to account for container overhead
-     */
-    uint64_t
-    GetMemoryUsage() const {
-        return Size() * (sizeof(LabelType) + sizeof(InnerIdType)) * 2;
-    }
+    // Allocated dense entries and hash buckets, including retained capacity.
+    [[nodiscard]] uint64_t
+    GetMemoryUsage() const;
 
     /**
      * @brief Iterate over all label-ID pairs
@@ -140,6 +143,14 @@ public:
     template <typename Func>
     void
     ForEach(Func&& func) const {
+        const auto end = ids_.empty() ? compact_size_ : ids_.size();
+        for (uint64_t i = 0; i < end; ++i) {
+            const auto label = static_cast<LabelType>(i);
+            const auto inner_id = ids_.empty() ? static_cast<InnerIdType>(i) : ids_[i];
+            if (inner_id != kMissing) {
+                func(label, inner_id);
+            }
+        }
         if (pg_map_ != nullptr) {
             for (const auto& [label, inner_id] : *pg_map_) {
                 func(label, inner_id);
@@ -161,10 +172,29 @@ public:
     }
 
 private:
+    static constexpr InnerIdType kMissing = std::numeric_limits<InnerIdType>::max();
+
+    [[nodiscard]] bool
+    InDomain(LabelType label) const {
+        return static_cast<uint64_t>(label) < compact_limit_;
+    }
+
+    void
+    Materialize();
+
+    void
+    InsertCompact(InnerIdType label, InnerIdType inner_id, bool overwrite);
+
     Allocator* allocator_;                                             ///< Memory allocator pointer
     LabelRemapType remap_type_;                                        ///< Current hash table type
     std::unique_ptr<UnorderedMap<LabelType, InnerIdType>> robin_map_;  ///< ROBIN hash table
     std::unique_ptr<PGUnorderedMap<LabelType, InnerIdType>> pg_map_;   ///< PG hash table
+    // Empty ids_ represents exactly [0, compact_size_) mapped to itself.
+    // Otherwise kMissing distinguishes unoccupied slots from valid physical ID 0.
+    Vector<InnerIdType> ids_;
+    uint64_t compact_limit_{0};
+    uint64_t compact_size_{0};
+    uint64_t non_identity_{0};
 };
 
 }  // namespace vsag

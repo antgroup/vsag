@@ -66,6 +66,12 @@ public:
         }
     }
 
+    // Set once before publishing the pool. Retain no reference to its owner.
+    void
+    TrackMemoryGrowth(const std::shared_ptr<std::atomic<bool>>& changed) {
+        memory_changed_ = changed;
+    }
+
     std::shared_ptr<T>
     TakeOne() {
         thread_local static uint64_t prefer_pool_id_{
@@ -77,6 +83,9 @@ public:
                 if (pool_[pool_id]->empty()) {
                     sub_pool_mutexes_[pool_id].unlock();
                     auto obj = this->constructor_();
+                    if (memory_changed_) {
+                        memory_changed_->store(true, std::memory_order_release);
+                    }
                     obj->source_pool_id_ = pool_id;
                     return obj;
                 }
@@ -119,6 +128,7 @@ private:
     uint64_t init_size_{0};
 
     std::atomic<int64_t> memory_usage_{0};
+    std::shared_ptr<std::atomic<bool>> memory_changed_;
 
     ConstructFuncType constructor_{nullptr};
     Allocator* allocator_{nullptr};

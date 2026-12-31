@@ -1184,6 +1184,59 @@ TEST_CASE("RaBitQ FP32 four-bit centered SIMD Batch4 Compute Codes", "[ut][simd]
     }
 }
 
+TEST_CASE("RaBitQ AVX512 4+4 decodes unaligned filters and supplements in opposite bit orders",
+          "[ut][simd][rabitq_four_bit]") {
+    if (not SimdStatus::SupportAVX512()) {
+        return;
+    }
+    for (uint64_t dim : {64UL, 127UL, 128UL, 129UL, 768UL, 960UL, 1024UL}) {
+        CAPTURE(dim);
+        const uint64_t plane_bytes = (dim + 7) / 8;
+        const uint64_t code_size = 4 * plane_bytes;
+        std::vector<float> values(dim + 1);
+        auto* query = values.data() + 1;
+        for (uint64_t d = 0; d < dim; ++d) {
+            // Dyadic inputs keep the scalar and vector sums exactly representable.
+            query[d] = static_cast<float>(static_cast<int>(d % 31) - 15) / 32.0F;
+        }
+
+        std::vector<uint8_t> storage(4 * (code_size + 2) - 1);
+        const uint8_t* filters[4];
+        float expected[4]{};
+        for (uint64_t lane = 0; lane < 4; ++lane) {
+            CAPTURE(lane);
+            auto* filter = storage.data() + 1 + lane * (code_size + 2);
+            filters[lane] = filter;
+            std::vector<uint8_t> bytes(code_size + 1);
+            auto* supplement = bytes.data() + 1;
+            float expected_supplement = 0.0F;
+            for (uint64_t d = 0; d < dim; ++d) {
+                // Change the permutation of all 16 weights in each SIMD group and batch lane.
+                const auto value = (5 * d + d / 16 + 7 * lane) & 15U;
+                expected[lane] += query[d] * (static_cast<float>(value) - 7.5F);
+                expected_supplement += query[d] * static_cast<float>(value);
+                for (uint64_t bit = 0; bit < 4; ++bit) {
+                    const auto mask = static_cast<uint8_t>(((value >> bit) & 1U) << (d & 7));
+                    filter[(3 - bit) * plane_bytes + (d >> 3)] |= mask;
+                    supplement[bit * plane_bytes + (d >> 3)] |= mask;
+                }
+            }
+            REQUIRE(avx512::RaBitQFloatFourBitCenteredIP(query, filter, dim) == expected[lane]);
+            REQUIRE(avx512::RaBitQFloatSupplementCodeIP(query, supplement, dim, 4) ==
+                    expected_supplement);
+        }
+        float guarded[6] = {12345.0F, 0.0F, 0.0F, 0.0F, 0.0F, -12345.0F};
+        avx512::RaBitQFloatFourBitCenteredIPBatch4(
+            query, filters[0], filters[1], filters[2], filters[3], dim, guarded + 1);
+        REQUIRE(guarded[0] == 12345.0F);
+        REQUIRE(guarded[5] == -12345.0F);
+        for (uint64_t lane = 0; lane < 4; ++lane) {
+            CAPTURE(lane);
+            REQUIRE(guarded[lane + 1] == expected[lane]);
+        }
+    }
+}
+
 TEST_CASE("RaBitQ FP32 multi-bit lookup SIMD Batch4 Compute Codes", "[ut][simd]") {
     constexpr float kLookupTolerance = 1e-3F;
     const std::vector<uint64_t> dims = {0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 960};

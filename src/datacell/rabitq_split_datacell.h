@@ -2334,6 +2334,18 @@ public:
         return SupplementIOTmpl::InMemory;
     }
 
+    uint8_t*
+    MutableMemorySupplement(InnerIdType rows) override {
+        if constexpr (std::is_same_v<SupplementIOTmpl, MemoryIO>) {
+            if (supplement_layout_->GetIOSize() >= uint64_t{rows} * supplement_code_size_) {
+                // MemoryIO owns a writable heap region. Only expose it under
+                // the fused cell's exclusive lock with resize excluded.
+                return const_cast<uint8_t*>(supplement_layout_->TryGetContiguousData());
+            }
+        }
+        return nullptr;
+    }
+
     [[nodiscard]] uint32_t
     FusedFilterBits() const override {
         return bottom_quantizer().FilterBits();
@@ -2665,7 +2677,7 @@ public:
             RaBitQFusedCodeView views[4];
             const uint8_t* codes[4]{};
             for (InnerIdType j = 0; j < n; ++j) {
-                views[j] = this->get_fused_code_view(ids[i + j]);
+                views[j] = this->get_fused_code_view(ids[i + j], ctx);
                 CHECK_ARGUMENT(views[j].cluster_id < K_FUSED_CLUSTER_COUNT,
                                "failed to compute fused RaBitQ distance");
                 codes[j] = views[j].supplement_code;
@@ -3736,10 +3748,9 @@ private:
     }
 
     [[nodiscard]] RaBitQFusedCodeView
-    get_fused_code_view(InnerIdType id, bool full = true) const {
+    get_fused_code_view(InnerIdType id, const QueryContext* ctx = nullptr) const {
         RaBitQFusedCodeView view;
-        if (!(full ? fused_code_storage_->GetFusedCodeView(id, view)
-                   : fused_code_storage_->GetFusedFilterView(id, view))) {
+        if (not fused_code_storage_->GetFusedCodeView(id, view, ctx)) {
             throw VsagException(
                 ErrorType::INTERNAL_ERROR, "failed to read fused RaBitQ code for id ", id);
         }
@@ -3938,7 +3949,7 @@ private:
                 const auto block_count = end - block;
                 uint32_t needed_clusters = 0;
                 for (InnerIdType i = 0; i < block_count; ++i) {
-                    views[i] = this->get_fused_code_view(ids[block + i]);
+                    views[i] = this->get_fused_code_view(ids[block + i], ctx);
                     CHECK_ARGUMENT(views[i].cluster_id < K_FUSED_CLUSTER_COUNT,
                                    "failed to compute fused RaBitQ distance");
                     needed_clusters |= 1U << views[i].cluster_id;
@@ -3993,7 +4004,7 @@ private:
             if (i + prefetch_stride_code_ < id_count) {
                 fused_code_storage_->PrefetchFusedCodes(ids[i + prefetch_stride_code_], true);
             }
-            const auto view = this->get_fused_code_view(ids[i]);
+            const auto view = this->get_fused_code_view(ids[i], ctx);
             CHECK_ARGUMENT(this->ComputeFusedFull(computer,
                                                   view.cluster_id,
                                                   view.one_bit_code,
@@ -4029,7 +4040,7 @@ private:
             for (uint64_t i = 0; i < count; ++i) {
                 batch_ids[i] = ids[positions[begin + i]];
             }
-            fused_code_storage_->ReadSupplements(batch_ids.data(), count, supplements.data);
+            fused_code_storage_->ReadSupplements(batch_ids.data(), count, supplements.data, ctx);
             for (uint64_t i = 0; i < count; ++i) {
                 const auto view = scoring_filter(batch_ids[i]);
                 CHECK_ARGUMENT(ComputeFusedFull(computer,
@@ -4168,7 +4179,7 @@ private:
         const bool exact_filter_ip_hint =
             not IsLegacyHnswFusedCodec() and this->bottom_quantizer().FilterBits() >= 2;
         for (InnerIdType i = 0; i < id_count; ++i) {
-            const auto view = this->get_fused_code_view(ids[i]);
+            const auto view = this->get_fused_code_view(ids[i], ctx);
             const float filter_ip = filter_inner_products == nullptr
                                         ? std::numeric_limits<float>::quiet_NaN()
                                         : filter_inner_products[i];

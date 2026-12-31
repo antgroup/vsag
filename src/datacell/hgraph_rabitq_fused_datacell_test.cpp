@@ -14,6 +14,7 @@
 
 #include "hgraph_rabitq_fused_datacell.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <limits>
@@ -23,6 +24,7 @@
 
 #include "impl/allocator/safe_allocator.h"
 #include "io/memory_io/memory_io_parameter.h"
+#include "query_context.h"
 #include "simd/rabitq_lane.h"
 #include "storage/serialization_template_test.h"
 #include "unittest.h"
@@ -78,6 +80,156 @@ public:
 };
 }  // namespace
 
+TEST_CASE("Ginger PCA preserves empty cells and rejects invalid axes and dimensions",
+          "[ut][ginger_pca][HGraphRaBitQFusedDataCell]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 512;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common.data_type_ = DataTypes::DATA_TYPE_FLOAT;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    param->max_degree_ = 32;
+    param->init_max_capacity_ = 2;
+    const uint64_t requested = GENERATE(0, 31);
+    const auto make = [&] {
+        return std::make_shared<HGraphRaBitQFusedDataCell>(param,
+                                                           272,
+                                                           FaultingSupplement::STRIDE,
+                                                           common,
+                                                           std::make_shared<FaultingSupplement>(),
+                                                           false,
+                                                           requested,
+                                                           0,
+                                                           true);
+    };
+    auto graph = make();
+    auto serialize = [&] {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        graph->Serialize(writer);
+        CHECK(graph->CalcSerializeSize() == stream.str().size());
+        return stream.str();
+    };
+    auto load = [&](const std::string& wire) {
+        auto copy = make();
+        std::stringstream stream(wire);
+        IOStreamReader reader(stream);
+        copy->Deserialize(reader);
+        return copy;
+    };
+    const auto empty = serialize();
+    graph = load(empty);
+    CHECK(graph->PcaCodec() == nullptr);
+    CHECK(graph->PcaDim() == requested);
+    const auto estimate = graph->EstimatedRecordSize();
+    const auto model_estimate = graph->EstimatedPcaModelBytes();
+    std::vector<float> rows(2 * common.dim_, 0.0F);
+    rows[0] = 1;
+    graph->TrainPca(rows.data(), 2);
+    CHECK(graph->RecordSize() <= estimate);
+    CHECK(graph->PcaModelBytes() <= model_estimate);
+    const auto valid = serialize();
+    const auto dim = requested == 0 ? 112 : requested;
+    REQUIRE(load(valid)->PcaDim() == dim);
+    // GraphInterface header, payload version, dimension, then packed axes.
+    const auto offset = 3 * sizeof(uint32_t) + sizeof(uint32_t);
+    uint64_t actual = 0;
+    std::memcpy(&actual, valid.data() + offset, sizeof(actual));
+    REQUIRE(actual == dim);
+    auto invalid = valid;
+    const uint64_t wrong = dim + 1;
+    std::memcpy(invalid.data() + offset, &wrong, sizeof(wrong));
+    CHECK_THROWS(load(invalid));
+    invalid = valid;
+    const float bad_scale = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(
+        invalid.data() + offset + sizeof(actual) + sizeof(float), &bad_scale, sizeof(float));
+    CHECK_THROWS(load(invalid));
+    CHECK_THROWS(load(valid.substr(0, offset + sizeof(actual) + 4)));
+}
+
+TEST_CASE("Ginger PCA separates navigation blocks and preserves interleaved records",
+          "[ut][ginger_pca][HGraphRaBitQFusedDataCell]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 512;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common.data_type_ = DataTypes::DATA_TYPE_FLOAT;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    param->max_degree_ = 8;
+    param->init_max_capacity_ = 3;
+    const bool lane_packed = GENERATE(false, true);
+    auto cold = std::make_shared<FaultingSupplement>();
+    HGraphRaBitQFusedDataCell graph(
+        param, 208, cold->STRIDE, common, cold, lane_packed, 31, 0, true);
+    std::vector<float> rows(2 * common.dim_, 0.0F);
+    rows[0] = 1;
+    rows[common.dim_ + 1] = 2;
+    graph.TrainPca(rows.data(), 2);
+    const auto primary = graph.PrimaryRecordSize();
+    const auto stride = graph.RecordSize();
+    REQUIRE(stride == primary + 64);
+    REQUIRE(graph.PcaCode(1) == graph.PcaCode(0) + 64);
+    REQUIRE(graph.GetNodeRecord(1) == graph.GetNodeRecord(0) + primary);
+
+    std::vector<uint8_t> filter(208, 0x5a);
+    std::vector<uint8_t> extra(cold->STRIDE, 0xa5);
+    for (InnerIdType i = 0; i < 2; ++i) {
+        graph.SetNodeCodes(
+            i, 100 + i, i, filter.data(), extra.data(), false, rows.data() + i * common.dim_);
+        graph.InsertNeighborsById(i, Vector<InnerIdType>(common.allocator_.get()));
+    }
+    const auto save = [](auto& cell) {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        cell.Serialize(writer);
+        CHECK(cell.CalcSerializeSize() == stream.str().size());
+        return stream.str();
+    };
+    auto wire = save(graph);
+    const auto first = wire.size() - cold->bytes.size() - sizeof(uint64_t) - 3 * stride;
+    for (InnerIdType i = 0; i < 2; ++i) {
+        const auto* record = wire.data() + first + i * stride;
+        CHECK(std::memcmp(record + primary, graph.PcaCode(i), 64) == 0);
+        CHECK(std::memcmp(record + graph.OneBitOffset(), filter.data(), filter.size()) == 0);
+    }
+    // Padding in the last unpublished row must survive deserialization, too.
+    wire[first + 3 * stride - 1] = 0x31;
+    std::stringstream input(wire);
+    IOStreamReader reader(input);
+    graph.Deserialize(reader);
+    CHECK(save(graph) == wire);
+
+    const auto* code = graph.PcaCode(0);
+    const auto* record = graph.GetNodeRecord(0);
+    constexpr InnerIdType last = 32768;
+    graph.Resize(last + 1);
+    REQUIRE(graph.PcaCode(0) == code);
+    REQUIRE(graph.GetNodeRecord(0) == record);
+    graph.SetNodeCodes(last, 200, 0, filter.data(), extra.data(), false, rows.data());
+    CHECK(std::memcmp(graph.PcaCode(last), code, 64) == 0);
+    cold->fail_write = true;
+    REQUIRE_THROWS(graph.SetNodeCodes(
+        0, 300, 1, filter.data(), extra.data(), true, rows.data() + common.dim_));
+    CHECK(std::memcmp(graph.PcaCode(last), code, 64) == 0);
+    CHECK(graph.GetLabel(record) == 100);
+}
+
+TEST_CASE("Fused supplement IO carries sub-millisecond reads across batches",
+          "[ut][external_supplement][HGraphRaBitQFusedDataCell]") {
+    SearchMetrics metrics;
+    metrics.base.AddFusedSupplementRead(3, 700000);
+    CHECK(metrics.base.io_time_ms.load() == 0);
+    metrics.base.AddFusedSupplementRead(2, 600000);
+    CHECK(metrics.base.io_time_ms.load() == 1);
+    metrics.base.AddFusedSupplementRead(1, 2700000);
+    auto snapshot = std::move(metrics).Snapshot();
+    CHECK(snapshot.io_cnt == 6);
+    CHECK(snapshot.io_time_ms == 4);
+}
+
 TEST_CASE("External fused records keep published bytes across a partial supplement write",
           "[ut][external_supplement][HGraphRaBitQFusedDataCell]") {
     IndexCommonParam common;
@@ -104,6 +256,21 @@ TEST_CASE("External fused records keep published bytes across a partial suppleme
     REQUIRE(saved.cluster_id == 3);
     REQUIRE(std::memcmp(saved.one_bit_code, filter.data(), filter.size()) == 0);
     REQUIRE(std::memcmp(saved.supplement_code, old.data(), old.size()) == 0);
+
+    // Row 1 is restored from the in-memory backup, only the surrounding rows use the backend.
+    SearchStatistics stats;
+    QueryContext ctx{.stats = &stats};
+    const InnerIdType ids[] = {0, 1, 2};
+    std::vector<uint8_t> rows(3 * cold->STRIDE);
+    const auto before = cold->reads;
+    graph.ReadSupplements(ids, 3, rows.data(), &ctx);
+    CHECK(stats.io_cnt.load() == 2);
+    CHECK(cold->reads == before + 2);
+    CHECK(std::memcmp(rows.data() + cold->STRIDE, old.data(), old.size()) == 0);
+    graph.ReadSupplements(ids + 1, 1, rows.data(), &ctx);
+    CHECK(stats.io_cnt.load() == 2);
+    CHECK(cold->reads == before + 2);
+
     auto other = std::make_shared<FaultingSupplement>();
     HGraphRaBitQFusedDataCell restored(param, 376, other->STRIDE, common, other);
     test_serializion(graph, restored);
@@ -148,6 +315,14 @@ TEST_CASE("External fused adjacency uses every configured neighbor slot",
     REQUIRE(view.cluster_id == 7);
     REQUIRE(std::memcmp(view.one_bit_code, filter.data(), filter.size()) == 0);
     REQUIRE(std::memcmp(view.supplement_code, supplement.data(), supplement.size()) == 0);
+
+    REQUIRE(restored.GetNeighborView(degree, nullptr).second == degree);
+    // Simulate a damaged inline count after loading a valid record.
+    const uint32_t corrupt_count = degree + 1;
+    auto* record = const_cast<uint8_t*>(restored.GetNodeRecord(degree));
+    std::memcpy(record, &corrupt_count, sizeof(corrupt_count));
+    CHECK_THROWS(restored.GetNeighborView(degree, nullptr));
+    CHECK_THROWS(restored.GetNodeView(degree));
 }
 
 TEST_CASE("External fused code visits read only the requested supplement batches",
@@ -274,9 +449,11 @@ TEST_CASE("HGraph RaBitQ fused node layout and serialization", "[ut][HGraphRaBit
     graph->InsertNeighborsById(1, empty_neighbors);
     graph->InsertNeighborsById(2, empty_neighbors);
     graph->InsertNeighborsById(3, empty_neighbors);
-    REQUIRE(graph->GetNeighborData(graph->GetNodeRecord(0))[0] == 1);
-    REQUIRE(graph->GetNeighborData(graph->GetNodeRecord(0))[1] == 2);
-    REQUIRE(graph->GetNeighborData(graph->GetNodeRecord(0))[2] == 3);
+    const auto [row, count] = graph->GetNeighborView(0, nullptr);
+    REQUIRE(count == neighbors.size());
+    CHECK(row == graph->GetNeighborData(graph->GetNodeRecord(0)));
+    CHECK(std::equal(neighbors.begin(), neighbors.end(), row));
+    CHECK(graph->GetNeighborView(1, nullptr).second == 0);
 
     const auto* record = graph->GetNodeRecord(0);
     REQUIRE(graph->GetLabel(record) == 42);

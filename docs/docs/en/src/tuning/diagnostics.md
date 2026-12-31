@@ -285,6 +285,8 @@ Every search result `Dataset` carries per-query execution counters for productio
 | `rabitq_filter_count` / `rabitq_full_count` | `uint32_t` | RaBitQ lower-bound filter evaluations and full-code evaluations (plus `rabitq_*_fallback_full_count`). |
 | `early_stop_count` (HGraph extension) | `uint32_t` | Queries ended early by HGraph [distance-based early termination](../indexes/hgraph.md#distance-based-early-termination); omitted when the rule did not run. |
 
+For fused HGraph with an external supplement, `io_cnt` counts supplement rows successfully read from the disk backend. One batch can fetch many rows. Memory reads contribute zero. `io_time_ms` accumulates the read durations within the query before rounding down to whole milliseconds. To measure physical device operations, use storage telemetry.
+
 ```cpp
 #include <vsag/vsag.h>
 #include <iostream>

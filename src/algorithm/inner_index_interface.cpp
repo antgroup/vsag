@@ -918,18 +918,21 @@ DatasetPtr
 InnerIndexInterface::ExportIDs() const {
     std::shared_lock lock(this->label_lookup_mutex_);
     DatasetPtr result = Dataset::Make();
-    auto num_element = this->label_table_->GetTotalCount();
+    const auto count = this->label_table_->GetTotalCount();
     auto release_labels = [this](LabelType* ptr) { allocator_->Deallocate(ptr); };
     std::unique_ptr<LabelType, decltype(release_labels)> labels(
-        static_cast<LabelType*>(allocator_->Allocate(sizeof(LabelType) * num_element)),
+        count > 0 ? static_cast<LabelType*>(allocator_->Allocate(sizeof(LabelType) * count))
+                  : nullptr,
         release_labels);
-    this->label_table_->CopyAllLabels(labels.get(), num_element);
+    const auto live = this->label_table_->CopyActiveLabels(labels.get(), count);
     // Complete potentially throwing metadata setup before sharing ownership of the IDs.
-    result->NumElements(num_element)->Dim(1)->Owner(true, allocator_);
-    result->Ids(labels.get());
-    // Ownership has already been transferred to the dataset.
-    // NOLINTNEXTLINE(bugprone-unused-return-value)
-    static_cast<void>(labels.release());
+    result->NumElements(live)->Dim(1)->Owner(true, allocator_);
+    if (live > 0) {
+        result->Ids(labels.get());
+        // Ownership has already been transferred to the dataset.
+        // NOLINTNEXTLINE(bugprone-unused-return-value)
+        static_cast<void>(labels.release());
+    }
     return result;
 }
 

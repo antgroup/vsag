@@ -115,7 +115,7 @@ Dense indexes ([HGraph](../indexes/hgraph.md), [IVF](../indexes/ivf.md), [LazyHG
 | `use_reorder` | bool | `false` | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `sindi_v2`, `sindi` | Maintain a higher-precision store to rescore top coarse candidates. |
 | `precise_quantization_type` | string | `"fp32"` | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid` | Rerank codec when `use_reorder: true` (`"fp32"`, `"fp16"`, `"bf16"`, or `"rabitq"` for `x+y` split). |
 | `store_raw_vector` | bool | `false` | `hgraph`, `pyramid`, `brute_force` | Retain unquantized raw vectors (or cosine norms on BruteForce) for `GetRawVectorByIds`. |
-| `train_sample_count` | int | `65536` | `hgraph`, `ivf` | Vectors sampled for quantizer and centroid training (`>= 512` when set explicitly). |
+| `train_sample_count` | int | `65536` | `hgraph`, `ivf` | Vectors sampled for quantizer and centroid training (`>= 512` when set explicitly). [Ginger PCA](../quantization/rabitq_split.md#pca-navigation) uses the entire HGraph training input. |
 | `use_attribute_filter` | bool | `false` | `hgraph`, `ivf`, `brute_force` | Build attribute inverted lists for structured predicates; see [Filtering and Hybrid Search](../advanced/filtered_search.md). |
 
 ### Quantizer tuning keys
@@ -424,6 +424,7 @@ Tier 3 options (`"x-vsag-tier": 3` in `docs/schemas/index-build.schema.json` and
 | Legacy SINDI (`"sindi"`) | `[Legacy]` | `docs/schemas/sindi.schema.json` (`"deprecated": true`) | [SINDI (Legacy)](../indexes/sindi.md) — use [SINDI_V2](../indexes/sindi_v2.md) for all new sparse indexes. |
 | PiPNN batch graph builder | `[Experimental]` | `graph_type: "pipnn"`, `pipnn_*` (`hgraph`, `pyramid`) | [HGraph Tier 3](../indexes/hgraph.md#pipnn-batch-graph-construction), [Pyramid Tier 3](../indexes/pyramid.md#pipnn-batch-and-incremental-construction). |
 | Adaptive L2 neighbor pruning | `[Experimental]` | `adaptive_pruning*` (`hgraph`, `pyramid`) | [Adaptive Neighbor Pruning](../indexes/adaptive_pruning.md). |
+| HGraph Ginger preset | `[Experimental]` | `rabitq_fused_datacell`, `use_ginger` | [Enable TQ4 PCA, in-memory 4+4 and compressed CSR on fused split](../quantization/rabitq_split.md#pca-navigation). |
 | Fused RaBitQ & MCI routing | `[Experimental]` | `rabitq_fused_*`, `use_mci`, `mci_*`, `use_hybrid_traversal`, `use_pathseer` | [HGraph MCI Companion](../indexes/hgraph_mci_companion.md), [RaBitQ x+y Split Tier 3](../quantization/rabitq_split.md#experimental-and-legacy-variants-tier-3). |
 | Conjugate graph enhancement | `[Experimental]` | `use_conjugate_graph`, `use_conjugate_graph_search` (`hgraph`) | [Graph Enhancement](../indexes/enhance_graph.md). |
 | Local scalar quantizers & SQ4 | `[Experimental]` | `sq8_local`, `sq4_local`, `sq4` | [Scalar Quantization Tier 3](../quantization/sq.md#experimental-and-legacy-variants-tier-3). |

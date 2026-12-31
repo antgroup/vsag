@@ -24,6 +24,7 @@
 #include <numeric>
 
 #include "hgraph_parameter.h"
+#include "impl/allocator/default_allocator.h"
 #include "impl/logger/capturing_logger_test.h"
 #include "json_wrapper.h"
 #include "unittest.h"
@@ -131,6 +132,50 @@ require_rejected(const tl::expected<T, Error>& result, const std::string& reason
 }
 
 }  // namespace
+
+TEST_CASE("HGraph repeated KNN parameters keep thresholds and statistics local to the query",
+          "[ut][HGraph][distance_early_stop][deferred_statistics]") {
+    auto index = build_line_index(8);
+    const auto query = origin_query();
+    auto params = JsonType::Parse(search_params(32, kTightAlpha));
+    params["threshold"].SetInt(2);
+    auto text = params.Dump();
+    auto first = knn_search(index, query, 2, text);
+    REQUIRE(labels(first) == std::vector<int64_t>{100});
+    REQUIRE(labels(knn_search(index, query, 2, text)) == labels(first));
+
+    // SearchWithRequest has its own threshold, independent of the JSON in KnnSearch.
+    // Retain one result past index destruction with storage owned by this test.
+    DefaultAllocator result_allocator;
+    SearchRequest request;
+    request.search_allocator_ = &result_allocator;
+    request.query_ = query;
+    request.topk_ = 2;
+    request.params_str_ = text;
+    const auto full = index->SearchWithRequest(request);
+    REQUIRE(full.has_value());
+    REQUIRE(labels(full.value()) == std::vector<int64_t>{100, 101});
+
+    params["threshold"].SetInt(0);
+    text = params.Dump();
+    const auto empty = knn_search(index, query, 2, text);
+    REQUIRE(empty->GetDim() == 0);
+    params["threshold"].SetString("invalid");
+    require_rejected(index->KnnSearch(query, 2, params.Dump()),
+                     "search threshold must be a number");
+    REQUIRE(knn_search(index, query, 2, text)->GetDim() == 0);
+    REQUIRE(labels(knn_search(index, query, 2, request.params_str_)) == labels(first));
+    REQUIRE(labels(knn_search(index, query, 2, std::string(5000, ' ') + request.params_str_)) ==
+            labels(first));
+
+    REQUIRE_FALSE(first->GetSearchMetrics().has_value());
+    REQUIRE(stat(first, "early_stop_count") == "1");
+    const auto expected = first->GetStatistics();
+    first.reset();  // Its result arrays use the index allocator.
+    index.reset();
+    REQUIRE(stat(empty, "early_stop_count") == "1");
+    REQUIRE(full.value()->GetStatistics() == expected);
+}
 
 TEST_CASE("HGraph distance early stop ends a search and keeps the nearest results",
           "[ut][HGraph][distance_early_stop]") {

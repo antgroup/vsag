@@ -56,6 +56,12 @@ public:
     void
     Train(const float* data, uint64_t count) override;
 
+    /// Fit centered covariance, then project raw vectors as Ginger does. In automatic
+    /// mode return zero without replacing the current model when reduction is skipped.
+    /// Fixed mode always uses the output dimension supplied to the constructor.
+    [[nodiscard]] uint64_t
+    TrainGinger(const float* data, uint64_t count, bool automatic);
+
     void
     TrainRows(const TrainingRows& rows);
 
@@ -92,6 +98,18 @@ public:
     }
 
 public:
+    /// Rows are the principal axes in decreasing order of variance.
+    [[nodiscard]] const float*
+    GetPCAMatrix() const {
+        return pca_matrix_.data();
+    }
+
+    /// Offset subtracted by Transform. Ginger models store a zero offset.
+    [[nodiscard]] const float*
+    GetMean() const {
+        return mean_.data();
+    }
+
     void
     CopyPCAMatrix(float* out_pca_matrix) const;
 
@@ -119,6 +137,7 @@ public:
     CentralizeData(const float* original_data, float* centralized_data) const;
 
 private:
+    const int64_t configured_output_dim_;
     Vector<float> pca_matrix_;  // [input_dim_ * output_dim_]
     Vector<float> mean_;        // [input_dim_ * 1]
 };

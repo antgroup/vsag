@@ -281,6 +281,8 @@ int ExplainSingleQuery(const vsag::IndexPtr& index, const vsag::DatasetPtr& sing
 | `rabitq_filter_count` / `rabitq_full_count` | `uint32_t` | RaBitQ 下界粗筛次数与完整编码距离计算次数（另有 `rabitq_*_fallback_full_count`）。 |
 | `early_stop_count`（HGraph 扩展） | `uint32_t` | HGraph [基于距离比的早停](../indexes/hgraph.md#基于距离比的早停)实际提前终止的搜索次数；规则未运行时不输出该字段。 |
 
+HGraph 融合索引使用外置补充码时，`io_cnt` 按从磁盘后端成功读取的补充码行数计数。一次批量读取可以包含多行，内存读取计为零。`io_time_ms` 在一次查询内累加各批读取耗时，最后向下取整到毫秒。物理设备请求次数需通过存储监控获取。
+
 ```cpp
 #include <vsag/vsag.h>
 #include <iostream>

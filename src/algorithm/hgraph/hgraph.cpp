@@ -213,7 +213,10 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
             split_codes->SupplementCodeSize(),
             common_param,
             hgraph_param->external_fused_supplement ? split_codes : nullptr,
-            split_codes->FusedFilterBits() == 3 and split_codes->FusedSupplementBits() == 5);
+            split_codes->FusedFilterBits() == 3 and split_codes->FusedSupplementBits() == 5,
+            hgraph_param->rabitq_fused_pca_dim,
+            hgraph_param->fused_ginger_csr ? hgraph_param->fused_csr_buffer_size : 0,
+            hgraph_param->fused_pca_ginger);
         split_codes->AttachFusedCodeStorage(rabitq_fused_datacell_.get());
         this->bottom_graph_ = rabitq_fused_datacell_;
     } else {
@@ -291,6 +294,8 @@ HGraph::Tune(const std::string& parameters, bool disable_future_tuning) {
     // construct param obj
     auto hgraph_parameter = std::make_shared<HGraphParameter>();
     hgraph_parameter->FromJson(inner_json);
+    CHECK_ARGUMENT(not hgraph_parameter->fused_pca_ginger,
+                   "use_ginger can only be enabled at index creation");
     auto inner_parameter = std::make_shared<InnerIndexParameter>();
     inner_parameter->FromJson(inner_json);
 
@@ -541,8 +546,23 @@ HGraph::EstimateMemory(uint64_t num_elements) const {
     };
 
     if (this->rabitq_fused_datacell_ != nullptr) {
-        const auto fused_memory = this->rabitq_fused_datacell_->RecordSize() * element_count;
-        estimate_memory += block_memory_ceil(fused_memory, block_size);
+        const auto stride = rabitq_fused_datacell_->EstimatedRecordSize();
+        const auto primary = rabitq_fused_datacell_->PrimaryRecordSize();
+        if (stride > primary) {
+            // The primary records and dense navigation codes grow independently.
+            estimate_memory += AlignedBlockLayout::EstimateBlockBytes(primary, element_count);
+            estimate_memory +=
+                AlignedBlockLayout::EstimateBlockBytes(stride - primary, element_count);
+        } else {
+            estimate_memory += block_memory_ceil(stride * element_count, block_size);
+        }
+        estimate_memory += rabitq_fused_datacell_->EstimatedPcaModelBytes();
+        if (rabitq_fused_datacell_->UsesGingerCsr()) {
+            // Conservative upper bound before graph construction. Actual usage depends on gaps.
+            const auto degree = static_cast<uint64_t>(bottom_graph_->MaximumDegree());
+            estimate_memory +=
+                (element_count + 1) * sizeof(uint64_t) + element_count * (10 + 5 * degree);
+        }
         if (rabitq_fused_datacell_->HasMemorySupplement()) {
             estimate_memory += block_memory_ceil(
                 element_count * rabitq_fused_datacell_->FusedSupplementCodeSize(), block_size);
@@ -921,24 +941,140 @@ HGraph::GetFloat32VectorByInnerId(InnerIdType inner_id, float* data) const {
 }
 
 void
+HGraph::reorder_fused_csr() {
+    const auto n = total_count_.load();
+    if (not rabitq_fused_datacell_ or not rabitq_fused_datacell_->UsesGingerCsr() or
+        fused_csr_reordered_ or n < 2 or
+        not std::static_pointer_cast<HGraphParameter>(create_param_ptr_)->fused_graph_reorder) {
+        return;
+    }
+    // Only rows owned exclusively by this layout may change physical IDs.
+    // Reject auxiliary stores and incomplete updates before touching live data.
+    const bool standalone =
+        not support_duplicate_ and not code_slot_map_ and not support_force_remove_ and
+        not use_conjugate_graph_ and not extra_infos_ and not has_attribute_ and
+        not use_attribute_filter_ and not create_new_raw_vector_ and not has_precise_reorder() and
+        not mci_cliques_ and not pipnn_add_ and not cluster_vector_node_locks_;
+    CHECK_ARGUMENT(standalone,
+                   "CSR reordering requires standalone fused storage without auxiliary rows");
+    const bool complete = pending_code_writes_.empty() and entry_point_id_ < n and
+                          label_table_->label_table_.size() >= n and
+                          basic_flatten_codes_->TotalCount() == n and
+                          rabitq_fused_datacell_->CsrRowCount() == n;
+    CHECK_ARGUMENT(complete, "CSR reordering requires a complete graph with live labels");
+    auto order = rabitq_fused_datacell_->ComputeCsrOrder();
+    CHECK_ARGUMENT(order.size() == n, "incomplete CSR permutation");
+    Vector<InnerIdType> inverse(n, INVALID_ENTRY_POINT, allocator_);
+    for (InnerIdType old = 0; old < n; ++old) {
+        const bool valid = order[old] < n and inverse[order[old]] == INVALID_ENTRY_POINT;
+        CHECK_ARGUMENT(valid, "invalid CSR permutation");
+        inverse[order[old]] = old;
+    }
+
+    auto labels =
+        std::make_shared<LabelTable>(allocator_, true, false, create_param_ptr_->label_remap_type);
+    labels->Resize(max_capacity_.load());
+    labels->ResetCompactRemap(n);
+    for (InnerIdType id = 0; id < n; ++id) {
+        labels->Insert(id, label_table_->GetLabelById(inverse[id]));
+    }
+    if (delete_count_.load() != 0) {
+        auto deleted = label_table_->GetAllDeletedIds(allocator_);
+        for (auto& id : deleted) {
+            CHECK_ARGUMENT(id < n, "invalid deleted CSR row");
+            id = order[id];
+        }
+        // Reused external IDs must resolve to the surviving incarnation.
+        labels->RestoreDeletedIds(deleted, n);
+    }
+    const auto& source = label_table_->GetSourceIdTableRef();
+    if (not source.empty()) {
+        Vector<std::string> remapped(n, allocator_);
+        for (size_t old = 0; old < std::min<size_t>(source.size(), n); ++old) {
+            remapped[order[old]] = source[old];
+        }
+        labels->ReplaceSourceIdTable(std::move(remapped));
+    }
+    Vector<GraphInterfacePtr> routes(allocator_);
+    Vector<InnerIdType> neighbors(allocator_);
+    for (const auto& layer : route_graphs_) {
+        auto next = generate_one_route_graph();
+        for (const auto old : layer->GetIds()) {
+            CHECK_ARGUMENT(old < n, "invalid CSR route ID");
+            neighbors.clear();
+            layer->GetNeighbors(old, neighbors);
+            for (auto& neighbor : neighbors) {
+                CHECK_ARGUMENT(neighbor < n, "invalid CSR route neighbor");
+                neighbor = order[neighbor];
+            }
+            next->InsertNeighborsById(order[old], neighbors);
+        }
+        routes.emplace_back(std::move(next));
+    }
+    // No extra translation on the search path. Once code movement begins,
+    // publication consists solely of non-throwing swaps and scalar stores.
+    rabitq_fused_datacell_->ReorderCsr(order, inverse);
+    route_graphs_.swap(routes);
+    label_table_.swap(labels);
+    entry_point_id_ = order[entry_point_id_];
+    fused_csr_reordered_ = true;
+}
+
+void
+HGraph::check_mutation_outside_search() const {
+    CHECK_ARGUMENT(not GlobalSearchLock::Holds(this),
+                   "cannot mutate HGraph from its own search callback");
+}
+
+std::unique_lock<std::shared_mutex>
+HGraph::acquire_global_write_lock() {
+    check_mutation_outside_search();
+    if (not rabitq_fused_datacell_ and not using_dedup_storage()) {
+        return std::unique_lock(global_mutex_);
+    }
+
+    // Reader-preferring shared_mutex implementations can starve writers indefinitely.
+    // Close admission until this writer owns global_mutex_. Readers already past the
+    // check can finish. The gate is never held throughout the actual mutation.
+    std::scoped_lock gate(global_writer_gate_);
+    global_writer_pending_.store(true, std::memory_order_release);
+    struct PendingResetGuard {
+        std::atomic<bool>& pending;
+        ~PendingResetGuard() {
+            pending.store(false, std::memory_order_release);
+        }
+    } reset{global_writer_pending_};
+    return std::unique_lock(global_mutex_);
+}
+
+void
 HGraph::SetImmutable() {
     if (this->immutable_.load(std::memory_order_acquire)) {
         return;
     }
+    check_mutation_outside_search();
     std::unique_lock<std::mutex> mutation_lock(this->mci_mutation_mutex_, std::defer_lock);
     if (this->mci_parameters_.clique_retirement_interval != 0) {
         mutation_lock.lock();
         this->flush_pending_mci_single_adds();
     }
     std::scoped_lock<std::shared_mutex> add_lock(this->add_mutex_);
-    std::scoped_lock<std::shared_mutex> wlock(this->global_mutex_);
+    auto wlock = acquire_global_write_lock();
+    if (immutable_.load(std::memory_order_acquire)) {
+        return;
+    }
     auto empty_mutex = std::make_shared<EmptyMutex>();
+    if (rabitq_fused_datacell_ && rabitq_fused_datacell_->UsesGingerCsr()) {
+        rabitq_fused_datacell_->FlushCsr();
+    }
     this->searcher_->SetMutexArray(empty_mutex);
     this->parallel_searcher_->SetMutexArray(empty_mutex);
     if (this->rabitq_fused_searcher_ != nullptr) {
         this->rabitq_fused_searcher_->SetMutexArray(empty_mutex);
     }
     this->neighbors_mutex_ = empty_mutex;
+    // Freezing drops point locks for every layout, even without a CSR flush.
+    mark_memory_usage_dirty();
     this->immutable_.store(true, std::memory_order_release);
 }
 
@@ -1160,13 +1296,6 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
     if (this->support_force_remove()) {
         force_remove_rlock = std::shared_lock<std::shared_mutex>(this->force_remove_mutex_);
     }
-    // check if id exists and get copied base data
-    uint32_t inner_id = 0;
-    {
-        std::shared_lock label_lock(this->label_lookup_mutex_);
-        inner_id = this->label_table_->GetIdByLabel(id);
-    }
-
     // the validation of the new vector
     void* new_base_vec = nullptr;
     uint64_t data_size = 0;
@@ -1178,37 +1307,66 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         CHECK_ARGUMENT(new_base_vec != nullptr, "updated vector must not be null");
         this->validate_fused_vector_data(static_cast<const float*>(new_base_vec), 1);
     }
-    if (not force_update) {
+    // Fused distance readers pin the graph before looking up a label. Keep this
+    // order through validation and pin the same storage until publication.
+    std::unique_lock<std::shared_mutex> fused_write_lock;
+    if (rabitq_fused_datacell_ != nullptr) {
+        fused_write_lock = acquire_global_write_lock();
+        CHECK_ARGUMENT(not immutable_.load(std::memory_order_acquire), "immutable fused index");
+    }
+    InnerIdType inner_id;
+    {
+        std::shared_lock label_lock(label_lookup_mutex_);
+        inner_id = label_table_->GetIdByLabel(id);
+        if (rabitq_fused_datacell_ != nullptr and not force_update) {
+            // The graph already supplies physical IDs. Resolving them through labels
+            // would reacquire both locks and could redirect a deleted row to a reused label.
+            const auto codes = get_precise_codes();
+            const auto computer = codes->FactoryComputer(new_base_vec);
+            const auto distance = [&](InnerIdType row) {
+                float result = 0;
+                codes->Query(&result, computer, &row, 1);
+                return result;
+            };
+            const float self_dist = distance(inner_id);
+            Vector<InnerIdType> neighbors(allocator_);
+            bottom_graph_->GetNeighbors(inner_id, neighbors);
+            for (const auto row : neighbors) {
+                if (row != inner_id and not label_table_->IsRemoved(row) and
+                    distance(row) < self_dist) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (rabitq_fused_datacell_ == nullptr and not force_update) {
         std::shared_lock label_lock(this->label_lookup_mutex_);
 
-        float self_dist = 0.0F;
-        if (this->rabitq_fused_datacell_ == nullptr) {
-            // 1. check whether vectors are same
-            // Decode() writes through a shared float* ABI whose payload width is per-cell:
-            // half-input adapter cells emit packed 16-bit words while an FP32 writer emits
-            // full floats. Size this scratch for the widest writer so neither layout
-            // overruns it, and skip the equality shortcut when the cell cannot decode at
-            // all (RaBitQ split codes report false) instead of comparing untouched bytes.
-            Vector<float> base_data(dim_, allocator_);
-            const bool have_old_self_dist = this->TryDecodeStoredRow(inner_id, base_data.data());
-            float old_self_dist = 0.0F;
-            if (have_old_self_dist) {
-                old_self_dist = this->calc_native_distance_by_id(base_data.data(), id, true);
-            }
-            self_dist = this->calc_native_distance_by_id(new_base_vec, id, true);
-            if (have_old_self_dist and std::abs(old_self_dist - self_dist) < 1e-3) {
-                return true;
-            }
-        } else {
-            self_dist = this->calc_native_distance_by_id(new_base_vec, id, true);
+        // 1. check whether vectors are same
+        // Decode() writes through a shared float* ABI whose payload width is per-cell:
+        // half-input adapter cells emit packed 16-bit words while an FP32 writer emits
+        // full floats. Size this scratch for the widest writer so neither layout
+        // overruns it, and skip the equality shortcut when the cell cannot decode at
+        // all (RaBitQ split codes report false) instead of comparing untouched bytes.
+        Vector<float> base_data(dim_, allocator_);
+        const bool have_old_self_dist = this->TryDecodeStoredRow(inner_id, base_data.data());
+        float old_self_dist = 0.0F;
+        if (have_old_self_dist) {
+            old_self_dist = this->calc_native_distance_by_id(base_data.data(), id, true);
+        }
+        const auto self_dist = this->calc_native_distance_by_id(new_base_vec, id, true);
+        if (have_old_self_dist and std::abs(old_self_dist - self_dist) < 1e-3) {
+            return true;
         }
 
         // 2. check whether the neighborhood relationship is same
         Vector<InnerIdType> neighbors(allocator_);
         this->bottom_graph_->GetNeighbors(inner_id, neighbors);
         for (auto neighbor_inner_id : neighbors) {
-            // don't compare with itself
-            if (neighbor_inner_id == inner_id) {
+            // A removed row can still be linked after its label is reused.
+            // Resolving that label would compare against a different vector.
+            if (neighbor_inner_id == inner_id or
+                (delete_count_.load() > 0 and label_table_->IsRemoved(neighbor_inner_id))) {
                 continue;
             }
 
@@ -1244,13 +1402,8 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         }
     }
 
-    // note that only modify vector need to obtain unique lock
-    // and the lock has been obtained inside datacell
-    std::unique_lock<std::shared_mutex> fused_write_lock;
     std::shared_lock<std::shared_mutex> map_lock;
-    if (this->rabitq_fused_datacell_ != nullptr) {
-        fused_write_lock = std::unique_lock<std::shared_mutex>(this->global_mutex_);
-    } else if (this->using_dedup_storage() && !this->immutable_.load(std::memory_order_acquire)) {
+    if (this->using_dedup_storage() && !this->immutable_.load(std::memory_order_acquire)) {
         map_lock = this->acquire_global_read_lock();
     }
     std::unique_lock<std::shared_mutex> codes_lock(this->persistent_codes_mutex_, std::defer_lock);
@@ -1375,8 +1528,20 @@ HGraph::mark_memory_usage_dirty() const {
     this->memory_usage_version_.fetch_add(1, std::memory_order_release);
 }
 
+std::shared_ptr<VisitedListPool>
+HGraph::make_visited_list_pool(uint64_t capacity) const {
+    auto pool = std::make_shared<VisitedListPool>(1, allocator_, capacity, allocator_);
+    pool->TrackMemoryGrowth(search_memory_changed_);
+    return pool;
+}
+
 uint64_t
 HGraph::GetMemoryUsage() const {
+    // Searches can grow the visited-list pool or materialize lazy CSR lock blocks.
+    if (search_memory_changed_->load(std::memory_order_acquire) and
+        search_memory_changed_->exchange(false, std::memory_order_acq_rel)) {
+        mark_memory_usage_dirty();
+    }
     // Snapshot charge is separate from the cached structural total: imports and
     // replacements are visible without traversing cache containers in this getter.
     const bool stale = this->memory_usage_accounted_version_.load(std::memory_order_acquire) !=
