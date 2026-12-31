@@ -15,9 +15,12 @@
 
 #include <fmt/format.h>
 
+#include <cstring>
+
 #include "graph_datacell_parameter.h"
 #include "graph_interface_parameter.h"
 #include "graph_interface_test.h"
+#include "impl/allocator/default_allocator.h"
 #include "impl/allocator/safe_allocator.h"
 #include "index_common_param.h"
 #include "io/memory_io/memory_io_parameter.h"
@@ -26,6 +29,88 @@
 #include "unittest.h"
 
 using namespace vsag;
+
+namespace {
+// This test owns a single MemoryIO buffer. Make each newly allocated row look like a
+// valid one-edge list pointing to ID 1, without relying on the system allocator's contents.
+class GraphRowAllocator : public DefaultAllocator {
+public:
+    void*
+    Reallocate(void* pointer, uint64_t size) override {
+        auto* data = static_cast<uint8_t*>(DefaultAllocator::Reallocate(pointer, size));
+        if (data != nullptr) {
+            const uint32_t value = 1;
+            for (auto pos = previous_size_; pos + sizeof(value) <= size; pos += sizeof(value)) {
+                std::memcpy(data + pos, &value, sizeof(value));
+            }
+            previous_size_ = size;
+        }
+        return data;
+    }
+
+private:
+    uint64_t previous_size_{0};
+};
+}  // namespace
+
+TEST_CASE("GraphDataCell reverse edges start empty for out-of-order writes",
+          "[ut][GraphDataCell][reverse_edge_growth]") {
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    param->init_max_capacity_ = 4;
+    param->max_degree_ = 4;
+    param->use_reverse_edges_ = true;
+    param->support_remove_ = GENERATE(false, true);
+    IndexCommonParam common;
+    auto allocator = std::make_shared<GraphRowAllocator>();
+    common.allocator_ = allocator;
+    auto graph = GraphInterface::MakeInstance(param, common);
+    const Vector<InnerIdType> empty(allocator.get());
+    const Vector<InnerIdType> edge(1, 1, allocator.get());
+    Vector<InnerIdType> neighbors(allocator.get());
+    auto check_gap = [&](InnerIdType id) {
+        graph->InsertNeighborsById(id + 3, empty);
+        REQUIRE(graph->GetNeighborSize(id) == 0);
+        graph->GetNeighbors(id, neighbors);
+        REQUIRE(neighbors.empty());
+        graph->InsertNeighborsById(id, edge);
+        graph->GetNeighbors(id, neighbors);
+        REQUIRE(neighbors == edge);
+        graph->GetIncomingNeighbors(1, neighbors);
+        std::sort(neighbors.begin(), neighbors.end());
+        REQUIRE(neighbors.size() == (id == 0 ? 1 : 2));
+        REQUIRE(neighbors.front() == 0);
+        if (id != 0) {
+            REQUIRE(neighbors.back() == id);
+        }
+    };
+
+    graph->Resize(3);
+    check_gap(0);
+    if (param->support_remove_) {
+        graph->DeleteNeighborsById(1);
+        graph->GetNeighbors(0, neighbors);
+        REQUIRE(neighbors.empty());
+        graph->InsertNeighborsById(0, edge);
+    }
+    graph->Resize(8);
+    check_gap(4);
+    graph->InsertNeighborsById(4, empty);
+    graph->SetTotalCount(4);
+    graph->ShrinkToFit(4);
+    graph->Resize(8);
+    check_gap(4);
+
+    // Simulate an old snapshot with a plausible nonempty row beyond the live prefix.
+    graph->SetTotalCount(4);
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto restored = GraphInterface::MakeInstance(param, common);
+    test_serializion(*graph, *restored);
+    graph = restored;
+    check_gap(4);
+    graph->GetNeighbors(0, neighbors);
+    REQUIRE(neighbors == edge);
+}
 
 TEST_CASE("Graph deserialization restores incoming edges before tail moves",
           "[ut][GraphDataCell][mci][reload_remove]") {

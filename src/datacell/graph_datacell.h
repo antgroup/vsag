@@ -17,6 +17,7 @@
 
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "algorithm/hnswlib/hnswalg.h"
@@ -31,6 +32,8 @@
 #include "vsag/constants.h"
 
 namespace vsag {
+
+class MemoryIO;
 
 /**
  * built by nn-descent or incremental insertion
@@ -150,6 +153,23 @@ public:
     }
 
 protected:
+    void
+    resize_storage(InnerIdType first_empty, InnerIdType capacity) {
+        this->io_->Resize(static_cast<uint64_t>(capacity) * code_line_size_);
+        if constexpr (IOTmpl::InMemory) {
+            if (reverse_edges_) {
+                // A higher ID can advance total_count_ before a lower row's first write.
+                // Reverse-edge maintenance must see an empty list in every such gap.
+                const uint32_t empty = 0;
+                for (auto id = first_empty; id < capacity; ++id) {
+                    this->io_->Write(reinterpret_cast<const uint8_t*>(&empty),
+                                     sizeof(empty),
+                                     static_cast<uint64_t>(id) * code_line_size_);
+                }
+            }
+        }
+    }
+
     std::shared_ptr<BasicIO<IOTmpl>> io_{nullptr};
 
     Vector<uint8_t> node_versions_;
@@ -209,6 +229,10 @@ GraphDataCell<IOTmpl>::GraphDataCell(const GraphDataCellParamPtr& param,
     }
     if (param->use_reverse_edges_) {
         reverse_edges_ = std::make_unique<ReverseEdge>(this->allocator_);
+        if constexpr (std::is_same_v<IOTmpl, MemoryIO>) {
+            // Resize below the initial capacity is a no-op. Block IO zeroes new blocks itself.
+            this->resize_storage(0, this->max_capacity_);
+        }
     }
 
     if (param->support_duplicate_) {
@@ -326,8 +350,7 @@ GraphDataCell<IOTmpl>::Resize(InnerIdType new_size) {
         }
         node_versions_.resize(new_size);
     }
-    uint64_t io_size = static_cast<uint64_t>(new_size) * static_cast<uint64_t>(code_line_size_);
-    this->io_->Resize(io_size);
+    this->resize_storage(this->max_capacity_, new_size);
     this->max_capacity_ = new_size;
     if (this->duplicate_tracker_ != nullptr) {
         this->duplicate_tracker_->Resize(new_size);
@@ -361,6 +384,12 @@ template <typename IOTmpl>
 void
 GraphDataCell<IOTmpl>::FinishDeserialize() {
     if (reverse_edges_) {
+        if constexpr (IOTmpl::InMemory) {
+            // Legacy snapshots may include unused capacity with uninitialized row counts.
+            if (this->total_count_ < this->max_capacity_) {
+                this->resize_storage(this->total_count_, this->max_capacity_);
+            }
+        }
         // Reverse edges are derived state, not part of the serialized graph. Restore them
         // after node versions, before any physical deletion can move a referenced tail ID.
         auto restored = std::make_unique<ReverseEdge>(this->allocator_);
