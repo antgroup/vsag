@@ -421,8 +421,9 @@ are scored. The original route remains in `mci_hybrid_route`. The
 
 This retry is independent of `brute_force_threshold`. It skips range and iterator
 queries, direct scans, queries with an effective `hops_limit` or a duplicate-group cap,
-and timed-out searches. The retry also skips batches with an active Add operation.
-A retry that times out keeps the original results.
+and timed-out searches. If an Add operation is in progress when the retry starts,
+HGraph skips the entire retry and keeps the original results. It also keeps the
+original results if the retry times out.
 
 ### PathSeer
 
