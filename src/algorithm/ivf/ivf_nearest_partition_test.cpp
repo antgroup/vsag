@@ -1075,3 +1075,23 @@ TEST_CASE("IVF Nearest Partition GPU Build Serializes Unchanged", "[ut][IVFNeare
     gpu_param->gpu_min_work_threshold = 0;
     REQUIRE(to_string(*trained) == with_settings);
 }
+
+TEST_CASE("Balanced IVF normalizes cosine centroids", "[ut][IVFNearestPartition][BalancedKMeans]") {
+    IndexCommonParam common;
+    common.dim_ = 2;
+    common.metric_ = MetricType::METRIC_TYPE_COSINE;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto params = std::make_shared<IVFPartitionStrategyParameters>();
+    params->use_route_graph = false;
+    params->partition_train_type = IVFNearestPartitionTrainerType::BalancedKMeansTrainer;
+    IVFNearestPartition partition(2, common, params);
+    std::vector<float> vectors{3, 0, 4, 0, 0, 6, 0, 8};
+    auto data = Dataset::Make();
+    data->Dim(2)->NumElements(4)->Float32Vectors(vectors.data())->Owner(false);
+    partition.Train(data);
+    Vector<float> center(2, common.allocator_.get());
+    for (BucketIdType b = 0; b < 2; ++b) {
+        partition.GetCentroid(b, center);
+        CHECK(std::abs(FP32ComputeIP(center.data(), center.data(), 2) - 1.0F) < 1e-5F);
+    }
+}

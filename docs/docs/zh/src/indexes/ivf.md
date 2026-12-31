@@ -146,9 +146,9 @@ print(hit_ids, hit_dists)
 | `first_order_buckets_count` | int | `10` | `partition_strategy_type: "gno_imi"` 时的一级质心数。 |
 | `second_order_buckets_count` | int | `10` | `partition_strategy_type: "gno_imi"` 时的二级残差质心数。 |
 | `buckets_per_data` | int | `1` | 每条向量写入的最近分桶数（使用 `"bucket"` 精排布局或 RaBitQ 拆分时须为 `1`）。 |
-| `ivf_train_type` | string | `"kmeans"` | 质心训练算法：`"kmeans"`、`"e_means"`（仅 `"ivf"`）、`"kmedoids"`（仅 `"ivf"` + `float32`）或 `"random"`。 |
-| `kmeans_iter_count` | int | `25`（`ivf`）、`30`（`gno_imi`） | `"kmeans"` 质心聚类的正整数迭代轮数。 |
-| `e_means_epochs` | int | `3` | `ivf_train_type: "e_means"` 时遍历训练样本的正整数轮数。 |
+| `ivf_train_type` | string | `"kmeans"` | 质心训练算法：`"kmeans"`、`"e_means"`（仅 `"ivf"`）、`"balanced_kmeans"`（仅 `"ivf"`，见[初始分桶均衡](#初始分桶均衡)）、`"kmedoids"`（仅 `"ivf"` + `float32`）或 `"random"`。 |
+| `kmeans_iter_count` | int | `25`（`ivf`）、`30`（`gno_imi`） | `"kmeans"` 质心聚类的正整数迭代轮数，也用于桶数不少于 10,000 的 `"balanced_kmeans"`。 |
+| `e_means_epochs` | int | `3` | `"e_means"` 遍历训练样本的正整数轮数，也用于桶数少于 10,000 的 `"balanced_kmeans"`。 |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | 质心与量化器训练采样上限（显式设置时须 `>= 512`）。 |
 | `use_route_graph` | bool | `true` | 在 `"ivf"` 质心上构建 HGraph 路由图以加速大桶数选桶；`"gno_imi"` 忽略此项。 |
 | `graph_build_threshold` | int | `0` | 单桶向量数超过该值时构建桶内图（固定出度 `64`；`0` 关闭，不支持 RaBitQ 拆分）。 |
@@ -227,6 +227,15 @@ vsag::IndexPtr LoadIvfWithExternalPreciseReader(
 
 - **CUDA 构建（`enable_gpu_build: true`）**：当编译开启 `ENABLE_CUDA=ON` 且 `partition_strategy_type: "ivf"` 时，k-means++ 播种、质心分配与累加以及底库向量分桶会在 `gpu_memory_budget` 显存预算内按块流式卸载到 GPU（`ip` 度量选桶与可复现归约仍留在 CPU）。若未编译 CUDA、设备不可用或规模低于阈值，构建会自动静默回退到 CPU；GPU 构建产出的快照可在无 GPU 机器上直接加载检索。
 - **`kmedoids` 与 `distance_batch_func_`**：设置 `ivf_train_type: "kmedoids"`（仅限 `"ivf"` 与 `float32`）会选取真实文档作为桶中心（medoid）。携带 `SearchRequest::distance_batch_func_` 的单查询 KNN 请求会先批量给所有 medoid 文档 ID 打分（除非显式指定了 `SearchRequest::bucket_ids_`）以选出 `scan_buckets_count` 个分桶，再用同一回调为桶内候选打分。使用期间须保证所有 medoid ID 均可打分，删除或重命名 medoid ID 会被直接拒绝。
+
+### 初始分桶均衡
+
+设置 `ivf_train_type: "balanced_kmeans"` 后，初次构建时每个桶包含 `floor(n/k)` 或 `ceil(n/k)` 条向量。例如将 1,027 条向量分到 8 个桶，会得到 3 个 129 条的桶和 5 个 128 条的桶。
+
+- **使用条件**：`partition_strategy_type: "ivf"`、`buckets_per_data: 1`、`enable_gpu_build: false`，且训练样本数不少于桶数。
+- **训练方式**：桶数少于 10,000 时，使用带容量惩罚的分批 E-Means；桶数更多时，使用基于图搜索分配质心的 Lloyd 迭代。两者都会修复超额的桶，并重新计算均值。
+- **保证范围**：均衡保证适用于首次非空写入，包括 `Build`，以及单独 `Train` 之后的首次 `Add`。写入时按路由代价增量从小到大，把向量移出超额的桶。后续追加按最近质心写入，桶可能再次变得不均衡。
+- **取舍**：等大的桶可以避免在偏斜数据上扫描过大的倒排链。被移动的向量不在离它最近的桶中，因此固定 `scan_buckets_count` 时召回率可能下降。启用 `use_residual: true` 时，这些向量的残差也更大，在极度偏斜的数据上标量量化的精度可能降低。建议用实际数据评估召回率和延迟。
 
 ## 搜索参数
 

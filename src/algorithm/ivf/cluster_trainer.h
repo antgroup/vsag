@@ -15,11 +15,13 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 
 #include "impl/cluster/e_means_cluster.h"
 #include "impl/cluster/kmeans_cluster.h"
 #include "impl/cluster/kmedoids_cluster.h"
+#include "impl/partition/balanced_kmeans_partition.h"
 #include "ivf_input.h"
 #include "ivf_partition_strategy_parameter.h"
 #include "utils/util_functions.h"
@@ -61,6 +63,19 @@ TrainFlatCentroids(const DatasetPtr& dataset,
                     ivf_partition_strategy_param_->GetKMeansIterCount());
         }
         std::memcpy(data.data(), cls.k_centroids_, dim * bucket_count_ * sizeof(float));
+    } else if (ivf_partition_strategy_param_->partition_train_type ==
+               IVFNearestPartitionTrainerType::BalancedKMeansTrainer) {
+        CHECK_ARGUMENT(dataset != nullptr, "missing balanced_kmeans training data");
+        CHECK_ARGUMENT(dataset->GetDim() == dim, "invalid balanced_kmeans training shape");
+        const IVFInput input(dataset, data_type);
+        const auto trained =
+            balanced_kmeans::train(input.AsTrainingRows(),
+                                   bucket_count_,
+                                   0,
+                                   allocator_,
+                                   ivf_partition_strategy_param_->e_means_epochs,
+                                   ivf_partition_strategy_param_->GetKMeansIterCount());
+        std::copy(trained.centroids.begin(), trained.centroids.end(), data.begin());
     } else if (ivf_partition_strategy_param_->partition_train_type ==
                IVFNearestPartitionTrainerType::EMeansTrainer) {
         EMeansCluster cls(static_cast<int32_t>(dim), allocator_, thread_pool_);

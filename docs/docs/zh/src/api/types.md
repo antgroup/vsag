@@ -201,6 +201,60 @@ float kmeans_clustering(uint64_t d,
 
 对 `n` 条维度为 `d` 的行主序 `float32` 向量执行 k-means 聚类，将 `k` 个聚类中心写入调用方预分配的 `centroids`（长度 `k * d`）。`dis_type` 支持 `"l2"`、`"cosine"` 或 `"ip"`，返回最终量化误差（各点到最近中心距离平方和）。
 
+### `balanced_kmeans_partition`
+
+```cpp
+struct BalancedKMeansPartitionParams {
+    uint64_t bucket_size{1000};
+    uint64_t seed{0};
+};
+
+tl::expected<std::vector<std::vector<int64_t>>, Error>
+balanced_kmeans_partition(uint64_t d, uint64_t n, const float* x,
+                          const BalancedKMeansPartitionParams& params);
+```
+
+输入是按行连续存储的 `n` 个 `d` 维 FP32 向量。缓冲区由调用方持有，函数只在调用期间读取。
+
+输入非空且桶上限 `L = params.bucket_size` 为正时，返回 `K = ceil(n / L)` 个非空桶。
+每个从 0 开始的原始行号恰好出现一次，每桶包含 `floor(n / K)` 或 `ceil(n / K)` 行。
+
+函数使用平方 L2 距离一次训练全部 K 个质心，再按迁移代价从小到大移动超额桶中的向量。
+迁移代价是向量到新旧质心的平方距离之差。目标桶满后，受影响的候选向量会重新寻找
+最近的未满桶，并按新代价重新参与排序。所有桶达到配额后，函数直接返回分桶结果。
+
+当 `1 < K < n` 且 `K < 10000` 时，使用小批量 E-Means 遍历全部向量三轮。种子控制质心初始化和每轮的随机排列。
+从第二轮起，容量惩罚会提高估计占比超过配额的桶的分配代价，降低未满桶的分配代价。
+最终分配也使用容量惩罚，配额修复则使用原始平方 L2 距离。
+
+当 `10000 <= K < n` 时，使用 Lloyd 训练，CPU 路径通过 HGraph 近似查找最近质心。
+训练运行 25 轮。
+
+维度和桶上限为正时，`n == 0` 返回空列表，此时 `x` 可以为空指针。维度为零、桶上限为零、
+非空输入传入空指针，或输入尺寸或数值超出支持范围，均返回 `INVALID_ARGUMENT`。非空输入的
+`n` 必须能用有符号 32 位整数表示，`d` 不得超过 `INT32_MAX` 的一半，缓冲区字节数必须能用
+`ptrdiff_t` 表示。当 `1 < K < n` 时，最大质心偏移 `K * d - 1` 必须能用 `int32_t` 表示。
+每行向量须为有限值，平方 L2 范数不超过 `FLT_MAX / 8`，为 FP32 距离计算留出余量。
+
+```cpp
+vsag::BalancedKMeansPartitionParams params;
+params.bucket_size = 3;
+params.seed = 42;
+auto result = vsag::balanced_kmeans_partition(dim, count, vectors.data(), params);
+if (result.has_value()) {
+    const auto& buckets = result.value();  // 按桶分组的原始行号。
+}
+```
+
+[完整 C++ 示例](https://github.com/antgroup/vsag/blob/main/examples/cpp/602_utils_balanced_kmeans_partition.cpp)
+只包含公开头文件，将 7 个二维向量分成 3 个桶并打印结果。在仓库根目录构建并运行：
+
+```bash
+cmake -S . -B build-examples -DENABLE_EXAMPLES=ON
+cmake --build build-examples --target 602_utils_balanced_kmeans_partition
+./build-examples/examples/cpp/602_utils_balanced_kmeans_partition
+```
+
 ### `l2_and_filtering`
 
 ```cpp

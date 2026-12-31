@@ -257,6 +257,9 @@ Runnable C++, Python, and TypeScript examples live under [examples/](./examples/
 - **Python**: [103_index_hgraph.py](./examples/python/103_index_hgraph.py) and [106_index_ivf.py](./examples/python/106_index_ivf.py)
 - **TypeScript**: [103_index_hgraph.ts](./examples/typescript/103_index_hgraph.ts)
 
+For balanced k-means partitioning, see the [C++ API reference](./docs/docs/en/src/api/types.md#balanced_kmeans_partition)
+and [runnable example](./examples/cpp/602_utils_balanced_kmeans_partition.cpp).
+
 The [Pyramid fused split example](./examples/cpp/115_index_pyramid_fused_split.cpp) configures a PiPNN root graph and compares KNN results with memory-backed and disk-backed 5-bit supplements.
 
 ## Building from Source

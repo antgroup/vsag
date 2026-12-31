@@ -48,7 +48,7 @@
         },
         "ivf_train_type": {
           "type": "string",
-          "enum": ["kmeans", "e_means", "kmedoids", "random"],
+          "enum": ["kmeans", "e_means", "kmedoids", "random", "balanced_kmeans"],
           "default": "kmeans",
           "description": "Centroid training algorithm.",
           "x-vsag-tier": 1
@@ -57,14 +57,14 @@
           "type": "integer",
           "minimum": 1,
           "default": 25,
-          "description": "Positive k-means iteration count (defaults to 25 for 'ivf' and 30 for 'gno_imi').",
+          "description": "Positive k-means iteration count (defaults to 25 for 'ivf' and 30 for 'gno_imi'). Used by 'kmeans', and by 'balanced_kmeans' with at least 10,000 buckets.",
           "x-vsag-tier": 2
         },
         "e_means_epochs": {
           "type": "integer",
           "minimum": 1,
           "default": 3,
-          "description": "Training passes when ivf_train_type is 'e_means'.",
+          "description": "Training passes for 'e_means', and for 'balanced_kmeans' with fewer than 10,000 buckets.",
           "x-vsag-tier": 2
         },
         "train_sample_count": {

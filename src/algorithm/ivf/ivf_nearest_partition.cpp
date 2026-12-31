@@ -34,6 +34,7 @@
 #include "gpu/cuda_backend.h"
 #include "gpu/gpu_plan.h"
 #include "impl/allocator/safe_allocator.h"
+#include "impl/partition/balanced_kmeans_partition.h"
 #include "inner_string_params.h"
 #include "ivf_input.h"
 #include "query_context.h"
@@ -143,6 +144,23 @@ IVFNearestPartition::ClassifyDatas(const void* datas,
         return std::move(assigned.value());
     }
     return classify_datas_on_host(datas, count, buckets_per_data, ctx);
+}
+
+void
+IVFNearestPartition::BalanceInitialAssignment(const TrainingRows& rows,
+                                              Vector<BucketIdType>& buckets) {
+    if (ivf_partition_strategy_param_->partition_train_type !=
+        IVFNearestPartitionTrainerType::BalancedKMeansTrainer) {
+        return;
+    }
+    Vector<float> centroids(static_cast<uint64_t>(bucket_count_) * dim_, allocator_);
+    Vector<float> centroid(dim_, allocator_);
+    for (BucketIdType b = 0; b < bucket_count_; ++b) {
+        this->GetCentroid(b, centroid);
+        std::copy(centroid.begin(), centroid.end(), centroids.data() + b * dim_);
+    }
+    balanced_kmeans::rebalance(
+        rows, centroids.data(), bucket_count_, allocator_, buckets, metric_type_);
 }
 
 Vector<BucketIdType>

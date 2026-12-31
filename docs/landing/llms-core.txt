@@ -762,7 +762,7 @@ See `examples/cpp/103_index_hgraph.cpp` and `examples/python/103_index_hgraph.py
 
 ## Large-scale partitioned search (IVF)
 
-[IVF](../indexes/ivf.md) clusters vectors into `buckets_count` inverted lists (a common starting range is `sqrt(N)` to `4 * sqrt(N)`) using `ivf_train_type` (`"kmeans"` by default, or `"e_means"`, `"kmedoids"`, `"random"`). For hundred-million-scale corpora, setting `"partition_strategy_type": "gno_imi"` replaces single-level centroids with a two-level product partition (`first_order_buckets_count` x `second_order_buckets_count`; see `examples/cpp/108_index_gno_imi.cpp`). At query time, tune recall and throughput with `"scan_buckets_count"` (probed buckets) and `"factor"` (coarse candidate multiplier before reranking).
+[IVF](../indexes/ivf.md) clusters vectors into `buckets_count` inverted lists (a common starting range is `sqrt(N)` to `4 * sqrt(N)`) using `ivf_train_type` (`"kmeans"` by default, or `"e_means"`, `"balanced_kmeans"`, `"kmedoids"`, `"random"`). For hundred-million-scale corpora, setting `"partition_strategy_type": "gno_imi"` replaces single-level centroids with a two-level product partition (`first_order_buckets_count` x `second_order_buckets_count`; see `examples/cpp/108_index_gno_imi.cpp`). At query time, tune recall and throughput with `"scan_buckets_count"` (probed buckets) and `"factor"` (coarse candidate multiplier before reranking).
 
 ### Python (`pyvsag`)
 
@@ -4410,9 +4410,9 @@ Place IVF build options inside `index_param`. Top-level common fields (`dtype`, 
 | `first_order_buckets_count` | int | `10` | First-level centroid count when `partition_strategy_type: "gno_imi"`. |
 | `second_order_buckets_count` | int | `10` | Second-level residual centroid count when `partition_strategy_type: "gno_imi"`. |
 | `buckets_per_data` | int | `1` | Number of nearest buckets each vector joins (`1` required for `"bucket"` precise layout or RaBitQ split). |
-| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"kmedoids"` (`"ivf"` + `float32` only), or `"random"`. |
-| `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | Positive iteration count for `"kmeans"` centroid clustering. |
-| `e_means_epochs` | int | `3` | Positive passes over the training sample when `ivf_train_type: "e_means"`. |
+| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"balanced_kmeans"` (`"ivf"` only, see [Balanced initial buckets](#balanced-initial-buckets)), `"kmedoids"` (`"ivf"` + `float32` only), or `"random"`. |
+| `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | Positive iteration count for `"kmeans"` centroid clustering, and for `"balanced_kmeans"` with at least 10,000 buckets. |
+| `e_means_epochs` | int | `3` | Positive passes over the training sample for `"e_means"`, and for `"balanced_kmeans"` with fewer than 10,000 buckets. |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | Vectors sampled for centroid and quantizer training (`>= 512` when set explicitly). |
 | `use_route_graph` | bool | `true` | Build an HGraph over `"ivf"` centroids to accelerate large-bucket-count routing; ignored by `"gno_imi"`. |
 | `graph_build_threshold` | int | `0` | Build an in-bucket graph (degree `64`) for buckets exceeding this size (`0` disables; unsupported with RaBitQ split). |
@@ -4491,6 +4491,15 @@ Setting both `base_quantization_type` and `precise_quantization_type` to `"rabit
 
 - **CUDA build (`enable_gpu_build: true`)**: When compiled with `ENABLE_CUDA=ON` under `partition_strategy_type: "ivf"`, k-means++ seeding, centroid assignment/accumulation, and base-vector bucket assignment stream on the GPU within `gpu_memory_budget` (`ip` bucket routing and reproducible reductions stay on CPU). Missing CUDA support, invalid device ordinals, or insufficient work/memory fall back silently to CPU. Snapshots built on GPU load normally on CPU-only hosts.
 - **`kmedoids` with `distance_batch_func_`**: Training with `ivf_train_type: "kmedoids"` (`"ivf"` + `float32` only) selects real document vectors as bucket medoids. Single-query KNN requests supplying `SearchRequest::distance_batch_func_` score medoid document IDs first (unless `SearchRequest::bucket_ids_` is set explicitly) to pick `scan_buckets_count` buckets, then score candidates inside those buckets with the same callback. Keep all medoid IDs scoreable; removing or renaming a medoid ID is rejected.
+
+### Balanced initial buckets
+
+Set `ivf_train_type: "balanced_kmeans"` to give every bucket `floor(n/k)` or `ceil(n/k)` vectors in the initial build. For example, a build of 1,027 vectors into 8 buckets produces three buckets of 129 vectors and five of 128.
+
+- **Requirements**: `partition_strategy_type: "ivf"`, `buckets_per_data: 1`, `enable_gpu_build: false`, and at least one training row per bucket.
+- **Training**: below 10,000 buckets the trainer uses mini-batch E-Means with a capacity penalty. Larger configurations use Lloyd iterations with graph-based centroid assignment. Both repair overfull clusters and recompute their means.
+- **Scope of the guarantee**: it covers the first nonempty insertion, whether through `Build` or through `Add` after a separate `Train`. That step moves vectors from overfull buckets at the lowest increase in routing cost. Later additions use nearest-centroid routing and can unbalance the buckets again.
+- **Trade-offs**: equal buckets avoid scanning oversized lists on skewed data. Moved vectors no longer sit in their nearest bucket, which can lower recall at a fixed `scan_buckets_count`. With `use_residual: true` they also have larger residuals, so scalar-quantized codes can lose precision on extremely skewed data. Measure recall and latency on your own data.
 
 ## Search parameters
 
@@ -6958,7 +6967,7 @@ Centroid-partitioned inverted-file index for batch throughput and tight-RAM dens
 | --- | --- | --- | --- | --- |
 | `partition_strategy_type` | build | string | `"ivf"` | `"ivf"` (single-level centroids) or `"gno_imi"` (two-level product centroids). |
 | `buckets_count` | build | int | `10` | Total inverted-list buckets under `"ivf"` (typically `sqrt(N)` to `4 * sqrt(N)`). |
-| `ivf_train_type` | build | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"`, `"kmedoids"` (`float32`), or `"random"`. |
+| `ivf_train_type` | build | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"`, `"balanced_kmeans"` (`"ivf"` only), `"kmedoids"` (`float32`), or `"random"`. |
 | `use_residual` | build | bool | `false` | Encode vectors as centroid residuals (`x - c`). |
 | `precise_codes_layout` | build | string | `"flat"` | Precise store layout: `"flat"` or bucket-colocated `"bucket"` (`buckets_per_data: 1`). |
 | `thread_count` | build | int | `1` | Internal worker thread pool size for IVF build tasks. |
@@ -9004,6 +9013,69 @@ float kmeans_clustering(uint64_t d,
 ```
 
 Clusters `n` row-major vectors of dimension `d` into `k` centroids written to caller-allocated `centroids` (`k * d` floats). `dis_type` accepts `"l2"`, `"cosine"`, or `"ip"`. Returns the final quantization error (sum of squared distances to nearest centroids).
+
+### `balanced_kmeans_partition`
+
+```cpp
+struct BalancedKMeansPartitionParams {
+    uint64_t bucket_size{1000};
+    uint64_t seed{0};
+};
+
+tl::expected<std::vector<std::vector<int64_t>>, Error>
+balanced_kmeans_partition(uint64_t d, uint64_t n, const float* x,
+                          const BalancedKMeansPartitionParams& params);
+```
+
+Pass `n` contiguous FP32 vectors of dimension `d` in row-major order. The function reads the
+caller-owned buffer only during the call.
+
+For nonempty input and a positive bucket limit `L = params.bucket_size`, the result has
+`K = ceil(n / L)` nonempty buckets. Each zero-based input row index appears exactly
+once, and each bucket holds `floor(n / K)` or `ceil(n / K)` rows.
+
+The function trains all K centroids together using squared L2 distance. It moves rows
+from overfilled buckets in order of increasing cost, measured as the change in squared
+distance to the assigned centroid. When a destination fills up, affected candidates
+are reprioritized using the nearest remaining bucket with spare capacity. The function
+returns the partitions as soon as all buckets reach their quotas.
+
+For `1 < K < n` and `K < 10000`, training makes three mini-batch E-Means passes over
+all rows. The seed controls initialization and shuffling. After the first pass, a
+capacity penalty increases the assignment cost of centroids whose estimated share
+exceeds their quota and decreases it for underfilled ones. The penalty also applies
+to the final assignment. Quota repair uses the original squared L2 distances.
+
+For `10000 <= K < n`, Lloyd training uses HGraph for approximate nearest-centroid
+assignment on CPU. Training runs for 25 iterations.
+
+With a positive dimension and bucket limit, `n == 0` returns an empty list and `x` may be null.
+Zero dimension, zero bucket limit, a null pointer for nonempty input, and unsupported sizes
+or values return `INVALID_ARGUMENT`. For nonempty input, `n` must fit in a signed 32-bit integer,
+`d` must be at most half of `INT32_MAX`, and the buffer size in bytes must fit in `ptrdiff_t`.
+When `1 < K < n`, the largest centroid offset `K * d - 1` must fit in an `int32_t`.
+Rows must be finite, with squared L2 norms no greater than `FLT_MAX / 8` to leave headroom
+for FP32 distance calculations.
+
+```cpp
+vsag::BalancedKMeansPartitionParams params;
+params.bucket_size = 3;
+params.seed = 42;
+auto result = vsag::balanced_kmeans_partition(dim, count, vectors.data(), params);
+if (result.has_value()) {
+    const auto& buckets = result.value();  // Input row indices grouped by bucket.
+}
+```
+
+The [complete C++ example](https://github.com/antgroup/vsag/blob/main/examples/cpp/602_utils_balanced_kmeans_partition.cpp)
+uses only public headers and prints the three buckets for seven two-dimensional vectors.
+Build and run it from the repository root:
+
+```bash
+cmake -S . -B build-examples -DENABLE_EXAMPLES=ON
+cmake --build build-examples --target 602_utils_balanced_kmeans_partition
+./build-examples/examples/cpp/602_utils_balanced_kmeans_partition
+```
 
 ### `l2_and_filtering`
 

@@ -32,6 +32,7 @@
 #include "simd/fp32_simd.h"
 #include "utils/byte_buffer.h"
 #include "utils/timer.h"
+#include "utils/training_rows.h"
 
 namespace vsag {
 
@@ -164,6 +165,7 @@ public:
             labels = strategy_->ClassifyDatas(assignment.data(), rows.Count(), 1, nullptr);
             if (labels.size() != rows.Count())
                 throw std::runtime_error("residual TrainingRows classifier count mismatch");
+            strategy_->BalanceInitialAssignment(rows, labels);
         }
         struct Context {
             const TrainingRows& source;
@@ -754,6 +756,10 @@ BucketDataCell<QuantTmpl, IOTmpl>::Train(const void* data, uint64_t count) {
         }
         Vector<float> centroid(this->quantizer_->GetDim(), allocator_);
         auto buckets = strategy_->ClassifyDatas(data_ptr, count, 1, nullptr);
+        const uint64_t stride = static_cast<uint64_t>(dim) * sizeof(float);
+        const TrainingRows rows(
+            data_ptr, count, dim, DataTypes::DATA_TYPE_FLOAT, stride, count * stride);
+        strategy_->BalanceInitialAssignment(rows, buckets);
         for (int i = 0; i < count; ++i) {
             strategy_->GetCentroid(buckets[i], centroid);
             CentroidResidualTransform::Subtract(

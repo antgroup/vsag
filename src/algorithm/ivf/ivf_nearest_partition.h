@@ -51,6 +51,9 @@ public:
                   BucketIdType buckets_per_data,
                   QueryContext* ctx) const override;
 
+    void
+    BalanceInitialAssignment(const TrainingRows& rows, Vector<BucketIdType>& buckets) override;
+
     Vector<BucketIdType>
     ClassifyDatasForSearch(const void* datas,
                            int64_t count,

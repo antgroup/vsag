@@ -201,6 +201,69 @@ float kmeans_clustering(uint64_t d,
 
 Clusters `n` row-major vectors of dimension `d` into `k` centroids written to caller-allocated `centroids` (`k * d` floats). `dis_type` accepts `"l2"`, `"cosine"`, or `"ip"`. Returns the final quantization error (sum of squared distances to nearest centroids).
 
+### `balanced_kmeans_partition`
+
+```cpp
+struct BalancedKMeansPartitionParams {
+    uint64_t bucket_size{1000};
+    uint64_t seed{0};
+};
+
+tl::expected<std::vector<std::vector<int64_t>>, Error>
+balanced_kmeans_partition(uint64_t d, uint64_t n, const float* x,
+                          const BalancedKMeansPartitionParams& params);
+```
+
+Pass `n` contiguous FP32 vectors of dimension `d` in row-major order. The function reads the
+caller-owned buffer only during the call.
+
+For nonempty input and a positive bucket limit `L = params.bucket_size`, the result has
+`K = ceil(n / L)` nonempty buckets. Each zero-based input row index appears exactly
+once, and each bucket holds `floor(n / K)` or `ceil(n / K)` rows.
+
+The function trains all K centroids together using squared L2 distance. It moves rows
+from overfilled buckets in order of increasing cost, measured as the change in squared
+distance to the assigned centroid. When a destination fills up, affected candidates
+are reprioritized using the nearest remaining bucket with spare capacity. The function
+returns the partitions as soon as all buckets reach their quotas.
+
+For `1 < K < n` and `K < 10000`, training makes three mini-batch E-Means passes over
+all rows. The seed controls initialization and shuffling. After the first pass, a
+capacity penalty increases the assignment cost of centroids whose estimated share
+exceeds their quota and decreases it for underfilled ones. The penalty also applies
+to the final assignment. Quota repair uses the original squared L2 distances.
+
+For `10000 <= K < n`, Lloyd training uses HGraph for approximate nearest-centroid
+assignment on CPU. Training runs for 25 iterations.
+
+With a positive dimension and bucket limit, `n == 0` returns an empty list and `x` may be null.
+Zero dimension, zero bucket limit, a null pointer for nonempty input, and unsupported sizes
+or values return `INVALID_ARGUMENT`. For nonempty input, `n` must fit in a signed 32-bit integer,
+`d` must be at most half of `INT32_MAX`, and the buffer size in bytes must fit in `ptrdiff_t`.
+When `1 < K < n`, the largest centroid offset `K * d - 1` must fit in an `int32_t`.
+Rows must be finite, with squared L2 norms no greater than `FLT_MAX / 8` to leave headroom
+for FP32 distance calculations.
+
+```cpp
+vsag::BalancedKMeansPartitionParams params;
+params.bucket_size = 3;
+params.seed = 42;
+auto result = vsag::balanced_kmeans_partition(dim, count, vectors.data(), params);
+if (result.has_value()) {
+    const auto& buckets = result.value();  // Input row indices grouped by bucket.
+}
+```
+
+The [complete C++ example](https://github.com/antgroup/vsag/blob/main/examples/cpp/602_utils_balanced_kmeans_partition.cpp)
+uses only public headers and prints the three buckets for seven two-dimensional vectors.
+Build and run it from the repository root:
+
+```bash
+cmake -S . -B build-examples -DENABLE_EXAMPLES=ON
+cmake --build build-examples --target 602_utils_balanced_kmeans_partition
+./build-examples/examples/cpp/602_utils_balanced_kmeans_partition
+```
+
 ### `l2_and_filtering`
 
 ```cpp

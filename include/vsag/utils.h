@@ -184,4 +184,40 @@ tl::expected<RPTPartitionResult, Error>
 rpt_partition(
     uint64_t d, uint64_t n, const float* x, const RPTPartitionParams& params, Allocator* allocator);
 
+/**
+ * @brief Configuration for balanced k-means partitioning.
+ */
+struct BalancedKMeansPartitionParams {
+    /// Maximum number of vectors in a bucket. Must be positive.
+    uint64_t bucket_size{1000};
+
+    /// Seed for centroid initialization and E-Means batch shuffling.
+    uint64_t seed{0};
+};
+
+/**
+ * @brief Partitions dense FP32 vectors into near-uniform buckets.
+ *
+ * For `n > 0`, computes `K = ceil(n / params.bucket_size)` and returns K nonempty buckets.
+ * For 1 < K < n, training uses three passes of capacity-biased E-Means below
+ * 10,000 buckets and Lloyd otherwise. Quota repair moves rows in order of squared L2
+ * migration cost until all quotas are met. Each input row occurs exactly once, and
+ * each bucket contains either `floor(n / K)` or `ceil(n / K)` rows. When
+ * `1 < K < n`, the maximum centroid offset `K * d - 1` must fit in an `int32_t`.
+ *
+ * @param d Dimensionality of the vectors. Must be positive.
+ * @param n Number of vectors. Zero yields an empty result.
+ * @param x Caller-owned pointer to `n * d` contiguous float values in row-major
+ *          order. The input is read only during the call. May be null if `n == 0`.
+ * @param params Bucket size limit and random seed.
+ * @return Buckets of zero-based input row indices, or an error. Zero dimension,
+ *         zero bucket size, a null pointer for nonempty input, and data outside
+ *         the supported FP32 L2 training range yield INVALID_ARGUMENT.
+ */
+tl::expected<std::vector<std::vector<int64_t>>, Error>
+balanced_kmeans_partition(uint64_t d,
+                          uint64_t n,
+                          const float* x,
+                          const BalancedKMeansPartitionParams& params);
+
 }  // namespace vsag

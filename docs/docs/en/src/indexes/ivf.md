@@ -146,9 +146,9 @@ Place IVF build options inside `index_param`. Top-level common fields (`dtype`, 
 | `first_order_buckets_count` | int | `10` | First-level centroid count when `partition_strategy_type: "gno_imi"`. |
 | `second_order_buckets_count` | int | `10` | Second-level residual centroid count when `partition_strategy_type: "gno_imi"`. |
 | `buckets_per_data` | int | `1` | Number of nearest buckets each vector joins (`1` required for `"bucket"` precise layout or RaBitQ split). |
-| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"kmedoids"` (`"ivf"` + `float32` only), or `"random"`. |
-| `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | Positive iteration count for `"kmeans"` centroid clustering. |
-| `e_means_epochs` | int | `3` | Positive passes over the training sample when `ivf_train_type: "e_means"`. |
+| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"balanced_kmeans"` (`"ivf"` only, see [Balanced initial buckets](#balanced-initial-buckets)), `"kmedoids"` (`"ivf"` + `float32` only), or `"random"`. |
+| `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | Positive iteration count for `"kmeans"` centroid clustering, and for `"balanced_kmeans"` with at least 10,000 buckets. |
+| `e_means_epochs` | int | `3` | Positive passes over the training sample for `"e_means"`, and for `"balanced_kmeans"` with fewer than 10,000 buckets. |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | Vectors sampled for centroid and quantizer training (`>= 512` when set explicitly). |
 | `use_route_graph` | bool | `true` | Build an HGraph over `"ivf"` centroids to accelerate large-bucket-count routing; ignored by `"gno_imi"`. |
 | `graph_build_threshold` | int | `0` | Build an in-bucket graph (degree `64`) for buckets exceeding this size (`0` disables; unsupported with RaBitQ split). |
@@ -227,6 +227,15 @@ Setting both `base_quantization_type` and `precise_quantization_type` to `"rabit
 
 - **CUDA build (`enable_gpu_build: true`)**: When compiled with `ENABLE_CUDA=ON` under `partition_strategy_type: "ivf"`, k-means++ seeding, centroid assignment/accumulation, and base-vector bucket assignment stream on the GPU within `gpu_memory_budget` (`ip` bucket routing and reproducible reductions stay on CPU). Missing CUDA support, invalid device ordinals, or insufficient work/memory fall back silently to CPU. Snapshots built on GPU load normally on CPU-only hosts.
 - **`kmedoids` with `distance_batch_func_`**: Training with `ivf_train_type: "kmedoids"` (`"ivf"` + `float32` only) selects real document vectors as bucket medoids. Single-query KNN requests supplying `SearchRequest::distance_batch_func_` score medoid document IDs first (unless `SearchRequest::bucket_ids_` is set explicitly) to pick `scan_buckets_count` buckets, then score candidates inside those buckets with the same callback. Keep all medoid IDs scoreable; removing or renaming a medoid ID is rejected.
+
+### Balanced initial buckets
+
+Set `ivf_train_type: "balanced_kmeans"` to give every bucket `floor(n/k)` or `ceil(n/k)` vectors in the initial build. For example, a build of 1,027 vectors into 8 buckets produces three buckets of 129 vectors and five of 128.
+
+- **Requirements**: `partition_strategy_type: "ivf"`, `buckets_per_data: 1`, `enable_gpu_build: false`, and at least one training row per bucket.
+- **Training**: below 10,000 buckets the trainer uses mini-batch E-Means with a capacity penalty. Larger configurations use Lloyd iterations with graph-based centroid assignment. Both repair overfull clusters and recompute their means.
+- **Scope of the guarantee**: it covers the first nonempty insertion, whether through `Build` or through `Add` after a separate `Train`. That step moves vectors from overfull buckets at the lowest increase in routing cost. Later additions use nearest-centroid routing and can unbalance the buckets again.
+- **Trade-offs**: equal buckets avoid scanning oversized lists on skewed data. Moved vectors no longer sit in their nearest bucket, which can lower recall at a fixed `scan_buckets_count`. With `use_residual: true` they also have larger residuals, so scalar-quantized codes can lose precision on extremely skewed data. Measure recall and latency on your own data.
 
 ## Search parameters
 

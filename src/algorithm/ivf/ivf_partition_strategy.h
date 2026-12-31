@@ -31,6 +31,7 @@
 namespace vsag {
 
 class IVFPartitionStrategy;
+class TrainingRows;
 using IVFPartitionStrategyPtr = std::shared_ptr<IVFPartitionStrategy>;
 
 // Routing keys are not necessarily public distances. In particular BLAS dots
@@ -83,6 +84,12 @@ public:
                   int64_t count,
                   BucketIdType buckets_per_data,
                   QueryContext* ctx) const = 0;
+
+    // Adjusts single-bucket assignments from ClassifyDatas for the first insertion. Residual
+    // quantizers train on the same assignments. The default keeps nearest-centroid routing.
+    virtual void
+    BalanceInitialAssignment(const TrainingRows& rows, Vector<BucketIdType>& buckets) {
+    }
 
     virtual Vector<BucketIdType>
     ClassifyDatasForSearch(const void* datas,

@@ -76,6 +76,13 @@ IVFPartitionStrategyParameters::FromJson(const JsonType& json) {
         this->partition_train_type = IVFNearestPartitionTrainerType::EMeansTrainer;
     } else if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_KMEDOIDS) {
         this->partition_train_type = IVFNearestPartitionTrainerType::KMedoidsTrainer;
+    } else if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_BALANCED_KMEANS) {
+        this->partition_train_type = IVFNearestPartitionTrainerType::BalancedKMeansTrainer;
+    } else {
+        throw VsagException(ErrorType::INVALID_ARGUMENT,
+                            fmt::format("unknown ivf_train_type '{}', expected kmeans, random, "
+                                        "e_means, kmedoids or balanced_kmeans",
+                                        json[IVF_TRAIN_TYPE_KEY].GetString()));
     }
 
     if (json[IVF_PARTITION_STRATEGY_TYPE_KEY].GetString() == IVF_PARTITION_STRATEGY_TYPE_NEAREST) {
@@ -120,8 +127,11 @@ IVFPartitionStrategyParameters::FromJson(const JsonType& json) {
     }
 
     if (json.Contains(IVF_KMEANS_ITER_COUNT_KEY)) {
-        this->kmeans_iter_count = static_cast<int32_t>(json[IVF_KMEANS_ITER_COUNT_KEY].GetInt());
-        CHECK_ARGUMENT(this->kmeans_iter_count > 0, "kmeans_iter_count must be positive");
+        const auto iterations = json[IVF_KMEANS_ITER_COUNT_KEY].GetInt();
+        const bool valid_iterations =
+            iterations > 0 && iterations <= std::numeric_limits<int32_t>::max();
+        CHECK_ARGUMENT(valid_iterations, "kmeans_iter_count must be positive and fit in int32_t");
+        this->kmeans_iter_count = static_cast<int32_t>(iterations);
     }
 
     if (json.Contains(IVF_E_MEANS_EPOCHS_KEY)) {
@@ -129,6 +139,12 @@ IVFPartitionStrategyParameters::FromJson(const JsonType& json) {
         const bool valid_epochs = epochs > 0 && epochs <= std::numeric_limits<int32_t>::max();
         CHECK_ARGUMENT(valid_epochs, "e_means_epochs must be in [1, INT32_MAX]");
         this->e_means_epochs = static_cast<int32_t>(epochs);
+    }
+    if (partition_train_type == IVFNearestPartitionTrainerType::BalancedKMeansTrainer) {
+        CHECK_ARGUMENT(json[IVF_PARTITION_STRATEGY_TYPE_KEY].GetString() ==
+                           IVF_PARTITION_STRATEGY_TYPE_NEAREST,
+                       "balanced_kmeans requires partition_strategy_type ivf");
+        CHECK_ARGUMENT(!enable_gpu_build, "balanced_kmeans supports CPU training only");
     }
     const bool e_means_with_gno_imi =
         this->partition_train_type == IVFNearestPartitionTrainerType::EMeansTrainer &&
@@ -164,6 +180,9 @@ IVFPartitionStrategyParameters::ToJson() const {
         json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_E_MEANS);
     } else if (this->partition_train_type == IVFNearestPartitionTrainerType::KMedoidsTrainer) {
         json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_KMEDOIDS);
+    } else if (this->partition_train_type ==
+               IVFNearestPartitionTrainerType::BalancedKMeansTrainer) {
+        json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_BALANCED_KMEANS);
     }
 
     if (this->partition_strategy_type == IVFPartitionStrategyType::IVF) {
@@ -203,7 +222,13 @@ bool
 IVFPartitionStrategyParameters::CheckCompatibility(const ParamPtr& other) const {
     PARAM_CAST_OR_RETURN(IVFPartitionStrategyParameters, p, other);
     CHECK_FIELD_EQ(*this, *p, partition_strategy_type);
+    // K-medoids changes callback routing and balanced training changes the first insertion.
     // The other trainers share a layout and do not change search semantics.
+    constexpr auto balanced = IVFNearestPartitionTrainerType::BalancedKMeansTrainer;
+    if ((partition_train_type == balanced) != (p->partition_train_type == balanced)) {
+        logger::error("balanced_kmeans training mode mismatch");
+        return false;
+    }
     if ((partition_train_type == IVFNearestPartitionTrainerType::KMedoidsTrainer) !=
         (p->partition_train_type == IVFNearestPartitionTrainerType::KMedoidsTrainer)) {
         logger::error("kmedoids training mode mismatch");

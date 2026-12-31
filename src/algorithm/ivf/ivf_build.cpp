@@ -288,6 +288,10 @@ IVF::add(const DatasetPtr& base, bool try_optimized_build) {
     {
         std::lock_guard lock(label_lookup_mutex_);
         current_num = this->total_elements_;
+        // Train may have seen only a sample, so balance the rows that are actually inserted.
+        if (current_num == 0 and num_element > 0) {
+            partition_strategy_->BalanceInitialAssignment(input.AsTrainingRows(), buckets);
+        }
         if (precise_bucket_ != nullptr) {
             if (num_element < 0 or current_num < 0) {
                 throw VsagException(ErrorType::INVALID_ARGUMENT,

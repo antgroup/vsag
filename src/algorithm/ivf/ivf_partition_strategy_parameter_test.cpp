@@ -214,3 +214,39 @@ TEST_CASE("IVF Partition Strategy GPU Settings Do Not Affect Compatibility",
     REQUIRE(host->CheckCompatibility(device));
     REQUIRE(device->CheckCompatibility(host));
 }
+
+TEST_CASE("IVF balanced trainer round trip and compatibility",
+          "[ut][IVFPartitionStrategyParameters][BalancedKMeans]") {
+    using namespace vsag;
+    auto param = std::make_shared<IVFPartitionStrategyParameters>();
+    param->FromString(R"({"partition_strategy_type":"ivf","ivf_train_type":"balanced_kmeans"})");
+    CHECK(param->partition_train_type == IVFNearestPartitionTrainerType::BalancedKMeansTrainer);
+    auto restored = std::make_shared<IVFPartitionStrategyParameters>();
+    restored->FromJson(param->ToJson());
+    CHECK(restored->partition_train_type == param->partition_train_type);
+    CHECK(param->CheckCompatibility(restored));
+    auto other = std::make_shared<IVFPartitionStrategyParameters>();
+    CHECK(other->partition_train_type == IVFNearestPartitionTrainerType::KMeansTrainer);
+    for (const auto* name : {"random", "kmeans", "e_means", "kmedoids"}) {
+        other->FromString(
+            fmt::format(R"({{"partition_strategy_type":"ivf","ivf_train_type":"{}"}})", name));
+        CHECK_FALSE(param->CheckCompatibility(other));
+        CHECK_FALSE(other->CheckCompatibility(param));
+    }
+    CHECK_THROWS_AS(
+        other->FromString(R"({"partition_strategy_type":"ivf","ivf_train_type":"unknown"})"),
+        VsagException);
+    CHECK_THROWS_AS(
+        other->FromString(
+            R"({"partition_strategy_type":"gno_imi","ivf_train_type":"balanced_kmeans"})"),
+        VsagException);
+    CHECK_THROWS_AS(
+        other->FromString(
+            R"({"partition_strategy_type":"ivf","ivf_train_type":"balanced_kmeans","enable_gpu_build":true})"),
+        VsagException);
+    // 2^32 + 1 would truncate to a valid int32_t.
+    CHECK_THROWS_AS(
+        other->FromString(
+            R"({"partition_strategy_type":"ivf","ivf_train_type":"balanced_kmeans","kmeans_iter_count":4294967297})"),
+        VsagException);
+}

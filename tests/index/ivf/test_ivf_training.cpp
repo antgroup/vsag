@@ -295,3 +295,157 @@ TEST_CASE("IVF medoid callback routes on real document IDs", "[ft][search][ivf][
     REQUIRE(explicit_result.value()->GetDim() == 4);
     REQUIRE(batches.size() == candidate_batches);
 }
+
+TEST_CASE("Balanced IVF repairs actual postings once", "[ft][ivf][BalancedKMeans][pr]") {
+    constexpr int64_t n = 1027, dim = 8;
+    std::vector<float> vectors(n * dim, 1.0F);
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 0);
+    auto base = vsag::Dataset::Make();
+    base->NumElements(n)->Dim(dim)->Float32Vectors(vectors.data())->Ids(ids.data())->Owner(false);
+    for (const auto* metric : {"l2", "ip", "cosine"}) {
+        for (bool separate : {true, false}) {
+            CAPTURE(metric, separate);
+            auto param =
+                fmt::format(R"({{"dtype":"float32","metric_type":"{}","dim":8,"index_param":{{
+ "buckets_count":8,"base_quantization_type":"fp32","partition_strategy_type":"ivf",
+ "ivf_train_type":"balanced_kmeans","train_sample_count":512,"use_route_graph":{}
+ }}}})",
+                            metric,
+                            separate);
+            auto make_index = [&] {
+                return fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, param, true);
+            };
+            auto index = make_index();
+            if (separate) {
+                auto training = vsag::Dataset::Make();
+                training->NumElements(512)
+                    ->Dim(dim)
+                    ->Float32Vectors(vectors.data())
+                    ->Ids(ids.data())
+                    ->Owner(false);
+                REQUIRE(index->Train(training).has_value());
+                REQUIRE(index->Add(base).has_value());
+            } else {
+                REQUIRE(index->Build(base).has_value());
+            }
+            auto check = [&](const auto& current) {
+                auto stats = nlohmann::json::parse(current->GetStats()).at("bucket_num");
+                CHECK(stats.at("min") == 128);
+                CHECK(stats.at("max") == 129);
+            };
+            check(index);
+            auto serialized = index->Serialize();
+            REQUIRE(serialized.has_value());
+            auto restored = make_index();
+            REQUIRE(restored->Deserialize(serialized.value()).has_value());
+            check(restored);
+            std::vector<int64_t> more_ids(16);
+            std::iota(more_ids.begin(), more_ids.end(), n);
+            auto more = vsag::Dataset::Make();
+            more->NumElements(16)
+                ->Dim(dim)
+                ->Float32Vectors(vectors.data())
+                ->Ids(more_ids.data())
+                ->Owner(false);
+            REQUIRE(restored->Add(more).has_value());
+            CHECK(nlohmann::json::parse(restored->GetStats())
+                      .at("bucket_num")
+                      .at("max")
+                      .get<float>() >= 144);
+        }
+    }
+}
+
+TEST_CASE("Balanced IVF trains and fills buckets from half-precision rows",
+          "[ft][ivf][BalancedKMeans][pr]") {
+    constexpr int64_t n = 1027, dim = 8;
+    // The bit patterns encode 1.0 in each format.
+    const auto [dtype, one] = GENERATE(table<std::string, uint16_t>({
+        {"float16", 0x3C00},
+        {"bfloat16", 0x3F80},
+    }));
+    const std::string metric = GENERATE("l2", "ip", "cosine");
+    CAPTURE(dtype, metric);
+    std::vector<uint16_t> vectors(n * dim, one);
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 0);
+    auto base = vsag::Dataset::Make();
+    base->NumElements(n)->Dim(dim)->Float16Vectors(vectors.data())->Ids(ids.data())->Owner(false);
+    auto build = nlohmann::json::parse(fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+        metric, dim, "fp32", 8, "balanced_kmeans", false, 1, false, 1, 512));
+    build["dtype"] = dtype;
+    auto index = fixtures::TestIndex::TestFactory("ivf", build.dump(), true);
+    REQUIRE(index->Build(base).has_value());
+    const auto stats = nlohmann::json::parse(index->GetStats()).at("bucket_num");
+    CHECK(stats.at("min") == 128);
+    CHECK(stats.at("max") == 129);
+}
+
+TEST_CASE("Balanced IVF rejects unsupported index configurations",
+          "[ft][ivf][BalancedKMeans][pr]") {
+    const auto [key, value, message] = GENERATE(table<std::string, nlohmann::json, std::string>({
+        {"buckets_per_data", 2, "balanced_kmeans requires buckets_per_data=1"},
+        {"enable_gpu_build", true, "balanced_kmeans supports CPU training only"},
+        {"partition_strategy_type",
+         "gno_imi",
+         "balanced_kmeans requires partition_strategy_type ivf"},
+    }));
+    CAPTURE(key);
+    auto build = nlohmann::json::parse(fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+        "l2", 4, "fp32", 4, "balanced_kmeans"));
+    build["index_param"][key] = value;
+    const auto index = vsag::Factory::CreateIndex("ivf", build.dump());
+    REQUIRE_FALSE(index.has_value());
+    REQUIRE(index.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    REQUIRE(index.error().message.find(message) != std::string::npos);
+}
+
+TEST_CASE("Balanced IVF trains residual quantizers on balanced buckets",
+          "[ft][ivf][BalancedKMeans][pr]") {
+    // Nearly all rows share one location, so the repair must move rows to distant centroids.
+    constexpr int64_t n = 1024, dim = 4, per_group = 8;
+    constexpr int64_t outliers = 3 * per_group;
+    const std::string dtype = GENERATE("float32", "float16");
+    CAPTURE(dtype);
+    // 0.0, 1.0, 2.0 and 4.0
+    constexpr std::array<uint16_t, 4> half_values{0x0000, 0x3C00, 0x4000, 0x4400};
+    constexpr std::array<float, 4> values{0.0F, 1.0F, 2.0F, 4.0F};
+    std::vector<float> vectors(n * dim);
+    std::vector<uint16_t> half_vectors(n * dim);
+    for (int64_t i = 0; i < n; ++i) {
+        const auto group = i < outliers ? i / per_group + 1 : 0;
+        std::fill_n(vectors.begin() + i * dim, dim, values[group]);
+        std::fill_n(half_vectors.begin() + i * dim, dim, half_values[group]);
+    }
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 0);
+    auto base = vsag::Dataset::Make();
+    base->NumElements(n)->Dim(dim)->Ids(ids.data())->Owner(false);
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Owner(false);
+    if (dtype == "float32") {
+        base->Float32Vectors(vectors.data());
+        query->Float32Vectors(vectors.data() + outliers * dim);
+    } else {
+        base->Float16Vectors(half_vectors.data());
+        query->Float16Vectors(half_vectors.data() + outliers * dim);
+    }
+    auto build = nlohmann::json::parse(fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+        "l2", dim, "sq8", 4, "balanced_kmeans", true, 1, false, 1, n));
+    build["dtype"] = dtype;
+    auto index = fixtures::TestIndex::TestFactory("ivf", build.dump(), true);
+    REQUIRE(index->Build(base).has_value());
+
+    // Every row at the query location must decode close to it, wherever the repair put it.
+    const auto result = index->KnnSearch(query, n, R"({"ivf":{"scan_buckets_count":4}})");
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() == n);
+    float worst = 0.0F;
+    for (int64_t i = 0; i < n; ++i) {
+        if (result.value()->GetIds()[i] >= outliers) {
+            worst = std::max(worst, result.value()->GetDistances()[i]);
+        }
+    }
+    CHECK(worst < 0.05F);
+}
