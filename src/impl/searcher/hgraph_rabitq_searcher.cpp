@@ -1169,6 +1169,10 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         CHECK_ARGUMENT(neighbor_count <= graph->MaximumDegree(),
                        "corrupt fused graph neighbor count");
         const auto* neighbors = recovering ? &current_id : current_node.neighbors;
+        // Prime two batches, then prefetch one more batch before scoring each group.
+        constexpr uint64_t batch_size = 4;
+        static_assert(batch_size == 4, "Batch4 scoring and its stack buffers require four lanes");
+        constexpr uint64_t prefetch_distance = 2 * batch_size;
         fresh_neighbors.clear();
         fresh_neighbors.reserve(neighbor_count);
         if constexpr (filtered) {
@@ -1188,13 +1192,20 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                     }
                     fresh_allowed.push_back(allowed);
                 }
-                graph->PrefetchFusedFilter(neighbor);
+                if (fresh_neighbors.size() < prefetch_distance) {
+                    graph->PrefetchFusedFilter(neighbor);
+                }
                 fresh_neighbors.push_back(neighbor);
             }
         }
-        for (uint64_t begin = 0; begin < fresh_neighbors.size(); begin += 4) {
+        for (uint64_t begin = 0; begin < fresh_neighbors.size(); begin += batch_size) {
+            const auto ahead = begin + prefetch_distance;
+            const auto end = std::min<uint64_t>(ahead + batch_size, fresh_neighbors.size());
+            for (auto i = ahead; i < end; ++i) {
+                graph->PrefetchFusedFilter(fresh_neighbors[i]);
+            }
             const auto* batch_ids = fresh_neighbors.data() + begin;
-            const auto batch_count = std::min<uint64_t>(4, fresh_neighbors.size() - begin);
+            const auto batch_count = std::min<uint64_t>(batch_size, fresh_neighbors.size() - begin);
             HGraphRaBitQFusedDataCell::CodeView batch_codes[4]{};
             for (uint32_t lane = 0; lane < batch_count; ++lane) {
                 batch_codes[lane] = graph->GetCodeView(batch_ids[lane]);
