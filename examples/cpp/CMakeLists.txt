@@ -204,6 +204,10 @@ target_link_libraries(200_user_defined_io vsag)
 add_executable(601_utils_rpt_partition 601_utils_rpt_partition.cpp)
 target_link_libraries(601_utils_rpt_partition vsag)
 
+add_executable(hgraph_getstats_benchmark hgraph_getstats_benchmark.cpp)
+target_include_directories(hgraph_getstats_benchmark PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(hgraph_getstats_benchmark PRIVATE vsag_static nlohmann_json::nlohmann_json)
+
 # Independent expected inventory: consumers must not infer coverage from whichever
 # binaries survived artifact transfer. Includes only configured numbered examples.
 get_property(VSAG_CI_EXAMPLE_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

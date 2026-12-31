@@ -192,6 +192,8 @@ print(render_report(report, "markdown"))
 
 在 C++（`include/vsag/index.h`）中，所有工厂注册索引均提供 `Index::GetStats()` 与 `Index::AnalyzeIndexBySearch(const SearchRequest&)`（其中 `HGraph`、`Pyramid`、`SINDI` 与 `SIMQ` 提供专属分析器；`IVF` 在开启 `use_reorder` 时输出查询期量化偏差与倒置率；其余索引输出基础计数与查询耗时）。返回 JSON 均包含 `_analysis` 元数据块，标明 `status`（`"complete"`、`"partial"` 或 `"not_applicable"`）、`reference`（`"exact"`、`"approximate"` 或 `"none"`）、`skipped` 跳过原因以及 `consistency`（`"weak_snapshot"` —— 可与只读检索并发，但严禁与 `Add`、`Remove`、`Update*` 或 `Merge` 并发执行）。
 
+`HGraph::GetStats()` 在单次融合扫描中完成底层图的有向 BFS 连通分量与入度/出度分布统计，按 L2 块大小计算 base 真值集，在重复率筛查中复用首个采样点的精确距离并采用扁平 CSR 结构，同时在单次调用内缓存量化误差与量化倒置率计算结果。当索引在默认线程池上配置 `build_thread_count > 1` 时，大规模扫描会复用索引已有线程池并行执行，不改动检索/构建热路径，也不跨调用保留过期缓存。如需复现分阶段耗时与延迟基准测试，可编译运行 `examples/cpp/hgraph_getstats_benchmark.cpp`。
+
 如需传入底库/真值文件路径或开启 HGraph 未召回归因，可在 `SearchRequest::params_str_` 的 `"analyze"` 子对象中配置 `"base_path"`、`"groundtruth_path"`、`"save_groundtruth_path"` 及 `"missed_recall": {"enable": true, "max_queries": 100, "max_details": 20}`。在 [C API](../guide/c_api.md)（`include/vsag/vsag_c_api.h`）中，可调用 `vsag_inspect_index_file`、`vsag_index_load_file`、`vsag_index_get_stats`、`vsag_index_analyze_by_search` 与 `vsag_index_check_feature`，返回的字符串需通过 `vsag_string_destroy()` 释放。
 
 ```cpp
