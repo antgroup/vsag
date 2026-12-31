@@ -293,12 +293,10 @@ Thrive together in VSAG community with users and developers from all around the 
   - **Multi-Core Search Scalability**: Improve concurrent search throughput through better cache utilization, memory access, and NUMA awareness.
 
 - **Unified Indexing and Hybrid Retrieval**
-  - **HGraph v2**: Integrate capabilities from LazyHGraph, MCI, and Pyramid into a unified index with comprehensive filtering and search optimizations.
   - **SINDI_V2**: Complete the sparse-vector index introduced in v1.1 as a work in progress, with optimized in-memory and disk-based search.
   - **Hamming Distance**: Enable similarity search over binary vectors.
 
 - **Faster Index Construction and Balanced Partitioning**
-  - **GPU-Accelerated HGraph Construction**: Accelerate graph building with GPU computation.
   - **Random Projection Tree Partitioning**: Provide balanced, reproducible partitions for clustering and parallel index construction.
   - **Balanced K-Means**: Add capacity-constrained clustering to produce balanced IVF partitions.
   - **Efficient Graph Merging and Reuse**: Reuse existing graph structures during index merging and parameter tuning to reduce construction costs.
