@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <catch2/catch_all.hpp>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 #include "fp16_simd.h"
@@ -135,6 +137,32 @@ TEST_CASE("Sparse Accumulate SIMD", "[ut][simd]") {
     CheckSparseAccumulate(FP32SparseAccumulate, fp32_expected, ids, fp32_vals, query_val, 1e-6F);
     CheckSparseAccumulate(SQ8SparseAccumulate, sq8_expected, ids, sq8_vals, query_val, 1e-6F);
     CheckSparseAccumulate(FP16SparseAccumulate, fp16_expected, ids, fp16_vals, query_val, 1e-6F);
+}
+
+TEST_CASE("Sparse FP32 byte postings preserve typed batch order", "[ut][simd]") {
+    constexpr uint32_t length = 177;
+    constexpr float weight = -0.317F;
+    std::vector<uint16_t> ids(length);
+    std::vector<float> values(length);
+    for (uint32_t i = 0; i < length; ++i) {
+        // Repeat IDs within lanes and on both sides of the old batch boundary.
+        ids[i] = static_cast<uint16_t>((i / 3) % 11);
+        values[i] = (static_cast<float>(i % 17) - 8.0F) * 0.171F;
+    }
+    for (uint32_t count = 0; count <= length; ++count) {
+        CAPTURE(count);
+        std::vector<float> expected(11, 0.25F);
+        auto actual = expected;
+        for (uint32_t i = 0; i < count; i += 32) {
+            const uint32_t batch = std::min(32U, count - i);
+            FP32SparseAccumulate(expected.data(), ids.data() + i, values.data() + i, weight, batch);
+        }
+        // Leave only the requested prefix addressable and misalign its first byte.
+        std::vector<uint8_t> bytes(1 + count * sizeof(float));
+        std::memcpy(bytes.data() + 1, values.data(), count * sizeof(float));
+        FP32SparseAccumulateBytes(actual.data(), ids.data(), bytes.data() + 1, weight, count);
+        REQUIRE(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) == 0);
+    }
 }
 
 TEST_CASE("Sparse SIMD preserves posting order and legacy half decode", "[ut][simd]") {

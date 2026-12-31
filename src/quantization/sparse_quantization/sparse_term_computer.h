@@ -138,7 +138,7 @@ public:
                                 uint32_t term_count,
                                 float* global_dists) {
         float query_val = sorted_query_[term_iterator].second;
-        AccumulateFloatBytes(global_dists, term_ids, term_datas, query_val, term_count);
+        FP32SparseAccumulateBytes(global_dists, term_ids, term_datas, query_val, term_count);
     }
 
     inline void
@@ -254,26 +254,6 @@ private:
                         term_datas + static_cast<uint64_t>(offset) * sizeof(uint16_t),
                         static_cast<uint64_t>(batch_size) * sizeof(uint16_t));
             FP16SparseAccumulate(global_dists, term_ids + offset, values, query_val, batch_size);
-            offset += batch_size;
-        }
-    }
-
-    static void
-    AccumulateFloatBytes(float* global_dists,
-                         const uint16_t* term_ids,
-                         const uint8_t* term_datas,
-                         float query_val,
-                         uint32_t term_count) {
-        uint32_t offset = 0;
-        while (offset < term_count) {
-            const uint32_t remaining = term_count - offset;
-            const uint32_t batch_size =
-                remaining < BYTE_ACCUMULATE_BATCH_SIZE ? remaining : BYTE_ACCUMULATE_BATCH_SIZE;
-            float values[BYTE_ACCUMULATE_BATCH_SIZE];
-            std::memcpy(values,
-                        term_datas + static_cast<uint64_t>(offset) * sizeof(float),
-                        static_cast<uint64_t>(batch_size) * sizeof(float));
-            FP32SparseAccumulate(global_dists, term_ids + offset, values, query_val, batch_size);
             offset += batch_size;
         }
     }

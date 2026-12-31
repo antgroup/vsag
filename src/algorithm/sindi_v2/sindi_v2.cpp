@@ -198,6 +198,7 @@ collect_results(const DistHeapPtr& results, Allocator* allocator) {
 Vector<uint32_t>
 collect_query_term_ids(const SparseTermComputerPtr& computer, Allocator* allocator) {
     Vector<uint32_t> query_term_ids(allocator);
+    query_term_ids.reserve(computer->pruned_len_);
     while (computer->HasNextTerm()) {
         auto it = computer->NextTermIter();
         query_term_ids.push_back(computer->GetTerm(it));
@@ -1019,13 +1020,15 @@ SINDIV2::knn_search(const DatasetPtr& query,
                        : create_filter_callback_limiter(serial_filter, filter_callback_remaining));
 
     SindiQueryContext query_context(search_allocator);
-    auto query_term_ids = collect_query_term_ids(computer, search_allocator);
-    {
+    // Both in-memory DataCells read the query directly. Only the term-first
+    // disk layout needs a materialized term list to prepare its batched reads.
+    execution.query_terms = computer->pruned_len_;
+    if (dynamic_cast<const DiskSindiTermDataCellInterface*>(term_datacell_.get()) != nullptr) {
+        auto query_term_ids = collect_query_term_ids(computer, search_allocator);
         QueryProfileTimer timer(execution.enabled ? &execution.prepare_ns : nullptr);
         query_context.query_term_buffers =
             term_datacell_->LoadQueryTermBuffers(query_term_ids, search_allocator);
     }
-    execution.query_terms = query_term_ids.size();
     const bool use_term_lists_heap_insert =
         effective_query.len_ != 0 && UseTermListsHeapInsert(search_param);
 

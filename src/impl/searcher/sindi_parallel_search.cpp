@@ -521,12 +521,22 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                     QueryProfileTimer part_timer(profile_search ? &part_stats->wall_ns : nullptr);
                     auto param = request.search;
                     param.ef = part.capacity;
-                    param.scan_cancelled = [&state, checks = uint32_t{0}]() mutable {
-                        // Callback stop is exact; amortize deadline clock reads.
-                        return (++checks % 32 == 0) ? state.Stopped()
-                                                    : state.stop.load(std::memory_order_relaxed) !=
-                                                          SindiParallelState::Stop::NONE;
-                    };
+                    // Without callbacks or a deadline only a peer error can stop the
+                    // scan. Observe it at the next window boundary before draining.
+                    const bool uninterrupted =
+                        !request.use_term_lists && !state.user_filter && !slot.filter &&
+                        !param.scan_cancelled && !param.distance_threshold &&
+                        !param.reasoning_ctx &&
+                        state.deadline == SindiParallelState::Clock::time_point::max();
+                    if (!uninterrupted) {
+                        param.scan_cancelled = [&state, checks = uint32_t{0}]() mutable {
+                            // Callback stop is exact; amortize deadline clock reads.
+                            return (++checks % 32 == 0)
+                                       ? state.Stopped()
+                                       : state.stop.load(std::memory_order_relaxed) !=
+                                             SindiParallelState::Stop::NONE;
+                        };
+                    }
                     param.is_inner_id_allowed = slot.filter;
                     const auto end = std::min(part.end, part.cursor + 4);
                     while (part.cursor < end and not state.Stopped()) {
@@ -534,8 +544,15 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                         const auto offset = window * request.window_size;
                         slot.computer->SetTermPruneEnabled(not request.term_prune_enabled or
                                                            request.term_prune_enabled(window));
-                        if (state.clear_window_scratch) {
+                        // A heap already full on entry consumes and zeros every
+                        // score. The initial fill may leave signed scores behind.
+                        const bool full = part.capacity != 0 && part.heap.size() == part.capacity;
+                        const bool clear_scratch =
+                            state.clear_window_scratch && !(uninterrupted && full);
+                        if (clear_scratch) {
                             slot.context.BeginScratchWindow();
+                        } else {
+                            slot.context.record_scratch_ranges = false;
                         }
                         if (profile_search) {
                             slot.context.scanned_postings = 0;
@@ -598,7 +615,7 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                                                                         slot.filter != nullptr);
                             }
                         }
-                        if (state.clear_window_scratch) {
+                        if (clear_scratch) {
                             QueryProfileTimer clear_timer(profile_search ? &slot_stats->clear_ns
                                                                          : nullptr);
                             slot.context.ClearWindowScratch(slot.dists.data(), request.window_size);

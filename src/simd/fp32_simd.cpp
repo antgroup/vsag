@@ -15,6 +15,8 @@
 
 #include "fp32_simd.h"
 
+#include <cstring>
+
 #include "pipnn_filter.h"
 #include "pipnn_ip_tile.h"
 #include "simd_dispatch.h"
@@ -31,6 +33,34 @@ VSAG_DEFINE_SIMD_DISPATCH(FP32Add, FP32ArithmeticType);
 VSAG_DEFINE_SIMD_DISPATCH(FP32Mul, FP32ArithmeticType);
 VSAG_DEFINE_SIMD_DISPATCH(FP32Div, FP32ArithmeticType);
 VSAG_DEFINE_SIMD_DISPATCH(FP32ReduceAdd, FP32ReduceType);
+
+void
+FP32SparseAccumulateBytes(float* RESTRICT dists,
+                          const uint16_t* RESTRICT ids,
+                          const uint8_t* RESTRICT vals,
+                          float query_val,
+                          uint32_t num) {
+#if defined(ENABLE_AVX512)
+    // Follow the active typed dispatch, including runtime ISA restrictions.
+    if (FP32SparseAccumulate == avx512::FP32SparseAccumulate) {
+        avx512::FP32SparseAccumulateBytes(dists, ids, vals, query_val, num);
+        return;
+    }
+#endif
+    // Other backends require live, aligned float objects. Keep the original
+    // batch boundaries so their scalar and SIMD tails use the same rounding.
+    constexpr uint32_t BATCH_SIZE = 32;
+    float values[BATCH_SIZE];
+    uint32_t offset = 0;
+    while (offset < num) {
+        const uint32_t remaining = num - offset;
+        const uint32_t count = remaining < BATCH_SIZE ? remaining : BATCH_SIZE;
+        std::memcpy(
+            values, vals + static_cast<uint64_t>(offset) * sizeof(float), count * sizeof(float));
+        FP32SparseAccumulate(dists, ids + offset, values, query_val, count);
+        offset += count;
+    }
+}
 
 uint64_t
 ComputePiPNNOldRowTiles(const float* const* rows,

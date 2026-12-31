@@ -326,29 +326,33 @@ FP32ComputeL2Sqr(const float* RESTRICT query, const float* RESTRICT codes, uint6
 #endif
 }
 
-void
-FP32SparseAccumulate(float* RESTRICT dists,
-                     const uint16_t* RESTRICT ids,
-                     const float* RESTRICT vals,
-                     float query_val,
-                     uint32_t num) {
 #if defined(ENABLE_AVX512)
+void
+FP32SparseAccumulateBytes(float* RESTRICT dists,
+                          const uint16_t* RESTRICT ids,
+                          const uint8_t* RESTRICT vals,
+                          float query_val,
+                          uint32_t num) {
     constexpr uint32_t SIMD_WIDTH = 16;
-    uint32_t j = 0;
+    uint64_t j = 0;
 
     __m512 q_weight_vec = _mm512_set1_ps(query_val);
 
     for (; j + 2 * SIMD_WIDTH <= num; j += 2 * SIMD_WIDTH) {
-        _mm_prefetch(reinterpret_cast<const char*>(&vals[j + 128]), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(&ids[j + 128]), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(&vals[j + 144]), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(&ids[j + 144]), _MM_HINT_T0);
+        if (num - j > 144) {
+            _mm_prefetch(reinterpret_cast<const char*>(vals + (j + 128) * sizeof(float)),
+                         _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(ids + j + 128), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(vals + (j + 144) * sizeof(float)),
+                         _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(ids + j + 144), _MM_HINT_T0);
+        }
 
-        __m512 vals0 = _mm512_loadu_ps(&vals[j]);
+        __m512 vals0 = _mm512_loadu_ps(vals + j * sizeof(float));
         __m512i ids0 =
             _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ids[j])));
 
-        __m512 vals1 = _mm512_loadu_ps(&vals[j + SIMD_WIDTH]);
+        __m512 vals1 = _mm512_loadu_ps(vals + (j + SIMD_WIDTH) * sizeof(float));
         __m512i ids1 = _mm512_cvtepu16_epi32(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ids[j + SIMD_WIDTH])));
 
@@ -358,7 +362,7 @@ FP32SparseAccumulate(float* RESTRICT dists,
     }
 
     for (; j + SIMD_WIDTH <= num; j += SIMD_WIDTH) {
-        __m512 vals_vec = _mm512_loadu_ps(&vals[j]);
+        __m512 vals_vec = _mm512_loadu_ps(vals + j * sizeof(float));
         __m512i ids_vec =
             _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ids[j])));
         AccumulatePostingBlock(dists, ids_vec, vals_vec, q_weight_vec, 0xffffU);
@@ -366,10 +370,21 @@ FP32SparseAccumulate(float* RESTRICT dists,
 
     if (j < num) {
         __mmask16 mask = (1u << (num - j)) - 1;
-        __m512 vals_vec = _mm512_maskz_loadu_ps(mask, &vals[j]);
+        __m512 vals_vec = _mm512_maskz_loadu_ps(mask, vals + j * sizeof(float));
         __m512i ids_vec = _mm512_cvtepu16_epi32(_mm256_maskz_loadu_epi16(mask, &ids[j]));
         AccumulatePostingBlock(dists, ids_vec, vals_vec, q_weight_vec, mask);
     }
+}
+#endif
+
+void
+FP32SparseAccumulate(float* RESTRICT dists,
+                     const uint16_t* RESTRICT ids,
+                     const float* RESTRICT vals,
+                     float query_val,
+                     uint32_t num) {
+#if defined(ENABLE_AVX512)
+    FP32SparseAccumulateBytes(dists, ids, reinterpret_cast<const uint8_t*>(vals), query_val, num);
 #else
     return avx2::FP32SparseAccumulate(dists, ids, vals, query_val, num);
 #endif
