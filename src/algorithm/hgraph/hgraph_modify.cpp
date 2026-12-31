@@ -30,9 +30,11 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
         CHECK_ARGUMENT(this->support_force_remove(),
                        "force remove requires index_param.support_force_remove to be true");
     }
-    // Attribute bitmaps cannot follow a moved ID or clear a tail slot for reuse.
+    // Compaction neither remaps attribute bitmaps nor repairs duplicate group links,
+    // even when duplicate vectors have independent code slots.
     // Check here so existing non-MCI indexes can still load and use mark removal.
-    const bool unsupported_attributes = force and this->use_attribute_filter_;
+    const bool unsupported_remap =
+        force and (this->use_attribute_filter_ or this->support_duplicate_);
     // Standard RaBitQ has no stored-code pair distance for graph or clique repair.
     const bool repair_cliques = mode == RemoveMode::MARK_REMOVE and mci_parameters_.enabled;
     const bool unsupported_repair =
@@ -40,13 +42,15 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
         basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ and
         not is_rabitq_split() and
         get_precise_codes()->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ;
-    if (unsupported_attributes or unsupported_repair) {
+    if (unsupported_remap or unsupported_repair) {
         std::shared_lock lock(label_lookup_mutex_);
         for (const auto label : ids) {
             if (label_table_->TryGetIdByLabel(label, force).first) {
-                if (unsupported_attributes) {
+                if (unsupported_remap) {
                     throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
-                                        "force remove cannot remap attribute storage");
+                                        this->use_attribute_filter_
+                                            ? "force remove cannot remap attribute storage"
+                                            : "force remove cannot remap duplicate groups");
                 }
                 throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                                     "standard RaBitQ removal requires raw vectors or an "
