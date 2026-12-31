@@ -30,6 +30,7 @@
 #include "storage/streaming_serialization_test_utils.h"
 #include "test_index.h"
 #include "typing.h"
+#include "utils/float_utils.h"
 #include "vsag/filter.h"
 #include "vsag/options.h"
 #include "vsag/search_request.h"
@@ -4182,6 +4183,86 @@ TEST_CASE("HGraph UpdateVector skips removed neighbors", "[ft][hgraph][update][r
         REQUIRE(after.has_value());
         REQUIRE(after.value() < 1e-3F);
     }
+}
+
+TEST_CASE("HGraph dataset distances match dense queries for live and missing labels",
+          "[ft][hgraph][distance][dataset_distance_regression][pr]") {
+    const auto use_mci = GENERATE(false, true);
+    const std::string quantization = GENERATE("fp32", "sq8");
+    CAPTURE(use_mci, quantization);
+    const auto config = std::string(R"({"dtype":"float32","metric_type":"l2","dim":4,
+        "index_param":{"store_raw_vector":true,"build_thread_count":1,"use_mci":)") +
+                        (use_mci ? "true" : "false") + R"(,"base_quantization_type":")" +
+                        quantization + R"("}})";
+    auto made = vsag::Factory::CreateIndex("hgraph", config);
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    int64_t labels[] = {17, 29, 41};
+    float vectors[] = {0, 0, 0, 0, 1, 1, 1, 1, 0.2F, 0.3F, 0.4F, 0.7F};
+    auto base =
+        vsag::Dataset::Make()->Owner(false)->NumElements(3)->Dim(4)->Ids(labels)->Float32Vectors(
+            vectors);
+    auto inserted = index->Build(base);
+    REQUIRE(inserted.has_value());
+    REQUIRE(inserted.value().empty());
+    auto removed = index->Remove(29);
+    REQUIRE(removed.has_value());
+    REQUIRE(removed.value() == 1);
+
+    auto query =
+        vsag::Dataset::Make()->Owner(false)->NumElements(1)->Dim(4)->Float32Vectors(vectors);
+    const int64_t ids[] = {41, 29, 17, 99, 41};
+    for (bool precise : {false, true}) {
+        CAPTURE(precise);
+        auto single = index->CalcDistanceById(query, 41, precise);
+        auto reference = index->CalcDistanceById(vectors, 41, precise);
+        REQUIRE(single.has_value());
+        REQUIRE(reference.has_value());
+        CHECK(std::abs(single.value() - reference.value()) < 1e-6F);
+        if (precise) {
+            CHECK(std::abs(single.value() - 0.78F) < 1e-6F);
+        }
+        auto batch = index->CalDistanceById(query, ids, 5, precise);
+        auto expected = index->CalDistanceById(vectors, ids, 5, precise);
+        REQUIRE(batch.has_value());
+        REQUIRE(expected.has_value());
+        REQUIRE(batch.value()->GetDim() == 5);
+        const auto* valids = batch.value()->GetValids();
+        const auto* distances = batch.value()->GetDistances();
+        REQUIRE(valids != nullptr);
+        REQUIRE(distances != nullptr);
+        for (int64_t i = 0; i < 5; ++i) {
+            const bool live = ids[i] == 17 or ids[i] == 41;
+            CHECK(valids[i] == live);
+            if (live) {
+                CHECK(std::abs(distances[i] - expected.value()->GetDistances()[i]) < 1e-6F);
+            } else {
+                CHECK((vsag::BitCast<uint32_t>(distances[i]) & 0x7FFFFFFFU) > 0x7F800000U);
+                auto missing = index->CalcDistanceById(query, ids[i], precise);
+                REQUIRE_FALSE(missing.has_value());
+                CHECK(missing.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+            }
+        }
+    }
+
+    auto empty = index->CalDistanceById(query, nullptr, 0);
+    REQUIRE(empty.has_value());
+    CHECK(empty.value()->GetDim() == 0);
+    CHECK(empty.value()->GetValids() == nullptr);
+    auto invalid = [](const auto& result) {
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    };
+    invalid(index->CalDistanceById(query, nullptr, 1));
+    invalid(index->CalDistanceById(query, ids, -1));
+    auto check_query = [&](const vsag::DatasetPtr& bad) {
+        invalid(index->CalcDistanceById(bad, 17));
+        invalid(index->CalDistanceById(bad, ids, 1));
+    };
+    check_query(nullptr);
+    check_query(base);
+    check_query(vsag::Dataset::Make()->Owner(false)->NumElements(1)->Dim(4));
+    check_query(query->Dim(3));
 }
 
 TEST_CASE("HGraph CalcDistanceById of a removed label", "[ft][hgraph][distance][remove][pr]") {

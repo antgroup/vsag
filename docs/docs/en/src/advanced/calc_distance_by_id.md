@@ -64,6 +64,12 @@ Declarations live in
 - `false`: the implementation may use the **quantized / approximate** representation that
   the index already keeps in memory. Faster, but the returned distance is approximate.
 
+For an HGraph index with `dtype=float32`, both `DatasetPtr` overloads expect one FP32
+query vector with the index dimension. A batch scores that query against multiple IDs.
+Both overloads use the same path as their pointer counterparts. With
+`calculate_precise_distance=true`, HGraph prefers separately stored raw vectors, then
+reorder codes, then base codes. Scores remain approximate with quantized codes alone.
+
 ### Return Semantics
 
 - The single-ID overload returns the distance as a `float`.

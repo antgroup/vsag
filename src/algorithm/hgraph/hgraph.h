@@ -94,9 +94,20 @@ public:
     Tune(const std::string& parameters, bool disable_future_tuning) override;
 
     float
+    CalcDistanceById(const DatasetPtr& query,
+                     int64_t id,
+                     bool calculate_precise_distance = true) const override;
+
+    float
     CalcDistanceById(const float* query,
                      int64_t id,
                      bool calculate_precise_distance = true) const override;
+
+    DatasetPtr
+    CalDistanceById(const DatasetPtr& query,
+                    const int64_t* ids,
+                    int64_t count,
+                    bool calculate_precise_distance = true) const override;
 
     DatasetPtr
     CalDistanceById(const float* query,
@@ -387,6 +398,9 @@ private:
 
     [[nodiscard]] bool
     is_rabitq_split() const;
+
+    [[nodiscard]] const float*
+    get_distance_query(const DatasetPtr& query) const;
 
     void
     validate_split_input(const DatasetPtr& data, bool require_ids = false) const;

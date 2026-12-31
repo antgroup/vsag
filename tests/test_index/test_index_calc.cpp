@@ -111,11 +111,26 @@ TestIndex::TestBatchCalcDistanceById(const IndexPtr& index,
         } else {
             result = index->CalDistanceById(
                 query->GetFloat32Vectors(), gts->GetIds() + (i * gt_topK), gt_topK);
-            // Dense indexes do not support DatasetPtr queries: existing ids fail with an error;
-            // ids that are all missing (e.g. an empty index) are only reported as invalid.
             auto dataset_result =
                 index->CalDistanceById(query, gts->GetIds() + (i * gt_topK), gt_topK);
-            if (dataset_result.has_value()) {
+            if (index->GetIndexType() == vsag::IndexType::HGRAPH) {
+                REQUIRE(result.has_value());
+                REQUIRE(dataset_result.has_value());
+                const auto& dense = result.value();
+                const auto& wrapped = dataset_result.value();
+                RequireBatchDistanceShape(wrapped, gt_topK);
+                REQUIRE(dense->GetValids() != nullptr);
+                REQUIRE(wrapped->GetValids() != nullptr);
+                for (int64_t j = 0; j < gt_topK; ++j) {
+                    REQUIRE(wrapped->GetValids()[j] == dense->GetValids()[j]);
+                    if (dense->GetValids()[j]) {
+                        REQUIRE(wrapped->GetDistances()[j] == dense->GetDistances()[j]);
+                    } else {
+                        REQUIRE(is_nan_distance(wrapped->GetDistances()[j]));
+                    }
+                }
+            } else if (dataset_result.has_value()) {
+                // Other dense indexes may only accept a batch of entirely missing IDs.
                 const auto* dataset_valids = dataset_result.value()->GetValids();
                 REQUIRE(dataset_valids != nullptr);
                 for (auto j = 0; j < gt_topK; ++j) {

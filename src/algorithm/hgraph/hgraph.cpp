@@ -424,6 +424,38 @@ HGraph::generate_one_route_graph() {
     return std::make_shared<SparseGraphDataCell>(hierarchical_datacell_param_, this->allocator_);
 }
 
+const float*
+HGraph::get_distance_query(const DatasetPtr& query) const {
+    CHECK_ARGUMENT(query != nullptr, "distance query is null");
+    if (data_type_ != DataTypes::DATA_TYPE_FLOAT) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "HGraph dataset distance requires a float32 index");
+    }
+    validate_search_query(query);
+    const auto* vector = query->GetFloat32Vectors();
+    CHECK_ARGUMENT(vector != nullptr, "distance query has no float32 vector");
+    return vector;
+}
+
+float
+HGraph::CalcDistanceById(const DatasetPtr& query,
+                         int64_t id,
+                         bool calculate_precise_distance) const {
+    return CalcDistanceById(get_distance_query(query), id, calculate_precise_distance);
+}
+
+DatasetPtr
+HGraph::CalDistanceById(const DatasetPtr& query,
+                        const int64_t* ids,
+                        int64_t count,
+                        bool calculate_precise_distance) const {
+    CHECK_ARGUMENT(count >= 0, "distance ID count must be non-negative");
+    if (count > 0) {
+        CHECK_ARGUMENT(ids != nullptr, "distance IDs are null");
+    }
+    return CalDistanceById(get_distance_query(query), ids, count, calculate_precise_distance);
+}
+
 float
 HGraph::CalcDistanceById(const float* query, int64_t id, bool calculate_precise_distance) const {
     FlattenInterfacePtr flat;

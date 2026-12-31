@@ -57,6 +57,11 @@ CalDistanceById(const DatasetPtr& query,
   量化编码时，获取精确值可能开销更大。
 - `false`：可以使用索引内存中已有的**量化 / 近似**表示，速度更快但距离是近似值。
 
+HGraph 的 `dtype` 为 `float32` 时，两个 `DatasetPtr` 重载都要求提供一条与索引维度相同的
+FP32 查询向量。批量指一次查询多个 ID。两种调用方式使用相同的距离计算路径。
+`calculate_precise_distance=true` 时依次优先使用独立原向量、精排编码、基础编码。
+仅保留量化编码时，返回的距离仍是近似值。
+
 ### 返回值含义
 
 - 单 ID 重载返回 `float` 距离值。
