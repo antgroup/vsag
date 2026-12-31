@@ -246,6 +246,25 @@ SINDIV2Parameter::FromJson(const JsonType& json) {
         posting_cache_capacity_bytes = value.GetUint64();
     }
 
+    skeleton_ratio = 0.0F;
+    if (json.Contains("skeleton_ratio")) {
+        CHECK_ARGUMENT(json["skeleton_ratio"].IsNumber(), "skeleton_ratio must be a number");
+        skeleton_ratio = json["skeleton_ratio"].GetFloat();
+        CHECK_ARGUMENT(
+            std::isfinite(skeleton_ratio) && 0.0F <= skeleton_ratio && skeleton_ratio < 1.0F,
+            fmt::format("skeleton_ratio must be in [0, 1), got {}", skeleton_ratio));
+    }
+    tail_group_cap_bytes = 32768;
+    if (json.Contains("tail_group_cap_bytes")) {
+        tail_group_cap_bytes = parse_uint32(json["tail_group_cap_bytes"], "tail_group_cap_bytes");
+        CHECK_ARGUMENT(
+            tail_group_cap_bytes >= 4096 && tail_group_cap_bytes <= 65536 &&
+                (tail_group_cap_bytes % 4096) == 0,
+            fmt::format(
+                "tail_group_cap_bytes must be a 4096-byte multiple in [4096, 65536], got {}",
+                tail_group_cap_bytes));
+    }
+
     if (json.Contains(SINDI_V2_TERM_IO_KEY)) {
         term_io_parameter = IOParameter::GetIOParameterByJson(json[SINDI_V2_TERM_IO_KEY]);
         CHECK_ARGUMENT(term_io_parameter != nullptr, "invalid term_io parameter");
@@ -279,6 +298,12 @@ SINDIV2Parameter::FromJson(const JsonType& json) {
     CHECK_ARGUMENT(rerank_type != SPARSE_RERANK_TYPE_DMQ8 ||
                        rerank_io_parameter->GetTypeName() == IO_TYPE_VALUE_BLOCK_MEMORY_IO,
                    "SINDIV2 rerank_type=dmq8 only supports block_memory_io");
+    if (skeleton_ratio > 0.0F) {
+        CHECK_ARGUMENT(sparse_value_quant_type == SparseValueQuantizationType::SQ8,
+                       "SINDIV2 skeleton_ratio > 0 requires use_quantization=true (SQ8)");
+        CHECK_ARGUMENT(term_io_parameter->GetTypeName() != IO_TYPE_VALUE_MEMORY_IO,
+                       "SINDIV2 skeleton_ratio > 0 requires disk-backed term_io");
+    }
 }
 
 JsonType
@@ -306,6 +331,10 @@ SINDIV2Parameter::ToJson() const {
         json[SPARSE_IMMUTABLE].SetBool(true);
     }
     json["posting_cache_capacity_bytes"].SetUint64(posting_cache_capacity_bytes);
+    if (skeleton_ratio > 0.0F) {
+        json["skeleton_ratio"].SetFloat(skeleton_ratio);
+        json["tail_group_cap_bytes"].SetInt(static_cast<int64_t>(tail_group_cap_bytes));
+    }
     json[SINDI_V2_RERANK_LAYOUT_KEY].SetInt(rerank_layout);
     if (term_io_parameter != nullptr) {
         json[SINDI_V2_TERM_IO_KEY].SetJson(term_io_parameter->ToJson());
@@ -358,6 +387,13 @@ SINDIV2Parameter::CheckCompatibility(const vsag::ParamPtr& other) const {
         return false;
     }
     if (this->rerank_layout != sindi_v2_param->rerank_layout) {
+        return false;
+    }
+    if (this->skeleton_ratio != sindi_v2_param->skeleton_ratio) {
+        return false;
+    }
+    if (this->skeleton_ratio > 0.0F &&
+        this->tail_group_cap_bytes != sindi_v2_param->tail_group_cap_bytes) {
         return false;
     }
     return true;
@@ -446,6 +482,30 @@ SINDIV2SearchParameter::FromJson(const JsonType& json) {
         n_candidate = DEFAULT_N_CANDIDATE;
     }
 
+    skeleton_anchor_lambda = 0.06F;
+    if (search_json.Contains("skeleton_anchor_lambda")) {
+        CHECK_ARGUMENT(search_json["skeleton_anchor_lambda"].IsNumber(),
+                       "skeleton_anchor_lambda must be a number");
+        skeleton_anchor_lambda = search_json["skeleton_anchor_lambda"].GetFloat();
+        CHECK_ARGUMENT(std::isfinite(skeleton_anchor_lambda) && skeleton_anchor_lambda >= 0.0F,
+                       fmt::format("skeleton_anchor_lambda must be finite and >= 0, got {}",
+                                   skeleton_anchor_lambda));
+    }
+    tail_io_budget_bytes = 0;
+    if (search_json.Contains("tail_io_budget_bytes")) {
+        const auto val = search_json["tail_io_budget_bytes"];
+        CHECK_ARGUMENT(val.IsNumberInteger() && (val.IsNumberUnsigned() || val.GetInt() >= 0),
+                       "tail_io_budget_bytes must be a non-negative integer");
+        tail_io_budget_bytes = val.GetUint64();
+        CHECK_ARGUMENT(tail_io_budget_bytes == 0 || (tail_io_budget_bytes % 4096) == 0,
+                       "tail_io_budget_bytes must be 0 or a multiple of 4096");
+    }
+    skeleton_probe_terms = 0;
+    if (search_json.Contains("skeleton_probe_terms")) {
+        skeleton_probe_terms =
+            parse_uint32(search_json["skeleton_probe_terms"], "skeleton_probe_terms");
+    }
+
     if (search_json.Contains(LEGACY_USE_TERM_LISTS_HEAP_INSERT_KEY)) {
         logger::warn(
             "SINDI_V2 search parameter use_term_lists_heap_insert is ignored. "
@@ -468,6 +528,9 @@ SINDIV2SearchParameter::ToJson() const {
     json[INDEX_SINDI_V2]["profile_search"].SetBool(profile_search);
     json[INDEX_SINDI_V2]["diagnose_search"].SetBool(diagnose_search);
     json[INDEX_SINDI_V2]["profile_cpu"].SetBool(profile_cpu);
+    json[INDEX_SINDI_V2]["skeleton_anchor_lambda"].SetFloat(skeleton_anchor_lambda);
+    json[INDEX_SINDI_V2]["tail_io_budget_bytes"].SetUint64(tail_io_budget_bytes);
+    json[INDEX_SINDI_V2]["skeleton_probe_terms"].SetUint64(skeleton_probe_terms);
     return json;
 }
 

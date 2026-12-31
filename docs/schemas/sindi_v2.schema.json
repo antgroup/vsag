@@ -115,6 +115,23 @@
           "description": "Runtime LRU cache byte budget for parsed term postings on disk read backends (0 disables).",
           "x-vsag-tier": 2
         },
+        "skeleton_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "exclusiveMaximum": 1.0,
+          "default": 0.0,
+          "description": "Fraction of high-weight postings kept in memory per window and term after loading. Positive values require SQ8 and disk-backed term_io.",
+          "x-vsag-tier": 1
+        },
+        "tail_group_cap_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 65536,
+          "multipleOf": 4096,
+          "default": 32768,
+          "description": "Maximum aligned size of a skeleton tail group in bytes. The unpadded payload is limited to 65535 bytes.",
+          "x-vsag-tier": 1
+        },
         "term_io": {
           "$ref": "common.schema.json#/$defs/sindi_v2_term_io"
         },
@@ -194,6 +211,29 @@
           "maximum": 4294967295,
           "default": 0,
           "description": "Coarse candidate pool size before reranking (0 uses 500 * topk; explicit values must be <= 500 * topk).",
+          "x-vsag-tier": 1
+        },
+        "skeleton_anchor_lambda": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.06,
+          "description": "Skeleton anchor multiplier. Zero disables threshold pruning.",
+          "x-vsag-tier": 1
+        },
+        "tail_io_budget_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "multipleOf": 4096,
+          "default": 0,
+          "description": "Skeleton tail read budget in bytes. Zero disables the cap. Retained negative query weights bypass both the cap and threshold pruning.",
+          "x-vsag-tier": 1
+        },
+        "skeleton_probe_terms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "Number of highest-weight retained query terms used for the skeleton anchor. Zero uses all retained terms.",
           "x-vsag-tier": 1
         },
         "query_prune_ratio": {

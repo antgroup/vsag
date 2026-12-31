@@ -73,6 +73,9 @@ public:
 
     uint64_t posting_cache_capacity_bytes{0};
 
+    float skeleton_ratio{0.0F};
+    uint32_t tail_group_cap_bytes{32768};
+
     IOParamPtr term_io_parameter{nullptr};
     IOParamPtr rerank_io_parameter{nullptr};
 };
@@ -103,6 +106,11 @@ public:
     float query_prune_ratio{0};
     float term_prune_ratio{0};
     uint64_t term_retain_threshold{0};
+
+    // skeleton-anchored disk tail planner
+    float skeleton_anchor_lambda{0.06F};
+    uint64_t tail_io_budget_bytes{0};
+    uint32_t skeleton_probe_terms{0};
 };
 
 }  // namespace vsag
