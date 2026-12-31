@@ -74,6 +74,15 @@ CudaAccumulateCentroids(const float* /*datas*/,
     return false;
 }
 
+bool
+CudaRunEMeans(const CudaEMeansParams& /*params*/,
+              float* /*centroids_out*/,
+              int32_t* /*labels_out*/,
+              double* /*error_out*/,
+              CudaEMeansStats* /*stats_out*/) {
+    return false;
+}
+
 uint64_t
 CudaSuggestedBudget(uint64_t /*cap_bytes*/) {
     return 0;

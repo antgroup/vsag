@@ -16,6 +16,8 @@
 
 #include <optional>
 
+#include "gpu/cuda_backend.h"
+#include "impl/cluster/kmeans_cluster.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "typing.h"
 #include "utils/training_rows.h"
@@ -38,7 +40,8 @@ class EMeansCluster {
 public:
     explicit EMeansCluster(int32_t dim,
                            Allocator* allocator,
-                           SafeThreadPoolPtr thread_pool = nullptr);
+                           SafeThreadPoolPtr thread_pool = nullptr,
+                           KMeansGpuConfig gpu_config = {});
 
     ~EMeansCluster();
 
@@ -86,6 +89,26 @@ public:
     static double
     DefaultPeakStep(uint64_t count, uint32_t k, int epochs, uint64_t batch_size);
 
+    /// True if the most recent Run() completed on the CUDA backend; false if it
+    /// ran on CPU (disabled, small workload, no device, tight budget, or fallback).
+    [[nodiscard]] bool
+    LastRunUsedGpu() const {
+        return last_run_used_gpu_;
+    }
+
+    /// Device telemetry from the most recent successful CUDA Run().
+    [[nodiscard]] const gpu::CudaEMeansStats&
+    LastGpuStats() const {
+        return last_gpu_stats_;
+    }
+
+    /// Test hook: inject a simulated mid-run GPU failure at mini-batch `step`
+    /// (>= 0) to verify atomic CPU fallback without double-applying EMA.
+    void
+    SetInjectedGpuFailureStepForTest(int64_t step) {
+        inject_gpu_fail_at_step_ = step;
+    }
+
 public:
     float* k_centroids_{nullptr};
 
@@ -95,6 +118,14 @@ private:
     SafeThreadPoolPtr thread_pool_{nullptr};
 
     const int32_t dim_{0};
+
+    const KMeansGpuConfig gpu_config_{};
+
+    bool last_run_used_gpu_{false};
+
+    gpu::CudaEMeansStats last_gpu_stats_{};
+
+    int64_t inject_gpu_fail_at_step_{-1};
 };
 
 }  // namespace vsag

@@ -151,6 +151,48 @@ CudaAccumulateCentroids(const float* datas,
                         uint64_t budget_bytes,
                         uint64_t min_work);
 
+/// Configuration for one end-to-end FP32 CUDA E-Means training run.
+struct CudaEMeansParams {
+    const float* datas{nullptr};
+    uint64_t count{0};
+    int32_t dim{0};
+    uint32_t k{0};
+    int epochs{3};
+    uint64_t batch_size{0};
+    double peak_step{0.0};
+    uint32_t random_seed{0};
+    uint64_t budget_bytes{0};
+    uint64_t min_work{0};
+    /// Test-only fault-injection hook: when >= 0, simulates a mid-run GPU failure
+    /// at mini-batch step `inject_fail_at_step` so callers can verify clean CPU
+    /// restart without double-applying EMA. Leave -1 in normal operation.
+    int64_t inject_fail_at_step{-1};
+};
+
+/// Telemetry returned by CudaRunEMeans on success.
+struct CudaEMeansStats {
+    uint64_t device_peak_bytes{0};
+    uint64_t chunk_rows{0};
+    uint64_t batches_executed{0};
+    uint64_t revivals_executed{0};
+};
+
+/// End-to-end FP32 E-Means training on the bound CUDA device using persistent
+/// device buffers across mini-batches, GPU-resident centroids and EMA state,
+/// exact batch order, periodic dead-cluster revival, last-epoch-mean
+/// finalization, and bounded-memory chunked final full reassignment.
+///
+/// Follows the backend's atomic contract: returning `false` (compiled out, no
+/// device, below `min_work`, insufficient `budget_bytes`, or any mid-run GPU
+/// failure) leaves `centroids_out`, `labels_out`, and `error_out` completely
+/// untouched so the caller can cleanly restart CPU training from scratch.
+bool
+CudaRunEMeans(const CudaEMeansParams& params,
+              float* centroids_out,
+              int32_t* labels_out,
+              double* error_out,
+              CudaEMeansStats* stats_out = nullptr);
+
 /// A working-set budget from what the device has free, capped at `cap_bytes`
 /// (0 means no cap). Returns 0 with no usable device, which every entry point
 /// above reads as "do not offload".

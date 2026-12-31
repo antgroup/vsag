@@ -275,3 +275,26 @@ TEST_CASE("Every plan refuses a budget of zero", "[ut][gpu_plan]") {
     REQUIRE_FALSE(PlanSeed(count, 128, 1024, 0, 1).offload);
     REQUIRE_FALSE(PlanAccumulate(count, 128, 4096, 0, 1).offload);
 }
+
+TEST_CASE("PlanEMeans respects work threshold, budget floor, and streaming chunks",
+          "[ut][gpu_plan]") {
+    constexpr uint64_t kGiB = 1ULL << 30;
+    // Below calibrated default min_work is refused.
+    REQUIRE_FALSE(PlanEMeans(4096, 64, 32, 1024, 3, 2 * kGiB, 0).offload);
+    // Zero budget is refused.
+    REQUIRE_FALSE(PlanEMeans(262144, 1024, 128, 16384, 3, 0, 1).offload);
+    // Budget smaller than persistent resident buffers is refused.
+    const uint64_t resident = EMeansResidentBytes(1024, 128);
+    REQUIRE_FALSE(PlanEMeans(262144, 1024, 128, 16384, 3, resident, 1).offload);
+    // Tight budget that fits resident + >=1024 chunk rows offloads with bounded device_bytes.
+    const uint64_t tight_budget = resident + 4096ULL * EMeansChunkBytesPerRow(1024, 128);
+    const auto tight = PlanEMeans(262144, 1024, 128, 16384, 3, tight_budget, 1);
+    REQUIRE(tight.offload);
+    REQUIRE(tight.n_chunk == 4096);
+    REQUIRE(tight.device_bytes <= tight_budget);
+    // Generous budget caps chunk rows at 65536.
+    const auto wide = PlanEMeans(1000000, 1024, 128, 65536, 3, 2 * kGiB, 0);
+    REQUIRE(wide.offload);
+    REQUIRE(wide.n_chunk == 65536);
+    REQUIRE(wide.device_bytes <= 2 * kGiB);
+}
