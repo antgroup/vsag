@@ -245,3 +245,4 @@ void PrintSimqStats(const vsag::DatasetPtr& result) {
 - **`rabitq_split` 剪枝下的超时返回**：`timeout_ms <= 0` 代表预算立即耗尽（不限时请直接省略该键）；`rabitq_split` KNN 若在下界扫描阶段超时会返回空结果（`is_timeout = true`），因为概率下界不能直接作为精排分数输出。
 - **单条查询限制与 `SetImmutable()` 快照压缩**：`KnnSearch` 与 `RangeSearch` 要求 `NumElements(1)`，且不支持 `Remove` 与 `SerializeStreaming`。只读索引在 `Serialize` 前调用 `SetImmutable()` 可释放构建期维护向量并输出紧凑的 v4 格式。
 - **聚类参数经验起点**：建议从 `init_cluster_ratio = 0.1`–`0.2`、`max_cluster_size = 2 * split_start_idx` 起步以保证切分均衡；调高召回时优先增大查询侧的 `rerank_k`。
+- **Python（`pyvsag`）与 C API**：参见 [`pyvsag` 多向量索引指南](../guide/pyvsag.md#多向量索引simq) 与离线示例 `examples/python/114_index_simq.py`。

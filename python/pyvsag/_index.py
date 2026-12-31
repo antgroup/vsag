@@ -34,6 +34,11 @@ _DENSE_DTYPES = {
 }
 
 _FLOAT32 = np.dtype(np.float32)
+_FLOAT16 = np.dtype(np.float16)
+_MULTI_VECTOR_DTYPES = {
+    "float32": (_FLOAT32, "numpy.float32"),
+    "float16": (_FLOAT16, "numpy.float16"),
+}
 _MAX_ENCODED_PARAMETERS = 64
 _INT64_MAX = (1 << 63) - 1
 _INT64_MIN = -(1 << 63)
@@ -768,6 +773,169 @@ def _csr(index_pointers, indices, values):
     return ptrs, idx, vals
 
 
+def _multi_vector_offsets(offsets, total_tokens):
+    arr = _int_array(offsets, np.uint64, "offsets")
+    if arr.ndim != 1:
+        raise ValueError("offsets must be 1-dimensional")
+    if arr.shape[0] < 1:
+        raise ValueError("offsets length must be at least 1")
+    if int(arr[0]) != 0:
+        raise ValueError("offsets[0] must be 0")
+    bad = np.nonzero(arr[1:] < arr[:-1])[0]
+    if bad.size:
+        i = int(bad[0]) + 1
+        raise ValueError(
+            "offsets[%d](%d) > offsets[%d](%d)" % (i - 1, int(arr[i - 1]), i, int(arr[i]))
+        )
+    if int(arr[-1]) != total_tokens:
+        raise ValueError(
+            "offsets[-1] (%d) must equal total token count (%d)" % (int(arr[-1]), total_tokens)
+        )
+    if arr.shape[0] > 1:
+        lengths = arr[1:] - arr[:-1]
+        if int(lengths.max()) > _UINT32_MAX:
+            raise ValueError("multi-vector document token count exceeds uint32 range")
+    return arr
+
+
+class MultiVectors:
+    """Contiguous multi-vector documents represented as a 2-D token matrix plus offsets.
+
+    Document ``i`` owns token rows ``vectors[offsets[i] : offsets[i + 1]]``.
+    ``vectors`` must be a C-contiguous 2-D ``numpy.float32`` or ``numpy.float16`` matrix
+    in native byte order with positive second dimension ``dim``. ``offsets`` is a 1-D
+    non-decreasing integer array starting at ``0`` and ending at ``vectors.shape[0]``.
+    """
+
+    def __init__(self, vectors, offsets):
+        arr = np.asarray(vectors)
+        if arr.dtype != _FLOAT32 and arr.dtype != _FLOAT16:
+            raise ValueError("vectors must be numpy.float32 or numpy.float16 array")
+        if arr.ndim != 2:
+            raise ValueError("vectors must be a 2-dimensional (num_tokens, dim) array")
+        if not arr.flags.c_contiguous:
+            raise ValueError("vectors must be contiguous in row-major order")
+        if arr.shape[1] <= 0:
+            raise ValueError("vectors second dimension (dim) must be positive")
+        self._vectors = arr
+        validated_offsets = _multi_vector_offsets(offsets, int(arr.shape[0])).copy()
+        validated_offsets.setflags(write=False)
+        self._offsets = validated_offsets
+
+    @classmethod
+    def from_list(cls, documents, *, dtype=None, dim=None):
+        """Pack a sequence of 2-D per-document token matrices into one MultiVectors batch."""
+        docs = list(documents)
+        target_dtype = None
+        if dtype is not None:
+            target_dtype = np.dtype(dtype)
+            if target_dtype != _FLOAT32 and target_dtype != _FLOAT16:
+                raise ValueError("dtype must be numpy.float32 or numpy.float16")
+        expected_dim = None if dim is None else _positive_int(dim, "dim")
+        if not docs:
+            if expected_dim is None:
+                raise ValueError("dim must be provided when packing an empty document list")
+            final_dtype = target_dtype if target_dtype is not None else _FLOAT32
+            return cls(
+                np.empty((0, expected_dim), dtype=final_dtype),
+                np.zeros(1, dtype=np.uint64),
+            )
+        normalized = []
+        offsets = np.empty(len(docs) + 1, dtype=np.uint64)
+        offsets[0] = 0
+        total = 0
+        for idx, doc in enumerate(docs):
+            if isinstance(doc, np.ndarray):
+                arr = doc
+                if target_dtype is None:
+                    if arr.dtype != _FLOAT32 and arr.dtype != _FLOAT16:
+                        raise ValueError(
+                            "document %d must be numpy.float32 or numpy.float16 array" % idx
+                        )
+                    target_dtype = arr.dtype
+                elif arr.dtype != target_dtype:
+                    raise ValueError(
+                        "document %d dtype (%s) does not match expected %s"
+                        % (idx, arr.dtype, target_dtype)
+                    )
+            else:
+                if target_dtype is None:
+                    arr = np.asarray(doc)
+                    if arr.dtype != _FLOAT32 and arr.dtype != _FLOAT16:
+                        raise ValueError(
+                            "document %d must be numpy.float32 or numpy.float16 array" % idx
+                        )
+                    target_dtype = arr.dtype
+                else:
+                    arr = np.asarray(doc, dtype=target_dtype)
+            if arr.ndim != 2:
+                raise ValueError(
+                    "document %d must be a 2-dimensional (num_tokens, dim) array" % idx
+                )
+            if arr.shape[1] <= 0:
+                raise ValueError("document %d second dimension (dim) must be positive" % idx)
+            if expected_dim is None:
+                expected_dim = int(arr.shape[1])
+            elif int(arr.shape[1]) != expected_dim:
+                raise ValueError(
+                    "document %d second dimension (%d) must equal dim (%d)"
+                    % (idx, int(arr.shape[1]), expected_dim)
+                )
+            count = int(arr.shape[0])
+            if count > _UINT32_MAX:
+                raise ValueError("document %d token count exceeds uint32 range" % idx)
+            normalized.append(np.ascontiguousarray(arr, dtype=target_dtype))
+            total += count
+            offsets[idx + 1] = total
+        if total == 0:
+            packed = np.empty((0, expected_dim), dtype=target_dtype)
+        else:
+            packed = np.ascontiguousarray(np.concatenate(normalized, axis=0), dtype=target_dtype)
+        return cls(packed, offsets)
+
+    @property
+    def vectors(self):
+        return self._vectors
+
+    @property
+    def offsets(self):
+        return self._offsets
+
+    @property
+    def num_documents(self):
+        return int(self._offsets.shape[0] - 1)
+
+    @property
+    def num_tokens(self):
+        return int(self._vectors.shape[0])
+
+    @property
+    def dim(self):
+        return int(self._vectors.shape[1])
+
+    @property
+    def dtype(self):
+        return self._vectors.dtype
+
+    @property
+    def lengths(self):
+        return np.diff(self._offsets)
+
+    def __len__(self):
+        return self.num_documents
+
+    def __getitem__(self, index):
+        idx = operator.index(index)
+        n = self.num_documents
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError("document index %d out of range for %d documents" % (index, n))
+        start = int(self._offsets[idx])
+        end = int(self._offsets[idx + 1])
+        return self._vectors[start:end]
+
+
 class _Dataset:
     """A vsag_dataset_t that borrows numpy buffers; it keeps them alive with the handle."""
 
@@ -798,6 +966,25 @@ class _Dataset:
         err = lib.vsag_dataset_set_sparse_vectors(
             self.handle, _ptr(ptrs, "uint32_t*"), _ptr(idx, "uint32_t*"), _ptr(vals, "float*")
         )
+        _check(err, self.operation)
+        return self
+
+    def multi_vector(self, offsets, vectors):
+        self._keep.extend((offsets, vectors))
+        if vectors.dtype == _FLOAT32:
+            err = lib.vsag_dataset_set_float32_multi_vectors(
+                self.handle,
+                _ptr(offsets, "uint64_t*"),
+                _ptr(vectors, "float*") if vectors.shape[0] > 0 else ffi.NULL,
+            )
+        elif vectors.dtype == _FLOAT16:
+            err = lib.vsag_dataset_set_float16_multi_vectors(
+                self.handle,
+                _ptr(offsets, "uint64_t*"),
+                _ptr(vectors, "uint16_t*") if vectors.shape[0] > 0 else ffi.NULL,
+            )
+        else:
+            raise ValueError("vectors must be numpy.float32 or numpy.float16 array")
         _check(err, self.operation)
         return self
 
@@ -948,28 +1135,133 @@ class Index:
 
     _DENSE_WRITE = ("vectors", "ids", "num_elements", "dim")
     _SPARSE_WRITE = ("index_pointers", "indices", "values", "ids")
+    _MV_OBJ_WRITE = ("multi_vectors", "ids")
+    _MV_RAW_WRITE = ("vectors", "offsets", "ids")
+
+    def _is_multi_vector_index(self):
+        return self._name.lower() == "simq"
+
+    def _multi_vector_kind(self, operation):
+        kind = _MULTI_VECTOR_DTYPES.get(self._dtype)
+        if kind is None:
+            raise ValueError(
+                "%s multi-vector input only supports indexes with dtype in [float32, float16]"
+                % operation
+            )
+        return kind
+
+    def _validate_multi_vectors(self, mv, operation):
+        if not self._is_multi_vector_index():
+            raise ValueError(
+                "%s multi-vector input is only supported by SIMQ indexes, "
+                "got %r" % (operation, self._name)
+            )
+        expected_dtype, description = self._multi_vector_kind(operation)
+        vectors = np.asarray(mv.vectors)
+        if vectors.dtype != expected_dtype:
+            raise ValueError("vectors must be %s array" % description)
+        if vectors.ndim != 2:
+            raise ValueError("vectors must be a 2-dimensional (num_tokens, dim) array")
+        if not vectors.flags.c_contiguous:
+            raise ValueError("vectors must be contiguous in row-major order")
+        dim = int(vectors.shape[1])
+        if dim <= 0:
+            raise ValueError("vectors second dimension (dim) must be positive")
+        if self._dim is not None and dim != self._dim:
+            raise ValueError(
+                "vectors second dimension (%d) must equal dim (%d)" % (dim, self._dim)
+            )
+        offsets = _multi_vector_offsets(mv.offsets, int(vectors.shape[0])).copy()
+        offsets.setflags(write=False)
+        return vectors, offsets, int(offsets.shape[0] - 1), dim
+
+    def _multi_vector_dataset(self, operation, mv, ids=None, *, single_query=False):
+        vectors, offsets, num_documents, dim = self._validate_multi_vectors(mv, operation)
+        if single_query and num_documents != 1:
+            raise ValueError(
+                "multi-vector query must contain exactly one document, got %d" % num_documents
+            )
+        ids_arr = None if ids is None else _int64_ids(ids, num_documents)
+        return _Dataset(num_documents, dim, ids_arr, operation).multi_vector(
+            offsets, vectors
+        )
+
+    @staticmethod
+    def _bind_exact(args, kwargs, names):
+        if len(args) > len(names):
+            raise TypeError("too many positional arguments")
+        bound = dict(zip(names, args))
+        for k, v in kwargs.items():
+            if k in bound:
+                raise TypeError("got multiple values for argument %r" % k)
+            bound[k] = v
+        missing = [n for n in names if n not in bound]
+        extra = [n for n in bound if n not in names]
+        if missing or extra:
+            raise TypeError("invalid arguments (missing %s, unexpected %s)" % (missing, extra))
+        return [bound[n] for n in names]
+
+    def _try_bind_multi_vector_write(self, args, kwargs, operation):
+        has_mv_obj = (
+            "multi_vectors" in kwargs
+            or (len(args) >= 1 and isinstance(args[0], MultiVectors))
+        )
+        has_offsets = "offsets" in kwargs
+        if has_mv_obj:
+            mv, ids = self._bind_exact(args, kwargs, self._MV_OBJ_WRITE)
+            if not isinstance(mv, MultiVectors):
+                raise TypeError(
+                    "multi_vectors must be a MultiVectors instance, got %s" % type(mv).__name__
+                )
+            return self._multi_vector_dataset(operation, mv, ids=ids)
+        if has_offsets:
+            vectors, offsets, ids = self._bind_exact(args, kwargs, self._MV_RAW_WRITE)
+            mv = MultiVectors(vectors, offsets)
+            return self._multi_vector_dataset(operation, mv, ids=ids)
+        if self._is_multi_vector_index():
+            total = len(args) + len(kwargs)
+            if total == 2:
+                mv, ids = self._bind_exact(args, kwargs, self._MV_OBJ_WRITE)
+                if not isinstance(mv, MultiVectors):
+                    raise TypeError(
+                        "multi_vectors must be a MultiVectors instance, got %s" % type(mv).__name__
+                    )
+                return self._multi_vector_dataset(operation, mv, ids=ids)
+            if total == 3:
+                vectors, offsets, ids = self._bind_exact(args, kwargs, self._MV_RAW_WRITE)
+                mv = MultiVectors(vectors, offsets)
+                return self._multi_vector_dataset(operation, mv, ids=ids)
+            raise TypeError(
+                "SIMQ %s expects (multi_vectors, ids) or (vectors, offsets, ids)" % operation
+            )
+        return None
 
     def build(self, *args, **kwargs):
-        """Build the index from dense vectors or from sparse vectors in CSR format.
+        """Build the index from dense, sparse CSR, or multi-vector documents.
 
-        Dense:  build(vectors, ids, num_elements, dim)
-        Sparse: build(index_pointers, indices, values, ids)
+        Dense:        build(vectors, ids, num_elements, dim)
+        Sparse:       build(index_pointers, indices, values, ids)
+        Multi-vector: build(multi_vectors, ids) or build(vectors, offsets, ids)
         Return the list of IDs that failed to insert; native failures raise VsagError.
         """
-        is_sparse, values = self._bind(args, kwargs, self._DENSE_WRITE, self._SPARSE_WRITE)
-        if is_sparse:
-            dataset = self._sparse_dataset(*values, "build")
-        else:
-            dataset = self._dense_dataset("build", *values)
+        dataset = self._try_bind_multi_vector_write(args, kwargs, "build")
+        if dataset is None:
+            is_sparse, values = self._bind(args, kwargs, self._DENSE_WRITE, self._SPARSE_WRITE)
+            if is_sparse:
+                dataset = self._sparse_dataset(*values, "build")
+            else:
+                dataset = self._dense_dataset("build", *values)
         return self._write(dataset, "build")
 
     def add(self, *args, **kwargs):
-        """Add dense or CSR vectors; return failed IDs, with the same arguments as build."""
-        is_sparse, values = self._bind(args, kwargs, self._DENSE_WRITE, self._SPARSE_WRITE)
-        if is_sparse:
-            dataset = self._sparse_dataset(*values, "add")
-        else:
-            dataset = self._dense_dataset("add", *values)
+        """Add dense, CSR, or multi-vector documents; return failed IDs."""
+        dataset = self._try_bind_multi_vector_write(args, kwargs, "add")
+        if dataset is None:
+            is_sparse, values = self._bind(args, kwargs, self._DENSE_WRITE, self._SPARSE_WRITE)
+            if is_sparse:
+                dataset = self._sparse_dataset(*values, "add")
+            else:
+                dataset = self._dense_dataset("add", *values)
         return self._write(dataset, "add")
 
     def _write(self, dataset, operation):
@@ -1066,13 +1358,66 @@ class Index:
             raise VsagError("core returned invalid search result size", 2, "knn_search")
         return ids[:count], dists[:count]
 
+    _MV_OBJ_KNN = ("multi_vectors", "k", "parameters")
+    _MV_RAW_KNN = ("vectors", "offsets", "k", "parameters")
+
+    def _multi_vector_knn(self, mv, k, parameters, operation):
+        dataset = self._multi_vector_dataset(operation, mv, single_query=True)
+        k = _integer(k, "k", _INT64_MIN)
+        out = ffi.new("vsag_search_result_t**")
+        err = lib.vsag_index_knn_search(
+            self._handle, dataset.handle, k, self._encode(parameters), ffi.NULL, out
+        )
+        result = _take_result(out) if out[0] != ffi.NULL else None
+        _check(err, operation)
+        ids, dists = _result_arrays(result, operation)
+        return ids, dists, result
+
+    def _try_bind_multi_vector_knn(self, args, kwargs, operation):
+        has_mv_obj = (
+            "multi_vectors" in kwargs
+            or (len(args) >= 1 and isinstance(args[0], MultiVectors))
+        )
+        has_offsets = "offsets" in kwargs
+        if has_mv_obj:
+            mv, k, parameters = self._bind_exact(args, kwargs, self._MV_OBJ_KNN)
+            if not isinstance(mv, MultiVectors):
+                raise TypeError(
+                    "multi_vectors must be a MultiVectors instance, got %s" % type(mv).__name__
+                )
+            return mv, k, parameters
+        if has_offsets:
+            vectors, offsets, k, parameters = self._bind_exact(args, kwargs, self._MV_RAW_KNN)
+            return MultiVectors(vectors, offsets), k, parameters
+        if self._is_multi_vector_index():
+            query, k, parameters = self._bind_exact(args, kwargs, self._DENSE_KNN)
+            if isinstance(query, MultiVectors):
+                return query, k, parameters
+            arr = np.asarray(query)
+            if arr.ndim != 2:
+                raise ValueError(
+                    "multi-vector query must be a 2-dimensional (num_tokens, dim) array or "
+                    "MultiVectors"
+                )
+            offsets = np.array([0, arr.shape[0]], dtype=np.uint64)
+            return MultiVectors(arr, offsets), k, parameters
+        return None
+
     def knn_search(self, *args, **kwargs):
         """k-nearest-neighbor search.
 
-        Dense:  knn_search(vector, k, parameters) -> (ids, distances), each of shape (actual_count,)
-        Sparse: knn_search(index_pointers, indices, values, k, parameters)
+        Dense:        knn_search(vector, k, parameters) -> (ids, distances), shape (actual_count,)
+        Sparse:       knn_search(index_pointers, indices, values, k, parameters)
+        Multi-vector: knn_search(query_tokens, k, parameters),
+                      knn_search(multi_vectors, k, parameters), or
+                      knn_search(vectors=..., offsets=..., k=..., parameters=...)
         """
-        if len(args) == 3 and not kwargs and self._dtype == "float32":
+        if (
+            len(args) == 3
+            and not kwargs
+            and self._dtype == "float32"
+            and not self._is_multi_vector_index()
+        ):
             # The common call, kept free of argument binding and re-validation.
             vector, k, parameters = args
             if (
@@ -1090,6 +1435,10 @@ class Index:
                 and not self._is_routing(parameters)
             ):
                 return self._flat_knn(vector, k, parameters)
+        mv_bound = self._try_bind_multi_vector_knn(args, kwargs, "knn_search")
+        if mv_bound is not None:
+            ids, dists, _ = self._multi_vector_knn(*mv_bound, "knn_search")
+            return ids, dists
         is_sparse, values = self._bind(args, kwargs, self._DENSE_KNN, self._SPARSE_KNN)
         if is_sparse:
             return self._sparse_knn(*values, statistics=False)
@@ -1107,6 +1456,10 @@ class Index:
 
     def knn_search_with_statistics(self, *args, **kwargs):
         """Same as knn_search, but also returns the statistics JSON of the search."""
+        mv_bound = self._try_bind_multi_vector_knn(args, kwargs, "knn_search_with_statistics")
+        if mv_bound is not None:
+            ids, dists, result = self._multi_vector_knn(*mv_bound, "knn_search_with_statistics")
+            return ids, dists, _statistics(result)
         is_sparse, values = self._bind(args, kwargs, self._DENSE_KNN, self._SPARSE_KNN)
         if is_sparse:
             return self._sparse_knn(*values, statistics=True)

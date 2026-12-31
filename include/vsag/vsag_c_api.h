@@ -43,7 +43,7 @@
 extern "C" {
 #endif
 
-#define VSAG_C_API_VERSION 3
+#define VSAG_C_API_VERSION 4
 
 // File-I/O failures (VSAG_MISSING_FILE / VSAG_READ_ERROR / VSAG_INTERNAL_ERROR on
 // serialize/deserialize files) are reported through an error message starting with
@@ -186,6 +186,26 @@ vsag_dataset_set_sparse_vectors(vsag_dataset_t* dataset,
                                 const uint32_t* index_pointers,
                                 const uint32_t* indices,
                                 const float* values);
+
+/**
+ * Multi-vector documents with float32 token embeddings: document i owns token rows
+ * [offsets[i] .. offsets[i + 1]) inside the contiguous row-major matrix `vectors` of shape
+ * (total_tokens, dim). `offsets` holds num_elements + 1 non-decreasing entries starting at 0,
+ * and `dim` must be set to the token dimension via vsag_dataset_set_dim().
+ */
+vsag_error_t*
+vsag_dataset_set_float32_multi_vectors(vsag_dataset_t* dataset,
+                                       const uint64_t* offsets,
+                                       const float* vectors);
+
+/**
+ * Multi-vector documents with IEEE 754 float16 token embeddings passed as raw uint16_t bits.
+ * Layout and validation rules match vsag_dataset_set_float32_multi_vectors().
+ */
+vsag_error_t*
+vsag_dataset_set_float16_multi_vectors(vsag_dataset_t* dataset,
+                                       const uint64_t* offsets,
+                                       const uint16_t* vectors);
 
 /* ---------------------------------------------------------------------------------------------
  * Filters: data only, so no call crosses the boundary per candidate
