@@ -183,7 +183,11 @@ int main() {
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `n_candidate` | uint32 | `0` | KNN 候选数。设为 0 时取 `500 * k`，正值小于 `k` 时取 `k`，超过 `500 * k` 会报错。 |
+| `must_terms` | array | 省略 | Hard AND，每项为必选词或 OR 组。 |
+| `rank` | object | 省略 | 与 `must_terms` 配合，仅给入围文档加分。 |
+| `boolean_query` | object | 省略 | Hard AND 的展开写法，用于显式槽位重算主分。 |
+| `andor_query` | object | 省略 | 融合向量初筛，正排多实体精排并惩罚缺槽。 |
+| `n_candidate` | uint32 | `0` | 普通 KNN 候选数。设为 0 时取 `500 * k`，正值小于 `k` 时取 `k`，超过 `500 * k` 会报错。 |
 | `query_prune_ratio` | float | `0.0` | 按词项个数跳过权重较低的查询词，有可用词项时至少保留一个。取值 `[0, 1)`。 |
 | `term_prune_ratio` | float | `0.0` | 本次查询在每个窗口内跳过各词项低权重倒排项的比例。取值 `[0, 1)`。 |
 | `term_retain_threshold` | uint64 | `0` | 本次查询每个词项的扫描预算，均分给各窗口。设为 0 表示不限。 |
@@ -234,6 +238,48 @@ auto index = engine.CreateIndex("sindi_v2", config).value();
 查询时传入 `{"sindi_v2":{"window_parallelism":4}}`，最多使用 4 个执行线程。实际并行度受窗口数量和可用资源限制。各分区独立筛选候选，排名靠近截断位置的结果可能与串行检索不同。
 
 使用可变倒排表、磁盘倒排表或未配置搜索资源时，KNN 串行执行。范围检索和召回归因也串行执行。分区并行 KNN 的自定义过滤器须实现 `vsag::ConcurrentFilterProvider`。普通过滤器请使用 `window_parallelism: 1`。
+
+### 选择检索路径
+
+**普通检索**省略结构化参数，沿用原生稀疏内积和原有可选精排，不计算槽分，也不增加正排读取。
+
+**Hard AND 与可选 RANK** 先对必选词的倒排求交，再按传入的查询向量内积选候选。对于 `A RANK B`，召回向量只包含 A。只命中 A 可以入围，只命中 B 无法入围。使用外部词项 ID，`[[1, 2], 3]` 表示 `(1 OR 2) AND 3`。
+
+```json
+{
+  "sindi_v2": {
+    "must_terms": [1, 3],
+    "n_candidate": 200,
+    "rank": {"entities": [[[6, 1]], [[7, 1]]], "weight": 2}
+  }
+}
+```
+
+省略 `rank` 时直接返回前 k 篇，无需正排。配置 `rank` 后，每个候选只读一次正排，在初筛分上加 `weight × 最大实体内积`。权重默认 1，未命中加 0 分。上例中，文档词项 6 和 7 的权重若分别为 2 和 3，则加 6 分。未进入 Top-N 的文档无法靠 RANK 入围。
+
+同一条 Hard AND 路径还支持用 `boolean_query` 替代 `must_terms` 和顶层 `rank`，通过显式 `slots` 重算主分。至少一个槽需指定 `match_terms`，每个这样的槽都要命中组内至少一个词才能入围。正排精排时，对各槽取完整实体内积的最大值，跨槽求和，加一次带符号的 `aux` 内积和可选的内嵌 `rank` 加分。标记为 `soft` 的槽还使用下述对数调整，此写法默认 `mu=1`。完整请求见[酒店示例](https://github.com/antgroup/vsag/blob/main/examples/python/116_index_sindi_v2_boolean.py)。
+
+**Soft AND、OR 与 NOT** 单独使用 `andor_query`。下例的融合向量为 `{1:1, 2:1, 3:1, 4:0.25, 5:-1}`。调用方对正向实体逐词取最大权重，再加一次带符号的 AUX。SHOULD 降权与 NOT 差分由上游完成。
+
+```json
+{
+  "sindi_v2": {
+    "andor_query": {
+      "slots": [
+        {"entities": [[[1, 1]], [[2, 1]]]},
+        {"entities": [[[3, 1]]]}
+      ],
+      "aux": [[4, 0.25], [5, -1]]
+    }
+  }
+}
+```
+
+1. 对过滤范围内的所有文档做一次原生带符号内积。缺槽文档仍可入围，未命中的零分排在负分之前。
+2. 每篇候选读取一次正排。每槽取完整实体内积的最大值 `s`。各槽的 `s + mu * weight * ln(epsilon + clamp(s / c, 0, 1))` 求和后，加一次带符号的 AUX 内积。默认 `mu=15`、`epsilon=0.01`、`c=3`、每槽 `weight=1`。只有对数项使用截断。
+3. 多分支时用 `branches` 数组替代顶层的 `slots` 和 `aux`。每个分支包含 `slots` 和可选的 `aux`。共享候选池，取各分支完整得分的最大值。
+
+两条结构化路径都要求关闭建库和查询剪枝，使用串行 KNN，关闭推理、超时和回调次数限制。实体权重必须非负。文档产生的负槽分在线性项中保留符号，在对数项内按零计算。每个实体由不重复的 `[词项 ID, 权重]` 对组成。需要正排时，建库须设置 `use_reorder=true`。两阶段检索默认取 `max(k, 200)` 篇候选，软约束模式任一槽包含至少三个实体时改为 `max(k, 1000)`。默认候选数最多为 `500 * k`，可指定 `k <= n_candidate <= 500 * k` 覆盖。`complete` 表示距离计算计数是否完整。结构化打分未计入这些计数，即使扫描结束也可能返回 `false`。分数为 `1 - distance`。在 `andor_query` 或 `boolean_query` 内打开 `trace` 可查看统计项 `boolean_stage1`。
 
 ## 工作原理
 

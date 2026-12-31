@@ -126,6 +126,9 @@ public:
     uint64_t
     GetMemoryUsage() const override;
 
+    [[nodiscard]] SindiTermPostingView
+    GetQueryPosting(uint32_t term, uint32_t window, const QueryTermBuffers& buffers) const override;
+
     void
     QueryWindow(float* dists,
                 uint32_t window_id,

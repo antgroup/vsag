@@ -188,6 +188,10 @@ public:
     LoadQueryTermBuffers(const Vector<uint32_t>& query_term_ids,
                          Allocator* query_allocator = nullptr) const = 0;
 
+    // Borrow one complete, unpruned list. Disk views live as long as buffers.
+    [[nodiscard]] virtual SindiTermPostingView
+    GetQueryPosting(uint32_t term, uint32_t window, const QueryTermBuffers& buffers) const = 0;
+
     virtual void
     QueryWindow(float* dists,
                 uint32_t window_id,

@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "algorithm/sindi_v2/sindi_v2_boolean.h"
 #include "analyzer/analyzer.h"
 #include "datacell/extra_info_datacell_parameter.h"
 #include "datacell/sparse_dmq_datacell.h"
@@ -893,6 +894,51 @@ SINDIV2::KnnSearch(const DatasetPtr& query,
     return knn_search(query, k, parameters, filter, allocator, SindiV2SearchProfile::Clock::now());
 }
 
+// The caller holds global_mutex_. Keep the ordinary KNN path free of slot state.
+DatasetPtr
+SINDIV2::structured_search(const DatasetPtr& query,
+                           int64_t k,
+                           const SINDIV2SearchParameter& param,
+                           const FilterPtr& filter,
+                           Allocator* allocator,
+                           const std::optional<float>& threshold) const {
+    using Mode = SINDIV2SearchParameter::Mode;
+    SindiV2BooleanIndex::Validate(
+        param,
+        doc_prune_ratio_ != 0 || build_term_prune_ratio_ != 0 || build_term_retain_threshold_ != 0,
+        k);
+    std::unique_ptr<ConcurrentFilterLease> lease;
+    auto evaluator = lease_serial_filter(filter, lease, search_resources_);
+    FilterPtr mapped;
+    if (evaluator) {
+        mapped = std::make_shared<InnerIdWrapperFilter>(evaluator, *label_table_);
+    }
+    const auto route = metadata_filter_.Classify(query, window_size_);
+    if (route.kind == SindiHostRouteKind::EMPTY) {
+        return make_empty_result(SindiV2BooleanIndex::EmptyStatistics(param));
+    }
+    metadata_filter_.ApplyFilter(route, mapped);
+    SindiV2BooleanIndex index{*term_datacell_,
+                              *label_table_,
+                              term_id_mapper_.get(),
+                              window_size_,
+                              sparse_value_quant_type_,
+                              quantization_params_.get(),
+                              allocator};
+    auto sparse = query->GetSparseVectors()[0];
+    if (param.mode == Mode::HARD_AND) {
+        return index.HardAnd(param, rerank_flat_.get(), sparse, k, mapped, threshold);
+    }
+    CHECK_ARGUMENT(rerank_flat_ != nullptr,
+                   "andor_query requires a forward store built with use_reorder=true");
+    Vector<uint32_t> ids(allocator);
+    Vector<float> values(allocator);
+    if (remap_term_ids_) {
+        sparse = remap_sparse_vector_for_query(sparse, ids, values);
+    }
+    return index.SoftAnd(param, sparse, *rerank_flat_, cur_element_count_, k, mapped, threshold);
+}
+
 DatasetPtr
 SINDIV2::knn_search(const DatasetPtr& query,
                     int64_t k,
@@ -902,7 +948,8 @@ SINDIV2::knn_search(const DatasetPtr& query,
                     SindiV2SearchProfile::Clock::time_point entry_time) const {
     std::shared_lock rlock(this->global_mutex_);
     auto* search_allocator = allocator != nullptr ? allocator : allocator_;
-    const auto threshold = ParseSearchThreshold(parameters);
+    const auto parsed = JsonType::Parse(parameters);
+    const auto threshold = ParseSearchThresholdFromJson(parsed);
 
     const auto* sparse_vectors = query->GetSparseVectors();
     CHECK_ARGUMENT(query->GetNumElements() == 1, "num of query should be 1");
@@ -911,18 +958,8 @@ SINDIV2::knn_search(const DatasetPtr& query,
     CHECK_ARGUMENT(
         sparse_query.len_ > 0,
         fmt::format("query->GetSparseVectors()->len_ ({}) is invalid", sparse_query.len_));
-    SearchStatistics statistics;
-    if (cur_element_count_ == 0) {
-        auto [results, ret_dists, ret_ids] = create_fast_dataset(0, search_allocator);
-        results->Statistics(statistics.Dump());
-        return results;
-    }
-
     SINDIV2SearchParameter search_param;
-    search_param.FromJson(JsonType::Parse(parameters));
-    auto execution = make_sindi_v2_profile(search_param, entry_time);
-    SindiV2FailureDiagnostics failure_diagnostics(execution, statistics);
-    SindiCpuTimer caller_cpu_timer(execution.profile_cpu, execution.caller_cpu);
+    search_param.FromJson(parsed);
     CHECK_ARGUMENT(k <= std::numeric_limits<int64_t>::max() / SPARSE_AMPLIFICATION_FACTOR,
                    "k is too large to derive the SINDI_V2 candidate limit");
     const auto max_candidate_count = SPARSE_AMPLIFICATION_FACTOR * k;
@@ -931,6 +968,19 @@ SINDIV2::knn_search(const DatasetPtr& query,
                                search_param.n_candidate,
                                SPARSE_AMPLIFICATION_FACTOR,
                                k));
+    if (search_param.expression) [[unlikely]] {
+        return structured_search(query, k, search_param, filter, search_allocator, threshold);
+    }
+    SearchStatistics statistics;
+    if (cur_element_count_ == 0) {
+        auto [results, ret_dists, ret_ids] = create_fast_dataset(0, search_allocator);
+        results->Statistics(statistics.Dump());
+        return results;
+    }
+
+    auto execution = make_sindi_v2_profile(search_param, entry_time);
+    SindiV2FailureDiagnostics failure_diagnostics(execution, statistics);
+    SindiCpuTimer caller_cpu_timer(execution.profile_cpu, execution.caller_cpu);
     const auto candidate_count = search_param.n_candidate == 0
                                      ? static_cast<uint64_t>(max_candidate_count)
                                      : static_cast<uint64_t>(search_param.n_candidate);
@@ -1458,6 +1508,7 @@ SINDIV2::RangeSearch(const DatasetPtr& query,
 
     SINDIV2SearchParameter search_param;
     search_param.FromJson(JsonType::Parse(parameters));
+    CHECK_ARGUMENT(!search_param.expression, "structured queries only support KNN");
     auto execution = make_sindi_v2_profile(search_param, entry_time);
     SindiV2FailureDiagnostics failure_diagnostics(execution, statistics);
     SindiCpuTimer caller_cpu_timer(execution.profile_cpu, execution.caller_cpu);
@@ -1618,10 +1669,10 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     const bool filter_enabled = request.enable_filter_ && request.filter_ != nullptr;
 
     SINDIV2::ValidateSearchRequest(request, is_range);
+    SINDIV2SearchParameter search_param;
+    search_param.FromJson(JsonType::Parse(request.params_str_));
     if (!is_range && request.expected_labels_.empty()) {
-        SINDIV2SearchParameter requested;
-        requested.FromJson(JsonType::Parse(request.params_str_));
-        if (requested.window_parallelism > 1) {
+        if (search_param.window_parallelism > 1 || search_param.expression) {
             auto parameters = nlohmann::json::parse(request.params_str_);
             parameters.erase(SEARCH_THRESHOLD);
             if (request.threshold_.has_value()) {
@@ -1640,8 +1691,7 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     std::shared_lock swr_lock(this->global_mutex_);
 
     SearchStatistics statistics;
-    SINDIV2SearchParameter search_param;
-    search_param.FromJson(JsonType::Parse(request.params_str_));
+    CHECK_ARGUMENT(!search_param.expression, "structured queries require KNN without reasoning");
     auto execution = make_sindi_v2_profile(search_param, entry_time);
     SindiV2FailureDiagnostics failure_diagnostics(execution, statistics);
     SindiCpuTimer caller_cpu_timer(execution.profile_cpu, execution.caller_cpu);

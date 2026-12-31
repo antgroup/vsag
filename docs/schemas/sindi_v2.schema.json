@@ -5,6 +5,254 @@
   "description": "Build and search JSON Schema definitions for the Tier 1 'sindi_v2' sparse inverted index.",
   "x-vsag-tier": 1,
   "$defs": {
+    "term": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "x-vsag-tier": 3
+    },
+    "entities": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "$ref": "#/$defs/term"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ]
+        },
+        "x-vsag-tier": 3
+      },
+      "x-vsag-tier": 3
+    },
+    "slot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entities"
+      ],
+      "properties": {
+        "entities": {
+          "$ref": "#/$defs/entities",
+          "description": "Alternative sparse vectors. Use the maximum entity dot product."
+        },
+        "match_terms": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/term"
+          },
+          "x-vsag-tier": 3,
+          "description": "Match any listed external term ID to satisfy this required slot."
+        },
+        "soft": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "c": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "default": 3,
+              "x-vsag-tier": 3,
+              "description": "Score that saturates the adjustment."
+            },
+            "weight": {
+              "type": "number",
+              "minimum": 0,
+              "default": 1,
+              "x-vsag-tier": 3,
+              "description": "Relative importance of this soft slot."
+            }
+          },
+          "x-vsag-tier": 3,
+          "description": "Apply a logarithmic adjustment to this optional slot."
+        }
+      },
+      "x-vsag-tier": 3,
+      "not": {
+        "required": [
+          "soft",
+          "match_terms"
+        ]
+      }
+    },
+    "andor_slots": {
+      "type": "array",
+      "minItems": 1,
+      "x-vsag-tier": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["entities"],
+        "properties": {
+          "entities": {
+            "$ref": "#/$defs/entities",
+            "description": "Score each complete alternative and keep the maximum."
+          },
+          "weight": {
+            "type": "number",
+            "minimum": 0,
+            "default": 1,
+            "x-vsag-tier": 3,
+            "description": "Weight of this slot's logarithmic adjustment only."
+          }
+        }
+      }
+    },
+    "andor_query": {
+      "not": { "required": ["branches", "aux"] },
+      "type": "object",
+      "additionalProperties": false,
+      "x-vsag-tier": 3,
+      "oneOf": [
+        { "required": ["slots"] },
+        { "required": ["branches"] }
+      ],
+      "properties": {
+        "slots": {
+          "$ref": "#/$defs/andor_slots",
+          "description": "Positive slots of a single soft conjunction."
+        },
+        "aux": {
+          "$ref": "#/$defs/boolean_query/properties/aux",
+          "description": "Preweighted signed contributions for the single branch."
+        },
+        "branches": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Take the maximum complete branch score over the shared candidate pool.",
+          "x-vsag-tier": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["slots"],
+            "properties": {
+              "slots": {
+                "$ref": "#/$defs/andor_slots",
+                "description": "Positive slots in this branch."
+              },
+              "aux": {
+                "$ref": "#/$defs/boolean_query/properties/aux",
+                "description": "Preweighted signed contributions for this branch only."
+              }
+            }
+          }
+        },
+        "c": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 3,
+          "description": "Slot score at which the logarithmic adjustment saturates.",
+          "x-vsag-tier": 3
+        },
+        "mu": {
+          "type": "number",
+          "minimum": 0,
+          "default": 15,
+          "description": "Multiplier on the sum of the slot adjustments.",
+          "x-vsag-tier": 3
+        },
+        "epsilon": {
+          "$ref": "#/$defs/boolean_query/properties/epsilon",
+          "description": "Positive logarithm offset."
+        },
+        "trace": {
+          "$ref": "#/$defs/boolean_query/properties/trace",
+          "description": "Expose the signed first-pass scores."
+        }
+      }
+    },
+    "boolean_query": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "slots"
+      ],
+      "properties": {
+        "slots": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/slot"
+          },
+          "x-vsag-tier": 3,
+          "not": { "items": { "not": { "required": ["match_terms"] } } },
+          "description": "At least one slot must specify match_terms. Match every hard group before top-N."
+        },
+        "aux": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "$ref": "#/$defs/term"
+              },
+              {
+                "type": "number"
+              }
+            ]
+          },
+          "x-vsag-tier": 3,
+          "description": "Signed sparse vector of preweighted preferences and penalties."
+        },
+        "rank": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "entities"
+          ],
+          "properties": {
+            "entities": {
+              "$ref": "#/$defs/entities",
+              "description": "Alternative sparse vectors for the ranking bonus."
+            },
+            "weight": {
+              "type": "number",
+              "minimum": 0,
+              "default": 1,
+              "x-vsag-tier": 3,
+              "description": "Multiplier on the maximum rank entity score."
+            }
+          },
+          "x-vsag-tier": 3,
+          "description": "Optional ranking group evaluated only on selected candidates."
+        },
+        "mu": {
+          "type": "number",
+          "minimum": 0,
+          "default": 1,
+          "x-vsag-tier": 3,
+          "description": "Global soft penalty multiplier."
+        },
+        "epsilon": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 0.01,
+          "x-vsag-tier": 3,
+          "description": "Positive offset inside the natural logarithm."
+        },
+        "trace": {
+          "type": "boolean",
+          "default": false,
+          "x-vsag-tier": 3,
+          "description": "Include ordered first-pass candidate IDs and scores in search statistics."
+        }
+      },
+      "x-vsag-tier": 3
+    },
     "index_param": {
       "type": "object",
       "additionalProperties": false,
@@ -187,13 +435,67 @@
       "additionalProperties": false,
       "description": "Runtime search parameters nested under 'sindi_v2'.",
       "x-vsag-tier": 1,
+      "allOf": [
+        {
+          "if": { "required": ["rank"] },
+          "then": { "required": ["must_terms"] }
+        }
+      ],
+      "if": {
+        "anyOf": [
+          { "required": ["must_terms"] },
+          { "required": ["andor_query"] },
+          { "required": ["boolean_query"] }
+        ]
+      },
+      "then": {
+        "oneOf": [
+          { "required": ["must_terms"] },
+          { "required": ["andor_query"] },
+          { "required": ["boolean_query"] }
+        ],
+        "properties": {
+          "n_candidate": { "minimum": 1 },
+          "window_parallelism": { "const": 1 },
+          "query_prune_ratio": { "const": 0 },
+          "term_prune_ratio": { "const": 0 },
+          "term_retain_threshold": { "const": 0 },
+          "filter_callback_limit": { "const": 0 }
+        },
+        "not": { "required": ["timeout_ms"] }
+      },
       "properties": {
+        "must_terms": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/term" },
+              { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/term" } }
+            ]
+          },
+          "description": "Match every term or group before selection. An inner array lists OR alternatives.",
+          "x-vsag-tier": 3
+        },
+        "rank": {
+          "$ref": "#/$defs/boolean_query/properties/rank",
+          "description": "Optional forward-only bonus after must_terms filtering and inner-product retrieval. Requires use_reorder=true."
+        },
+        "andor_query": {
+          "$ref": "#/$defs/andor_query",
+          "description": "Signed first-pass retrieval and forward-only soft conjunction ranking. Requires use_reorder=true at build time."
+        },
+        "boolean_query": {
+          "$ref": "#/$defs/boolean_query",
+          "description": "Expanded Hard AND with explicit matching and scoring slots plus optional RANK. Requires use_reorder=true.",
+          "x-vsag-tier": 3
+        },
         "n_candidate": {
           "type": "integer",
           "minimum": 0,
           "maximum": 4294967295,
           "default": 0,
-          "description": "Coarse candidate pool size before reranking (0 uses 500 * topk; explicit values must be <= 500 * topk).",
+          "description": "Ordinary KNN uses up to 500 * topk. Two-stage queries default to max(k, 200), or max(k, 1000) for andor_query with three or more alternatives in a slot.",
           "x-vsag-tier": 1
         },
         "query_prune_ratio": {

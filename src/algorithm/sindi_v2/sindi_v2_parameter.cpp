@@ -440,8 +440,36 @@ SINDIV2SearchParameter::FromJson(const JsonType& json) {
     } else {
         query_prune_ratio = DEFAULT_QUERY_PRUNE_RATIO;
     }
+    mode = Mode::PLAIN;
+    expression.reset();
+    const auto& options = *search_json.GetInnerJson();
+    if (options.contains("must_terms")) {
+        mode = Mode::HARD_AND;
+        expression.emplace();
+        (*expression)["must_terms"].SetJson(search_json["must_terms"]);
+        if (options.contains("rank")) {
+            (*expression)["rank"].SetJson(search_json["rank"]);
+        }
+    } else {
+        CHECK_ARGUMENT(!options.contains("rank"), "rank requires must_terms");
+    }
+    if (options.contains("boolean_query")) {
+        CHECK_ARGUMENT(!expression, "use either must_terms or hard slots in boolean_query");
+        mode = Mode::HARD_AND;
+        expression.emplace(search_json["boolean_query"]);
+        CHECK_ARGUMENT(expression->Contains("slots"), "boolean_query requires slots");
+    }
+    if (options.contains("andor_query")) {
+        CHECK_ARGUMENT(!expression, "andor_query cannot be combined with hard matching");
+        mode = Mode::SOFT_AND;
+        expression.emplace(search_json["andor_query"]);
+    }
     if (search_json.Contains(SPARSE_N_CANDIDATE)) {
         n_candidate = parse_uint32(search_json[SPARSE_N_CANDIDATE], SPARSE_N_CANDIDATE);
+        if (expression) {
+            CHECK_ARGUMENT(n_candidate > 0,
+                           "structured queries require a positive candidate depth");
+        }
     } else {
         n_candidate = DEFAULT_N_CANDIDATE;
     }
@@ -458,7 +486,18 @@ SINDIV2SearchParameter::ToJson() const {
     JsonType json;
     json[INDEX_SINDI_V2].SetJson(JsonType());
     json[INDEX_SINDI_V2][SPARSE_QUERY_PRUNE_RATIO].SetFloat(query_prune_ratio);
-    json[INDEX_SINDI_V2][SPARSE_N_CANDIDATE].SetInt(n_candidate);
+    if (expression) {
+        if (mode == Mode::SOFT_AND) {
+            json[INDEX_SINDI_V2]["andor_query"].SetJson(*expression);
+        } else if (expression->Contains("must_terms")) {
+            json[INDEX_SINDI_V2].UpdateJson(*expression);
+        } else {
+            json[INDEX_SINDI_V2]["boolean_query"].SetJson(*expression);
+        }
+    }
+    if (!expression || n_candidate != 0) {
+        json[INDEX_SINDI_V2][SPARSE_N_CANDIDATE].SetUint64(n_candidate);
+    }
     json[INDEX_SINDI_V2][SPARSE_FILTER_CALLBACK_LIMIT].SetUint64(filter_callback_limit);
     json[INDEX_SINDI_V2][SPARSE_TERM_PRUNE_RATIO].SetFloat(term_prune_ratio);
     json[INDEX_SINDI_V2][SPARSE_TERM_RETAIN_THRESHOLD].SetUint64(term_retain_threshold);
