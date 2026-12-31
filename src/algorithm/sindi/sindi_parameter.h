@@ -33,6 +33,7 @@ enum class SparseValueQuantizationType {
     FP16,
 };
 
+static constexpr const char* SINDI_HARD_REMOVE = "enable_hard_remove";
 static constexpr const char* SPARSE_RERANK_TYPE = "rerank_type";
 static constexpr const char* SPARSE_RERANK_TYPE_FP32 = "fp32";
 static constexpr const char* SPARSE_RERANK_TYPE_FP16 = "fp16";
@@ -80,6 +81,7 @@ public:
     uint32_t dmq_shared_codebook_threshold{DEFAULT_SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD};
 
     bool immutable{false};
+    bool enable_hard_remove{false};
 
     // temporal parameter
     bool deserialize_without_footer{false};

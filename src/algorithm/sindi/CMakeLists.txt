@@ -17,6 +17,7 @@
 set (SINDI_SRCS
         sindi.cpp
         sindi_maxscore.cpp
+        sindi_slots.cpp
         sindi_parameter.cpp
         term_id_mapper.cpp
 )

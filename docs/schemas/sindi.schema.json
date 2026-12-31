@@ -95,6 +95,12 @@
           "description": "Average non-zero terms per document hint used by EstimateMemory.",
           "x-vsag-tier": 3
         },
+        "enable_hard_remove": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable FORCE_REMOVE and reusable slots on mutable SINDI. Requires rebuilding legacy snapshots. Host and time metadata are unsupported.",
+          "x-vsag-tier": 3
+        },
         "immutable": {
           "type": "boolean",
           "default": false,
@@ -117,6 +123,19 @@
         }
       },
       "allOf": [
+        {
+          "if": {
+            "properties": { "enable_hard_remove": { "const": true } },
+            "required": ["enable_hard_remove"]
+          },
+          "then": {
+            "properties": {
+              "immutable": { "const": false },
+              "deserialize_without_footer": { "const": false },
+              "rerank_type": { "enum": ["fp32", "fp16"] }
+            }
+          }
+        },
         {
           "if": {
             "properties": {

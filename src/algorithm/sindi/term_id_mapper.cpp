@@ -25,6 +25,7 @@ namespace vsag {
 TermIdMapper::TermIdMapper(uint32_t term_id_limit, Allocator* allocator)
     : orig_to_compact_(allocator),
       compact_to_orig_(allocator),
+      free_terms_(allocator),
       term_id_limit_(term_id_limit),
       allocator_(allocator) {
 }
@@ -35,6 +36,13 @@ TermIdMapper::Map(uint32_t orig_id) {
     if (it != orig_to_compact_.end()) {
         return it->second;
     }
+    if (!free_terms_.empty()) {
+        const auto id = free_terms_.back();
+        orig_to_compact_.emplace(orig_id, id);
+        compact_to_orig_[id] = orig_id;
+        free_terms_.pop_back();
+        return id;
+    }
     if (next_id_ >= term_id_limit_) {
         throw VsagException(
             ErrorType::INVALID_ARGUMENT,
@@ -42,10 +50,14 @@ TermIdMapper::Map(uint32_t orig_id) {
                         next_id_,
                         term_id_limit_));
     }
-    uint32_t compact_id = next_id_++;
-    orig_to_compact_[orig_id] = compact_id;
     compact_to_orig_.push_back(orig_id);
-    return compact_id;
+    try {
+        orig_to_compact_.emplace(orig_id, next_id_);
+    } catch (...) {
+        compact_to_orig_.pop_back();
+        throw;
+    }
+    return next_id_++;
 }
 
 std::optional<uint32_t>
@@ -65,6 +77,41 @@ TermIdMapper::ReverseMap(uint32_t compact_id) const {
             fmt::format("compact_id ({}) >= mapper size ({})", compact_id, next_id_));
     }
     return compact_to_orig_[compact_id];
+}
+
+void
+TermIdMapper::Release(uint32_t id) {
+    free_terms_.push_back(id);
+    orig_to_compact_.erase(compact_to_orig_[id]);
+    compact_to_orig_[id] = 0;
+}
+
+void
+TermIdMapper::SerializeSlots(StreamWriter& writer) const {
+    StreamWriter::WriteVector(writer, compact_to_orig_);
+    StreamWriter::WriteVector(writer, free_terms_);
+}
+
+void
+TermIdMapper::DeserializeSlots(StreamReader& reader) {
+    StreamReader::ReadVector(reader, compact_to_orig_);
+    StreamReader::ReadVector(reader, free_terms_);
+    CHECK_ARGUMENT(compact_to_orig_.size() <= term_id_limit_, "invalid slot dictionary size");
+    next_id_ = static_cast<uint32_t>(compact_to_orig_.size());
+    Vector<uint8_t> unused(next_id_, 0, allocator_);
+    for (auto id : free_terms_) {
+        const bool valid = id < next_id_ && unused[id] == 0;
+        CHECK_ARGUMENT(valid, "invalid free term id");
+        unused[id] = 1;
+    }
+    orig_to_compact_.clear();
+    for (uint32_t i = 0; i < next_id_; ++i) {
+        if (unused[i] == 0) {
+            CHECK_ARGUMENT(orig_to_compact_.emplace(compact_to_orig_[i], i).second,
+                           "duplicate term mapping");
+        }
+    }
+    free_terms_.reserve(next_id_);
 }
 
 void

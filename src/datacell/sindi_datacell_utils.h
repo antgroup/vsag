@@ -62,7 +62,8 @@ SortPostingListByValue(uint16_t* ids,
                        SparseValueQuantizationType quantization_type,
                        Vector<uint32_t>& order,
                        Vector<uint16_t>& sorted_ids,
-                       Vector<uint8_t>& sorted_data);
+                       Vector<uint8_t>& sorted_data,
+                       uint32_t sorted_prefix = 0);
 
 [[nodiscard]] uint64_t
 GetIdsPadding(uint64_t posting_count);

@@ -213,6 +213,14 @@ SINDIParameter::FromJson(const JsonType& json) {
     if (json.Contains(SPARSE_IMMUTABLE)) {
         immutable = json[SPARSE_IMMUTABLE].GetBool();
     }
+    enable_hard_remove = json.Contains(SINDI_HARD_REMOVE) && json[SINDI_HARD_REMOVE].GetBool();
+    if (enable_hard_remove) {
+        const bool compatible =
+            !immutable && rerank_type != SPARSE_RERANK_TYPE_DMQ8 && !deserialize_without_footer;
+        CHECK_ARGUMENT(
+            compatible,
+            "SINDI hard removal requires mutable storage, a footer and non-DMQ reranking");
+    }
 }
 
 JsonType
@@ -231,6 +239,9 @@ SINDIParameter::ToJson() const {
     json[SPARSE_WINDOW_SIZE].SetInt(window_size);
     json[SPARSE_AVG_DOC_TERM_LENGTH].SetInt(avg_doc_term_length);
     json[SPARSE_REMAP_TERM_IDS].SetBool(remap_term_ids);
+    if (enable_hard_remove) {
+        json[SINDI_HARD_REMOVE].SetBool(true);
+    }
     if (immutable) {
         json[SPARSE_IMMUTABLE].SetBool(true);
     }
@@ -255,6 +266,7 @@ SINDIParameter::CheckCompatibility(const vsag::ParamPtr& other) const {
     CHECK_FIELD_EQ(*this, *p, avg_doc_term_length);
     CHECK_FIELD_EQ(*this, *p, remap_term_ids);
     CHECK_FIELD_EQ(*this, *p, immutable);
+    CHECK_FIELD_EQ(*this, *p, enable_hard_remove);
     CHECK_FIELD_EQ(*this, *p, rerank_type);
     if (rerank_type == SPARSE_RERANK_TYPE_DMQ8) {
         CHECK_FIELD_EQ(*this, *p, dmq_shared_codebook_threshold);

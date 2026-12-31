@@ -49,6 +49,23 @@ public:
         return next_id_;
     }
 
+    // Only used by mutable indexes with removable postings.
+    void
+    ReserveReleases(uint64_t count) {
+        if (free_terms_.capacity() < count) {
+            free_terms_.reserve(std::max<uint64_t>(count, free_terms_.capacity() * 2));
+        }
+    }
+
+    void
+    Release(uint32_t compact_id);
+
+    void
+    SerializeSlots(StreamWriter& writer) const;
+
+    void
+    DeserializeSlots(StreamReader& reader);
+
     void
     Serialize(StreamWriter& writer) const;
 
@@ -58,6 +75,7 @@ public:
 private:
     UnorderedMap<uint32_t, uint32_t> orig_to_compact_;
     Vector<uint32_t> compact_to_orig_;
+    Vector<uint32_t> free_terms_;
     uint32_t next_id_{0};
     uint32_t term_id_limit_{0};
     Allocator* allocator_{nullptr};
