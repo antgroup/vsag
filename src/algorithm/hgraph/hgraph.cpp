@@ -515,6 +515,7 @@ HGraph::CalDistanceById(const float* query,
     if (lock.owns_lock() && not this->storage_state_->deduplicate_storage_) {
         lock.unlock();
     }
+    // Use the non-virtual helper. The public overloads would pin physical IDs again.
     return InnerIndexInterface::cal_distance_by_id(
         query, ids, count, flat, nullptr, &persistent_codes_mutex_);
 }

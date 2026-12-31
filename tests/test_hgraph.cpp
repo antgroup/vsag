@@ -4132,6 +4132,76 @@ TEST_CASE("HGraph Bitset scans read complete vectors during forced updates",
     REQUIRE(writer.get());
 }
 
+TEST_CASE("HGraph Bitset recovery never returns a label masked by a concurrent rename",
+          "[ft][concurrent][hgraph][mci][bitset_update_id_regression][pr]") {
+    class RenameBitset : public vsag::Bitset {
+    public:
+        void
+        Set(int64_t pos, bool value) override {
+            bits_->Set(pos, value);
+        }
+        bool
+        Test(int64_t pos) const override {
+            const bool masked = bits_->Test(pos);
+            if (pos == 2 and on_match) {
+                std::exchange(on_match, nullptr)();
+            }
+            return masked;
+        }
+        uint64_t
+        Count() override {
+            return bits_->Count();
+        }
+        std::string
+        Dump() override {
+            return bits_->Dump();
+        }
+        mutable std::function<void()> on_match;
+
+    private:
+        vsag::BitsetPtr bits_{vsag::Bitset::Make()};
+    };
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"l2","dim":4,
+        "index_param":{"base_quantization_type":"fp32","use_mci":true,
+                       "graph_type":"nsw","build_thread_count":1}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config).value();
+    int64_t ids[] = {0, 1, 2};
+    float vectors[] = {0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
+    auto rows =
+        vsag::Dataset::Make()->Owner(false)->Dim(4)->NumElements(3)->Ids(ids)->Float32Vectors(
+            vectors);
+    REQUIRE(index->Build(rows).value().empty());
+    auto query =
+        vsag::Dataset::Make()->Owner(false)->Dim(4)->NumElements(1)->Float32Vectors(vectors);
+    auto mask = std::make_shared<RenameBitset>();
+    mask->Set(1, true);
+    mask->Set(9, true);
+    // Only seed 0 is visited by MCI. The retry first checks label 2 before scoring it.
+    const std::string params = R"({"hgraph":{"ef_search":16,"mci_seed_ratio":0.1,
+                         "mci_hops_limit":1,"hgraph_valid_ratio_threshold":1.0}})";
+    std::future<bool> renamed;
+    mask->on_match = [&] {
+        renamed = std::async(std::launch::async, [&] { return index->UpdateId(2, 9).value(); });
+        // A reader may keep the old label pinned until it has packed the result.
+        renamed.wait_for(std::chrono::milliseconds(50));
+    };
+    auto result = index->KnnSearch(query, 3, params, mask).value();
+    REQUIRE(renamed.valid());
+    REQUIRE(renamed.get());
+    REQUIRE(result->GetStatistics({"bitset_knn_fallback"})[0] == "true");
+    // Either a snapshot of the original labels or a revalidated subset is valid.
+    REQUIRE((result->GetDim() == 1 or result->GetDim() == 2));
+    CHECK(result->GetIds()[0] == 0);
+    if (result->GetDim() == 2) {
+        CHECK(result->GetIds()[1] == 2);
+    }
+    auto after = index->KnnSearch(query, 3, params, mask).value();
+    REQUIRE(after->GetDim() == 1);
+    CHECK(after->GetIds()[0] == 0);
+}
+
 TEST_CASE("HGraph SQ8 reads complete raw vectors during forced updates",
           "[ft][concurrent][hgraph][update][raw_read_update_regression][pr]") {
     const std::string config = R"({

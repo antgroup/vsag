@@ -323,6 +323,9 @@ base->NumElements(num_vectors)->Dim(dim)->Ids(ids)
 | `rabitq_one_bit_search` | bool | `false` | 启用 RaBitQ filter/lower-bound 路径；对 x+y split 索引会使用全部 x 个 filter bits，详见 [RaBitQ x+y Split](../quantization/rabitq_split.md)。 |
 | `rabitq_error_rate` | float | 索引默认值 | 本次搜索使用的正数 lower-bound 误差倍率；调整它不需要重建 split 索引。 |
 
+如果 Bitset KNN 查询期间标签发生变化，HGraph 会在返回前用位图和标签过滤条件
+复核已复制的结果标签。并发改名可能减少返回数量。执行过滤回调时不持有改名锁。
+
 ```cpp
 auto result = index->KnnSearch(
     query, topk, R"({"hgraph": {"ef_search": 200}})").value();

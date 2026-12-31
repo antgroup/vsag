@@ -830,15 +830,14 @@ HGraph::collect_hybrid_seeds(const FilterPtr& user_filter,
         return seeds;
     }
 
-    // Both samplers read the label table: id-based sampling maps labels to inner ids, and
-    // the bitmap sampler relies on the filter being indexed by inner id. Label mutations
-    // take label_lookup_mutex_ exclusively, so exclude them while those reads happen.
-    auto label_lock = make_search_read_lock(this->label_lookup_mutex_);
     if (bitset_seed_source) {
+        // The inner filter copies each label under the rename lock. A custom
+        // Bitset may call UpdateId, so never hold the label lock over Test().
         // The bitset sampler strides over the id space and stops at the budget, so it cannot
         // prove exhaustiveness here. Reporting false only forgoes the skip, never correctness.
         seeds = collect_bitset_seed_inner_ids(inner_filter, total_count, seed_budget, alloc);
     } else {
+        auto label_lock = make_search_read_lock(this->label_lookup_mutex_);
         seeds = collect_seed_inner_ids(
             user_filter, this->label_table_, seed_budget, alloc, seeds_are_exhaustive_out);
     }

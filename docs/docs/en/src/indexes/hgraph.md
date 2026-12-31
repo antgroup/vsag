@@ -355,6 +355,10 @@ Search-time parameters live under the `hgraph` sub-object:
 | `rabitq_one_bit_search` | bool | `false` | Enables the RaBitQ filter/lower-bound path. On an x+y split index it uses all x filter bits; see [RaBitQ x+y Split](../quantization/rabitq_split.md). |
 | `rabitq_error_rate` | float | index default | Positive lower-bound error multiplier for this search. It can be tuned without rebuilding the split index. |
 
+If labels change during a Bitset KNN query, HGraph rechecks the copied result
+labels against the mask and any label predicate before returning them. A concurrent
+rename can reduce the result count. Filter callbacks run outside the rename lock.
+
 ```cpp
 auto result = index->KnnSearch(
     query, topk, R"({"hgraph": {"ef_search": 200}})").value();

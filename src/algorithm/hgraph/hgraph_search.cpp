@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cstring>
 
 #include "attr/argparse.h"
 #include "dataset_impl.h"
@@ -543,6 +544,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         has_callback ? dynamic_cast<const BlackListFilter*>(request.filter_.get()) : nullptr;
     const auto* wrapped_mask = blacklist == nullptr ? nullptr : blacklist->GetBitset();
     const auto* bitset = has_bitset ? request.bitset_filter_.get() : wrapped_mask;
+    const auto label_version = bitset == nullptr ? 0 : label_table_->GetLabelsVersion();
     if (wrapped_mask != nullptr) {
         params.use_extra_info_filter = false;
     }
@@ -931,12 +933,46 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     for (int64_t j = count - 1; j >= 0; --j) {
         const auto& top = search_result->Top();
         dists[j] = top.first;
-        ids[j] = this->label_table_->GetLabelById(top.second);
         result_inner_ids[j] = top.second;
         if (extra_infos != nullptr) {
             this->extra_infos_->GetExtraInfoById(top.second, extra_infos + extra_info_size_ * j);
         }
         search_result->Pop();
+    }
+    // Copy one label generation, then release the lock before calling user code.
+    // A rename between an eligibility check and scoring must not leak a masked ID.
+    bool recheck_labels = false;
+    {
+        auto lock = make_search_read_lock(label_lookup_mutex_);
+        for (int64_t j = 0; j < count; ++j) {
+            ids[j] = label_table_->GetLabelById(result_inner_ids[j]);
+        }
+        recheck_labels = bitset != nullptr and label_version != label_table_->GetLabelsVersion();
+    }
+    if (recheck_labels) {
+        const BlackListFilter mask(bitset);
+        int64_t kept = 0;
+        for (int64_t j = 0; j < count; ++j) {
+            if (not mask.CheckValid(ids[j]) or
+                (has_bitset and has_callback and
+                 not(params.use_extra_info_filter and extra_infos_ != nullptr) and
+                 not request.filter_->CheckValid(ids[j]))) {
+                continue;
+            }
+            if (kept != j) {
+                ids[kept] = ids[j];
+                dists[kept] = dists[j];
+                result_inner_ids[kept] = result_inner_ids[j];
+                if (extra_infos != nullptr) {
+                    std::memcpy(extra_infos + extra_info_size_ * kept,
+                                extra_infos + extra_info_size_ * j,
+                                extra_info_size_);
+                }
+            }
+            ++kept;
+        }
+        result_inner_ids.resize(kept);
+        dataset_results->Dim(kept);
     }
     dataset_results->Statistics(mci_result.MakeStatistics(stats).Dump());
 

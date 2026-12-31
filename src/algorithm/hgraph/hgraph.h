@@ -413,6 +413,8 @@ private:
     get_distance_query(const DatasetPtr& query) const;
 
     // Keep the label-to-slot mapping stable from lookup through the last code read.
+    // While pinned, delegate to non-pinning helpers only. Re-entering a public
+    // distance or vector lookup would acquire the same shared_mutex recursively.
     [[nodiscard]] std::shared_lock<std::shared_mutex>
     pin_physical_ids() const;
 
