@@ -14,6 +14,7 @@
 
 #include "immutable_sindi_term_datacell.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "impl/allocator/safe_allocator.h"
+#include "impl/filter/filter_callback_limiter.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "unittest.h"
@@ -294,22 +296,20 @@ TEST_CASE("ImmutableSindiTermDataCell term-first memory load uses exact capacity
 }
 
 namespace {
-class StopAfterCallback final : public Filter {
+class CountingFilter final : public Filter {
 public:
-    StopAfterCallback(bool& stopped, uint32_t& calls) : stopped(stopped), calls(calls) {
+    explicit CountingFilter(uint32_t& calls) : calls(calls) {
     }
     bool
     CheckValid(int64_t) const override {
         ++calls;
-        stopped = true;
         return true;
     }
-    bool& stopped;
     uint32_t& calls;
 };
 }  // namespace
 
-TEST_CASE("Immutable SINDI full heap matches cancellable insertion across overlapping terms",
+TEST_CASE("Immutable SINDI full heap matches threshold insertion across overlapping terms",
           "[ut][SINDI][ImmutableSindiTermDataCell]") {
     const bool prefilled = GENERATE(false, true);
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
@@ -333,7 +333,7 @@ TEST_CASE("Immutable SINDI full heap matches cancellable insertion across overla
     SindiQueryContext context(allocator.get());
     std::array<float, 4> scores{};
     cell.QueryWindow(scores.data(), 0, computer, true, context);
-    auto insert = [&](bool cancellable) {
+    auto insert = [&](bool with_threshold) {
         auto dists = scores;
         MaxHeap heap(allocator.get());
         if (prefilled) {
@@ -342,10 +342,10 @@ TEST_CASE("Immutable SINDI full heap matches cancellable insertion across overla
         }
         InnerSearchParam param;
         param.ef = param.topk = 2;
-        if (cancellable) {
-            param.scan_cancelled = [] { return false; };
+        if (with_threshold) {
+            param.distance_threshold = std::numeric_limits<float>::max();
         }
-        REQUIRE_FALSE(cell.InsertHeapByWindow(
+        REQUIRE(not cell.InsertHeapByWindow(
             dists.data(), 0, computer, heap, param, 4, KNN_SEARCH, false, context));
         for (float dist : dists) {
             REQUIRE(dist == 0.0F);
@@ -361,7 +361,7 @@ TEST_CASE("Immutable SINDI full heap matches cancellable insertion across overla
     REQUIRE(insert(false) == insert(true));
 }
 
-TEST_CASE("Immutable SINDI insertion cancels candidate loops and keeps the last accepted result",
+TEST_CASE("Immutable SINDI stops at the filter budget and keeps the last accepted result",
           "[ut][SINDI][ImmutableSindiTermDataCell][SINDIScanCancellation]") {
     const bool terms = GENERATE(false, true);
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
@@ -390,88 +390,38 @@ TEST_CASE("Immutable SINDI insertion cancels candidate loops and keeps the last 
         MaxHeap heap(allocator.get());
         InnerSearchParam param;
         param.ef = param.topk = 1;
-        bool cancelled = false;
         uint32_t calls = 0;
-        param.is_inner_id_allowed = std::make_shared<StopAfterCallback>(cancelled, calls);
-        param.scan_cancelled = [&] { return cancelled; };
-        const auto insert = [&] {
-            return terms
-                       ? cell.InsertHeapByWindow(
-                             dists.data(), 0, computer, heap, param, 0, KNN_SEARCH, true, context)
-                       : cell.InsertHeapByDists(dists.data(), 32, heap, param, 0, KNN_SEARCH, true);
-        };
-        REQUIRE(insert());
+        auto remaining = std::make_shared<uint64_t>(1);
+        param.is_inner_id_allowed =
+            create_filter_callback_limiter(std::make_shared<CountingFilter>(calls), remaining);
+        const auto stopped =
+            terms ? cell.InsertHeapByWindow(dists.data(),
+                                            0,
+                                            computer,
+                                            heap,
+                                            param,
+                                            0,
+                                            KNN_SEARCH,
+                                            true,
+                                            context,
+                                            remaining.get())
+                  : cell.InsertHeapByDists(
+                        dists.data(), 32, heap, param, 0, KNN_SEARCH, true, remaining.get());
+        REQUIRE(stopped);
+        REQUIRE(*remaining == 0);
         REQUIRE(calls == 1);
         REQUIRE(heap.size() == 1);
         REQUIRE(heap.top().second == 0);
         // Internal heap stores -IP; public distances use 1-IP.
         REQUIRE(heap.top().first == -32.0F);
 
-        // Model another worker stopping while remaining scores cannot improve the heap:
-        // no filter callback occurs, so cancellation must be polled by the scanner.
-        heap.pop();
-        heap.push({-1000, 0});
-        calls = 0;
-        uint32_t polls = 0;
-        param.scan_cancelled = [&] { return ++polls >= 6; };
-        REQUIRE(insert());
-        REQUIRE(polls == 6);
-        REQUIRE(calls == 0);
-        REQUIRE(heap.size() == 1);
-        REQUIRE(heap.top().first == -1000.0F);
-
-        // Already-cancelled work must also stop with no user filter.
-        param.is_inner_id_allowed.reset();
-        param.scan_cancelled = [] { return true; };
-        heap.pop();
-        const auto stopped =
-            terms ? cell.InsertHeapByWindow(
-                        dists.data(), 0, computer, heap, param, 0, KNN_SEARCH, false, context)
-                  : cell.InsertHeapByDists(dists.data(), 32, heap, param, 0, KNN_SEARCH, false);
-        REQUIRE(stopped);
-        REQUIRE(heap.empty());
+        // The rest of the window was not consumed after the last permit.
+        REQUIRE(dists[1] == -31.0F);
     }
 }
 
-TEST_CASE("SINDI scratch cleanup bounds writes and resets signed residuals",
-          "[ut][SINDI][SINDIV2][SindiScratchClear]") {
-    auto allocator = SafeAllocator::FactoryDefaultAllocator();
-    SindiQueryContext context(allocator.get());
-    std::array<float, 64> dists;
-    dists.fill(7.0F);
-    const std::array<uint16_t, 4> ids{2, 5, 2, 9};
-    context.BeginScratchWindow();
-    context.scratch_ranges_available = true;
-    context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
-    dists[2] = -4.0F;
-    dists[5] = 3.0F;
-    dists[9] = -0.0F;
-    context.ClearWindowScratch(dists.data(), dists.size());
-    for (uint32_t i = 0; i < dists.size(); ++i) {
-        REQUIRE(dists[i] == (i == 2 or i == 5 or i == 9 ? 0.0F : 7.0F));
-    }
-    SECTION("known empty windows write no scratch positions") {
-        context.BeginScratchWindow();
-        context.scratch_ranges_available = true;
-        context.ClearWindowScratch(dists.data(), dists.size());
-        REQUIRE(dists[63] == 7.0F);
-    }
-    SECTION("untracked DataCells retain a full-clear fallback") {
-        context.BeginScratchWindow();
-        context.ClearWindowScratch(dists.data(), dists.size());
-        REQUIRE(std::all_of(dists.begin(), dists.end(), [](float v) { return v == 0.0F; }));
-    }
-    SECTION("dense or duplicate-heavy ranges use bounded contiguous clearing") {
-        context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
-        context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
-        context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
-        context.ClearWindowScratch(dists.data(), dists.size());
-        REQUIRE(std::all_of(dists.begin(), dists.end(), [](float v) { return v == 0.0F; }));
-    }
-}
-
-TEST_CASE("Immutable SINDI scratch tracking follows actual pruned postings",
-          "[ut][SINDI][SINDIV2][SindiScratchClear]") {
+TEST_CASE("Immutable SINDI candidate scans reset signed scores before window reuse",
+          "[ut][SINDI][SINDIV2][ImmutableSindiTermDataCell][SindiScratchClear]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     auto quantization = std::make_shared<QuantizationParams>();
     MutableSindiTermDataCell staging(
@@ -495,34 +445,19 @@ TEST_CASE("Immutable SINDI scratch tracking follows actual pruned postings",
     auto computer = std::make_shared<SparseTermComputer>(query, search, allocator.get(), 1);
     SindiQueryContext context(allocator.get());
     std::array<float, 64> dists{};
-    dists[63] = 7;
-    context.BeginScratchWindow();
-    cell.QueryWindow(dists.data(), 0, computer, true, context);
-    REQUIRE(context.scratch_ranges_available);
-    REQUIRE(context.scratch_ranges.size() == 1);
-    REQUIRE(context.scratch_ranges.front().count == (retained == 0 ? 4 : retained));
-    context.ClearWindowScratch(dists.data(), dists.size());
-    for (uint32_t i = 0; i < 63; ++i) {
-        REQUIRE(dists[i] == 0);
-    }
-    REQUIRE(dists[63] == 7);
-    SECTION("a following window with no matching terms has no ranges") {
-        uint32_t absent = 3;
-        SparseVector empty{1, &absent, &weight};
-        auto empty_computer =
-            std::make_shared<SparseTermComputer>(empty, search, allocator.get(), 1);
-        context.BeginScratchWindow();
-        cell.QueryWindow(dists.data(), 0, empty_computer, true, context);
-        REQUIRE(context.scratch_ranges_available);
-        REQUIRE(context.scratch_ranges.empty());
-        context.ClearWindowScratch(dists.data(), dists.size());
-        REQUIRE(dists[63] == 7);
-    }
-    SECTION("tracking remains disabled on the existing serial path") {
-        SindiQueryContext serial_context(allocator.get());
-        cell.QueryWindow(dists.data(), 0, computer, true, serial_context);
-        REQUIRE_FALSE(serial_context.record_scratch_ranges);
-        REQUIRE_FALSE(serial_context.scratch_ranges_available);
-        REQUIRE(serial_context.scratch_ranges.empty());
-    }
+    const bool terms = GENERATE(false, true);
+    cell.QueryWindow(dists.data(), 0, computer, terms, context);
+    REQUIRE(std::count_if(dists.begin(), dists.end(), [](float v) { return v != 0; }) ==
+            (retained == 0 ? 4 : retained));
+    // Keep the heap under capacity so even negative inner products go through fill_initial.
+    InnerSearchParam param;
+    param.ef = param.topk = 4;
+    MaxHeap heap(allocator.get());
+    const auto stopped =
+        terms
+            ? cell.InsertHeapByWindow(
+                  dists.data(), 0, computer, heap, param, 0, KNN_SEARCH, false, context)
+            : cell.InsertHeapByDists(dists.data(), dists.size(), heap, param, 0, KNN_SEARCH, false);
+    REQUIRE(not stopped);
+    REQUIRE(std::all_of(dists.begin(), dists.end(), [](float v) { return v == 0.0F; }));
 }

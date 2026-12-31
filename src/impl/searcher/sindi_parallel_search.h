@@ -73,7 +73,6 @@ struct SindiSlotStatistics {
     uint64_t consumed{0};
     uint64_t compute_ns{0};
     uint64_t consume_ns{0};
-    uint64_t clear_ns{0};
     uint64_t filter_ns{0};
     uint64_t filter_calls{0};
     uint64_t postings{0};
@@ -126,7 +125,6 @@ struct SindiParallelState {
     std::function<FilterPtr(const FilterPtr&)> map_filter;
     double ratio{2};
     uint64_t planning_topk{0};
-    bool clear_window_scratch{false};
     // Borrowed until SearchSindiPartitions drains. Null keeps the original
     // SINDI path free of the optional diagnostics allocations and counters.
     SindiParallelStatistics* diagnostics{nullptr};

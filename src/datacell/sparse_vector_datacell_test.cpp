@@ -58,6 +58,7 @@ TEST_CASE("SparseDataCell Basic Test", "[ut][SparseDataCell] ") {
     index_common_param.metric_ = MetricType::METRIC_TYPE_IP;
     index_common_param.dim_ = max_dim;
     auto data_cell = FlattenInterface::MakeInstance(param, index_common_param);
+    REQUIRE(data_cell->InMemory());
     REQUIRE(data_cell->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_SPARSE);
     REQUIRE(data_cell->GetMetricType() == MetricType::METRIC_TYPE_IP);
 
@@ -414,6 +415,7 @@ load_sparse_data_cell_with_reader(const FlattenInterfacePtr& source,
     auto reader_param = std::make_shared<ReaderIOParameter>();
     reader_param->reader = counting_reader;
     loaded->InitIO(reader_param);
+    REQUIRE_FALSE(loaded->InMemory());
     return loaded;
 }
 
@@ -547,6 +549,7 @@ TEST_CASE("SparseDataCell MMap Query", "[ut][SparseDataCell]") {
     param->FromJson(JsonType::Parse(param_json));
     common_param.dim_ = dim;
     auto data_cell = FlattenInterface::MakeInstance(param, common_param);
+    REQUIRE_FALSE(data_cell->InMemory());
 
     auto sparse_vectors = fixtures::GenerateSparseVectors(base_count, dim);
     data_cell->Train(sparse_vectors.data(), base_count);
@@ -769,6 +772,7 @@ TEST_CASE("Sparse async rerank preserves global ranges and exact distances",
     }})",
                                                       path)));
     auto cell = vsag::FlattenInterface::MakeInstance(param, common);
+    REQUIRE_FALSE(cell->InMemory());
     std::vector<uint32_t> ids(1024);
     std::iota(ids.begin(), ids.end(), 0);
     std::vector<float> values(1024, 0.125F);

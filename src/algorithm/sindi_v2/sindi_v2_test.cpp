@@ -211,6 +211,61 @@ private:
 
 }  // namespace
 
+TEST_CASE("SINDIV2 clears rejected scores across mutable and disk windows",
+          "[ut][SINDIV2][SindiScratchClear]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.metric_ = MetricType::METRIC_TYPE_IP;
+    auto parameter = std::make_shared<SINDIV2Parameter>();
+    parameter->term_id_limit = 8;
+    parameter->window_size = 10000;
+    parameter->immutable = false;
+    parameter->use_reorder = false;
+    parameter->term_io_parameter = std::make_shared<MemoryIOParameter>();
+    SINDIV2 built(parameter, common);
+
+    // A rejected score in slot zero must not cancel the hit in the next window.
+    uint32_t term = 1;
+    uint32_t other = 2;
+    float negative = -10;
+    float positive = 5;
+    float one = 1;
+    std::vector<SparseVector> docs(parameter->window_size + 1, SparseVector{1, &other, &one});
+    docs.front() = SparseVector{1, &term, &negative};
+    docs.back() = SparseVector{1, &term, &positive};
+    std::vector<int64_t> labels(docs.size());
+    std::iota(labels.begin(), labels.end(), 0);
+    auto base = Dataset::Make()
+                    ->NumElements(docs.size())
+                    ->SparseVectors(docs.data())
+                    ->Ids(labels.data())
+                    ->Owner(false);
+    REQUIRE(built.Build(base).empty());
+    SparseVector target{1, &term, &one};
+    auto query = Dataset::Make()->NumElements(1)->SparseVectors(&target)->Owner(false);
+    auto check = [&](SINDIV2& index) {
+        auto result = index.KnnSearch(query, 1, R"({"sindi_v2":{"n_candidate":2}})", nullptr);
+        REQUIRE(result->GetDim() == 1);
+        REQUIRE(result->GetIds()[0] == labels.back());
+        REQUIRE(result->GetDistances()[0] == -4.0F);
+    };
+    SECTION("mutable") {
+        check(built);
+    }
+    SECTION("disk") {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        built.Serialize(writer);
+        stream.seekg(0);
+        auto disk = std::make_shared<SINDIV2Parameter>();
+        disk->FromJson(JsonType::Parse(
+            R"({"term_id_limit":8,"window_size":10000,"term_io":{"type":"reader_io"}})"));
+        SINDIV2 loaded(disk, common);
+        loaded.Deserialize(stream);
+        check(loaded);
+    }
+}
+
 TEST_CASE("SINDIV2 Filter Callback Limit", "[ut][SINDIV2]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     IndexCommonParam common_param;
