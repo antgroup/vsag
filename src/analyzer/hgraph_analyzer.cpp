@@ -244,16 +244,16 @@ sort_distance_id_pairs(const float* dists,
         std::sort(sorted.begin(), sorted.end());
     };
 
-    constexpr uint64_t kParallelSortThreshold = 32768;
-    if (pool == nullptr or worker_count <= 1 or count < kParallelSortThreshold) {
+    constexpr uint64_t parallel_sort_threshold = 32768;
+    if (pool == nullptr or worker_count <= 1 or count < parallel_sort_threshold) {
         serial_fill_and_sort();
         return;
     }
 
-    constexpr uint64_t kSampleCount = 256;
-    std::array<float, kSampleCount> samples{};
-    for (uint64_t s = 0; s < kSampleCount; ++s) {
-        const uint64_t idx = (s * count) / kSampleCount;
+    constexpr uint64_t sample_count = 256;
+    std::array<float, sample_count> samples{};
+    for (uint64_t s = 0; s < sample_count; ++s) {
+        const uint64_t idx = (s * count) / sample_count;
         const float val = dists[idx];
         if (std::isnan(val)) {
             serial_fill_and_sort();
@@ -267,7 +267,7 @@ sort_distance_id_pairs(const float* dists,
     std::vector<float> splitters;
     splitters.reserve(target_buckets - 1);
     for (uint64_t b = 1; b < target_buckets; ++b) {
-        const float cand = samples[(b * kSampleCount) / target_buckets];
+        const float cand = samples[(b * sample_count) / target_buckets];
         if (splitters.empty() or cand > splitters.back()) {
             splitters.push_back(cand);
         }
@@ -558,9 +558,9 @@ HGraphAnalyzer::ensure_graph_structure() {
     Vector<InnerIdType> neighbors(allocator_);
     neighbors.reserve(static_cast<uint64_t>(max_degree) + 1);
 
-    constexpr uint64_t kParallelBfsMinPerWorker = 512;
-    constexpr uint64_t kParallelBfsThreshold = 2048;
-    constexpr uint64_t kPrefetchAhead = 8;
+    constexpr uint64_t parallel_bfs_min_per_worker = 512;
+    constexpr uint64_t parallel_bfs_threshold = 2048;
+    constexpr uint64_t prefetch_ahead = 8;
 
     for (InnerIdType seed = 0; seed < count; ++seed) {
         if (state[seed].load(std::memory_order_relaxed) != GRAPH_STATE_UNVISITED) {
@@ -577,13 +577,13 @@ HGraphAnalyzer::ensure_graph_structure() {
             next.clear();
 
             const uint64_t workers =
-                (hgraph_->bottom_graph_->InMemory() and frontier_size >= kParallelBfsThreshold)
-                    ? get_parallel_worker_count(frontier_size, kParallelBfsMinPerWorker)
+                (hgraph_->bottom_graph_->InMemory() and frontier_size >= parallel_bfs_threshold)
+                    ? get_parallel_worker_count(frontier_size, parallel_bfs_min_per_worker)
                     : 1;
             if (workers <= 1) {
                 for (uint64_t idx = 0; idx < frontier_size; ++idx) {
-                    if (idx + kPrefetchAhead < frontier_size) {
-                        hgraph_->bottom_graph_->Prefetch(curr[idx + kPrefetchAhead], 0);
+                    if (idx + prefetch_ahead < frontier_size) {
+                        hgraph_->bottom_graph_->Prefetch(curr[idx + prefetch_ahead], 0);
                     }
                     const InnerIdType node = curr[idx];
                     neighbors.clear();
@@ -619,8 +619,8 @@ HGraphAnalyzer::ensure_graph_structure() {
                             local_neighbors.reserve(static_cast<uint64_t>(max_degree) + 1);
                             auto& local_next = local_nexts[w];
                             for (uint64_t idx = begin; idx < end; ++idx) {
-                                if (idx + kPrefetchAhead < end) {
-                                    hgraph_->bottom_graph_->Prefetch(curr[idx + kPrefetchAhead], 0);
+                                if (idx + prefetch_ahead < end) {
+                                    hgraph_->bottom_graph_->Prefetch(curr[idx + prefetch_ahead], 0);
                                 }
                                 const InnerIdType node = curr[idx];
                                 local_neighbors.clear();
@@ -1019,7 +1019,7 @@ HGraphAnalyzer::GetDuplicateRatio() {
             auto comp = codes->FactoryComputer(query_ptr);
             codes->Query(dists.data(), comp, group_ids.data(), total_candidates);
         } else {
-            constexpr uint64_t kDistBlock = 4096;
+            constexpr uint64_t dist_block = 4096;
             std::atomic<uint64_t> next_offset{0};
             std::vector<std::future<void>> futures;
             futures.reserve(dist_workers);
@@ -1029,12 +1029,12 @@ HGraphAnalyzer::GetDuplicateRatio() {
                     auto comp = codes->FactoryComputer(query_ptr);
                     while (true) {
                         const uint64_t begin =
-                            next_offset.fetch_add(kDistBlock, std::memory_order_relaxed);
+                            next_offset.fetch_add(dist_block, std::memory_order_relaxed);
                         if (begin >= total_candidates) {
                             break;
                         }
                         const uint64_t len =
-                            std::min<uint64_t>(kDistBlock, total_candidates - begin);
+                            std::min<uint64_t>(dist_block, total_candidates - begin);
                         codes->Query(dists.data() + begin, comp, group_ids.data() + begin, len);
                     }
                 }));
@@ -1409,14 +1409,14 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
     }
 
     FlattenInterfacePtr codes = exact_base == nullptr ? select_precise_codes() : nullptr;
-    constexpr uint64_t kBlockSize = 4096;
-    constexpr uint64_t kQueryTileSize = 16;
+    constexpr uint64_t block_size = 4096;
+    constexpr uint64_t query_tile_size = 16;
     // Reader-backed FlattenDataCell::Query may dispatch AsyncRead callbacks onto the same index
     // pool; keep non-in-memory scans inline on the caller thread so pool workers cannot deadlock.
     const bool codes_parallel_safe = exact_base != nullptr or codes->InMemory();
     const bool allow_parallel = (filter == nullptr) and codes_parallel_safe;
     const uint64_t workers =
-        allow_parallel ? get_parallel_worker_count(candidate_count, kBlockSize * 2) : 1;
+        allow_parallel ? get_parallel_worker_count(candidate_count, block_size * 2) : 1;
 
     auto push_candidate = [effective_topk](const DistHeapPtr& heap, float dist, InnerIdType id) {
         if (std::isnan(dist)) {
@@ -1436,10 +1436,10 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
                             capture_q0_distances->size() == candidate_count;
     const auto dim = static_cast<uint64_t>(dim_);
 
-    // Tile queries so both serial and parallel paths hold at most kQueryTileSize query computers
+    // Tile queries so both serial and parallel paths hold at most query_tile_size query computers
     // and worker heaps at once, bounding memory even for large AnalyzeIndexBySearch query batches.
-    for (uint64_t q_begin = 0; q_begin < sample_size; q_begin += kQueryTileSize) {
-        const uint64_t tile_len = std::min<uint64_t>(kQueryTileSize, sample_size - q_begin);
+    for (uint64_t q_begin = 0; q_begin < sample_size; q_begin += query_tile_size) {
+        const uint64_t tile_len = std::min<uint64_t>(query_tile_size, sample_size - q_begin);
 
         if (workers <= 1) {
             std::vector<DistHeapPtr> heaps(tile_len);
@@ -1455,13 +1455,13 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
                 }
             }
 
-            Vector<InnerIdType> ids_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
-            Vector<float> dists_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
+            Vector<InnerIdType> ids_block(exact_base == nullptr ? block_size : 0, allocator_);
+            Vector<float> dists_block(exact_base == nullptr ? block_size : 0, allocator_);
 
             for (uint64_t block_begin = 0; block_begin < candidate_count;
-                 block_begin += kBlockSize) {
+                 block_begin += block_size) {
                 const uint64_t block_end =
-                    std::min<uint64_t>(block_begin + kBlockSize, candidate_count);
+                    std::min<uint64_t>(block_begin + block_size, candidate_count);
                 const uint64_t block_len = block_end - block_begin;
                 if (exact_base == nullptr) {
                     for (uint64_t k = 0; k < block_len; ++k) {
@@ -1534,19 +1534,19 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
                             comps.push_back(codes->FactoryComputer(sample_datas.data() + q * dim));
                         }
                     }
-                    Vector<InnerIdType> ids_block(exact_base == nullptr ? kBlockSize : 0,
+                    Vector<InnerIdType> ids_block(exact_base == nullptr ? block_size : 0,
                                                   allocator_);
-                    Vector<float> dists_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
+                    Vector<float> dists_block(exact_base == nullptr ? block_size : 0, allocator_);
                     auto& local_heaps = worker_heaps[w];
 
                     while (true) {
                         const uint64_t block_begin =
-                            next_block.fetch_add(kBlockSize, std::memory_order_relaxed);
+                            next_block.fetch_add(block_size, std::memory_order_relaxed);
                         if (block_begin >= candidate_count) {
                             break;
                         }
                         const uint64_t block_end =
-                            std::min<uint64_t>(block_begin + kBlockSize, candidate_count);
+                            std::min<uint64_t>(block_begin + block_size, candidate_count);
                         const uint64_t block_len = block_end - block_begin;
                         if (exact_base == nullptr) {
                             for (uint64_t k = 0; k < block_len; ++k) {
