@@ -19,6 +19,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <random>
 #include <sstream>
@@ -4063,6 +4064,69 @@ TEST_CASE("HGraph Concurrent Tune(disable_future_tuning=false) and CalDistanceBy
     }
 
     REQUIRE(cal_count.load() > 0);
+}
+
+TEST_CASE("HGraph Bitset scans read complete vectors during forced updates",
+          "[ft][concurrent][hgraph][mci][bitset_update_regression][pr]") {
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"l2","dim":16384,
+        "index_param":{"base_quantization_type":"fp32","use_mci":true,
+                       "graph_type":"nsw","build_thread_count":1}
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", config).value();
+    constexpr int64_t dim = 16384;
+    int64_t ids[] = {0, 1};
+    std::vector<float> initial(2 * dim, 1.0F);
+    std::fill(initial.begin() + dim, initial.end(), 3.0F);
+    std::vector<float> replacement(dim, 2.0F);
+    std::vector<float> zeros(dim, 0.0F);
+    auto data = [&](const float* row, int64_t count) {
+        return vsag::Dataset::Make()
+            ->Dim(dim)
+            ->NumElements(count)
+            ->Ids(ids)
+            ->Float32Vectors(row)
+            ->Owner(false);
+    };
+    REQUIRE(index->Build(data(initial.data(), 2)).value().empty());
+    auto one = data(initial.data(), 1);
+    auto two = data(replacement.data(), 1);
+    auto query = data(zeros.data(), 1);
+
+    // One eligible row for k=2 always forces a retry after MCI.
+    auto mask = vsag::Bitset::Make();
+    mask->Set(1);
+    const bool direct = GENERATE(false, true);
+    const std::string params =
+        direct ? R"({"hgraph":{"ef_search":16,"brute_force_threshold":1.0}})"
+               : R"({"hgraph":{"ef_search":16,"hgraph_valid_ratio_threshold":1.0}})";
+    auto search = [&] { return index->KnnSearch(query, 2, params, mask).value(); };
+    const auto stats = search()->GetStatistics({"mci_hybrid_route", "bitset_knn_fallback"});
+    REQUIRE(stats[0] == (direct ? R"("brute_force")" : R"("mci")"));
+    REQUIRE(stats[1] == (direct ? "false" : "true"));
+
+    std::promise<void> start;
+    auto ready = start.get_future();
+    auto writer = std::async(std::launch::async, [&] {
+        ready.wait();
+        for (int i = 0; i < 2048; ++i) {
+            auto updated = index->UpdateVector(0, i % 2 == 0 ? two : one, true);
+            if (not updated.has_value() or not updated.value()) {
+                return false;
+            }
+        }
+        return true;
+    });
+    start.set_value();
+    for (int i = 0; i < 256; ++i) {
+        auto result = search();
+        REQUIRE(result->GetDim() == 1);
+        REQUIRE(result->GetIds()[0] == 0);
+        // Against zero, a complete row of ones or twos has an exact squared L2 distance.
+        const auto distance = result->GetDistances()[0];
+        REQUIRE((distance == dim or distance == 4 * dim));
+    }
+    REQUIRE(writer.get());
 }
 
 TEST_CASE("HGraph SQ8 updates independent raw vectors and filtered results across reload",

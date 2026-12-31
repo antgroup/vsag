@@ -441,8 +441,13 @@ HGraph::brute_force_search(const void* query,
         if (batch_count == 0) {
             continue;
         }
-        query_traversal_distances(
-            flatten, one_bit, batch_dists.data(), computer, batch_ids.data(), batch_count, ctx);
+        {
+            // MCI releases its read lock before a retry. Protect each scan batch from
+            // UpdateVector without holding the codes lock across filter callbacks.
+            auto codes_lock = make_search_read_lock(this->persistent_codes_mutex_);
+            query_traversal_distances(
+                flatten, one_bit, batch_dists.data(), computer, batch_ids.data(), batch_count, ctx);
+        }
         // Every scored ID counts, including candidates later dropped by radius or top-k.
         dist_cmp += batch_count;
         for (InnerIdType i = 0; i < batch_count; ++i) {
