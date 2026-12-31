@@ -15,6 +15,7 @@
 
 #include "fht_kac_rotate_transformer.h"
 
+#include <cmath>
 #include <cstring>
 #include <random>
 
@@ -45,7 +46,9 @@ FhtKacRotator::FhtKacRotator(Allocator* allocator, int64_t dim)
     flip_.resize(ROUND * flip_offset_);
     uint64_t bottom_log_dim = floor_log2(dim);
     trunc_dim_ = 1 << bottom_log_dim;
-    fac_ = 1.0F / std::sqrt(static_cast<float>(trunc_dim_));
+    // trunc_dim_ is a power of two. Avoid approximate reciprocal square roots in fast builds.
+    fac_ = std::ldexp((bottom_log_dim & 1U) != 0 ? 0x1.6a09e6p-1F : 1.0F,
+                      -static_cast<int>(bottom_log_dim / 2));
 }
 
 void
@@ -78,12 +81,17 @@ FhtKacRotator::Train(const float* data, uint64_t count) {
 
 void
 FhtKacRotator::Transform(const float* data, float* rotated_vec, uint8_t* /*meta*/) const {
+    TransformWith(data, rotated_vec, FHTRotate);
+}
+
+void
+FhtKacRotator::TransformWith(const float* data, float* rotated_vec, Butterfly butterfly) const {
     auto dim = static_cast<uint64_t>(this->input_dim_);
     std::memcpy(rotated_vec, data, sizeof(float) * dim);
     if (trunc_dim_ == dim) {
         for (int flip_time = 0; flip_time < ROUND; flip_time++) {
             FlipSign(flip_.data() + flip_time * flip_offset_, rotated_vec, dim);
-            FHTRotate(rotated_vec, trunc_dim_);
+            butterfly(rotated_vec, trunc_dim_);
             VecRescale(rotated_vec, trunc_dim_, fac_);
         }
         return;
@@ -93,12 +101,12 @@ FhtKacRotator::Transform(const float* data, float* rotated_vec, uint8_t* /*meta*
 
     for (int flip_time = 0; flip_time < ROUND; flip_time += 2) {
         FlipSign(flip_.data() + flip_time * flip_offset_, rotated_vec, dim);
-        FHTRotate(rotated_vec, trunc_dim_);
+        butterfly(rotated_vec, trunc_dim_);
         VecRescale(rotated_vec, trunc_dim_, fac_);
         KacsWalk(rotated_vec, dim);
 
         FlipSign(flip_.data() + (flip_time + 1) * flip_offset_, rotated_vec, dim);
-        FHTRotate(rotated_vec + start, trunc_dim_);
+        butterfly(rotated_vec + start, trunc_dim_);
         VecRescale(rotated_vec + start, trunc_dim_, fac_);
         KacsWalk(rotated_vec, dim);
     }
@@ -107,12 +115,19 @@ FhtKacRotator::Transform(const float* data, float* rotated_vec, uint8_t* /*meta*
 }
 void
 FhtKacRotator::InverseTransform(float const* data, float* rotated_vec) const {
+    InverseTransformWith(data, rotated_vec, FHTRotate);
+}
+
+void
+FhtKacRotator::InverseTransformWith(const float* data,
+                                    float* rotated_vec,
+                                    Butterfly butterfly) const {
     auto dim = static_cast<uint64_t>(this->input_dim_);
 
     std::memcpy(rotated_vec, data, sizeof(float) * dim);
     if (trunc_dim_ == dim) {
         for (int flip_time = ROUND - 1; flip_time >= 0; flip_time--) {
-            FHTRotate(rotated_vec, trunc_dim_);
+            butterfly(rotated_vec, trunc_dim_);
             VecRescale(rotated_vec, trunc_dim_, fac_);
             FlipSign(flip_.data() + flip_time * flip_offset_, rotated_vec, dim);
         }
@@ -124,12 +139,12 @@ FhtKacRotator::InverseTransform(float const* data, float* rotated_vec) const {
     VecRescale(rotated_vec, dim, 0.25F);
     for (int flip_time = ROUND - 1; flip_time > 0; flip_time -= 2) {
         KacsWalk(rotated_vec, dim);
-        FHTRotate(rotated_vec + start, trunc_dim_);
+        butterfly(rotated_vec + start, trunc_dim_);
         VecRescale(rotated_vec + start, trunc_dim_, fac_);
         FlipSign(flip_.data() + flip_time * flip_offset_, rotated_vec, dim);
 
         KacsWalk(rotated_vec, dim);
-        FHTRotate(rotated_vec, trunc_dim_);
+        butterfly(rotated_vec, trunc_dim_);
         VecRescale(rotated_vec, trunc_dim_, fac_);
         FlipSign(flip_.data() + (flip_time - 1) * flip_offset_, rotated_vec, dim);
     }

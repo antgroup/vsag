@@ -34,6 +34,14 @@ public:
     void
     InverseTransform(const float* data, float* rotated_vec) const override;
 
+    // Snapshot readers may require a specific butterfly evaluation order.
+    using Butterfly = void (*)(float*, uint64_t);
+    void
+    TransformWith(const float* data, float* rotated_vec, Butterfly butterfly) const;
+
+    void
+    InverseTransformWith(const float* data, float* rotated_vec, Butterfly butterfly) const;
+
     void
     Serialize(StreamWriter& writer) const override;
 
@@ -53,6 +61,11 @@ public:
 
     void
     CopyFlip(uint8_t* out_flip) const;
+
+    [[nodiscard]] bool
+    SameRotation(const FhtKacRotator& other) const {
+        return input_dim_ == other.input_dim_ and flip_ == other.flip_;
+    }
 
     static constexpr uint64_t BYTE_LEN = 8;
     static constexpr int ROUND = 4;

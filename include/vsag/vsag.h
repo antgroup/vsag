@@ -58,5 +58,7 @@ init();
 #include "vsag/search_metrics.h"
 #include "vsag/search_request.h"
 #include "vsag/search_resource.h"
+#include "vsag/segment_pruning.h"
+#include "vsag/segment_router.h"
 #include "vsag/thread_pool.h"
 #include "vsag/utils.h"

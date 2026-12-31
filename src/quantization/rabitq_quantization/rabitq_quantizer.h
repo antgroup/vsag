@@ -154,6 +154,15 @@ public:
     // instead of retaining one dense dim-by-dim matrix per cluster.
     void
     ShareFusedModelFrom(const RaBitQuantizer& source);
+
+    // Only unprojected queries with identical FHT signs can reuse a rotation.
+    [[nodiscard]] bool
+    HasSameFhtRotation(const RaBitQuantizer& other) const;
+
+    // Transpose whole 32-code blocks for FP32 residual queries. Empty if unsupported.
+    [[nodiscard]] std::vector<uint8_t>
+    PackBinaryBlocks(const uint8_t* codes, uint64_t count) const;
+
     // =============================================================================
     //  Core Encode / Decode — fundamental Impl overrides
     // =============================================================================
@@ -844,6 +853,8 @@ public:
     //  Private — Internal Methods
     // =============================================================================
 private:
+    friend class SegmentQuantizer;
+
     bool
     finish_training(const float* rotation_input, uint64_t count);
 

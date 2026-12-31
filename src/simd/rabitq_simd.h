@@ -21,6 +21,25 @@
 
 namespace vsag {
 
+// A block contains 32 transposed binary codes (32 bytes per eight dimensions).
+// Null on hosts without a specialized kernel. dim must be a multiple of eight.
+// The generic and SIMD implementations share a fixed FP32 reduction order.
+using RaBitQFloatBinaryBatch32Type =
+    void (*)(const float*, const uint8_t*, uint64_t, float, float*);
+extern RaBitQFloatBinaryBatch32Type RaBitQFloatBinaryIPBatch32;
+
+namespace generic {
+void
+RaBitQFloatBinaryIPBatch32(
+    const float* query, const uint8_t* block, uint64_t dim, float inv_sqrt_d, float* results);
+}  // namespace generic
+
+namespace avx512 {
+void
+RaBitQFloatBinaryIPBatch32(
+    const float* query, const uint8_t* block, uint64_t dim, float inv_sqrt_d, float* results);
+}  // namespace avx512
+
 using RaBitQUnpackEightBitPlanesType = uint64_t (*)(const uint8_t* const*, uint64_t, uint8_t*);
 // Null when the split scalar decoder should use its portable lookup-table path.
 extern RaBitQUnpackEightBitPlanesType RaBitQUnpackEightBitPlanes;

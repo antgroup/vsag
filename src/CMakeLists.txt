@@ -34,6 +34,10 @@ list (FILTER CPP_SRCS EXCLUDE REGEX "_test.cpp")
 file (GLOB CPP_INDEX_SRCS "index/*.cpp")
 list (FILTER CPP_INDEX_SRCS EXCLUDE REGEX "_test.cpp")
 
+# Snapshot routing decisions include exact comparisons at the rank and distance cutoffs.
+set_source_files_properties (segment_pruning.cpp PROPERTIES COMPILE_OPTIONS
+    "-fno-fast-math;-ffp-contract=off")
+
 set (VSAG_SRCS ${CPP_SRCS} ${CPP_INDEX_SRCS})
 
 set (VSAG_DEP_LIBS antlr4-autogen antlr4-runtime simd io quantizer storage utils factory analyzer
