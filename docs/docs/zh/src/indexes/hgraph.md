@@ -83,12 +83,18 @@ auto result = index->KnnSearch(
 | `deduplicate_storage` | bool | `false` | 让重复向量共享存储；需同时设置 `support_duplicate: true` |
 | `duplicate_distance_threshold` | float | `0.0` | 重复判定距离阈值。大于 `0` 时按最近候选的距离判重；等于 `0` 时先比较最近候选的编码，不匹配则继续检查构建搜索返回的其余候选，直到找到匹配 |
 | `support_remove` | bool | `false` | 是否启用 mark-remove 恢复路径所需的图删除追踪元数据 |
-| `support_force_remove` | bool | `false` | 是否启用 `RemoveMode::FORCE_REMOVE` 及其额外同步 |
+| `support_force_remove` | bool | `false` | 是否启用 `RemoveMode::FORCE_REMOVE` 及其额外同步。设置 `use_attribute_filter: true` 时不支持物理删除。 |
 | `store_raw_vector` | bool | `false` | 除量化副本外再保留原始向量（`cosine` 场景有用） |
 | `use_elp_optimizer` | bool | `false` | 构建完成后自动调优检索参数 |
 | `base_io_type` / `precise_io_type` | string | `"block_memory_io"` | 存储后端（`memory_io`、`block_memory_io`、`buffer_io`、`async_io`、`mmap_io`） |
 | `base_file_path` / `precise_file_path` | string | — | 磁盘后端时的文件路径（使用 `mmap_io` / `async_io` / `buffer_io` 时必填） |
 | `hgraph_init_capacity` | int | `100` | 初始容量提示（不会限制最终规模） |
+
+设置 `use_attribute_filter: true` 时，请使用 `MARK_REMOVE`，以保持属性位图与向量 ID 的对应关系。
+启用 MCI 时，若同时设置 `support_force_remove: true`，创建索引会失败。
+未启用 MCI 时，HGraph 仍可创建和加载同时启用这两个选项的索引。
+对这类索引调用 `FORCE_REMOVE` 时，只要请求中有一个标签存在（包括已软删除的标签），
+操作就会在修改索引前返回 `UNSUPPORTED_INDEX_OPERATION`。如果所有标签都不存在，则返回零。
 
 可选的 [MCI 挂件](../advanced/hgraph_mci_companion.md) 支持过滤搜索。
 在 `index_param` 中设置 `mci_knng_source` 为 `hgraph`（默认）或 `odescent`，

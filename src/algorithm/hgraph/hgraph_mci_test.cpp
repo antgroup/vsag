@@ -2205,6 +2205,79 @@ TEST_CASE("HGraph RaBitQ removal selects pair-capable codes before publishing ch
     check_tail();
 }
 
+TEST_CASE("HGraph rejects physical deletion before changing attribute slots",
+          "[ut][hgraph][filter][attribute_force_remove_regression]") {
+    const std::string layout = GENERATE("raw", "fp32_reorder", "fp32");
+    CAPTURE(layout);
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 3;
+    std::vector<int64_t> ids{100, 101, 102};
+    std::vector<float> vectors(count * dim, 0.0F);
+    std::vector<vsag::AttributeValue<int32_t>> groups(count);
+    std::vector<vsag::AttributeSet> attrs(count);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim + i] = 1.0F;
+        groups[i].name_ = "group_id";
+        groups[i].GetValue().push_back(static_cast<int32_t>(i));
+        attrs[i].attrs_.push_back(&groups[i]);
+    }
+    auto config = vsag::JsonType::Parse(R"({
+        "dtype":"float32", "metric_type":"cosine", "dim":64,
+        "index_param":{"graph_type":"nsw", "build_thread_count":1, "use_mci":false,
+            "support_force_remove":true, "use_attribute_filter":true,
+            "base_quantization_type":"fp32"}
+    })");
+    auto build = config["index_param"];
+    if (layout != "fp32") {
+        build["base_quantization_type"].SetString("rabitq");
+        build["rabitq_bits_per_dim_base"].SetInt(3);
+        build["store_raw_vector"].SetBool(layout == "raw");
+        build["use_reorder"].SetBool(layout == "fp32_reorder");
+        build["precise_quantization_type"].SetString("fp32");
+    }
+    auto base = make_dataset(ids, vectors, 0, count, dim);
+    base->AttributeSets(attrs.data());
+    auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
+    REQUIRE(index->Build(base).value().empty());
+
+    vsag::SearchRequest req;
+    req.query_ = make_dataset(ids, vectors, 1, 1, dim);
+    req.params_str_ = R"({"hgraph":{"ef_search":16,"brute_force_threshold":1.0}})";
+    req.topk_ = count;
+    req.enable_attribute_filter_ = true;
+    auto check_group = [&](const char* expr, int64_t expected) {
+        req.attribute_filter_str_ = expr;
+        auto result = index->SearchWithRequest(req);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 1);
+        REQUIRE(result.value()->GetIds()[0] == expected);
+    };
+    constexpr auto force = vsag::RemoveMode::FORCE_REMOVE;
+    auto check_rejection = [&]() {
+        REQUIRE(index->Remove(-1, force).value() == 0);
+        auto removed = index->Remove({-1, ids[1], ids[2]}, force);
+        REQUIRE_FALSE(removed.has_value());
+        REQUIRE(removed.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        REQUIRE(index->GetNumElements() == count);
+        REQUIRE(index->GetNumberRemoved() == 0);
+        check_group(R"(multi_in(group_id, "1", "|"))", ids[1]);
+        check_group(R"(multi_in(group_id, "2", "|"))", ids[2]);
+    };
+    check_rejection();
+    auto binary = index->Serialize();
+    REQUIRE(binary.has_value());
+    index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
+    REQUIRE(index->Deserialize(binary.value()).has_value());
+    check_rejection();
+
+    REQUIRE(index->Remove(ids[1], vsag::RemoveMode::MARK_REMOVE).value() == 1);
+    auto purge = index->Remove(ids[1], force);
+    REQUIRE_FALSE(purge.has_value());
+    REQUIRE(purge.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+    REQUIRE(index->GetNumberRemoved() == 1);
+    check_group(R"(multi_in(group_id, "2", "|"))", ids[2]);
+}
+
 TEST_CASE("HGraph FP32 MCI deletion repairs use the complete Add candidate pipeline",
           "[ut][hgraph][mci][repair_add]") {
     const auto mode = GENERATE(vsag::RemoveMode::MARK_REMOVE, vsag::RemoveMode::FORCE_REMOVE);

@@ -30,16 +30,24 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
         CHECK_ARGUMENT(this->support_force_remove(),
                        "force remove requires index_param.support_force_remove to be true");
     }
-    // Standard RaBitQ has no stored-code pair distance. Reject unsupported graph or
-    // clique repair before changing the entry point, tombstones or MCI availability.
+    // Attribute bitmaps cannot follow a moved ID or clear a tail slot for reuse.
+    // Check here so existing non-MCI indexes can still load and use mark removal.
+    const bool unsupported_attributes = force and this->use_attribute_filter_;
+    // Standard RaBitQ has no stored-code pair distance for graph or clique repair.
     const bool repair_cliques = mode == RemoveMode::MARK_REMOVE and mci_parameters_.enabled;
-    if ((force or repair_cliques) and
+    const bool unsupported_repair =
+        (force or repair_cliques) and
         basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ and
         not is_rabitq_split() and
-        get_precise_codes()->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ) {
+        get_precise_codes()->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ;
+    if (unsupported_attributes or unsupported_repair) {
         std::shared_lock lock(label_lookup_mutex_);
         for (const auto label : ids) {
             if (label_table_->TryGetIdByLabel(label, force).first) {
+                if (unsupported_attributes) {
+                    throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                                        "force remove cannot remap attribute storage");
+                }
                 throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                                     "standard RaBitQ removal requires raw vectors or an "
                                     "independent reorder store supporting pair distances");

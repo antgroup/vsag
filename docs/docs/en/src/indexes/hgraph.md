@@ -89,12 +89,19 @@ most users need; the exhaustive list is in [Index Parameters](../resources/index
 | `deduplicate_storage` | bool | `false` | Share vector storage between duplicates; requires `support_duplicate: true` |
 | `duplicate_distance_threshold` | float | `0.0` | Duplicate-detection distance threshold. When greater than `0`, deduplicate by the nearest candidate distance; when `0`, compare codes with the nearest candidate first, then check the remaining returned build candidates until a match is found |
 | `support_remove` | bool | `false` | Enable graph delete-tracking metadata used by mark-remove recovery paths |
-| `support_force_remove` | bool | `false` | Enable `RemoveMode::FORCE_REMOVE` and its extra synchronization on the built index |
+| `support_force_remove` | bool | `false` | Enable `RemoveMode::FORCE_REMOVE` and its extra synchronization. Physical deletion is unavailable with `use_attribute_filter: true`. |
 | `store_raw_vector` | bool | `false` | Keep the raw vector in addition to the quantized copy (useful for `cosine`) |
 | `use_elp_optimizer` | bool | `false` | Auto-tune search parameters after build |
 | `base_io_type` / `precise_io_type` | string | `"block_memory_io"` | Storage backend (`memory_io`, `block_memory_io`, `buffer_io`, `async_io`, `mmap_io`) |
 | `base_file_path` / `precise_file_path` | string | — | File path; required when the corresponding `*_io_type` is disk-backed (`buffer_io`, `async_io`, `mmap_io`) |
 | `hgraph_init_capacity` | int | `100` | Initial capacity hint (doesn't cap the final size) |
+
+With `use_attribute_filter: true`, use `MARK_REMOVE` to keep attribute bitmaps aligned
+with vector IDs. MCI rejects `support_force_remove: true` with this setting at creation.
+Without MCI, HGraph can still create and load indexes with both options enabled.
+For those indexes, `FORCE_REMOVE` returns `UNSUPPORTED_INDEX_OPERATION` before making
+any changes if any requested label exists, including a label marked for deletion.
+If all requested labels are missing, it returns zero.
 
 The optional [MCI companion](../advanced/hgraph_mci_companion.md) supports filtered
 search. Set `mci_knng_source` in `index_param` to `hgraph` (default) or `odescent`
