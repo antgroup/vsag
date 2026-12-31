@@ -807,6 +807,7 @@ jobs:
             tests/scripts/ci_pr_approval.test.cjs \
             tests/scripts/ci_emergency_override.test.cjs \
             tests/scripts/hosted_cache_policy.test.cjs \
+            .github/scripts/daily-execution-window.test.mjs \
             2>&1 | tee "$RUNNER_TEMP/routing-node.log"
       - name: Python packaging helper regressions (no native build)
         id: packaging-py
