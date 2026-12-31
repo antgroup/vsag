@@ -603,6 +603,7 @@ HGraph::MCIHybridSearchResult::MakeStatistics(const SearchStatistics& stats) con
     json["mci_seed_ratio"].SetFloat(this->seed_ratio);
     json["mci_raw_float_csr"].SetBool(this->used_precise_float_csr);
     json["mci_bitmap_fast_path"].SetBool(this->used_bitmap_fast_path);
+    json["bitset_knn_fallback"].SetBool(this->bitset_knn_fallback);
     json["hybrid_expanded_nodes"].SetUint64(this->hybrid_stats.expanded_nodes);
     json["hybrid_expansion_skipped"].SetBool(this->hybrid_stats.expansion_skipped);
     json["hybrid_seed_budget"].SetUint64(this->hybrid_seed_budget);

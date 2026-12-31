@@ -38,7 +38,26 @@ SparseBitset::Test(int64_t pos) const {
 
 uint64_t
 SparseBitset::Count() {
+    std::lock_guard<std::mutex> lock(mutex_);
     return r_.cardinality();
+}
+
+bool
+SparseBitset::TryGetUnsetBits(uint32_t end, uint64_t limit, Vector<uint32_t>& ids) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Count only masked labels in this index. Stale or unrelated high bits do not count.
+    const uint64_t count = end == 0 ? 0 : end - r_.rank(end - 1);
+    if (count > limit) {
+        return false;
+    }
+    ids.resize(count);
+    if (count != 0) {
+        roaring::Roaring allowed;
+        allowed.addRange(0, end);
+        allowed -= r_;
+        allowed.toUint32Array(ids.data());
+    }
+    return true;
 }
 
 std::string

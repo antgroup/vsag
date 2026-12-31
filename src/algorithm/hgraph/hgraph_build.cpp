@@ -701,6 +701,20 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
 
 std::vector<int64_t>
 HGraph::AddImpl::Run(const DatasetPtr& data) {
+    // Concurrent batches may overlap. A Bitset retry must not scan their reserved slots.
+    struct add_guard {
+        explicit add_guard(std::atomic<uint64_t>& active) : active_(active) {
+            ++active_;
+        }
+        ~add_guard() {
+            --active_;
+        }
+        add_guard(const add_guard&) = delete;
+        add_guard&
+        operator=(const add_guard&) = delete;
+        std::atomic<uint64_t>& active_;
+    } guard(index_.storage_state_->active_adds_);
+
     // The first PiPNN Add delegates to Build before reaching incremental insertion.
     auto mci_mutation_lock = StorageState::LockMutableMCI(index_);
     // Pin dedup slots and no-raw split records across probe, pruning and MCI construction.

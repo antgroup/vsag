@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "computable_bitset.h"
+#include "container_types.h"
 
 namespace vsag {
 
@@ -48,6 +49,10 @@ public:
 
     uint64_t
     Count() override;
+
+    // Enumerate the complement in [0, end) only if it fits the caller's budget.
+    [[nodiscard]] bool
+    TryGetUnsetBits(uint32_t end, uint64_t limit, Vector<uint32_t>& ids) const;
 
     std::string
     Dump() override;

@@ -406,6 +406,24 @@ See
 [`322_feature_hgraph_brute_force_threshold.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/322_feature_hgraph_brute_force_threshold.cpp)
 for a runnable brute-force fallback example.
 
+### Sparse Bitset KNN results
+
+An MCI seed sample can miss eligible labels. A graph search can also exhaust its
+frontier before it reaches them. If a standard Bitset KNN query returns fewer than
+`k` candidates, HGraph rechecks the live candidates against the full filter and
+returns up to `k` matches. Queries that already filled `k` keep their original results.
+
+For the built-in sparse bitset with identity labels, HGraph can enumerate unmasked
+IDs within the index when the list fits the search budget. With remapped labels,
+custom bitsets or larger lists it may check all internal IDs. Only matching vectors
+are scored. The original route remains in `mci_hybrid_route`. The
+`bitset_knn_fallback` flag indicates a retry and `dist_cmp` includes both stages.
+
+This retry is independent of `brute_force_threshold`. It skips range and iterator
+queries, direct scans, queries with an effective `hops_limit` or a duplicate-group cap,
+and timed-out searches. The retry also skips batches with an active Add operation.
+A retry that times out keeps the original results.
+
 ### PathSeer
 
 HGraph uses [Weaviate's PathSeer traversal][pathseer] by default on the bottom layer

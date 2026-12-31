@@ -49,6 +49,11 @@ public:
         return is_bitset_filter_;
     }
 
+    [[nodiscard]] const Bitset*
+    GetBitset() const {
+        return bitset_;
+    }
+
 private:
     IdFilterFuncType fallback_func_{nullptr};
     const Bitset* bitset_{nullptr};

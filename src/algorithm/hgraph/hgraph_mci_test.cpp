@@ -689,6 +689,73 @@ TEST_CASE("HGraph request filters respect flags and intersect external labels",
     }
 }
 
+TEST_CASE("HGraph sparse bitset KNN returns all eligible labels up to k",
+          "[ut][hgraph][filter][mci][sparse_bitset_regression]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 64;
+    const int64_t offset = GENERATE(0, 8000);
+    const std::string params = GENERATE(R"({"hgraph":{"ef_search":100}})",
+                                        R"({"hgraph":{"ef_search":100,"use_mci":false}})");
+    CAPTURE(offset, params);
+    auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+    auto build = config["index_param"];
+    build["use_mci"].SetBool(true);
+    build["graph_type"].SetString("nsw");
+    build["build_thread_count"].SetInt(1);
+    build["max_degree"].SetInt(16);
+    build["ef_construction"].SetInt(64);
+    auto made = vsag::Factory::CreateIndex("hgraph", config.Dump());
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), offset);
+    std::vector<float> vectors(count * dim, 0.0F);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    REQUIRE(index->Build(make_dataset(ids, vectors, 0, count, dim)).value().empty());
+
+    // Keep only the two endpoints. Neither endpoint is a local neighbor of the other.
+    vsag::SearchRequest req;
+    req.query_ = make_dataset(ids, vectors, count - 1, 1, dim);
+    req.params_str_ = params;
+    req.enable_bitset_filter_ = true;
+    req.bitset_filter_ = vsag::Bitset::Make();
+    for (int64_t i = 1; i < count - 1; ++i) {
+        req.bitset_filter_->Set(ids[i]);
+    }
+    auto check = [&](const std::vector<int64_t>& expected) {
+        auto result = index->SearchWithRequest(req);
+        REQUIRE(result.has_value());
+        const auto& data = result.value();
+        REQUIRE(data->GetDim() == expected.size());
+        for (uint64_t i = 0; i < expected.size(); ++i) {
+            CHECK(data->GetIds()[i] == expected[i]);
+            const auto delta = static_cast<float>(ids.back() - expected[i]);
+            CHECK(data->GetDistances()[i] == Catch::Approx(delta * delta));
+        }
+    };
+    // KnnSearch wraps the bitset as a Filter, unlike the explicit SearchRequest below.
+    auto direct = index->KnnSearch(req.query_, 2, params, req.bitset_filter_);
+    REQUIRE(direct.has_value());
+    CHECK(direct.value()->GetDim() == 2);
+    req.topk_ = 2;
+    check({ids.back(), ids.front()});
+    req.topk_ = 3;
+    check({ids.back(), ids.front()});
+
+    req.enable_filter_ = true;
+    req.filter_ = std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{ids[0], ids[1]});
+    check({ids.front()});
+
+    // Keep the old mask after deleting the nearest eligible label.
+    req.enable_filter_ = false;
+    REQUIRE(index->Remove(ids.back()).value() == 1);
+    check({ids.front()});
+    req.bitset_filter_->Set(ids.front());
+    check({});
+}
+
 TEST_CASE("HGraph brute force counts scored IDs before result trimming",
           "[ut][hgraph][filter][mci][scan_stats_regression]") {
     constexpr int64_t dim = 4;

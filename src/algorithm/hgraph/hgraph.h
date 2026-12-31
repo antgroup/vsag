@@ -472,7 +472,9 @@ private:
                        const InnerSearchParam& search_param,
                        int64_t topk,
                        float radius,
-                       QueryContext* ctx) const;
+                       QueryContext* ctx,
+                       const Bitset* recovery_mask = nullptr,
+                       bool precise_mci = false) const;
 
 private:
     /// Reorder the candidate heap using precise codes, updating in-place.
@@ -662,6 +664,7 @@ private:
         uint64_t seed_count{0};
         bool used_precise_float_csr{false};
         bool used_bitmap_fast_path{false};
+        bool bitset_knn_fallback{false};
         // Counters of the dynamic neighbor traversal (route == "hybrid").
         HybridSearchStats hybrid_stats{};
         // Seed budget the traversal resolved for the current filter, before sampling.

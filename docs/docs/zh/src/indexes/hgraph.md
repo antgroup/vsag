@@ -364,6 +364,21 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 可运行示例：
 [`322_feature_hgraph_brute_force_threshold.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/322_feature_hgraph_brute_force_threshold.cpp)。
 
+### 极稀疏 Bitset 下的 KNN 结果
+
+MCI 采样可能漏掉合法标签，图搜索也可能在访问这些标签前耗尽候选。标准 Bitset KNN
+查询返回不足 `k` 条时，HGraph 会按完整过滤条件重新核对存活候选，最多返回 `k` 条。
+已返回 `k` 条的查询保持原结果。
+
+若使用内置稀疏位图且外部标签等于内部 ID，未屏蔽的 ID 数量在搜索预算内时可直接枚举。
+标签重映射、自定义位图或候选列表过大时，可能需要检查全部内部 ID，只对通过过滤的向量
+计算距离。`mci_hybrid_route` 保留初始路线，`bitset_knn_fallback` 表示是否触发复查，
+`dist_cmp` 包含两阶段的实际打分次数。
+
+该机制独立于 `brute_force_threshold`。范围查询、迭代查询、直接暴扫、设置了生效的
+`hops_limit` 或重复组上限的查询以及已超时查询均跳过复查。若有正在写入的 Add 批次，
+也会跳过复查。若复查过程中超时，保留原搜索结果。
+
 ### PathSeer
 
 带有效过滤条件的单线程 KNN 查询默认在底层图使用 [Weaviate 版 PathSeer][pathseer]。

@@ -112,6 +112,8 @@ public:
     mutable std::mutex physical_code_resize_mutex_;
     std::atomic<bool> physical_code_resize_pending_{false};
     std::atomic<bool> pipnn_initial_add_pending_{false};
+    // Incremental Add reserves inner IDs before workers publish their vector codes.
+    std::atomic<uint64_t> active_adds_{0};
     std::atomic<CodeSlotIdType> physical_code_capacity_{0};
     const bool deduplicate_storage_;
 
