@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <future>
 #include <limits>
 #include <numbers>
@@ -185,10 +186,7 @@ public:
         if (not joined_) {
             for (auto& fut : futures_) {
                 if (fut.valid()) {
-                    try {
-                        fut.get();
-                    } catch (...) {
-                    }
+                    fut.wait();
                 }
             }
         }
@@ -442,7 +440,9 @@ run_bounded_mixed_precision(uint32_t k,
                 const uint64_t sub_len = std::min(chunk_rows, cur_size - sub_off);
                 const uint64_t* sub_ids = ids + sub_off;
                 read_indexed_chunk(sub_ids, sub_len, chunk_buf.data());
-                std::fill(chunk_labels.begin(), chunk_labels.begin() + sub_len, -1);
+                std::fill(chunk_labels.begin(),
+                          chunk_labels.begin() + static_cast<std::ptrdiff_t>(sub_len),
+                          -1);
                 NearestCentroidAssignChunk(working_centroids.data(),
                                            y_sqr.data(),
                                            kk,
@@ -536,7 +536,8 @@ run_bounded_mixed_precision(uint32_t k,
     for (uint64_t off = 0; off < count; off += chunk_rows) {
         const uint64_t sub_len = std::min(chunk_rows, count - off);
         read_contiguous_chunk(off, sub_len, chunk_buf.data());
-        std::fill(chunk_labels.begin(), chunk_labels.begin() + sub_len, -1);
+        std::fill(
+            chunk_labels.begin(), chunk_labels.begin() + static_cast<std::ptrdiff_t>(sub_len), -1);
         total_err += NearestCentroidAssignChunk(working_centroids.data(),
                                                 y_sqr.data(),
                                                 kk,

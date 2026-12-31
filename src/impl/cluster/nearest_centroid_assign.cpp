@@ -196,10 +196,7 @@ ComputeCentroidSquaredNorms(const float* centroids,
             if (not joined) {
                 for (auto& f : futs) {
                     if (f.valid()) {
-                        try {
-                            f.get();
-                        } catch (...) {
-                        }
+                        f.wait();
                     }
                 }
             }
@@ -305,10 +302,7 @@ NearestCentroidAssignChunk(const float* centroids,
             if (not joined) {
                 for (auto& f : futs) {
                     if (f.valid()) {
-                        try {
-                            f.get();
-                        } catch (...) {
-                        }
+                        f.wait();
                     }
                 }
             }
