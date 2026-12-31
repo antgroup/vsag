@@ -67,6 +67,20 @@ struct HGraphMCITestAccess {
     }
 
     static void
+    CheckCompactedEdges(const IndexPtr& index) {
+        const auto wrapper = std::dynamic_pointer_cast<IndexImpl<HGraph>>(index);
+        const auto graph = std::dynamic_pointer_cast<HGraph>(wrapper->GetInnerIndex());
+        const auto count = graph->total_count_.load();
+        Vector<InnerIdType> neighbors(graph->allocator_);
+        for (InnerIdType id = 0; id < count; ++id) {
+            graph->bottom_graph_->GetNeighbors(id, neighbors);
+            for (auto neighbor : neighbors) {
+                REQUIRE(neighbor < count);
+            }
+        }
+    }
+
+    static void
     DisableUpperLevels(HGraph& index) {
         index.mult_ = 0.0;
     }
@@ -1968,6 +1982,81 @@ TEST_CASE("HGraph MCI memory quantization rejects unsupported base storage",
     search["hgraph"]["use_mci"].SetBool(false);
     search["hgraph"]["mci_use_memory_quantization"].SetBool(true);
     REQUIRE(index->KnnSearch(query, 5, search.Dump(), filter).has_value());
+}
+
+TEST_CASE("HGraph RaBitQ removal selects pair-capable codes before publishing changes",
+          "[ut][hgraph][mci][rabitq_remove_regression]") {
+    const bool mci = GENERATE(false, true);
+    const std::string layout = GENERATE("sq8", "fp32", "raw", "split", "base_only");
+    CAPTURE(mci, layout);
+    constexpr int64_t dim = 64;
+    std::vector<int64_t> ids{100, 101, 102};
+    std::vector<float> vectors(3 * dim, 0.0F);
+    for (int64_t i = 0; i < 3; ++i) {
+        vectors[i * dim + i] = 1.0F;
+    }
+    auto config = vsag::JsonType::Parse(R"({
+        "dtype":"float32", "metric_type":"cosine", "dim":64,
+        "index_param":{"graph_type":"nsw", "build_thread_count":1,
+            "support_force_remove":true, "base_quantization_type":"rabitq",
+            "rabitq_bits_per_dim_base":3}
+    })");
+    auto build = config["index_param"];
+    build["use_mci"].SetBool(mci);
+    build["store_raw_vector"].SetBool(layout == "raw");
+    if (layout == "sq8" or layout == "fp32" or layout == "split") {
+        build["use_reorder"].SetBool(true);
+        build["precise_quantization_type"].SetString(layout == "split" ? "rabitq" : layout);
+        if (layout == "split") {
+            build["rabitq_bits_per_dim_precise"].SetInt(5);
+        }
+    }
+    const auto created = vsag::Factory::CreateIndex("hgraph", config.Dump());
+    REQUIRE(created.has_value());
+    const auto& index = created.value();
+    auto built = index->Build(make_dataset(ids, vectors, 0, 3, dim));
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+
+    auto check_tail = [&]() {
+        auto filter = std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{ids[2]});
+        auto result = index->KnnSearch(make_dataset(ids, vectors, 2, 1, dim),
+                                       1,
+                                       R"({"hgraph":{"ef_search":16,"use_pathseer":false,
+                                       "brute_force_threshold":0,
+                                       "hgraph_valid_ratio_threshold":1.0}})",
+                                       filter);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 1);
+        REQUIRE(result.value()->GetIds()[0] == ids[2]);
+        if (mci) {
+            REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+        }
+    };
+    check_tail();
+    constexpr auto force = vsag::RemoveMode::FORCE_REMOVE;
+    REQUIRE(index->Remove(-1, force).value() == 0);
+    auto removed = index->Remove({ids[1], ids[1], -1}, force);
+    if (layout == "base_only") {
+        REQUIRE_FALSE(removed.has_value());
+        REQUIRE(removed.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        if (mci) {
+            auto marked = index->Remove(ids[1], vsag::RemoveMode::MARK_REMOVE);
+            REQUIRE_FALSE(marked.has_value());
+            REQUIRE(marked.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        }
+        REQUIRE(index->GetNumElements() == 3);
+        REQUIRE(index->CheckIdExist(ids[1]));
+    } else {
+        REQUIRE(removed.has_value());
+        REQUIRE(removed.value() == 1);
+        REQUIRE(index->GetNumElements() == 2);
+        REQUIRE_FALSE(index->CheckIdExist(ids[1]));
+        vsag::HGraphMCITestAccess::CheckCompactedEdges(index);
+    }
+    REQUIRE(index->CheckIdExist(ids[0]));
+    REQUIRE(index->CheckIdExist(ids[2]));
+    check_tail();
 }
 
 TEST_CASE("HGraph FP32 MCI deletion repairs use the complete Add candidate pipeline",

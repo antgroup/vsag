@@ -439,9 +439,17 @@ Add 的 delta 存储。这样无需重建完整的一跳邻居集合。
 
 启用 `index_param.support_force_remove: true` 后，可调用
 `index->Remove(ids, vsag::RemoveMode::FORCE_REMOVE)` 物理删除指定向量。
-MCI 模式下会自动启用图的反向边，要求使用 flat 图存储；物理删除与
+无论是否启用 MCI，物理删除都要求使用 flat 图存储，并自动启用底层图和上层图的反向边。
+启用 MCI 时，物理删除与
 `deduplicate_storage`、重复向量分组及属性倒排存储仍不兼容。
 已有未启用该选项的索引需要重新构建。
+
+标准 RaBitQ 在执行 `FORCE_REMOVE`（无论是否启用 MCI）或启用 MCI 后执行
+`MARK_REMOVE` 时，需要计算已存向量之间的距离。建库时可设置 `store_raw_vector=true`，
+或设置 `use_reorder=true` 并将 `precise_quantization_type` 设为 `sq8` 或 `fp32`。
+如果只有标准 RaBitQ 编码，且请求中有可删除的 ID，操作会在修改索引前返回
+`UNSUPPORTED_INDEX_OPERATION`。Split RaBitQ 可直接使用完整的 `x+y` 位编码进行修复，
+无需保留原向量。
 
 物理删除先修补 HGraph 边，再用尾部向量填入删除位置，同时更新标签和图引用。
 MCI 根据同一 ID 映射重建两向 CSR，保留未被指定删除的软删除标记，并通过 Add
