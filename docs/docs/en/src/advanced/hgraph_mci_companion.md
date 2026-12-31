@@ -488,10 +488,10 @@ Set `index_param.support_force_remove: true` to enable
 `index->Remove(ids, vsag::RemoveMode::FORCE_REMOVE)`. Physical deletion requires flat graph
 storage and automatically enables reverse edges in the bottom and upper layers, with or
 without MCI. HGraph rejects `deduplicate_storage: true` with force removal at index creation.
-With MCI, it also rejects `support_duplicate: true` or `use_attribute_filter: true` with
-force removal at creation. Without MCI, [HGraph](../indexes/hgraph.md) can load indexes
-with duplicate groups or attribute bitmaps and separate vector storage. It rejects physical
-removal of existing labels before changing those indexes.
+With MCI, it also rejects force removal with `graph_storage_type: "compressed"`,
+`support_duplicate: true` or `use_attribute_filter: true` at creation. Without MCI,
+[HGraph](../indexes/hgraph.md) can reload these configurations with separate vector storage.
+Use `MARK_REMOVE` on those indexes. Physical removal of existing labels fails before any changes.
 Indexes built without force-remove support must be rebuilt to enable it.
 
 Standard RaBitQ requires pairwise distances for `FORCE_REMOVE` (with or without MCI) and

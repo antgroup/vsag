@@ -83,18 +83,19 @@ auto result = index->KnnSearch(
 | `deduplicate_storage` | bool | `false` | 让重复向量共享存储；需同时设置 `support_duplicate: true` |
 | `duplicate_distance_threshold` | float | `0.0` | 重复判定距离阈值。大于 `0` 时按最近候选的距离判重；等于 `0` 时先比较最近候选的编码，不匹配则继续检查构建搜索返回的其余候选，直到找到匹配 |
 | `support_remove` | bool | `false` | 是否启用 mark-remove 恢复路径所需的图删除追踪元数据 |
-| `support_force_remove` | bool | `false` | 是否启用 `RemoveMode::FORCE_REMOVE` 及其额外同步。设置 `use_attribute_filter: true` 或 `support_duplicate: true` 时不支持物理删除。 |
+| `support_force_remove` | bool | `false` | 是否启用 `RemoveMode::FORCE_REMOVE` 及其额外同步。物理删除要求使用 flat 图存储，且未启用属性过滤或重复向量分组。 |
 | `store_raw_vector` | bool | `false` | 除量化副本外再保留原始向量（`cosine` 场景有用） |
 | `use_elp_optimizer` | bool | `false` | 构建完成后自动调优检索参数 |
 | `base_io_type` / `precise_io_type` | string | `"block_memory_io"` | 存储后端（`memory_io`、`block_memory_io`、`buffer_io`、`async_io`、`mmap_io`） |
 | `base_file_path` / `precise_file_path` | string | — | 磁盘后端时的文件路径（使用 `mmap_io` / `async_io` / `buffer_io` 时必填） |
 | `hgraph_init_capacity` | int | `100` | 初始容量提示（不会限制最终规模） |
 
-设置 `use_attribute_filter: true` 或 `support_duplicate: true` 时，请使用 `MARK_REMOVE`，
-以保持属性位图及重复向量分组与向量 ID 的对应关系。即使设置了 `deduplicate_storage: false`，
-将尾部向量移到被删除的槽位也可能破坏分组关系。
+设置 `graph_storage_type: "compressed"`、`use_attribute_filter: true` 或
+`support_duplicate: true` 时，请使用 `MARK_REMOVE`。压缩图不支持将尾部向量移到被删除的槽位。
+使用 flat 图时，即使设置了 `deduplicate_storage: false`，搬移也可能破坏属性位图或重复向量分组。
+
 启用 MCI 时，若同时设置上述任一选项和 `support_force_remove: true`，创建索引会失败。
-未启用 MCI 且设置 `deduplicate_storage: false` 时，HGraph 仍可创建和加载这些配置的索引。
+未启用 MCI 且设置 `deduplicate_storage: false` 时，HGraph 仍接受这些组合，可重载并查询已有快照。
 对这类索引调用 `FORCE_REMOVE` 时，只要请求中有一个标签存在（包括已软删除的标签），
 操作就会在修改索引前返回 `UNSUPPORTED_INDEX_OPERATION`。如果所有标签都不存在，则返回零。
 

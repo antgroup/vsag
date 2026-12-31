@@ -14,6 +14,7 @@
 
 #include <new>
 
+#include "datacell/graph_interface_parameter.h"
 #include "hgraph.h"  // IWYU pragma: keep
 #include "hgraph_storage_state.h"
 #include "impl/pruning_strategy.h"
@@ -26,35 +27,37 @@ uint32_t
 HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
     auto mci_mutation_lock = StorageState::LockMutableMCI(*this);
     const bool force = mode == RemoveMode::FORCE_REMOVE;
+    const char* unsupported_reason = nullptr;
     if (force) {
         CHECK_ARGUMENT(this->support_force_remove(),
                        "force remove requires index_param.support_force_remove to be true");
+        // Older non-MCI indexes accept these options. Reject physical ID moves here
+        // so those indexes can still load, search and mark labels for deletion.
+        const auto config = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
+        if (config->bottom_graph_param->graph_storage_type_ !=
+            GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT) {
+            unsupported_reason = "force remove requires a flat graph";
+        } else if (this->use_attribute_filter_) {
+            unsupported_reason = "force remove cannot remap attribute storage";
+        } else if (this->support_duplicate_) {
+            unsupported_reason = "force remove cannot remap duplicate groups";
+        }
     }
-    // Compaction neither remaps attribute bitmaps nor repairs duplicate group links,
-    // even when duplicate vectors have independent code slots.
-    // Check here so existing non-MCI indexes can still load and use mark removal.
-    const bool unsupported_remap =
-        force and (this->use_attribute_filter_ or this->support_duplicate_);
     // Standard RaBitQ has no stored-code pair distance for graph or clique repair.
     const bool repair_cliques = mode == RemoveMode::MARK_REMOVE and mci_parameters_.enabled;
-    const bool unsupported_repair =
-        (force or repair_cliques) and
+    if (unsupported_reason == nullptr and (force or repair_cliques) and
         basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ and
         not is_rabitq_split() and
-        get_precise_codes()->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ;
-    if (unsupported_remap or unsupported_repair) {
+        get_precise_codes()->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ) {
+        unsupported_reason =
+            "standard RaBitQ removal requires raw vectors or an "
+            "independent reorder store supporting pair distances";
+    }
+    if (unsupported_reason != nullptr) {
         std::shared_lock lock(label_lookup_mutex_);
         for (const auto label : ids) {
             if (label_table_->TryGetIdByLabel(label, force).first) {
-                if (unsupported_remap) {
-                    throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
-                                        this->use_attribute_filter_
-                                            ? "force remove cannot remap attribute storage"
-                                            : "force remove cannot remap duplicate groups");
-                }
-                throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
-                                    "standard RaBitQ removal requires raw vectors or an "
-                                    "independent reorder store supporting pair distances");
+                throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION, unsupported_reason);
             }
         }
         return 0;

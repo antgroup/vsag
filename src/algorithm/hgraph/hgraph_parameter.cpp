@@ -324,17 +324,18 @@ HGraphParameter::FromJson(const JsonType& json) {
                        "MCI force remove does not support attribute storage remapping");
         CHECK_ARGUMENT(not this->support_duplicate,
                        "MCI force remove does not support duplicate groups");
+        CHECK_ARGUMENT(graph_storage_type == GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT,
+                       "MCI force remove requires a flat graph");
     }
-    if (this->support_force_remove) {
-        // Moving the tail into a deleted slot must rewrite every incoming edge,
-        // including on ordinary HGraph indexes without an MCI companion.
-        auto graph_param = std::dynamic_pointer_cast<GraphDataCellParameter>(bottom_graph_param);
-        CHECK_ARGUMENT(graph_param != nullptr, "force remove requires a flat graph");
-        if (not graph_param->use_reverse_edges_ or
+    // Legacy non-MCI snapshots can request force removal on a compressed graph.
+    // Preserve their parameters on reload. Only flat graphs can maintain reverse edges.
+    if (this->support_force_remove and
+        graph_storage_type == GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT) {
+        if (not bottom_graph_param->use_reverse_edges_ or
             not hierarchical_graph_param->use_reverse_edges_) {
             logger::warn("force remove enables reverse edges for safe physical ID compaction");
         }
-        graph_param->use_reverse_edges_ = true;
+        bottom_graph_param->use_reverse_edges_ = true;
         hierarchical_graph_param->use_reverse_edges_ = true;
     }
 }

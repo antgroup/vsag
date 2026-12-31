@@ -441,10 +441,10 @@ Add 的 delta 存储。这样无需重建完整的一跳邻居集合。
 `index->Remove(ids, vsag::RemoveMode::FORCE_REMOVE)` 物理删除指定向量。
 无论是否启用 MCI，物理删除都要求使用 flat 图存储，并自动启用底层图和上层图的反向边。
 同时启用物理删除和 `deduplicate_storage: true` 时，创建索引会失败。
-启用 MCI 时，物理删除与 `support_duplicate: true` 或 `use_attribute_filter: true`
-的组合也会在创建索引时被拒绝。
-未启用 MCI 且向量独立存储时，[HGraph](../indexes/hgraph.md) 仍可加载带有重复向量分组或
-属性位图的索引，但会在修改索引前拒绝对已有标签的物理删除。
+启用 MCI 时，物理删除与 `graph_storage_type: "compressed"`、`support_duplicate: true`
+或 `use_attribute_filter: true` 的组合也会在创建索引时被拒绝。
+未启用 MCI 且向量独立存储时，[HGraph](../indexes/hgraph.md) 仍可重载这些配置的索引。
+请对此类索引使用 `MARK_REMOVE`。对已有标签的物理删除会在修改索引前被拒绝。
 已有未启用该选项的索引需要重新构建。
 
 标准 RaBitQ 在执行 `FORCE_REMOVE`（无论是否启用 MCI）或启用 MCI 后执行

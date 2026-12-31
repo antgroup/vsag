@@ -2212,6 +2212,63 @@ TEST_CASE("HGraph RaBitQ removal selects pair-capable codes before publishing ch
     check_tail();
 }
 
+TEST_CASE("HGraph reloads compressed graphs that requested force removal",
+          "[ut][hgraph][reload_remove][compressed_force_remove_regression]") {
+    auto config = vsag::JsonType::Parse(R"({
+        "dtype":"float32", "metric_type":"l2", "dim":4,
+        "index_param":{"graph_type":"nsw", "build_thread_count":1, "use_mci":false,
+            "graph_storage_type":"compressed", "base_quantization_type":"fp32",
+            "support_force_remove":true}
+    })");
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 4;
+    std::vector<int64_t> ids{100, 101, 102, 103};
+    std::vector<float> vectors(count * dim, 0.0F);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim + i] = 1.0F;
+    }
+    auto made = vsag::Factory::CreateIndex("hgraph", config.Dump());
+    REQUIRE(made.has_value());
+    auto source = made.value();
+    REQUIRE(source->Build(make_dataset(ids, vectors, 0, count, dim)).value().empty());
+
+    // Both formats reparse the saved INDEX_PARAM, including support_force_remove.
+    vsag::IndexPtr restored;
+    SECTION("BinarySet") {
+        auto binary = source->Serialize();
+        REQUIRE(binary.has_value());
+        restored = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
+        REQUIRE(restored->Deserialize(binary.value()).has_value());
+    }
+    SECTION("streaming Load") {
+        std::stringstream stream;
+        REQUIRE(source->SerializeStreaming(stream).has_value());
+        auto loaded = vsag::Index::Load(stream, "{}");
+        REQUIRE(loaded.has_value());
+        restored = loaded.value();
+    }
+    REQUIRE(restored != nullptr);
+    constexpr auto force = vsag::RemoveMode::FORCE_REMOVE;
+    REQUIRE(restored->Remove(-1, force).value() == 0);
+    auto removed = restored->Remove({-1, ids[1], ids[3]}, force);
+    REQUIRE_FALSE(removed.has_value());
+    REQUIRE(removed.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+    REQUIRE(restored->GetNumElements() == count);
+    REQUIRE(restored->GetNumberRemoved() == 0);
+    REQUIRE(restored->CheckIdExist(ids[3]));
+    auto query = make_dataset(ids, vectors, 1, 1, dim);
+    auto result = restored->KnnSearch(query, 1, R"({"hgraph":{"ef_search":16}})");
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() == 1);
+    REQUIRE(result.value()->GetIds()[0] == ids[1]);
+    REQUIRE(restored->Remove(ids[1], vsag::RemoveMode::MARK_REMOVE).value() == 1);
+    REQUIRE_FALSE(restored->CheckIdExist(ids[1]));
+
+    // MCI has always required flat graph storage for physical removal.
+    config["index_param"]["use_mci"].SetBool(true);
+    REQUIRE_FALSE(vsag::Factory::CreateIndex("hgraph", config.Dump()).has_value());
+}
+
 TEST_CASE("HGraph rejects physical deletion before changing attribute slots",
           "[ut][hgraph][filter][attribute_force_remove_regression]") {
     const std::string layout = GENERATE("raw", "fp32_reorder", "fp32");
