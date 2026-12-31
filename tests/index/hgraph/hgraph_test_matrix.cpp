@@ -264,10 +264,6 @@ BoundDailyCoverage(const HGraphResourcePtr& resource, bool coverage) {
     uint64_t cap = 0;
     if (resource->identity.name == title && title == "HGraph Search Empty Index") {
         cap = 128;
-    } else if (resource->identity.name == "HGraph Test NonstandardID") {
-        // The nightly large graph reuses this identity for deterministic sampling.
-        // Keep it larger than the 600-row smoke test under Coverage.
-        cap = 1000;
     } else if (resource->identity.name == "(PR) " + title) {
         if (title == "HGraph Build & ContinueAdd Test" || title == "HGraph Mark Remove") {
             cap = 128;
@@ -326,7 +322,9 @@ ApplyHGraphBudget(const HGraphResourcePtr& resource, bool daily_coverage) {
         resource->metric_types = {"l2", "ip", "cosine"};
         resource->test_cases = {{"fp32", 0.99F}};
     } else if (title == "HGraph Test NonstandardID") {
-        resource->base_count = 10000;
+        resource->base_count = 600;
+    } else if (title == "HGraph NonstandardID large graph") {
+        resource->base_count = daily_coverage && resource->sample ? 1000 : 10000;
     } else if (title == "HGraph Estimate Memory And Get Memory Usage") {
         resource->base_count = 1000;
     }
@@ -578,7 +576,11 @@ HGraphTestIndex::GetResource(bool sample,
     resource->sample = sample;
     resource->report_budget = report_budget;
     resource->identity = identity;
-    const auto seed = budget::CaseSeed(identity.name, budget::CurrentPolicy(!sample).seed);
+    // Share the original quantizer and metric sample, but plan and report each graph separately.
+    const auto& sample_name = identity.name == "HGraph NonstandardID large graph"
+                                  ? "HGraph Test NonstandardID"
+                                  : identity.name;
+    const auto seed = budget::CaseSeed(sample_name, budget::CurrentPolicy(!sample).seed);
     auto quantizers = HGraphTestIndex::all_test_cases;
     const auto title = HGraphCaseTitle(identity);
     if (sample && (title == "HGraph Reader IO" || title == "HGraph Search with Dirty Vector")) {

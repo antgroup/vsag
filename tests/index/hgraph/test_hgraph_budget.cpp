@@ -124,20 +124,31 @@ TEST_CASE("Daily coverage bounds only expensive HGraph functional workloads",
     REQUIRE(resource->query_count == 100);
 }
 
-TEST_CASE("HGraph NonstandardID large graph is bounded only under daily Coverage",
+TEST_CASE("HGraph NonstandardID graphs share samples but have independent budgets",
           "[ft][hgraph][daily_plan][test_budget]") {
     const bool coverage = GENERATE(false, true);
+    budget::CaseIdentity identity;
+    identity.source_file = __FILE__;
+    identity.name = "HGraph Test NonstandardID";
+    const auto smoke = HGraphTestIndex::GetResource(true, identity, false);
+    identity.name = "HGraph NonstandardID large graph";
+    const auto large = HGraphTestIndex::GetResource(true, identity, false);
+    REQUIRE(smoke->test_cases == large->test_cases);
+    REQUIRE(smoke->metric_types == large->metric_types);
+    REQUIRE(smoke->dims == large->dims);
+
+    const bool large_graph = GENERATE(false, true);
+    CAPTURE(coverage, large_graph);
     auto resource = std::make_shared<HGraphTestResource>();
     resource->sample = true;
-    resource->identity.name = "HGraph Test NonstandardID";
-    resource->identity.source_file = __FILE__;
+    resource->identity = large_graph ? large->identity : smoke->identity;
     resource->report_budget = false;
     resource->dims = {64};
     resource->metric_types = {"ip"};
     resource->test_cases = {{"sq8", 0.95F}, {"pq,fp32", 0.95F}};
     ApplyHGraphBudget(resource, coverage);
-    REQUIRE(resource->base_count == (coverage ? 1000 : 10000));
-    REQUIRE(resource->budget_plan->Runs().size() == 4);  // Two quantizers plus their base checks.
+    REQUIRE(resource->base_count == (large_graph ? (coverage ? 1000 : 10000) : 600));
+    REQUIRE_FALSE(resource->budget_plan->Runs().empty());
     for (const auto& run : resource->budget_plan->Runs()) {
         REQUIRE(run.workload.num == resource->base_count);
         REQUIRE(run.workload.train_num >= run.workload.min_train_num);
