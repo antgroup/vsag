@@ -308,6 +308,8 @@ auto res = index->SearchWithRequest(req).value();
 
 On `ivf` and `brute_force`, pass ID predicates inside `SearchRequest` through `req.filter_` (`req.bitset_filter_` is consumed only by `hgraph` and `pyramid`).
 
+For HGraph, set `enable_filter_` to use a callback. When reusing a request, clearing that flag disables the callback even when `filter_` still points to it. An enabled request bitset excludes external labels. KNN and range scans apply all enabled filters before selecting results. If an older ODescent build omitted attributes, rebuild with the original attribute sets and `use_attribute_filter` enabled.
+
 ## High-selectivity tuning and constraints
 
 When a filter keeps less than ~5% of the index, standard graph beam search expands many disqualified neighbors and recall drops unless you tune traversal:

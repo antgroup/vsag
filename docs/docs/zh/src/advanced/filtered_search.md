@@ -308,6 +308,8 @@ auto res = index->SearchWithRequest(req).value();
 
 在 `ivf` 与 `brute_force` 上使用 `SearchRequest` 组合过滤时，请通过 `req.filter_` 传入 ID 过滤器（`req.bitset_filter_` 仅被 `hgraph` 与 `pyramid` 读取）。
 
+HGraph 通过 `enable_filter_` 启用回调。复用请求时，关闭该开关即可停用回调，即使 `filter_` 仍保留原来的指针。启用位图后，位图会按外部标签排除记录。KNN 和范围检索在暴力扫描时都会先应用所有已启用的过滤条件，再选择结果。如果旧版 ODescent 构建时漏建了属性索引，请启用 `use_attribute_filter` 并使用原始属性集重建。
+
 ## 低通过率调优与常见约束
 
 当过滤通过率低于约 5% 时，常规图遍历需要展开大量被拒节点才能凑齐候选，容易出现召回下滑或延迟升高：

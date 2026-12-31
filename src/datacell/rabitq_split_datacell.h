@@ -3199,6 +3199,10 @@ public:
             throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                                 "fused RaBitQ code storage does not support ShrinkToFit");
         }
+        std::unique_lock lock(this->mutex_);
+        // The tail removal is committed even if either layout fails to shrink.
+        const auto total_count = this->total_count_.load(std::memory_order_relaxed);
+        this->total_count_.store(std::min(total_count, capacity), std::memory_order_release);
         this->x_bit_layout_->Shrink(capacity);
         this->supplement_layout_->Shrink(capacity);
         if (this->optimized_build_active_) {

@@ -46,6 +46,7 @@ enum class StreamSerializationTag : uint32_t {
     SINDI_HOST_METADATA = 20,
     SINDI_V2_TERM_LAYOUT = 21,
     SINDI_TIME_METADATA = 22,
+    HGRAPH_DELETED_IDS = 23,
 };
 
 inline const char*
@@ -97,6 +98,8 @@ StreamSerializationTagName(uint32_t tag) {
             return "sindi_v2_term_layout";
         case StreamSerializationTag::SINDI_TIME_METADATA:
             return "sindi_time_metadata";
+        case StreamSerializationTag::HGRAPH_DELETED_IDS:
+            return "hgraph_deleted_ids";
     }
     return "unknown";
 }
@@ -122,6 +125,7 @@ StreamSerializationTagCritical(uint32_t tag) {
         case StreamSerializationTag::SINDI_HOST_METADATA:
         case StreamSerializationTag::SINDI_V2_TERM_LAYOUT:
         case StreamSerializationTag::SINDI_TIME_METADATA:
+        case StreamSerializationTag::HGRAPH_DELETED_IDS:
             return true;
         case StreamSerializationTag::ATTRIBUTE_FILTER:
         case StreamSerializationTag::EXTRA_INFO:
@@ -166,6 +170,7 @@ StreamSerializationBlockCurrentVersion(uint32_t tag) {
         case StreamSerializationTag::SINDI_HOST_METADATA:
         case StreamSerializationTag::SINDI_V2_TERM_LAYOUT:
         case StreamSerializationTag::SINDI_TIME_METADATA:
+        case StreamSerializationTag::HGRAPH_DELETED_IDS:
             return kStreamSerializationBlockVersionV1;
     }
     return kStreamSerializationBlockVersionV1;

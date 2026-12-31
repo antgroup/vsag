@@ -39,7 +39,25 @@
 #include "utils/util_functions.h"
 
 namespace vsag {
+
 namespace {
+
+// Graph traversal executes attribute predicates itself. A scan needs the same
+// predicate before its bounded heap selects neighbors.
+FilterPtr
+scan_filter(const FilterPtr& filter, const InnerSearchParam& params) {
+    if (params.executors.empty()) {
+        return filter;
+    }
+    auto combined = std::make_shared<CombinedFilter>();
+    combined->AppendFilter(filter);
+    for (const auto& executor : params.executors) {
+        executor->Clear();
+        combined->AppendFilter(FilterPtr(executor, executor->Run()));
+    }
+    return combined;
+}
+
 constexpr uint64_t ORDINARY_SCAN_ID_LIMIT = 1024;
 
 // Only bypass heap replay when every returned rank is unambiguous. Include the
@@ -398,6 +416,7 @@ HGraph::KnnSearch(const DatasetPtr& query,
     SearchRequest req;
     req.query_ = query;
     req.topk_ = k;
+    req.enable_filter_ = filter != nullptr;
     req.filter_ = filter;
     req.params_str_ = parameters;
     req.threshold_ = ParseSearchThreshold(parameters);
@@ -900,6 +919,7 @@ HGraph::RangeSearch(const DatasetPtr& query,
     req.limited_size_ = limited_size;
     req.params_str_ = parameters;
     if (filter != nullptr) {
+        req.enable_filter_ = true;
         req.filter_ = filter;
     }
     return this->SearchWithRequest(req);
@@ -973,15 +993,15 @@ HGraph::search_range_with_request(const SearchRequest& request,
     MCIHybridSearchResult mci_result(params, filter);
     if (params.brute_force_threshold > 0.0F &&
         mci_result.valid_ratio <= params.brute_force_threshold) {
-        search_result =
-            this->brute_force_search<InnerSearchMode::RANGE_SEARCH>(raw_query,
-                                                                    filter,
-                                                                    request.limited_size_,
-                                                                    request.radius_,
-                                                                    &ctx,
-                                                                    request.threshold_,
-                                                                    nullptr,
-                                                                    search_param.time_cost.get());
+        search_result = this->brute_force_search<InnerSearchMode::RANGE_SEARCH>(
+            raw_query,
+            scan_filter(filter, search_param),
+            request.limited_size_,
+            request.radius_,
+            &ctx,
+            request.threshold_,
+            nullptr,
+            search_param.time_cost.get());
         brute_force_used = true;
         mci_result.route = "brute_force";
     } else {
@@ -1238,7 +1258,15 @@ HGraph::finalize_knn_candidates(DistHeapPtr& heap,
 }
 
 [[nodiscard]] DatasetPtr
-HGraph::SearchWithRequest(const SearchRequest& request) const {
+HGraph::SearchWithRequest(const SearchRequest& input) const {
+    // A request can be reused with a disabled callback. All routes, including MCI
+    // seeding, must see the same predicate without modifying the caller's request.
+    std::optional<SearchRequest> normalized;
+    if (not input.enable_filter_ and input.filter_ != nullptr) {
+        normalized.emplace(input);
+        normalized->filter_.reset();
+    }
+    const auto& request = normalized ? *normalized : input;
     ValidateSearchThreshold(request.threshold_);
 
     if (request.enable_iterator_search_) {
@@ -1733,7 +1761,10 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     // leave them disagreeing about which count the companion was published for. A stale
     // snapshot is still safe -- the searcher re-checks the companion against the flatten
     // count -- it just cannot make the three reads diverge.
-    const uint64_t hybrid_total_count = params.use_hybrid_traversal ? this->total_count_.load() : 0;
+    // The callback's valid IDs alone cannot seed a compound predicate.
+    const bool use_hybrid = params.use_hybrid_traversal and not has_bitset_filter and
+                            not request.enable_attribute_filter_;
+    const uint64_t hybrid_total_count = use_hybrid ? this->total_count_.load() : 0;
     if (hybrid_total_count > 0) {
         hybrid_seed_ids = this->collect_hybrid_seeds(request,
                                                      ft,
@@ -1857,9 +1888,9 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         // entry_point_id_, and the non-hybrid bottom-graph search path must not
         // abort in debug/CI builds when that race fires.
         const bool hybrid_available =
-            params.use_hybrid_traversal and not use_custom_distance and
-            search_param.executors.empty() and search_param.ep != INVALID_ENTRY_POINT and
-            this->mci_parameters_.enabled and this->mci_cliques_ != nullptr and
+            use_hybrid and not use_custom_distance and search_param.executors.empty() and
+            search_param.ep != INVALID_ENTRY_POINT and this->mci_parameters_.enabled and
+            this->mci_cliques_ != nullptr and
             this->mci_cliques_->HasCliqueIndex(hybrid_total_count);
         if (not use_custom_distance) {
             if (not external and
