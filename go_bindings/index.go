@@ -35,6 +35,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"unsafe"
 )
 
@@ -294,18 +295,27 @@ func checkFileMetadata(path *C.char, name, config string, dim int) error {
 
 func validateMetadata(data []byte, name, config string, dim int) error {
 	var info struct {
-		HasFooter bool    `json:"has_footer"`
-		Name      *string `json:"index_name"`
-		Dim       *int    `json:"dim"`
-		Metric    *string `json:"metric_type"`
-		Dtype     *string `json:"data_type"`
-		Extra     *int    `json:"extra_info_size"`
+		HasFooter bool   `json:"has_footer"`
+		Complete  bool   `json:"metadata_complete"`
+		Name      string `json:"index_name"`
+		Dim       int    `json:"dim"`
+		Metric    string `json:"metric_type"`
+		Dtype     string `json:"data_type"`
+		Extra     *int   `json:"extra_info_size"`
 	}
 	if err := json.Unmarshal(data, &info); err != nil {
-		return fmt.Errorf("vsag: reading index metadata: %w", err)
+		return fmt.Errorf("%w: reading index metadata: %w", ErrInvalid, err)
 	}
 	if !info.HasFooter {
 		return fmt.Errorf("%w: missing index footer", ErrInvalid)
+	}
+	// Native deserialization can restore stored row sizes while retaining
+	// the configured query size. Never infer missing layout from config.
+	if info.Dim <= 0 || info.Dim != dim {
+		return fmt.Errorf("%w: missing or incompatible file dimension (expected %d, got %d)", ErrInvalid, dim, info.Dim)
+	}
+	if !info.Complete || info.Extra == nil {
+		return fmt.Errorf("%w: incomplete index metadata", ErrInvalid)
 	}
 	// VSAG matches keys exactly. Decoding into a struct would let a later
 	// differently cased key override the value used by the native index.
@@ -317,20 +327,17 @@ func validateMetadata(data []byte, name, config string, dim int) error {
 	if err != nil {
 		return err
 	}
-	if info.Name != nil && *info.Name != "" && !strings.EqualFold(*info.Name, name) {
-		return fmt.Errorf("%w: file index %q does not match %q", ErrInvalid, *info.Name, name)
+	if !strings.EqualFold(info.Name, name) {
+		return fmt.Errorf("%w: file index %q does not match %q", ErrInvalid, info.Name, name)
 	}
-	if info.Dim != nil && *info.Dim != dim {
-		return fmt.Errorf("%w: file dimension %d does not match configured dimension %d", ErrInvalid, *info.Dim, dim)
-	}
-	if info.Metric != nil && *info.Metric != metric {
-		return fmt.Errorf("%w: file metric %q does not match %q", ErrInvalid, *info.Metric, metric)
+	if info.Metric != metric {
+		return fmt.Errorf("%w: file metric %q does not match %q", ErrInvalid, info.Metric, metric)
 	}
 	// New accepts only float32 vectors.
-	if info.Dtype != nil && *info.Dtype != "float32" {
-		return fmt.Errorf("%w: file data type %q does not match float32", ErrInvalid, *info.Dtype)
+	if info.Dtype != "float32" {
+		return fmt.Errorf("%w: file data type %q does not match float32", ErrInvalid, info.Dtype)
 	}
-	if info.Extra != nil && *info.Extra != extra {
+	if *info.Extra != extra {
 		return fmt.Errorf("%w: file extra_info_size %d does not match %d", ErrInvalid, *info.Extra, extra)
 	}
 	return nil
@@ -368,7 +375,7 @@ func memoryOnly(value any) bool {
 	return true
 }
 
-// Load restores an immutable snapshot into memory. Publish updates by rename,
+// Load restores a trusted, immutable snapshot with complete metadata. Publish updates by rename,
 // never by writing to the open file. Linux procfs must be available.
 func Load(name, config, path string) (*Index, error) {
 	if path == "" || strings.ContainsRune(path, 0) {
@@ -378,7 +385,8 @@ func Load(name, config, path string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	file, err := os.Open(path)
+	// Avoid blocking on a FIFO before we can check the opened file.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		i.Close()
 		return nil, err
@@ -392,6 +400,13 @@ func Load(name, config, path string) (*Index, error) {
 }
 
 func (i *Index) restore(file *os.File, name, config string) error {
+	stat, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !stat.Mode().IsRegular() || stat.Size() == 0 {
+		return fmt.Errorf("%w: expected a nonempty regular snapshot file", ErrInvalid)
+	}
 	// Both C calls reopen by path. Pin the same inode across atomic replacement.
 	p := C.CString(fmt.Sprintf("/proc/self/fd/%d", file.Fd()))
 	defer C.free(unsafe.Pointer(p))

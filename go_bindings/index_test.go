@@ -2,9 +2,11 @@ package vsag
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"math/rand"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -381,8 +384,66 @@ func TestLoadRejectsIncompatibleFiles(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsNonSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	empty, fifo := filepath.Join(dir, "empty"), filepath.Join(dir, "fifo")
+	if err := os.WriteFile(empty, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, empty, fifo} {
+		if got, err := Load("brute_force", baseConfig, path); got != nil || !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Load(%q): expected ErrInvalid, got %v", path, err)
+		}
+	}
+}
+
+func TestLoadRequiresDimension(t *testing.T) {
+	i, _, _ := built(t, "hgraph", hgraphConfig, 32)
+	path := filepath.Join(t.TempDir(), "index")
+	if err := i.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an older, readable footer without dim. Keep its length
+	// and checksum valid so the inspector can still read the other fields.
+	end := len(buf)
+	order := binary.NativeEndian
+	size := order.Uint64(buf[end-16:])
+	if size < 36 || size > uint64(end) {
+		t.Fatalf("invalid footer length %d", size)
+	}
+	metadata := buf[end-int(size)+16 : end-20]
+	pos := bytes.Index(metadata, []byte(`"dim"`))
+	if pos < 0 {
+		t.Fatal("missing dimension in original footer")
+	}
+	copy(metadata[pos:], `"old"`)
+	order.PutUint32(buf[end-20:], crc32.ChecksumIEEE(metadata))
+	if err := os.WriteFile(path, buf, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []string{hgraphConfig, strings.Replace(hgraphConfig, `"dim":32`, `"dim":16`, 1)} {
+		got, err := Load("hgraph", cfg, path)
+		if got != nil {
+			got.Close()
+			t.Fatal("loaded a snapshot without a verified dimension")
+		}
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected metadata rejection, got %v", err)
+		}
+	}
+}
+
+const validFooter = `{"has_footer":true,"metadata_complete":true,"index_name":"brute_force","dim":32,"metric_type":"l2","data_type":"float32","extra_info_size":0}`
+
 func TestMetadataConfigErrors(t *testing.T) {
-	footer := []byte(`{"has_footer":true}`)
+	footer := []byte(validFooter)
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
 	for _, tc := range []struct {
@@ -402,33 +463,51 @@ func TestMetadataConfigErrors(t *testing.T) {
 
 func TestMetadataExactConfigKeys(t *testing.T) {
 	const config = `{"metric_type":"l2","METRIC_TYPE":"cosine","extra_info_size":4,"Extra_Info_Size":8}`
+	footer := strings.Replace(validFooter, `"extra_info_size":0`, `"extra_info_size":4`, 1)
 	for _, footer := range []string{
-		`{"has_footer":true,"metric_type":"cosine"}`,
-		`{"has_footer":true,"extra_info_size":8}`,
+		strings.Replace(footer, "l2", "cosine", 1),
+		strings.Replace(footer, ":4", ":8", 1),
 	} {
 		if err := validateMetadata([]byte(footer), "brute_force", config, dim); !errors.Is(err, ErrInvalid) {
 			t.Errorf("expected mismatch for %s, got %v", footer, err)
 		}
 	}
-	footer := []byte(`{"has_footer":true,"metric_type":"l2","extra_info_size":4}`)
-	if err := validateMetadata(footer, "brute_force", config, dim); err != nil {
+	if err := validateMetadata([]byte(footer), "brute_force", config, dim); err != nil {
 		t.Fatalf("exact keys should match: %v", err)
 	}
 }
 
 func TestMetadataCompatibility(t *testing.T) {
-	for _, data := range []string{
-		`{"has_footer":false}`,
-		`{"has_footer":true,"data_type":"int8"}`,
-		`{"has_footer":true,"extra_info_size":8}`,
-	} {
-		if err := validateMetadata([]byte(data), "brute_force", baseConfig, dim); !errors.Is(err, ErrInvalid) {
-			t.Fatalf("expected ErrInvalid for %s, got %v", data, err)
+	for _, tc := range backends {
+		footer := strings.Replace(validFooter, "brute_force", tc.name, 1)
+		if err := validateMetadata([]byte(footer), tc.name, tc.config, dim); err != nil {
+			t.Fatal(err)
 		}
-	}
-	unknown := `{"has_footer":true,"index_name":null,"dim":null,"data_type":null,"metric_type":null,"extra_info_size":null}`
-	if err := validateMetadata([]byte(unknown), "brute_force", baseConfig, dim); err != nil {
-		t.Fatal(err)
+		for key, wrong := range map[string]any{
+			"has_footer": false, "metadata_complete": false, "index_name": "",
+			"dim": 16, "data_type": "int8", "metric_type": "ip", "extra_info_size": 8,
+		} {
+			var fields map[string]any
+			if err := json.Unmarshal([]byte(footer), &fields); err != nil {
+				t.Fatal(err)
+			}
+			checkRejected := func() {
+				t.Helper()
+				data, err := json.Marshal(fields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := validateMetadata(data, tc.name, tc.config, dim); !errors.Is(err, ErrInvalid) {
+					t.Errorf("expected ErrInvalid for %s, got %v", data, err)
+				}
+			}
+			delete(fields, key)
+			checkRejected()
+			for _, value := range []any{wrong, nil, []int{}} {
+				fields[key] = value
+				checkRejected()
+			}
+		}
 	}
 }
 
