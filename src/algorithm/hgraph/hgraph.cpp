@@ -962,8 +962,9 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         float old_self_dist = this->CalcDistanceById((float*)base_data.data(), id);
         float self_dist = this->CalcDistanceById((float*)new_base_vec, id);
         // A small distance change is not proof that the raw vector is unchanged.
-        if (is_rabitq_split() ? std::memcmp(base_data.data(), new_base_vec, data_size) == 0
-                              : std::abs(old_self_dist - self_dist) < 1e-3) {
+        if ((is_rabitq_split() or create_new_raw_vector_)
+                ? std::memcmp(base_data.data(), new_base_vec, data_size) == 0
+                : std::abs(old_self_dist - self_dist) < 1e-3) {
             return true;
         }
 
@@ -1027,7 +1028,8 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
     if (has_precise_reorder()) {
         update_status = update_status && high_precise_codes_->UpdateVector(new_base_vec, inner_id);
     }
-    if (update_status and is_rabitq_split() and create_new_raw_vector_) {
+    // Shared raw storage was already updated through the base or reorder codes.
+    if (update_status and create_new_raw_vector_) {
         update_status = raw_vector_->UpdateVector(new_base_vec, inner_id);
     }
     return update_status;

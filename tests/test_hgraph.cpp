@@ -4064,6 +4064,84 @@ TEST_CASE("HGraph Concurrent Tune(disable_future_tuning=false) and CalDistanceBy
     REQUIRE(cal_count.load() > 0);
 }
 
+TEST_CASE("HGraph SQ8 updates independent raw vectors and filtered results across reload",
+          "[ft][hgraph][update][mci][raw_update_regression][pr]") {
+    const std::string config = R"({
+        "dtype":"float32","metric_type":"cosine","dim":4,
+        "index_param":{"base_quantization_type":"sq8","store_raw_vector":true,
+                       "use_mci":true,"build_thread_count":1}
+    })";
+    auto create = [&]() {
+        auto made = vsag::Factory::CreateIndex("hgraph", config);
+        REQUIRE(made.has_value());
+        return made.value();
+    };
+    auto index = create();
+    int64_t ids[] = {0, 1, 2, 3};
+    float initial[] = {1, 0, 0, 0, 0.6F, 0.8F, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    auto dataset = [&](const float* vectors, int64_t count) {
+        return vsag::Dataset::Make()
+            ->Dim(4)
+            ->NumElements(count)
+            ->Ids(ids)
+            ->Float32Vectors(vectors)
+            ->Owner(false);
+    };
+    auto built = index->Build(dataset(initial, 4));
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+
+    // The previous exact match is excluded. ID 0 should overtake ID 1 after the update.
+    auto invalid = vsag::Bitset::Make();
+    invalid->Set(2);
+    float replacement[] = {0, 1, 0, 0};
+    auto query = dataset(replacement, 1);
+    auto check_top = [&](int64_t expected_id) {
+        const std::string params = R"({"hgraph":{"ef_search":16,"mci_seed_ratio":10,
+                                                  "hgraph_valid_ratio_threshold":1.0}})";
+        auto result = index->KnnSearch(query, 1, params, invalid);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 1);
+        CHECK(result.value()->GetIds()[0] == expected_id);
+        CHECK(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+    };
+    check_top(1);
+
+    // A small angular change must still reach the independent raw store.
+    float nearby[] = {1, 0.01F, 0, 0};
+    auto small_update = index->UpdateVector(ids[0], dataset(nearby, 1), false);
+    REQUIRE(small_update.has_value());
+    REQUIRE(small_update.value());
+    {
+        auto near_raw = index->GetRawVectorByIds(ids, 1);
+        REQUIRE(near_raw.has_value());
+        CHECK(std::abs(near_raw.value()->GetFloat32Vectors()[1] - 0.01F) < 1e-5F);
+    }
+
+    auto updated = index->UpdateVector(ids[0], query, true);
+    REQUIRE(updated.has_value());
+    REQUIRE(updated.value());
+    auto check_updated = [&]() {
+        auto raw = index->GetRawVectorByIds(ids, 1);
+        REQUIRE(raw.has_value());
+        const auto* values = raw.value()->GetFloat32Vectors();
+        REQUIRE(values != nullptr);
+        for (int64_t i = 0; i < 4; ++i) {
+            CHECK(std::abs(values[i] - replacement[i]) < 1e-6F);
+        }
+        auto distance = index->CalcDistanceById(replacement, ids[0], true);
+        REQUIRE(distance.has_value());
+        CHECK(std::abs(distance.value()) < 1e-6F);
+        check_top(0);
+    };
+    check_updated();
+    auto snapshot = index->Serialize();
+    REQUIRE(snapshot.has_value());
+    index = create();
+    REQUIRE(index->Deserialize(snapshot.value()).has_value());
+    check_updated();
+}
+
 TEST_CASE("HGraph UpdateVector skips removed neighbors", "[ft][hgraph][update][remove][pr]") {
     using namespace fixtures;
     constexpr int64_t dim = 32;
