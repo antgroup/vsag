@@ -166,10 +166,7 @@ public:
         if (not joined_) {
             for (auto& fut : futures_) {
                 if (fut.valid()) {
-                    try {
-                        fut.get();
-                    } catch (...) {
-                    }
+                    fut.wait();
                 }
             }
         }
