@@ -38,6 +38,7 @@
 #include "ivf_input.h"
 #include "query_context.h"
 #include "simd/fp32_simd.h"
+#include "utils/float_utils.h"
 #include "utils/util_functions.h"
 #include "vsag_exception.h"
 
@@ -65,6 +66,11 @@ IVFNearestPartition::IVFNearestPartition(BucketIdType bucket_count,
         CHECK_ARGUMENT(common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT,
                        "ivf_train_type kmedoids requires float32 data");
     }
+    if (ivf_partition_strategy_param_->partition_train_type ==
+        IVFNearestPartitionTrainerType::Precomputed) {
+        CHECK_ARGUMENT(common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT,
+                       "ivf_train_type precomputed requires float32 data");
+    }
     if (this->use_route_graph_) {
         this->factory_router_index(common_param);
     }
@@ -75,33 +81,52 @@ IVFNearestPartition::Train(const DatasetPtr dataset) {
     auto dim = this->dim_;
     CHECK_ARGUMENT(dim > 0, "IVF partition dimension must be positive");
     CHECK_ARGUMENT(dim <= INT32_MAX, "IVF partition dimension exceeds int32_t");
+    const bool precomputed = GetTrainingCapabilities().precomputed_centroids;
+    if (precomputed) {
+        const bool valid_matrix =
+            dataset != nullptr && dataset->GetNumElements() == bucket_count_ &&
+            dataset->GetDim() == dim && dataset->GetFloat32Vectors() != nullptr;
+        CHECK_ARGUMENT(valid_matrix,
+                       "expected a float32 centroid matrix with shape [buckets_count, dim]");
+    }
     Vector<LabelType> medoid_labels(allocator_);
-    auto centroids = Dataset::Make();
     Vector<float> data(bucket_count_ * dim, allocator_);
-    Vector<LabelType> ids(this->bucket_count_, allocator_);
-    std::iota(ids.begin(), ids.end(), 0);
-    centroids->Ids(ids.data())
-        ->Dim(dim)
-        ->Float32Vectors(data.data())
-        ->NumElements(this->bucket_count_)
-        ->Owner(false);
-
-    TrainFlatCentroids(dataset,
-                       common_param_.data_type_,
-                       dim,
-                       bucket_count_,
-                       allocator_,
-                       thread_pool_,
-                       ivf_partition_strategy_param_,
-                       data,
-                       medoid_labels);
+    if (precomputed) {
+        // The same row must identify the same bucket on every shard, regardless of labels.
+        std::memcpy(data.data(), dataset->GetFloat32Vectors(), data.size() * sizeof(float));
+        CHECK_ARGUMENT(std::all_of(data.begin(), data.end(), IsFiniteFloatBits),
+                       "precomputed centroids must be finite");
+    } else {
+        TrainFlatCentroids(dataset,
+                           common_param_.data_type_,
+                           dim,
+                           bucket_count_,
+                           allocator_,
+                           thread_pool_,
+                           ivf_partition_strategy_param_,
+                           data,
+                           medoid_labels);
+    }
     if (metric_type_ == MetricType::METRIC_TYPE_COSINE) {
         for (int i = 0; i < bucket_count_; ++i) {
-            Normalize(data.data() + i * dim_, data.data() + i * dim_, dim_);
+            const auto norm = Normalize(data.data() + i * dim_, data.data() + i * dim_, dim_);
+            if (precomputed) {
+                const bool valid_norm = norm > 0 && IsFiniteFloatBits(norm);
+                CHECK_ARGUMENT(valid_norm,
+                               "precomputed cosine centroids require finite nonzero norms");
+            }
         }
     }
 
     if (this->use_route_graph_) {
+        Vector<LabelType> ids(this->bucket_count_, allocator_);
+        std::iota(ids.begin(), ids.end(), 0);
+        auto centroids = Dataset::Make();
+        centroids->Ids(ids.data())
+            ->Dim(dim)
+            ->Float32Vectors(data.data())
+            ->NumElements(this->bucket_count_)
+            ->Owner(false);
         const auto failed_ids = this->route_index_ptr_->Build(centroids);
         if (not failed_ids.empty()) {
             throw VsagException(ErrorType::INTERNAL_ERROR,
@@ -110,10 +135,7 @@ IVFNearestPartition::Train(const DatasetPtr dataset) {
     } else {
         // Persist the trained centroids (normalized for cosine) so the scan routing path can
         // assign buckets without creating a routing HGraph.
-        this->model_.centroids_.resize(this->bucket_count_ * this->dim_);
-        std::memcpy(this->model_.centroids_.data(),
-                    data.data(),
-                    this->bucket_count_ * this->dim_ * sizeof(float));
+        this->model_.centroids_ = std::move(data);
         this->model_.norms_.resize(this->bucket_count_);
         if (metric_type_ == MetricType::METRIC_TYPE_L2SQR) {
             for (int i = 0; i < bucket_count_; ++i) {

@@ -18,6 +18,7 @@
 - [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md)
 - [Disk-Backed and Low-Memory Search](scenarios/disk_search.md)
 - [Persistence and Loading](scenarios/persistence.md)
+- [Personal Agent Memory on OSS](scenarios/person_agent.md)
 - [Index Lifecycle and Updates](scenarios/index_lifecycle.md)
 
 # Selection, Tuning, and Production

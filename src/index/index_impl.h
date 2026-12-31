@@ -813,7 +813,11 @@ public:
     Train(const DatasetPtr& data) override {
         const SearchLockScope public_search_scope(false);
         CHECK_IMMUTABLE_INDEX("train");
-        if (data->GetNumElements() != 0) {
+        if (data == nullptr) {
+            return tl::unexpected(Error(ErrorType::INVALID_ARGUMENT, "null training dataset"));
+        }
+        // IVF validates the exact row count when importing a centroid matrix.
+        if (data->GetNumElements() != 0 || GetIndexType() == IndexType::IVF) {
             SAFE_CALL(this->inner_index_->Train(data));
         }
         return {};

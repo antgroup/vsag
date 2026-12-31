@@ -9,6 +9,7 @@
 #
 # Imported targets:
 #   vsag::vsag — the shared library (recommended for consumption).
+#   vsag::agent — personal OSS memory, if built with ENABLE_PERSON_AGENT.
 #
 # vsag's public headers in <vsag/*.h> only depend on the C++ standard library,
 # so no transitive find_dependency() calls are required here.

@@ -22,10 +22,10 @@ VSAG exports a versioned pure C ABI in `include/vsag/vsag_c_api.h`, backed by th
 
 `libvsag_c` exports only `vsag_*` symbols. Verify `vsag_c_api_version() == VSAG_C_API_VERSION` when dynamically loading the shared library:
 
-- **Opaque handles:** `vsag_index_t`, `vsag_dataset_t`, `vsag_filter_t`, `vsag_search_result_t`, `vsag_id_list_t`, `vsag_engine_options_t`, `vsag_engine_t`, and `vsag_error_t` are opaque types. Each handle has a matching `*_destroy` function, and passing `NULL` is always a no-op.
+- **Opaque handles:** `vsag_index_t`, `vsag_dataset_t`, `vsag_filter_t`, `vsag_search_result_t`, `vsag_id_list_t`, `vsag_engine_options_t`, `vsag_engine_t`, `vsag_agent_t`, and `vsag_error_t` are opaque types. Each handle has a matching `*_destroy` function, and passing `NULL` is always a no-op.
 - **Explicit error return:** Every fallible function returns `vsag_error_t*` (`NULL` on success). Inspect failures with `vsag_error_code(err)` and `vsag_error_message(err)`, then release the object with `vsag_error_destroy(err)`. No C++ exceptions cross the boundary and no thread-local error state is used.
 - **File-I/O prefix contract:** File open and stream failures during `vsag_index_serialize_file` or `vsag_index_deserialize_file` start their error message with `VSAG_FILE_IO_PREFIX` (`"file I/O: "`), allowing FFI bindings to distinguish OS I/O errors from index format errors.
-- **Borrowed input buffers:** Vector arrays, ID arrays, and bitmap buffers are never copied or freed by VSAG. Buffers attached to a `vsag_dataset_t` or `vsag_filter_t` bitmap must stay valid for the lifetime of that handle.
+- **Borrowed input buffers:** The dataset and filter APIs borrow vector arrays, ID arrays and bitmap buffers. Buffers attached to a `vsag_dataset_t` or `vsag_filter_t` bitmap must stay valid for the lifetime of that handle.
 - **Returned pointers and strings:** Pointers returned by getters (`vsag_search_result_ids`, `vsag_id_list_data`) remain valid until their owning handle is destroyed. JSON strings written to `char**` out-parameters are caller-owned and must be released with `vsag_string_destroy(str)` (`NULL` on error).
 - **Thread safety:** `vsag_index_t` supports concurrent searches. `vsag_dataset_t`, `vsag_filter_t`, and `vsag_search_result_t` handles may be read concurrently but must not be mutated or destroyed while in use.
 
@@ -48,6 +48,9 @@ VSAG exports a versioned pure C ABI in `include/vsag/vsag_c_api.h`, backed by th
 | `VSAG_READ_ERROR` | `-12` | Stream read error or failing host `vsag_read_fn` callback. |
 | `VSAG_MISSING_FILE` | `-13` | Target file path does not exist. |
 | `VSAG_INVALID_BINARY` | `-14` | Corrupted binary stream or missing serialization footer. |
+| `VSAG_AGENT_WRITE_CONFLICT` | `-15` | Another writer advanced the journal or manifest. Refresh before retrying. |
+| `VSAG_AGENT_TIMEOUT` | `-16` | The wait timed out. Background work continues. |
+| `VSAG_AGENT_CALLBACK_ERROR` | `-17` | A host callback failed or returned an invalid reply. |
 
 ## Minimal working example
 
@@ -182,6 +185,24 @@ Destroy every filter handle with `vsag_filter_destroy(filter)`.
 
 - **File persistence:** `vsag_index_serialize_file(index, file_path)` and `vsag_index_deserialize_file(index, file_path)` write and read standard VSAG single-file streams.
 - **Custom host storage:** `vsag_index_serialize_writer(index, write_fn, user_data)` streams chunks to `write_fn(user_data, offset, size, data)`, while `vsag_index_deserialize_reader(index, read_fn, size_fn, user_data)` reads from `read_fn(user_data, offset, size, dest)` and `size_fn(user_data)`. Both `read_fn` and `size_fn` are required because deserialization reads footer metadata from the end of the stream. Return `0` from `write_fn` / `read_fn` on success; non-zero aborts with `VSAG_INTERNAL_ERROR` (write) or `VSAG_READ_ERROR` (read).
+
+## Shared IVF centroids on OSS
+
+Allocate a buffer of `buckets_count * dim` floats. Pass its element count and both
+row-count pointers to `vsag_oss_ivf_train_centroids`. The JSON options contain
+`oss` (bucket, region, prefix and optional endpoint), `dim`, `buckets_count`,
+`shards` (an ordered array of relative keys), `format` and a fresh output `key`.
+Use `vsag_oss_ivf_load_centroids` with `oss`, `key`, `dim` and `buckets_count`
+on each worker. Wrap the matrix in a float32 dataset and call `vsag_index_train`
+with [precomputed IVF](../indexes/ivf.md) before adding local rows.
+
+## Personal agent callbacks
+
+[Personal agent memory](../scenarios/person_agent.md) uses the following C ABI. Build the header and shared library together when upgrading an older v3 library.
+
+1. For Alibaba Cloud OSS, call `vsag_agent_create_oss(options, callback, user_data, &agent)`. A minimal configuration is `{"oss":{"bucket":"my-private-bucket","region":"cn-hangzhou"}}`. Optional `prefix` and `endpoint` belong inside `oss`. Use the credential environment variables in the [OSS guide](../scenarios/person_agent.md). The native client signs and performs all storage requests. The callback receives only `embed` and `warning`, and may be `NULL` when `embed` is false. For host-provided storage, use `vsag_agent_create` with the object callbacks in the header. Both constructors accept the same collection and journal settings. Reply bytes are copied synchronously. Callbacks may run on a worker thread and must avoid reentering the same agent.
+2. Call `vsag_agent_call(agent, request, vectors, rows, dim, &json)`. A request such as `{"op":"add_batch","ids":["a","b"],"texts":["tea",null],"metadatas":["{}","{}"]}` takes a row-major FP32 buffer with two rows. Keep the buffer valid until the call returns. Only `add_batch` and `search_vector` take a vector buffer. Pass `NULL, 0, 0` for all other operations. Each metadata value and the optional search filter `where` are JSON object strings.
+3. Free successful JSON results with `vsag_string_destroy`. For callback errors, read any host-provided tag with `vsag_agent_callback_tag` before calling `vsag_error_destroy`. Keep the callback and context alive until `vsag_agent_destroy(agent)` has drained the worker and returned.
 
 ## Diagnostics, feature checks, and file loading
 

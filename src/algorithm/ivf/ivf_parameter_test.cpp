@@ -366,6 +366,160 @@ TEST_CASE("IVF constructor rejects unsupported input", "[ut][IVFParameter]") {
     }
 }
 
+static vsag::JsonType
+precomputed_ivf_config() {
+    return vsag::JsonType::Parse(R"({
+        "dtype":"float32", "metric_type":"l2", "dim":2,
+        "index_param":{"ivf_train_type":"precomputed", "buckets_count":3, "use_route_graph":false}
+    })");
+}
+
+TEST_CASE("IVF uses centroid rows as stable bucket IDs across shards",
+          "[ut][IVFParameter][IVFPrecomputed]") {
+    const bool graph = GENERATE(false, true);
+    auto config = precomputed_ivf_config();
+    config["index_param"]["use_route_graph"].SetBool(graph);
+    const auto create = [&]() {
+        auto result = vsag::Factory::CreateIndex("ivf", config.Dump());
+        REQUIRE(result.has_value());
+        return result.value();
+    };
+    auto index = create();
+    REQUIRE(index->CheckFeature(vsag::IndexFeature::NEED_TRAIN));
+
+    std::vector<float> centers{10, 0, -10, 0, 0, 5};
+    auto model =
+        vsag::Dataset::Make()->NumElements(3)->Dim(2)->Float32Vectors(centers.data())->Owner(false);
+    std::vector<float> vectors{-9, 0, 0, 4, 9, 0};
+    std::vector<int64_t> ids{101, 202, 303};
+    auto rows = vsag::Dataset::Make()
+                    ->NumElements(3)
+                    ->Dim(2)
+                    ->Float32Vectors(vectors.data())
+                    ->Ids(ids.data())
+                    ->Owner(false);
+    // Even a shard with exactly k rows must never implicitly train this index.
+    REQUIRE_FALSE(index->Build(rows).has_value());
+    REQUIRE_FALSE(index->Add(rows).has_value());
+    REQUIRE(index->Train(model).has_value());
+    REQUIRE(index->GetNumElements() == 0);
+    std::fill(centers.begin(), centers.end(), 0);
+
+    const auto check_routes = [&](const vsag::IndexPtr& target) {
+        const std::vector<int64_t> buckets{1, 2, 0};
+        for (size_t i = 0; i < ids.size(); ++i) {
+            auto query = vsag::Dataset::Make()
+                             ->NumElements(1)
+                             ->Dim(2)
+                             ->Float32Vectors(vectors.data() + i * 2)
+                             ->Owner(false);
+            auto route = target->KnnSearch(
+                query, 1, R"({"ivf":{"scan_buckets_count":1,"disable_bucket_scan":true}})");
+            REQUIRE(route.has_value());
+            REQUIRE(route.value()->GetDim() == 1);
+            REQUIRE(route.value()->GetIds()[0] == buckets[i]);
+            if (target->GetNumElements() > 0) {
+                auto hit = target->KnnSearch(query, 1, R"({"ivf":{"scan_buckets_count":1}})");
+                REQUIRE(hit.has_value());
+                REQUIRE(hit.value()->GetDim() == 1);
+                REQUIRE(hit.value()->GetIds()[0] == ids[i]);
+            }
+        }
+    };
+    check_routes(index);
+    REQUIRE_FALSE(index->Add(model).has_value());
+    REQUIRE(index->Add(rows).has_value());
+    REQUIRE(index->GetNumElements() == 3);
+    check_routes(index);
+
+    auto binary = index->Serialize();
+    REQUIRE(binary.has_value());
+    auto loaded = create();
+    REQUIRE(loaded->Deserialize(binary.value()).has_value());
+    REQUIRE(loaded->GetNumElements() == 3);
+    check_routes(loaded);
+    auto shard = loaded->ExportModel();
+    REQUIRE(shard.has_value());
+    REQUIRE(shard.value()->GetNumElements() == 0);
+    REQUIRE(shard.value()->Build(rows).has_value());
+    REQUIRE(shard.value()->GetNumElements() == 3);
+    check_routes(shard.value());
+}
+
+TEST_CASE("IVF imports every centroid beyond the training sample limit",
+          "[ut][IVFParameter][IVFPrecomputed]") {
+    auto config = precomputed_ivf_config();
+    config["index_param"]["train_sample_count"].SetInt(512);
+    config["index_param"]["buckets_count"].SetInt(513);
+    auto index = vsag::Factory::CreateIndex("ivf", config.Dump());
+    REQUIRE(index.has_value());
+    std::vector<float> centers(513 * 2);
+    std::iota(centers.begin(), centers.end(), 0.0F);
+    auto model = vsag::Dataset::Make()
+                     ->NumElements(513)
+                     ->Dim(2)
+                     ->Float32Vectors(centers.data())
+                     ->Owner(false);
+    REQUIRE(index.value()->Train(model).has_value());
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(2)
+                     ->Float32Vectors(centers.data() + 512 * 2)
+                     ->Owner(false);
+    auto route = index.value()->KnnSearch(
+        query, 1, R"({"ivf":{"scan_buckets_count":1,"disable_bucket_scan":true}})");
+    REQUIRE(route.has_value());
+    REQUIRE(route.value()->GetDim() == 1);
+    REQUIRE(route.value()->GetIds()[0] == 512);
+}
+
+TEST_CASE("IVF rejects invalid precomputed centroid matrices without consuming the model",
+          "[ut][IVFParameter][IVFPrecomputed]") {
+    auto config = precomputed_ivf_config();
+    config["metric_type"].SetString("cosine");
+    auto index = vsag::Factory::CreateIndex("ivf", config.Dump());
+    REQUIRE(index.has_value());
+    std::vector<float> centers{1, 0, -1, 0, 0, 1};
+    auto model = vsag::Dataset::Make()->NumElements(3)->Dim(2)->Owner(false);
+    REQUIRE_FALSE(index.value()->Train(model).has_value());
+    model->Float32Vectors(centers.data());
+    for (int count : {0, 2, 4}) {
+        REQUIRE_FALSE(index.value()->Train(model->NumElements(count)).has_value());
+    }
+    REQUIRE_FALSE(index.value()->Train(model->NumElements(3)->Dim(1)).has_value());
+    model->Dim(2);
+    for (float bad :
+         {0.0F, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        centers[0] = bad;
+        REQUIRE_FALSE(index.value()->Train(model).has_value());
+    }
+    centers[0] = 1;
+    REQUIRE(index.value()->Train(model).has_value());
+    REQUIRE(index.value()->GetNumElements() == 0);
+}
+
+TEST_CASE("IVF rejects incompatible precomputed centroid parameters",
+          "[ut][IVFParameter][IVFPrecomputed]") {
+    auto config = precomputed_ivf_config();
+    SECTION("typed input") {
+        config["dtype"].SetString("float16");
+    }
+    SECTION("hierarchical partition") {
+        config["index_param"]["partition_strategy_type"].SetString("gno_imi");
+    }
+    SECTION("empty partition") {
+        config["index_param"]["buckets_count"].SetInt(0);
+    }
+    SECTION("base codes need calibration") {
+        config["index_param"]["base_quantization_type"].SetString("sq8");
+    }
+    SECTION("precise codes need calibration") {
+        config["index_param"]["use_reorder"].SetBool(true);
+        config["index_param"]["precise_quantization_type"].SetString("sq8");
+    }
+    REQUIRE_FALSE(vsag::Factory::CreateIndex("ivf", config.Dump()).has_value());
+}
+
 TEST_CASE("FLOAT IVF checks non-empty dataset float32 pointers", "[ut][IVFParameter]") {
     const bool half_only = GENERATE(false, true);
     CAPTURE(half_only);

@@ -15,6 +15,18 @@
 
 # fixtures is already added by top-level CMakeLists.txt before src
 
+if (TARGET vsag_agent)
+    add_executable (person_agent_tests agent/person_agent_test.cpp)
+    target_link_libraries (person_agent_tests PRIVATE vsag::agent Catch2::Catch2WithMain coverage_config)
+    add_executable (oss_store_test agent/oss_store_test.cpp)
+    target_link_libraries (oss_store_test PRIVATE vsag::agent coverage_config)
+    add_executable (agent_interop agent/agent_interop.cpp)
+    target_link_libraries (agent_interop PRIVATE vsag::agent coverage_config)
+    # Only built on request. The driver uses a real bucket and must never run in CTest.
+    add_executable (live_oss_writer EXCLUDE_FROM_ALL agent/live_oss_writer.cpp)
+    target_link_libraries (live_oss_writer PRIVATE vsag::agent coverage_config)
+endif ()
+
 
 # Unit tests are compiled into module-owned static libraries under src/. Keep the aggregate
 # executable for CI and full validation, and expose opt-in module executables for local iteration.

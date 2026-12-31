@@ -20,6 +20,15 @@ target_link_libraries (103_index_hgraph vsag)
 add_executable (105_index_brute_force 105_index_brute_force.cpp)
 target_link_libraries (105_index_brute_force vsag)
 
+if (TARGET vsag_agent)
+    add_executable (409_person_agent 409_person_agent.cpp)
+    target_link_libraries (409_person_agent PRIVATE vsag::agent)
+    add_executable (410_person_agent_recovery 410_person_agent_recovery.cpp)
+    target_link_libraries (410_person_agent_recovery PRIVATE vsag::agent)
+    add_executable (411_ivf_oss_centroids 411_ivf_oss_centroids.cpp)
+    target_link_libraries (411_ivf_oss_centroids PRIVATE vsag::agent nlohmann_json::nlohmann_json)
+endif ()
+
 add_executable (106_index_ivf 106_index_ivf.cpp)
 target_link_libraries (106_index_ivf vsag)
 

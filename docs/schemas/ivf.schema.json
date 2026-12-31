@@ -48,9 +48,9 @@
         },
         "ivf_train_type": {
           "type": "string",
-          "enum": ["kmeans", "e_means", "kmedoids", "random"],
+          "enum": ["kmeans", "e_means", "kmedoids", "random", "precomputed"],
           "default": "kmeans",
-          "description": "Centroid training algorithm.",
+          "description": "Centroid training algorithm. With 'precomputed', call Train with a float32 [buckets_count, dim] matrix before Add or Build. Row i is the centroid of bucket i.",
           "x-vsag-tier": 1
         },
         "kmeans_iter_count": {
@@ -346,6 +346,28 @@
       "allOf": [
         {
           "if": {
+            "required": ["ivf_train_type"],
+            "properties": { "ivf_train_type": { "const": "precomputed" } }
+          },
+          "then": {
+            "properties": {
+              "partition_strategy_type": { "const": "ivf" },
+              "buckets_count": { "maximum": 2147483647 },
+              "base_quantization_type": { "enum": ["fp32", "fp16", "bf16"] }
+            },
+            "if": {
+              "required": ["use_reorder"],
+              "properties": { "use_reorder": { "const": true } }
+            },
+            "then": {
+              "properties": {
+                "precise_quantization_type": { "enum": ["fp32", "fp16", "bf16"] }
+              }
+            }
+          }
+        },
+        {
+          "if": {
             "required": ["rabitq_bits_per_dim_precise"]
           },
           "then": {
@@ -386,6 +408,16 @@
       "required": ["dtype", "metric_type", "dim"],
       "description": "CreateIndex('ivf', ...) JSON configuration envelope.",
       "x-vsag-tier": 1,
+      "if": {
+        "required": ["index_param"],
+        "properties": {
+          "index_param": {
+            "required": ["ivf_train_type"],
+            "properties": { "ivf_train_type": { "const": "precomputed" } }
+          }
+        }
+      },
+      "then": { "properties": { "dtype": { "const": "float32" } } },
       "properties": {
         "dtype": {
           "$ref": "common.schema.json#/$defs/dense_float_dtype"

@@ -217,6 +217,7 @@ For a complete list of build options, see the `option()` directives in `cmake/VS
 - `lite/`: standalone experimental `VSAG Lite` library and tests
 - `node_bindings/` & `typescript/`: Node.js N-API native addon and TypeScript package (`vsag`)
 - `python/`: the `pyvsag` package (pure-Python cffi layer) and wheel packaging
+  - Install the wheel with the `[agent]` extra to test the [OSS memory service](docs/docs/en/src/scenarios/person_agent.md). Its tests use local substitutes for OSS and the embedding endpoint.
 - `scripts/`: build, dependency, testing, and coverage helper scripts
 - `skills/`: reusable AI coding-agent skills (such as `skills/vsag-usage/`)
 - `src/`: core implementation and unit tests

@@ -22,10 +22,10 @@ VSAG 在 `include/vsag/vsag_c_api.h` 中导出版本化的纯 C ABI，由共享�
 
 `libvsag_c` 仅导出 `vsag_*` 符号。动态加载共享库时，请先校验 `vsag_c_api_version() == VSAG_C_API_VERSION`：
 
-- **不透明句柄：** `vsag_index_t`、`vsag_dataset_t`、`vsag_filter_t`、`vsag_search_result_t`、`vsag_id_list_t`、`vsag_engine_options_t`、`vsag_engine_t` 与 `vsag_error_t` 均为不透明指针，各自对应唯一的 `*_destroy` 函数；向销毁函数传入 `NULL` 安全无副作用。
+- **不透明句柄：** `vsag_index_t`、`vsag_dataset_t`、`vsag_filter_t`、`vsag_search_result_t`、`vsag_id_list_t`、`vsag_engine_options_t`、`vsag_engine_t`、`vsag_agent_t` 与 `vsag_error_t` 均为不透明指针，各自对应唯一的 `*_destroy` 函数；向销毁函数传入 `NULL` 安全无副作用。
 - **显式错误返回：** 所有可能失败的函数均返回 `vsag_error_t*`（成功返回 `NULL`）。出错时通过 `vsag_error_code(err)` 与 `vsag_error_message(err)` 读取错误码和消息，并调用 `vsag_error_destroy(err)` 释放；C++ 异常绝不跨越 ABI 边界，也不依赖线程局部错误状态。
 - **文件 I/O 错误前缀契约：** `vsag_index_serialize_file` 与 `vsag_index_deserialize_file` 遇到文件打开或流读写失败时，错误消息固定以 `VSAG_FILE_IO_PREFIX`（`"file I/O: "`）开头，便于上层绑定区分操作系统 I/O 错误与索引格式错误。
-- **借用输入缓冲区：** VSAG 不会复制或释放调用方传入的向量、ID 与位图内存。绑定到 `vsag_dataset_t` 或位图 `vsag_filter_t` 的缓冲区必须在该句柄存活期间保持有效。
+- **借用输入缓冲区：** 数据集与过滤器接口借用调用方传入的向量、ID 与位图内存。绑定到 `vsag_dataset_t` 或位图 `vsag_filter_t` 的缓冲区必须在该句柄存活期间保持有效。
 - **返回的指针与字符串：** 从句柄读取的只读指针（如 `vsag_search_result_ids`、`vsag_id_list_data`）在所属句柄销毁前有效。通过 `char**` 输出参数返回的 JSON 字符串归调用方所有，必须用 `vsag_string_destroy(str)` 释放（调用失败时输出为 `NULL`）。
 - **并发安全性：** 同一个 `vsag_index_t` 支持多线程并发检索；`vsag_dataset_t`、`vsag_filter_t` 与 `vsag_search_result_t` 可并发只读访问，但被其他线程使用时不得修改或销毁。
 
@@ -48,6 +48,9 @@ VSAG 在 `include/vsag/vsag_c_api.h` 中导出版本化的纯 C ABI，由共享�
 | `VSAG_READ_ERROR` | `-12` | 流读取失败，或宿主 `vsag_read_fn` 读回调返回非零失败。 |
 | `VSAG_MISSING_FILE` | `-13` | 指定的文件路径不存在。 |
 | `VSAG_INVALID_BINARY` | `-14` | 二进制快照损坏或缺少序列化 footer 元信息。 |
+| `VSAG_AGENT_WRITE_CONFLICT` | `-15` | 其他写入方已更新日志或清单，请刷新后再重试。 |
+| `VSAG_AGENT_TIMEOUT` | `-16` | 等待超时，后台任务仍在执行。 |
+| `VSAG_AGENT_CALLBACK_ERROR` | `-17` | 宿主回调失败或返回无效响应。 |
 
 ## 最小可运行示例
 
@@ -182,6 +185,22 @@ run_hgraph_demo(const float* vectors, const int64_t* ids, int64_t count, const f
 
 - **本地文件持久化：** `vsag_index_serialize_file(index, file_path)` 与 `vsag_index_deserialize_file(index, file_path)` 读写标准 VSAG 单文件二进制流。
 - **宿主自定义存储：** `vsag_index_serialize_writer(index, write_fn, user_data)` 将字节块同步推送给 `write_fn(user_data, offset, size, data)`；`vsag_index_deserialize_reader(index, read_fn, size_fn, user_data)` 通过 `read_fn(user_data, offset, size, dest)` 与 `size_fn(user_data)` 按偏移量读取。由于反序列化需要定位流末尾的 footer 元信息，`read_fn` 与 `size_fn` 缺一不可。回调返回 `0` 表示成功；返回非零会中止操作并分别上报 `VSAG_INTERNAL_ERROR`（写失败）或 `VSAG_READ_ERROR`（读失败）。
+
+## OSS 共享 IVF 中心
+
+分配容纳 `buckets_count * dim` 个 float 的缓冲区，调用 `vsag_oss_ivf_train_centroids`，
+传入元素数和两个接收行数的指针。JSON 参数包括 `oss`（bucket、region、prefix 和可选的 endpoint）、
+`dim`、`buckets_count`、`shards`（有序的相对键数组）、`format` 和全新的输出键 `key`。
+各分片用 `oss`、`key`、`dim` 和 `buckets_count` 调用 `vsag_oss_ivf_load_centroids`。
+将矩阵包装为 float32 数据集，用 `vsag_index_train` 导入 [IVF 预计算中心](../indexes/ivf.md)，再写入本地行。
+
+## 个人 Agent 回调
+
+[个人 Agent 记忆](../scenarios/person_agent.md) 使用以下 C ABI。从旧版 v3 动态库升级时，请同步更新头文件和动态库。
+
+1. 使用阿里云 OSS 时调用 `vsag_agent_create_oss(options, callback, user_data, &agent)`。最简配置为 `{"oss":{"bucket":"my-private-bucket","region":"cn-hangzhou"}}`，可在 `oss` 内指定 `prefix` 和 `endpoint`。按 [OSS 指南](../scenarios/person_agent.md) 设置凭据环境变量。原生客户端负责签名和所有对象操作，回调仅接收 `embed` 和 `warning`。关闭 `embed` 时可传入空回调。如果宿主自行提供存储，使用 `vsag_agent_create` 和头文件中声明的对象回调。两种构造方式共用集合和日志参数。响应函数会同步复制传入的字节。回调可能在后台线程上执行，请勿在回调中再次调用同一个 Agent。
+2. 调用 `vsag_agent_call(agent, request, vectors, rows, dim, &json)`。例如，`{"op":"add_batch","ids":["a","b"],"texts":["tea",null],"metadatas":["{}","{}"]}` 对应两行按行优先排列的 FP32 向量。缓冲区需保持有效直至调用返回。只有 `add_batch` 和 `search_vector` 需要向量缓冲区，其他操作传入 `NULL, 0, 0`。每条元数据和检索过滤条件 `where` 均使用 JSON 对象字符串。
+3. 使用 `vsag_string_destroy` 释放成功返回的 JSON 结果。若回调失败，可在 `vsag_error_destroy` 前调用 `vsag_agent_callback_tag` 读取宿主提供的错误标识。回调和上下文需保持有效，直至 `vsag_agent_destroy(agent)` 等待后台任务完成并返回。
 
 ## 索引诊断、特性探测与文件直载
 

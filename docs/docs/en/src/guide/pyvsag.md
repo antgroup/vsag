@@ -127,6 +127,7 @@ All `parameters` arguments on `Index` methods accept either a JSON `str` or a JS
 | --- | --- | --- |
 | `Index(name, parameters)` | `Index` | Creates an index matching `vsag::Factory::CreateIndex`. Raises `RuntimeError` on unknown index names or invalid parameters. |
 | `Index.from_file(path, build_parameter=None)` | `Index` | Class method that reopens a saved `hgraph` snapshot from its file footer; raises `RuntimeError` for non-HGraph files. |
+| `train(vectors, ids=None)` | `None` | Trains on a contiguous 2D dense matrix without inserting rows. Supply IDs for k-medoids. |
 | `build(vectors, ids, num_elements, dim)` | `list[int]` | Builds a dense index and returns any rejected IDs (`[]` when all vectors succeed). |
 | `build(index_pointers, indices, values, ids)` | `list[int]` | Builds a sparse index from CSR arrays and returns any rejected IDs. |
 | `add(vectors, ids, num_elements, dim)` | `list[int]` | Appends dense vectors to an index and returns any rejected IDs. |
@@ -151,7 +152,7 @@ All `parameters` arguments on `Index` methods accept either a JSON `str` or a JS
 
 Operation notes:
 
-- **No separate `train()` method:** `pyvsag.Index` trains and inserts vectors together inside `build(...)`. Callers that need standalone `Train` followed by incremental `Add` batches should use the [C++ API](../api/) or `vsag_index_train` in the [C API](c_api.md).
+- Call `train(sample)` then `add(...)` to train once and insert batches. For [shared IVF centroids](../indexes/ivf.md), set `ivf_train_type="precomputed"` and pass the `[buckets_count, dim]` FP32 centers to `train` before `add` or `build`.
 - **Capabilities outside `pyvsag`:** ID/attribute filter objects, extra-info payloads, iterator search, in-place ID/vector updates, and multi-vector datasets (`simq` / `warp`) are currently exposed only in C++ (with data/callback ID filters also available in the [C API](c_api.md)).
 - **`calc_distances_by_id` input handling:** Unlike `build` and `knn_search`, `calc_distances_by_id` automatically converts strided 1D NumPy views to contiguous `float32` / `int64` arrays in logical order. Empty or wrong-dimension queries raise `VsagError`, while missing IDs yield `NaN` (check with `np.isnan`).
 

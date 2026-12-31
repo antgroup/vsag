@@ -114,6 +114,9 @@ IVF::InitFeatures() {
     });
 
     auto name = this->bucket_->GetQuantizerName();
+    if (partition_strategy_->GetTrainingCapabilities().precomputed_centroids) {
+        this->index_feature_list_->SetFeature(IndexFeature::NEED_TRAIN);
+    }
     if (name != QUANTIZATION_TYPE_VALUE_FP32 and name != QUANTIZATION_TYPE_VALUE_BF16 and
         name != QUANTIZATION_TYPE_VALUE_FP16) {
         this->index_feature_list_->SetFeature(IndexFeature::NEED_TRAIN);
@@ -144,6 +147,9 @@ IVF::InitFeatures() {
 
 std::vector<int64_t>
 IVF::Build(const DatasetPtr& base) {
+    if (partition_strategy_->GetTrainingCapabilities().precomputed_centroids) {
+        CHECK_ARGUMENT(is_trained_, "call Train with precomputed centroids before Build");
+    }
     if (graph_build_threshold_ > 0) {
         CHECK_ARGUMENT(this->total_elements_ == 0,
                        "graph bucket searcher requires a fresh Build with no prior data");
@@ -177,9 +183,28 @@ IVF::Train(const DatasetPtr& data) {
         return;
     }
 
+    const auto capabilities = partition_strategy_->GetTrainingCapabilities();
+    if (capabilities.precomputed_centroids) {
+        // Preserve the original row order, even when k exceeds train_sample_count.
+        partition_strategy_->Train(data);
+        // Fixed-format quantizers need only a valid row to initialize their trained flag.
+        // Using all k rows for residual storage would route each centroid against all k.
+        const auto* first = data->GetFloat32Vectors();
+        bucket_->Train(first, 1);
+        if (precise_bucket_) {
+            precise_bucket_->Train(first, 1);
+        } else if (reorder_codes_) {
+            reorder_codes_->Train(first, 1);
+        }
+        is_trained_ = true;
+        return;
+    }
+    if (data->GetNumElements() == 0) {
+        return;
+    }
+
     if (common_param_.data_type_ != DataTypes::DATA_TYPE_FLOAT) {
         const IVFInput original(data, common_param_.data_type_);
-        const auto capabilities = partition_strategy_->GetTrainingCapabilities();
         CHECK_ARGUMENT(capabilities.supports_typed_rows,
                        "TrainingRows pilot requires nearest or GNO partition");
         CHECK_ARGUMENT(!capabilities.gpu_enabled,
@@ -250,6 +275,11 @@ IVF::Add(const DatasetPtr& base) {
 
 std::vector<int64_t>
 IVF::add(const DatasetPtr& base, bool try_optimized_build) {
+    if (partition_strategy_->GetTrainingCapabilities().precomputed_centroids) {
+        CHECK_ARGUMENT(is_trained_, "call Train with precomputed centroids before Add");
+        CHECK_ARGUMENT(base->GetDim() == dim_, "IVF shard dimension does not match the index");
+        CHECK_ARGUMENT(base->GetIds() != nullptr, "IVF shard rows require document IDs");
+    }
     // TODO(LHT): duplicate
     if (not partition_strategy_->is_trained_) {
         throw VsagException(ErrorType::INTERNAL_ERROR, "ivf index add without train error");
