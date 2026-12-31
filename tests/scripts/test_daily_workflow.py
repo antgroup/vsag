@@ -171,6 +171,35 @@ class DailyWorkflowTests(unittest.TestCase):
         build = job_text(WORKFLOW, "daily_build_asan_x86")
         self.assertLess(build.index("Restore compiler cache"), build.index("Check build/lint execution window"))
 
+    def test_node_packages_use_frozen_regression_and_isolated_consumer(self):
+        text = WORKFLOW.read_text()
+        summary = job_dependencies(job_text(WORKFLOW, "daily-summary"))
+        self.assertIn("full-node-install", job_dependencies(job_text(WORKFLOW, "daily-extra-plan")))
+        for stage in ("build", "install"):
+            name = "full-node-" + stage
+            body = text.split(f"\n  {name}:\n", 1)[1].split("\n  full-", 1)[0]
+            self.assertIn(name, summary)
+            self.assertIn("daily-plan", job_dependencies(body))
+            self.assertIn("os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]", body)
+            self.assertIn("ref: ${{ github.sha }}", body)
+            self.assertIn("persist-credentials: false", body)
+            self.assertIn("name: daily-context-${{ github.run_id }}", body)
+            self.assertNotIn("github.run_attempt", body)
+            self.assertIn("name: node-consumer-${{ matrix.os }}-${{ github.run_id }}\n          path: consumer/", body)
+            self.assertLess(body.index("uses: ./.github/actions/daily-execution-window"),
+                            body.index(f"uses: ./.github/actions/node-sdk-{stage}"))
+            self.assertIn("timeout-minutes: ${{ fromJSON(steps.window.outputs.remaining_minutes) }}", body)
+            self.assertIn("if: always()\n        uses: ./.github/actions/daily-job-report", body)
+            self.assertNotIn("continue-on-error", body)
+            if stage == "build":
+                self.assertIn("valgrind: ${{ matrix.os == 'ubuntu-24.04' && 'true' || 'false' }}", body)
+                self.assertIn("overwrite: true", body)
+                self.assertIn("if-no-files-found: error", body)
+            else:
+                self.assertIn("full-node-build", job_dependencies(body))
+                self.assertIn("node: [22, 24, 26]", body)
+                self.assertIn("node-version: ${{ matrix.node }}", body)
+
     def test_toolchain_source_baseline_compiles_tests_in_nightly(self):
         # Inspect the raw job block: job_text() would inline the composite action.
         match = re.search(

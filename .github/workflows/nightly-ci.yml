@@ -1285,6 +1285,86 @@ jobs:
           DAILY_JOB_MATRIX: ${{ toJSON(matrix) }}
 
     if: ${{ (((github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main') || (github.event_name != 'schedule' && (inputs.profile == '' || inputs.profile == 'regression')))) && (true) }}
+  # Keep consumer artifacts stable across failed-job retries.
+  full-node-build:
+    if: ${{ ((github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main') || (github.event_name != 'schedule' && (inputs.profile == '' || inputs.profile == 'regression'))) }}
+    name: Node SDK build (${{ matrix.os }})
+    needs: daily-plan
+    timeout-minutes: 300
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download frozen Nightly plan
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: daily-context-${{ github.run_id }}
+          path: daily-context
+      - id: window
+        uses: ./.github/actions/daily-execution-window
+      - uses: ./.github/actions/node-sdk-build
+        timeout-minutes: ${{ fromJSON(steps.window.outputs.remaining_minutes) }}
+        with:
+          valgrind: ${{ matrix.os == 'ubuntu-24.04' && 'true' || 'false' }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: node-consumer-${{ matrix.os }}-${{ github.run_id }}
+          path: consumer/
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+      - name: Capture Nightly job diagnostics
+        if: always()
+        uses: ./.github/actions/daily-job-report
+        env:
+          DAILY_JOB_STATUS: ${{ job.status }}
+          DAILY_JOB_MATRIX: ${{ toJSON(matrix) }}
+
+  full-node-install:
+    if: ${{ ((github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main') || (github.event_name != 'schedule' && (inputs.profile == '' || inputs.profile == 'regression'))) }}
+    name: Node SDK install (${{ matrix.os }}, Node ${{ matrix.node }})
+    needs: [daily-plan, full-node-build]
+    timeout-minutes: 300
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download frozen Nightly plan
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: daily-context-${{ github.run_id }}
+          path: daily-context
+      - name: Download consumer fixtures separately from the workflow helpers
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: node-consumer-${{ matrix.os }}-${{ github.run_id }}
+          path: consumer/
+      - id: window
+        uses: ./.github/actions/daily-execution-window
+      - uses: ./.github/actions/node-sdk-install
+        timeout-minutes: ${{ fromJSON(steps.window.outputs.remaining_minutes) }}
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Capture Nightly job diagnostics
+        if: always()
+        uses: ./.github/actions/daily-job-report
+        env:
+          DAILY_JOB_STATUS: ${{ job.status }}
+          DAILY_JOB_MATRIX: ${{ toJSON(matrix) }}
+
   full-toolchain-source-baseline:
     timeout-minutes: 300
     name: Toolchain baseline ${{ matrix.compiler }}
@@ -1479,7 +1559,7 @@ jobs:
     if: ${{ ((github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main') || (github.event_name != 'schedule' && (inputs.profile == '' || inputs.profile == 'regression'))) }}
     name: Plan X86 Extra Coverage quota
     timeout-minutes: 10
-    needs: [daily-plan, daily_test_asan_x86, daily_test_asan_aarch64, daily_test_asan_simd, daily_test_tsan, full-platform-test-asan-x86, full-platform-test-asan-macos-arm64, full-platform-test-example-x86, full-platform-test-example-aarch64, full-python-test-python-x86, full-python-test-python-aarch64, full-python-test-python-macos-arm64, full-coverage-coverage, full-compatibility-compatibility, full-lint-clang-tidy-check]
+    needs: [daily-plan, daily_test_asan_x86, daily_test_asan_aarch64, daily_test_asan_simd, daily_test_tsan, full-platform-test-asan-x86, full-platform-test-asan-macos-arm64, full-platform-test-example-x86, full-platform-test-example-aarch64, full-python-test-python-x86, full-python-test-python-aarch64, full-python-test-python-macos-arm64, full-node-install, full-coverage-coverage, full-compatibility-compatibility, full-lint-clang-tidy-check]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -1581,7 +1661,7 @@ jobs:
     if: ${{ always() && (((github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main') || (github.event_name != 'schedule' && (inputs.profile == '' || inputs.profile == 'regression')))) }}
     # The needs context omits indirect dependencies. Include supplemental prerequisites
     # so their failures are visible even when the dependent test jobs are skipped.
-    needs: [daily-plan, daily_build_asan_x86, daily_build_asan_aarch64, daily_build_simd, daily_build_tsan, full-platform-build-asan-x86, full-platform-build-asan-macos-arm64, full-python-build-python-wheel-x86, full-python-build-python-wheel-aarch64, full-python-build-python-wheel-macos-arm64, full-coverage-changes, daily_test_asan_x86, daily_test_asan_aarch64, daily_test_asan_simd, daily_test_tsan, full-platform-test-asan-x86, full-platform-test-asan-macos-arm64, full-platform-test-example-x86, full-platform-test-example-aarch64, full-python-test-python-x86, full-python-test-python-aarch64, full-python-test-python-macos-arm64, full-coverage-coverage, full-compatibility-compatibility, full-lint-clang-tidy-check, full-toolchain-source-baseline, daily-extra-plan, daily-extra-x86]
+    needs: [daily-plan, daily_build_asan_x86, daily_build_asan_aarch64, daily_build_simd, daily_build_tsan, full-platform-build-asan-x86, full-platform-build-asan-macos-arm64, full-python-build-python-wheel-x86, full-python-build-python-wheel-aarch64, full-python-build-python-wheel-macos-arm64, full-coverage-changes, daily_test_asan_x86, daily_test_asan_aarch64, daily_test_asan_simd, daily_test_tsan, full-platform-test-asan-x86, full-platform-test-asan-macos-arm64, full-platform-test-example-x86, full-platform-test-example-aarch64, full-python-test-python-x86, full-python-test-python-aarch64, full-python-test-python-macos-arm64, full-node-install, full-coverage-coverage, full-compatibility-compatibility, full-lint-clang-tidy-check, full-toolchain-source-baseline, full-node-build, daily-extra-plan, daily-extra-x86]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

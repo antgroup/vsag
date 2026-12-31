@@ -597,3 +597,48 @@ TEST_CASE("BruteForce WARP multi-vector mode covers EstimateMemory, Remove, and 
         REQUIRE_THROWS_AS(warp->CalcDistanceById(empty_q, 20), vsag::VsagException);
     }
 }
+
+TEST_CASE("BruteForce deserialize validates the snapshot dimension",
+          "[ut][BruteForce][serialize]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto source = make_bf(allocator, R"({"base_quantization_type":"fp32"})", 5);
+    REQUIRE(source->Build(make_bf_dataset(4, 5)).empty());
+
+    std::ostringstream stream(std::ios::binary);
+    vsag::IOStreamWriter writer(stream);
+    source->Serialize(writer);
+    const std::string snapshot = stream.str();
+
+    SECTION("rejects a mismatched constructor dimension before changing the target") {
+        auto target = make_bf(allocator, R"({"base_quantization_type":"fp32"})", 4);
+        std::istringstream input(snapshot, std::ios::binary);
+        vsag::IOStreamReader reader(input);
+        REQUIRE_THROWS_AS(target->Deserialize(reader), vsag::VsagException);
+        REQUIRE(target->GetNumElements() == 0);
+
+        auto target_data = make_bf_dataset(1, 4);
+        REQUIRE(target->Build(target_data).empty());
+        REQUIRE(target->CalcDistanceById(target_data->GetFloat32Vectors(), 1) ==
+                Catch::Approx(0.0F).margin(1e-5F));
+
+        std::vector<float> query(5, 1.0F);
+        auto query_ds = vsag::Dataset::Make()
+                            ->NumElements(1)
+                            ->Dim(5)
+                            ->Float32Vectors(query.data())
+                            ->Owner(false);
+        REQUIRE_THROWS_AS(target->CalcDistancesById(query_ds, target_data->GetIds(), 1),
+                          vsag::VsagException);
+    }
+
+    SECTION("accepts a matching constructor dimension") {
+        auto target = make_bf(allocator, R"({"base_quantization_type":"fp32"})", 5);
+        std::istringstream input(snapshot, std::ios::binary);
+        vsag::IOStreamReader reader(input);
+        REQUIRE_NOTHROW(target->Deserialize(reader));
+        REQUIRE(target->GetNumElements() == 4);
+        auto query_data = make_bf_dataset(1, 5);
+        REQUIRE(target->CalcDistanceById(query_data->GetFloat32Vectors(), 1) ==
+                Catch::Approx(0.0F).margin(1e-5F));
+    }
+}

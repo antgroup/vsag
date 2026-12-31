@@ -158,10 +158,31 @@ def extra_markdown(extra, blocked=False):
             "The nine-hour target leaves one hour inside the ten-hour envelope for delays and reporting.", ""]
 
 
+def node_matrix(reports):
+    """Matrix jobs have one needs result, but each leg must supply its own diagnostics."""
+    states = {}
+    for r in reports:
+        if r["job"] in ("full-node-build", "full-node-install"):
+            matrix = r["matrix"]
+            key = (r["job"], matrix["os"], matrix.get("node"))
+            states[key] = r["status_before_upload"]
+    results = {}
+    for platform in ("ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"):
+        results[f"{platform} / build"] = states.get(("full-node-build", platform, None), "missing")
+        for version in (22, 24, 26):
+            key = ("full-node-install", platform, version)
+            results[f"{platform} / Node {version}"] = states.get(key, "missing")
+    return results
+
+
 def markdown(report):
     window = dp.policy()["window"]
     warning = (["**Incomplete evidence:** counts describe available verified plans/results only; missing lanes may add cases or change passing cases to failures.", ""]
                if report.get("incomplete") or report.get("coverage_gaps") else [])
+    node = report.get("node_matrix", {})
+    node_lines = (["### Node SDK (before diagnostic upload)", "",
+                   "| Platform / stage | Result |", "| --- | --- |"] +
+                  [f"| {leg} | {state} |" for leg, state in node.items()] + [""] if node else [])
     lines = ["# Nightly regression", "", *warning, *daily_counts.markdown(report.get("case_counts")), "",
              f"Source: `{report['source_sha']}`; date: {report['date']}; slot: {report['slot']}.",
              "", f"Target operating window: **{window['start']}–{window['end']} {window['timezone']} ({window['wall_minutes'] / 60:g} hours)**.",
@@ -169,6 +190,7 @@ def markdown(report):
              "Cumulative test execution below is a separate resource-consumption diagnostic.",
              "Compilation, lint, queueing and transfer count toward elapsed time, but not cumulative test consumption.", "",
              *extra_markdown(report.get("extra_coverage"), report.get("extra_coverage_blocked", False)),
+             *node_lines,
              *daily_job_report.markdown(report.get("job_reports", [])),
              *python_ci.markdown(report.get("python_reports", []), report.get("job_metrics", [])),
              "<details><summary>Mandatory test consumption by area (extras excluded)</summary>", "",
@@ -358,6 +380,15 @@ def main():
                 report["coverage_gaps"].append("Per-job diagnostics are missing: " + str(missing_reports))
                 report["incomplete"] = True
                 report["status"] = "failed"
+            if "full-node-build" in needs or "full-node-install" in needs:
+                report["node_matrix"] = node_matrix(report["job_reports"])
+                for leg, status in report["node_matrix"].items():
+                    if status != "success":
+                        report["failures"].append(f"Node SDK {leg}: {status}")
+                        report["status"] = "failed"
+                    if status == "missing":
+                        report["coverage_gaps"].append(f"Missing Node SDK diagnostics: {leg}")
+                        report["incomplete"] = True
         if args.python_reports:
             try:
                 report["python_reports"] = python_ci.load_reports(args.python_reports, report["source_sha"])

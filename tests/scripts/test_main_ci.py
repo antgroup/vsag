@@ -33,11 +33,41 @@ class MainPolicyTest(unittest.TestCase):
             self.assertEqual(out["lint"], "changed")
             self.assertEqual(out["pattern"], r"src/a\.cpp$")
 
+    def test_node_scope_preserves_existing_main_checks(self):
+        m = module("main_ci_policy")
+        for path in ("typescript/package-lock.json", "node_bindings/index_binding.cpp",
+                     "examples/typescript/example.ts", "tests/node/install.py",
+                     "cmake/VSAGNodeBindings.cmake", ".github/workflows/main-ci.yml",
+                     ".github/actions/node-sdk-build/action.yml", ".github/actions/node-sdk-install/action.yml",
+                     "scripts/ci/main_ci_policy.py", "scripts/ci/main_ci_summary.py", "odd\npath"):
+            self.assertEqual(m.classify(["README.md", path])["node"], "true", path)
+        for path in ("docs/node.txt", "typescript/README.md", "src/index.cpp", "tests/python/test.py",
+                     "cmake/VSAGPythonBindings.cmake", ".github/actions/node-sdk-build-extra/action.yml"):
+            self.assertEqual(m.classify([path])["node"], "false", path)
+        self.assertEqual(m.classify(["tests/node/install.py"])["lint"], "none")
+
+    def test_node_branch_smoke_builds_then_installs_in_each_arm_job(self):
+        from tests.scripts.test_workflow_entries import condition, job
+        workflow = "main-ci.yml"
+        self.assertIn("node: ${{ steps.policy.outputs.node }}", job(workflow, "changes"))
+        for flag in ("true", "false", ""):
+            self.assertEqual(condition(workflow, "node", {"needs.changes.outputs.node": flag}), flag == "true")
+        body = job(workflow, "node")
+        self.assertIn("needs: changes", body)
+        self.assertIn("os: [ubuntu-24.04-arm, macos-15]", body)
+        self.assertIn("runs-on: ${{ matrix.os }}", body)
+        self.assertIn("fail-fast: false", body)
+        self.assertLess(body.index("actions/checkout@"), body.index("./.github/actions/node-sdk-build"))
+        self.assertLess(body.index("./.github/actions/node-sdk-build"), body.index("./.github/actions/node-sdk-install"))
+        self.assertIn("node-version: '22'", body)
+        self.assertIn("needs: [changes, platforms, python, node, tsan, lint]", job(workflow, "summary"))
+
     def test_missing_base_and_transport_failure_select_full(self):
         m = module("main_ci_policy")
         self.assertEqual(m.select("0" * 40, "a" * 40)["lint"], "full")
         with patch.object(m.subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "git")):
             self.assertEqual(m.select("b" * 40, "a" * 40)["lint"], "full")
+            self.assertEqual(m.select("b" * 40, "a" * 40)["node"], "true")
 
     def test_whole_push_includes_earlier_commit_and_deleted_file(self):
         m = module("main_ci_policy")
@@ -59,16 +89,22 @@ class MainPolicyTest(unittest.TestCase):
 
     def test_summary_rejects_failed_cancelled_missing_or_skipped_selected(self):
         m = module("main_ci_summary")
-        needs = {"changes": {"result": "success", "outputs": {"heavy": "true", "python": "true", "lint": "changed"}}}
-        needs.update({n: {"result": "success"} for n in ("platforms", "python", "tsan", "lint")})
+        needs = {"changes": {"result": "success", "outputs": {"heavy": "true", "python": "true", "node": "true", "lint": "changed"}}}
+        needs.update({n: {"result": "success"} for n in ("platforms", "python", "node", "tsan", "lint")})
         self.assertTrue(m.validate(needs))
         for name in needs:
             for state in ("failure", "cancelled", "skipped"):
                 bad = copy.deepcopy(needs); bad[name]["result"] = state
                 self.assertFalse(m.validate(bad))
             bad = copy.deepcopy(needs); del bad[name]; self.assertFalse(m.validate(bad))
-        needs["changes"]["outputs"] = {"heavy": "false", "python": "false", "lint": "none"}
-        for n in ("platforms", "python", "tsan", "lint"): needs[n]["result"] = "skipped"
+        needs["changes"]["outputs"]["node"] = "false"
+        self.assertFalse(m.validate(needs))
+        needs["node"]["result"] = "skipped"
+        self.assertTrue(m.validate(needs))
+        del needs["changes"]["outputs"]["node"]
+        self.assertFalse(m.validate(needs))
+        needs["changes"]["outputs"] = {"heavy": "false", "python": "false", "node": "false", "lint": "none"}
+        for n in ("platforms", "python", "node", "tsan", "lint"): needs[n]["result"] = "skipped"
         self.assertTrue(m.validate(needs))
 
     def test_main_python_restored_preserves_other_selection_and_manual_checks(self):
@@ -82,25 +118,27 @@ class MainPolicyTest(unittest.TestCase):
                     result = m.select_for_event("a" * 40, "b" * 40, event, ref)
                 self.assertEqual(result["python"], heavy)
                 self.assertEqual({k: result[k] for k in policy}, policy)
-        # A missing diff must conservatively run Python as well.
+        # A missing diff must conservatively run both SDK checks.
         result = m.select_for_event("0" * 40, "a" * 40, "push", "refs/heads/main")
+        self.assertEqual(result["node"], "true")
         self.assertEqual((result["heavy"], result["lint"], result["python"]), ("true", "full", "true"))
 
     def test_docs_only_requires_explicit_skips(self):
         m = module("main_ci_summary")
-        needs = {"changes": {"result": "success", "outputs": {"heavy": "false", "python": "false", "lint": "none"}},
+        needs = {"changes": {"result": "success", "outputs": {"heavy": "false", "python": "false", "node": "false", "lint": "none"}},
                  "python": {"result": "skipped"}}
-        needs.update({n: {"result": "skipped"} for n in ("platforms", "tsan", "lint")})
+        needs.update({n: {"result": "skipped"} for n in ("platforms", "node", "tsan", "lint")})
         self.assertTrue(m.validate(needs))
-        for name in ("python", "platforms", "tsan", "lint"):
-            for state in ("failure", "cancelled", "missing"):
+        for name in ("python", "platforms", "node", "tsan", "lint"):
+            for state in ("success", "failure", "cancelled", "missing"):
                 bad = copy.deepcopy(needs)
                 bad[name]["result"] = state
                 self.assertFalse(m.validate(bad))
-        for policy in (None, "", "invalid"):
-            bad = copy.deepcopy(needs)
-            bad["changes"]["outputs"]["python"] = policy
-            self.assertFalse(m.validate(bad))
+        for key in ("python", "node"):
+            for policy in (None, "", "invalid"):
+                bad = copy.deepcopy(needs)
+                bad["changes"]["outputs"][key] = policy
+                self.assertFalse(m.validate(bad))
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp, "summary.md")
             with patch.dict(os.environ, MAIN_NEEDS=json.dumps(needs), GITHUB_STEP_SUMMARY=str(summary)):

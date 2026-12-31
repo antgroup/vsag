@@ -644,6 +644,9 @@ protected:
                         const LoadParameters& parameters);
 
     void
+    validate_deserialized_dimension(int64_t stored_dim, const char* index_name) const;
+
+    void
     analyze_quantizer(JsonType& stats,
                       const float* data,
                       uint64_t sample_data_size,

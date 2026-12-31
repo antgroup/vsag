@@ -10,9 +10,11 @@ def validate(needs):
     if (policy.get("result") != "success"
             or outputs.get("heavy") not in ("true", "false")
             or outputs.get("python") not in ("true", "false")
+            or outputs.get("node") not in ("true", "false")
             or outputs.get("lint") not in ("none", "changed", "full")):
         return False
     selected = {"platforms": outputs["heavy"] == "true", "python": outputs["python"] == "true",
+                "node": outputs["node"] == "true",
                 "tsan": outputs["heavy"] == "true", "lint": outputs["lint"] != "none"}
     return all(needs.get(name, {}).get("result") == ("success" if required else "skipped") for name, required in selected.items())
 

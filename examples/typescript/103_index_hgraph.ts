@@ -40,7 +40,8 @@ function hgraphTest(): void {
     });
 
     const index = new Index("hgraph", indexParams);
-    index.build(vectors, ids, numVectors, dim);
+    const failed: BigInt64Array = index.build(vectors, ids, numVectors, dim);
+    if (failed.length) throw new Error(`Failed IDs: ${failed}`);
 
     const queryVector = new Float32Array(dim);
     for (let i = 0; i < dim; i++) {
@@ -55,12 +56,16 @@ function hgraphTest(): void {
         console.log(`${resultIds[i]}: ${distances[i]}`);
     }
 
-    const filename = "/tmp/103_index_hgraph_ts.index";
+    const filename = "103_index_hgraph_ts.index";
     index.save(filename);
+    index.close();
 
     const newIndex = new Index("hgraph", indexParams);
     newIndex.load(filename);
+    const maxId: bigint = newIndex.getMinMaxId().maxId;
+    if (maxId !== BigInt(numVectors - 1)) throw new Error("Unexpected max ID");
     console.log(`After load, index contains: ${newIndex.getNumElements()} elements`);
+    newIndex.close();
 }
 
 hgraphTest();

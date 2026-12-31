@@ -1,0 +1,21 @@
+name: Test installed Node SDK
+description: Exercise staged packages from a temporary project against a local registry.
+inputs:
+  node-version:
+    description: Consumer Node.js major version.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v5
+      with:
+        node-version: ${{ inputs.node-version }}
+    - name: Install by name without build tools on PATH
+      working-directory: consumer
+      shell: bash
+      run: |
+        node -v
+        npm -v
+        mkdir bin
+        for exe in node npm python3; do ln -s "$(command -v "$exe")" bin/; done
+        PATH="$PWD/bin" python3 install.py *.tgz

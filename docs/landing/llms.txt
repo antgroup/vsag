@@ -9,7 +9,7 @@ Default to `[Tier 1 - Recommended]` components (`hgraph` or `ivf` for dense sear
 ## Start Here
 
 - [Overview](https://vsag.io/docs/en/README.md): [Tier 1 - Recommended] VSAG is a C++ vector indexing library for similarity search across dense, sparse, and multi-vector collections, with bindings for Python (`pyvsag`), C, and Node.js / TypeScript (`vsag`).
-- [Installation](https://vsag.io/docs/en/guide/installation.md): [Tier 1 - Recommended] Install VSAG from prebuilt packages for Python (`pyvsag`), Node.js (`vsag`), or Linux `x86_64` C++ and C applications, or compile the library from source on Linux and Apple Silicon macOS.
+- [Installation](https://vsag.io/docs/en/guide/installation.md): [Tier 1 - Recommended] Install VSAG from prebuilt packages for Python (`pyvsag`), Node.js (`vsag`, when published), or Linux `x86_64` C++ and C applications, or compile the library from source on Linux and Apple Silicon macOS.
 - [5-Minute Quickstart](https://vsag.io/docs/en/guide/quickstart.md): [Tier 1 - Recommended] Build a dense vector index, run a k-nearest neighbor search, and save and reload the index from disk in under five minutes.
 - [Core Concepts](https://vsag.io/docs/en/guide/core_concepts.md): [Tier 1 - Recommended] Every VSAG workflow uses the same four building blocks: a factory or engine that constructs an index, an `Index` handle that stores and searches vectors, a `Dataset` container that passes buffers across API boundaries, and JSON strings that configure build and query behavior.
 

@@ -888,6 +888,7 @@ jobs:
       run-docs: ${{ needs.select-checks.outputs.docs == 'true' }}
       run-simd: ${{ needs.select-checks.outputs.simd == 'true' }}
       run-lite: ${{ needs.select-checks.outputs.lite == 'true' }}
+      run-node: ${{ needs.select-checks.outputs.node == 'true' }}
       team-linux: ${{ needs.route.outputs.team == 'true' && (needs.admit.outputs.policy_enforced != 'true' || needs.route.outputs.slot_app_id != '') }}
       approval-enforced: ${{ needs.admit.outputs.policy_enforced == 'true' }}
       admitted-head-sha: ${{ needs.admit.outputs.head_sha }}
@@ -926,6 +927,7 @@ jobs:
       issue: ${{ steps.select.outputs.issue }}
       simd: ${{ steps.select.outputs.simd }}
       lite: ${{ steps.select.outputs.lite }}
+      node: ${{ steps.select.outputs.node }}
     steps:
       - uses: actions/checkout@v5
         with:

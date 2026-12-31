@@ -160,8 +160,12 @@ HGraph::serialize_basic_info_v0_14(StreamWriter& writer) const {
 
 void
 HGraph::deserialize_basic_info_v0_14(StreamReader& reader) {
-    StreamReader::ReadObj(reader, this->use_reorder_);
-    StreamReader::ReadObj(reader, this->dim_);
+    bool use_reorder = false;
+    StreamReader::ReadObj(reader, use_reorder);
+    int64_t dim = 0;
+    StreamReader::ReadObj(reader, dim);
+    this->validate_deserialized_dimension(dim, "HGraph");
+    this->use_reorder_ = use_reorder;
     StreamReader::ReadObj(reader, this->metric_);
     uint64_t max_level;
     StreamReader::ReadObj(reader, max_level);
@@ -241,6 +245,9 @@ HGraph::serialize_basic_info() const {
 void
 HGraph::deserialize_basic_info(const JsonType& jsonify_basic_info) {
     logger::debug("jsonify_basic_info:\n{}", dump_basic_info_for_log(jsonify_basic_info));
+    if (jsonify_basic_info.Contains("dim")) {
+        this->validate_deserialized_dimension(jsonify_basic_info["dim"].GetInt(), "HGraph");
+    }
     this->pending_code_writes_.clear();
     if (jsonify_basic_info.Contains("pending_code_writes")) {
         const auto pending =
@@ -253,7 +260,6 @@ HGraph::deserialize_basic_info(const JsonType& jsonify_basic_info) {
     FROM_JSON(jsonify_basic_info, use_reorder, Bool);
     this->reorder_by_base_ = false;
     FROM_JSON(jsonify_basic_info, reorder_by_base, Bool);
-    FROM_JSON(jsonify_basic_info, dim, Int);
     if (jsonify_basic_info.Contains("metric")) {
         this->metric_ = static_cast<MetricType>(jsonify_basic_info["metric"].GetInt());
     }

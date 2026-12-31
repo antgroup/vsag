@@ -1120,6 +1120,7 @@ BruteForce::read_streaming_body(StreamReader& reader,
                                 const StreamingLoadPlan& plan,
                                 bool full_deserialize) {
     auto basic_info = metadata->Get("basic_info");
+    this->validate_deserialized_dimension(basic_info["dim"].GetInt(), "BruteForce");
     if (basic_info.Contains(INDEX_PARAM)) {
         std::string index_param_string = basic_info[INDEX_PARAM].GetString();
         auto index_param = std::make_shared<BruteForceParameter>();
@@ -1138,7 +1139,6 @@ BruteForce::read_streaming_body(StreamReader& reader,
         this->resize_increase_count_bit_ = index_param->resize_increase_count_bit;
     }
 
-    dim_ = basic_info["dim"].GetInt();
     total_count_.store(basic_info["total_count"].GetUint64());
 
     bool loaded_base_codes = false;
@@ -1244,7 +1244,9 @@ BruteForce::Deserialize(StreamReader& reader) {
     if (not has_footer) {
         logger::debug("parse with v0.13 version format");
 
-        StreamReader::ReadObj(buffer_reader, dim_);
+        int64_t dim = 0;
+        StreamReader::ReadObj(buffer_reader, dim);
+        this->validate_deserialized_dimension(dim, "BruteForce");
         uint64_t count = 0;
         StreamReader::ReadObj(buffer_reader, count);
         total_count_.store(count);
@@ -1253,6 +1255,7 @@ BruteForce::Deserialize(StreamReader& reader) {
     } else {
         logger::debug("parse with new version format");
 
+        this->validate_deserialized_dimension(basic_info["dim"].GetInt(), "BruteForce");
         if (basic_info.Contains(INDEX_PARAM)) {
             std::string index_param_string = basic_info[INDEX_PARAM].GetString();
             auto index_param = std::make_shared<BruteForceParameter>();
@@ -1271,7 +1274,6 @@ BruteForce::Deserialize(StreamReader& reader) {
             this->create_param_ptr_ = effective_param;
             this->resize_increase_count_bit_ = index_param->resize_increase_count_bit;
         }
-        dim_ = basic_info["dim"].GetInt();
         total_count_.store(basic_info["total_count"].GetUint64());
         if (basic_info.Contains("extra_info_size")) {
             CHECK_ARGUMENT(basic_info["extra_info_size"].GetUint64() == this->extra_info_size_,

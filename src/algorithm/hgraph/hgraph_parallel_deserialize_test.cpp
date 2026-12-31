@@ -14,6 +14,7 @@
 
 #include <unistd.h>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cstring>
 #include <iterator>
@@ -1847,5 +1848,55 @@ TEST_CASE("HGraph ParallelDeserialize coverage: manifest mismatches, reader_io, 
         REQUIRE(loaded->ParallelDeserialize(reader).has_value());
         REQUIRE(loaded->GetNumElements() == data.count);
         RequireSameKnnResults(index, loaded, data);
+    }
+}
+
+TEST_CASE("HGraph deserialize validates the snapshot dimension", "[ut][hgraph][serialize]") {
+    auto data = MakeTestData(5, 8);
+    auto index = MakeHGraphIndex(MakeCommonParam(data.dim));
+    REQUIRE(index->Build(MakeDataset(data)).has_value());
+
+    std::ostringstream stream(std::ios::binary);
+    REQUIRE(index->Serialize(stream).has_value());
+    const auto snapshot = stream.str();
+
+    SECTION("rejects a mismatched constructor dimension before changing the target") {
+        auto target_data = MakeTestData(4, 1);
+        auto target = MakeHGraphIndex(MakeCommonParam(target_data.dim));
+        REQUIRE(target->GetNumElements() == 0);
+
+        std::istringstream input(snapshot, std::ios::binary);
+        auto result = target->Deserialize(input);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+        REQUIRE(target->GetNumElements() == 0);
+
+        auto wrong_query = vsag::Dataset::Make()
+                               ->NumElements(1)
+                               ->Dim(target_data.dim - 1)
+                               ->Float32Vectors(target_data.vectors.data())
+                               ->Owner(false);
+        auto wrong_result = target->CalcDistancesById(wrong_query, target_data.ids.data(), 1);
+        REQUIRE_FALSE(wrong_result.has_value());
+        REQUIRE(wrong_result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+
+        REQUIRE(target->Build(MakeDataset(target_data)).has_value());
+        REQUIRE(target->CalcDistanceById(target_data.vectors.data(), target_data.ids.back()) ==
+                Catch::Approx(0.0F).margin(1e-5F));
+    }
+
+    SECTION("accepts a matching constructor dimension") {
+        auto target = MakeHGraphIndex(MakeCommonParam(data.dim));
+        std::istringstream input(snapshot, std::ios::binary);
+        REQUIRE(target->Deserialize(input).has_value());
+        REQUIRE(target->GetNumElements() == data.count);
+        RequireSameKnnResults(index, target, data);
+
+        auto query = vsag::Dataset::Make()
+                         ->NumElements(1)
+                         ->Dim(data.dim)
+                         ->Float32Vectors(data.vectors.data())
+                         ->Owner(false);
+        REQUIRE_NOTHROW(target->CalcDistancesById(query, data.ids.data(), data.count));
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select the original five check scopes without running PR code with write tokens."""
+"""Select check scopes without running PR code with write tokens."""
 import json
 import os
 from pathlib import Path
@@ -24,7 +24,7 @@ def code_event(event, event_name='pull_request'):
 
 
 def select(event_name, event, paths, action_revision_paths=()):
-    selected = dict.fromkeys(('format', 'docs', 'issue', 'simd', 'lite'), False)
+    selected = dict.fromkeys(('format', 'docs', 'issue', 'simd', 'lite', 'node'), False)
     if event_name == 'push' and event.get('deleted') is True:
         return selected
     if event_name == 'workflow_dispatch':
@@ -46,8 +46,8 @@ def select(event_name, event, paths, action_revision_paths=()):
             and action in DEFAULT_ACTIONS | {'edited', 'labeled', 'unlabeled'}
         )
         if code_event(event, event_name):
-            for key in ('docs', 'simd', 'lite'):
-                eligible = key == 'docs' or (key == 'simd' and branch == 'main') or (key == 'lite' and maintained)
+            for key in ('docs', 'simd', 'lite', 'node'):
+                eligible = key == 'docs' or (key in ('simd', 'node') and branch == 'main') or (key == 'lite' and maintained)
                 selected[key] = eligible and any(
                     matches(p, pat) for p in paths for pat in PATHS[key]
                     if key != 'simd' or p not in action_revision_paths)

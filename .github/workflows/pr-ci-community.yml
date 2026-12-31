@@ -15,6 +15,9 @@ on:
       run-lite:
         type: boolean
         default: false
+      run-node:
+        type: boolean
+        default: false
       team-linux:
         type: boolean
         default: false
@@ -1195,9 +1198,23 @@ jobs:
             fi
           done
 
+  node-sdk:
+    if: inputs.run-node
+    name: Node SDK (Linux x64, Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/node-sdk-build
+      - uses: ./.github/actions/node-sdk-install
+        with:
+          node-version: '22'
+
   shared-checks-result:
     name: Shared Checks Result
-    needs: [validate, simd-coverage, build-test-install]
+    needs: [validate, simd-coverage, build-test-install, node-sdk]
     if: always()
     runs-on: ubuntu-latest
     env:
@@ -1206,6 +1223,8 @@ jobs:
       RUN_LITE: ${{ inputs.run-lite }}
       DOCS_RESULT: ${{ needs.validate.result }}
       SIMD_RESULT: ${{ needs.simd-coverage.result }}
+      RUN_NODE: ${{ inputs.run-node }}
+      NODE_RESULT: ${{ needs.node-sdk.result }}
       LITE_RESULT: ${{ needs.build-test-install.result }}
     steps:
       - name: Require selected shared checks
@@ -1221,6 +1240,7 @@ jobs:
           }
           check_result Docs "$RUN_DOCS" "$DOCS_RESULT"
           check_result SIMD "$RUN_SIMD" "$SIMD_RESULT"
+          check_result Node "$RUN_NODE" "$NODE_RESULT"
           check_result Lite "$RUN_LITE" "$LITE_RESULT"
 
   counts-manifest:

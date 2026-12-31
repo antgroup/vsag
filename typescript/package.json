@@ -5,22 +5,23 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
-    "build:native": "cmake-js compile --CDENABLE_NODE_BINDS=ON",
+    "build:native": "cmake -S .. -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_NODE_BINDS=ON -DENABLE_LIBAIO=OFF && cmake --build build --config Release --target vsag_node",
     "build:ts": "tsc",
     "build": "npm run build:native && npm run build:ts",
-    "clean": "cmake-js clean && rm -rf dist"
+    "test": "node ../tests/node/test_distance_by_id.js && VSAG_NODE_PACKAGE=$PWD node ../tests/node/test_package.js",
+    "pack:platform": "python3 scripts/platform.py"
   },
   "files": [
-    "dist/",
-    "build/Release/"
+    "dist/*.js",
+    "dist/*.d.ts"
   ],
   "devDependencies": {
-    "cmake-js": "^7.0.0",
-    "node-addon-api": "^7.0.0",
-    "typescript": "^5.0.0"
+    "@types/node": "^22.0.0",
+    "node-addon-api": "8.5.0",
+    "typescript": "5.9.3"
   },
   "engines": {
-    "node": ">=16.0.0"
+    "node": ">=22"
   },
   "license": "Apache-2.0"
 }
