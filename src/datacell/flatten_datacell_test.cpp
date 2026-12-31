@@ -18,11 +18,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <future>
 #include <numeric>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 #include "flatten_interface_test.h"
@@ -159,6 +161,65 @@ TEST_CASE("FlattenDataCell supports concurrent contiguous batch insertion",
         REQUIRE(serial->GetCodesById(id, serial_code.data()));
         REQUIRE(parallel_code == serial_code);
     }
+}
+
+TEST_CASE("RaBitQ split scalar reads account for disk planes and elapsed time",
+          "[ut][RaBitQSplitDataCell][split_scalar_io]") {
+    // BufferIO allocates the returned buffer inside DirectReadImpl. Delay that
+    // allocation so even a cached read exceeds the integer millisecond resolution.
+    class DelayedAllocator : public DefaultAllocator {
+    public:
+        void*
+        Allocate(uint64_t size) override {
+            if (delay) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return DefaultAllocator::Allocate(size);
+        }
+        bool delay{false};
+    };
+    auto allocator = std::make_shared<DelayedAllocator>();
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = 64;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    const auto prefix = "/tmp/vsag_split_scalar_" + std::to_string(::getpid());
+    struct file_cleanup {
+        std::string path;
+        ~file_cleanup() {
+            std::remove((path + "_onebit").c_str());
+            std::remove((path + "_supplement").c_str());
+        }
+    } cleanup{prefix};
+    auto config = JsonType::Parse(R"({
+        "codes_type":"rabitq_split",
+        "io_params":{"type":"buffer_io"},
+        "quantization_params":{"type":"rabitq","rabitq_version":"split",
+            "rabitq_bits_per_dim_query":32,"rabitq_bits_per_dim_base":3}
+    })");
+    config["io_params"]["file_path"].SetString(prefix);
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(config);
+    auto cell = FlattenInterface::MakeInstance(param, common);
+    constexpr InnerIdType count = 32;
+    auto vectors = fixtures::generate_vectors(count, common.dim_, true, 23);
+    cell->Train(vectors.data(), count);
+    cell->BatchInsertVector(vectors.data(), count);
+    auto computer = cell->FactoryComputer(vectors.data());
+    SearchStatistics stats;
+    QueryContext ctx{allocator.get(), &stats};
+    const InnerIdType id = 1;
+    float hint = 0.0F;
+    float bound = 0.0F;
+    float distance = 0.0F;
+    allocator->delay = true;
+    cell->QueryWithDistanceLowerBound(&hint, &bound, computer, &id, 1, &ctx);
+    CHECK(stats.io_cnt.load() == 1);
+    const auto filter_time = stats.io_time_ms.load();
+    CHECK(filter_time >= 1);
+    cell->Query(&distance, computer, &id, 1, &ctx);
+    CHECK(stats.io_cnt.load() == 3);
+    CHECK(stats.io_time_ms.load() >= filter_time + 2);
 }
 
 TEST_CASE("RaBitQSplitDataCell direct split compute", "[ut][RaBitQSplitDataCell]") {
