@@ -21,6 +21,7 @@
 
 #include "common.h"
 #include "simd/fp32_simd.h"
+#include "simd/maxsim.h"
 #include "simd/pipnn_half_simd.h"
 #include "vsag_exception.h"
 
@@ -66,7 +67,9 @@ MultiVectorComputer::ComputeDist(const uint8_t* codes, uint32_t token_count, flo
     float total = 0.0F;
 
     if (metric_ == MetricType::METRIC_TYPE_IP) {
-        for (uint32_t q = 0; q < query_token_count_; ++q) {
+        const auto first = ComputeMaxSimBlocks(
+            query_tokens_.data(), query_token_count_, doc_tokens, token_count, dim_, total);
+        for (uint32_t q = first; q < query_token_count_; ++q) {
             const float* q_tok = query_tokens_.data() + static_cast<uint64_t>(q) * dim_;
             float min_dist = std::numeric_limits<float>::max();
 

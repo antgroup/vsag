@@ -300,27 +300,54 @@ public:
         CHECK_ARGUMENT(io_.MultiRead(data.data(), sizes.data(), offsets.data(), count),
                        "SIMQ supplement MultiRead failed");
         const auto after_io = std::chrono::steady_clock::now();
+        const auto width = queries.size() >= 4 && quant_.SupportsSplitQuery4() ? 4U : 1U;
         uint64_t cursor = 0;
         for (InnerIdType i = 0; i < count; ++i) {
             const auto& doc = docs_[ids[order[i]]];
             float sum = 0;
-            for (const auto& query : queries) {
-                float minimum = std::numeric_limits<float>::max();
+            for (uint64_t q = 0; q < queries.size();) {
+                const auto n = queries.size() - q >= width ? width : 1U;
+                Computer<Quant>* computers[4];
+                float minimum[4];
+                for (uint32_t r = 0; r < n; ++r) {
+                    computers[r] = queries[q + r].computer.get();
+                    minimum[r] = std::numeric_limits<float>::max();
+                }
                 for (uint32_t j = 0; j < doc.count; ++j) {
-                    float d;
                     const auto* filter = filters_.data() + (doc.token_offset + j) * fs;
                     const auto* supplement = data.data() + cursor + static_cast<uint64_t>(j) * ss;
-                    const bool computed =
-                        quant_.NeedsStableSplitIP(query.raw_norm, filter)
-                            ? quant_.ComputeStableSplitIP(
-                                  query.transformed.data(), query.raw_norm, filter, supplement, &d)
-                            : quant_.ComputeDistWithSplitCode(
-                                  *query.computer, filter, supplement, &d);
-                    const bool valid_distance = computed && IsFiniteRaBitQValue(d);
-                    CHECK_ARGUMENT(valid_distance, "SIMQ split distance failed");
-                    minimum = std::min(minimum, d);
+                    bool stable[4];
+                    bool batch = n == 4;
+                    for (uint32_t r = 0; r < n; ++r) {
+                        stable[r] = quant_.NeedsStableSplitIP(queries[q + r].raw_norm, filter);
+                        batch = batch && !stable[r];
+                    }
+                    float distances4[4];
+                    if (batch) {
+                        batch =
+                            quant_.ComputeSplitQuery4(computers, filter, supplement, distances4);
+                    }
+                    for (uint32_t r = 0; r < n; ++r) {
+                        const auto& query = queries[q + r];
+                        auto* out = distances4 + r;
+                        const bool computed =
+                            batch ||
+                            (stable[r] ? quant_.ComputeStableSplitIP(query.transformed.data(),
+                                                                     query.raw_norm,
+                                                                     filter,
+                                                                     supplement,
+                                                                     out)
+                                       : quant_.ComputeDistWithSplitCode(
+                                             *computers[r], filter, supplement, out));
+                        const bool valid_distance = computed && IsFiniteRaBitQValue(*out);
+                        CHECK_ARGUMENT(valid_distance, "SIMQ split distance failed");
+                        minimum[r] = std::min(minimum[r], *out);
+                    }
                 }
-                sum += minimum;
+                for (uint32_t r = 0; r < n; ++r) {
+                    sum += minimum[r];
+                }
+                q += n;
             }
             CHECK_ARGUMENT(IsFiniteRaBitQValue(sum), "SIMQ document distance overflow");
             distances[order[i]] = sum;

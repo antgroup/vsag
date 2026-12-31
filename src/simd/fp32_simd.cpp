@@ -17,9 +17,65 @@
 
 #include "pipnn_filter.h"
 #include "pipnn_ip_tile.h"
+#include "rabitq_simd.h"
+#include "simd/maxsim.h"
 #include "simd_dispatch.h"
-
 namespace vsag {
+namespace maxsim_detail {
+BlockKernel
+SelectMaxSim(FP32ComputeType ip) {
+#if defined(ENABLE_AVX512)
+    if (ip == avx512::FP32ComputeIP) {
+        return avx512::MaxSim128;
+    }
+#endif
+    return nullptr;
+}
+
+SplitQueryBlock
+SelectSplit(RaBitQFloatThreeBitCenteredType high, RaBitQFloatSupplementCodeType low) {
+#if defined(ENABLE_AVX512)
+    if (high == avx512::RaBitQFloatThreeBitCenteredIP &&
+        low == avx512::RaBitQFloatSupplementCodeIP) {
+        return avx512::SplitIPQuery4;
+    }
+#endif
+    return nullptr;
+}
+
+uint32_t
+RunBlocks(BlockKernel kernel,
+          const float* queries,
+          uint32_t rows,
+          const float* docs,
+          uint32_t count,
+          uint64_t dim,
+          float& total) {
+    // MaxSim128 requires complete four-row tiles. Only document tails are handled there.
+    if (kernel == nullptr || dim != 128 || rows < 4 || count < 4) {
+        return 0;
+    }
+    const auto processed = rows - rows % 4;
+    kernel(queries, processed, docs, count, total);
+    return processed;
+}
+}  // namespace maxsim_detail
+
+uint32_t
+ComputeMaxSimBlocks(const float* queries,
+                    uint32_t rows,
+                    const float* docs,
+                    uint32_t count,
+                    uint64_t dim,
+                    float& total) {
+    return maxsim_detail::RunBlocks(
+        maxsim_detail::SelectMaxSim(FP32ComputeIP), queries, rows, docs, count, dim, total);
+}
+
+SplitQueryBlock
+GetSplitQueryBlock() {
+    return maxsim_detail::SelectSplit(RaBitQFloatThreeBitCenteredIP, RaBitQFloatSupplementCodeIP);
+}
 
 VSAG_DEFINE_SIMD_DISPATCH(FP32ComputeIP, FP32ComputeType);
 VSAG_DEFINE_SIMD_DISPATCH(FP32ComputeL2Sqr, FP32ComputeType);

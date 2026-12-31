@@ -30,6 +30,7 @@
 #include "quantization/caq_encoder.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp32_simd.h"
+#include "simd/maxsim.h"
 #include "simd/normalize.h"
 #include "simd/pqfs_simd.h"
 #include "simd/rabitq_lane.h"
@@ -3063,6 +3064,53 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& compu
         ip_bq_estimate = ip_obar_q(ip_yu_q, query_raw_sum, base_norm_code, num_bits_per_dim_base_);
     }
 
+    return finish_split_distance(query, supplement_code, ip_bq_estimate, dists);
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::SupportsSplitQuery4() const {
+    return SupportSplitCodeStorage() && FilterBits() == 3 && ReorderBits() == 5 &&
+           this->dim_ % 16 == 0 && GetSplitQueryBlock() != nullptr;
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::ComputeSplitQuery4(Computer<RaBitQuantizer>* const* computers,
+                                           const uint8_t* filter,
+                                           const uint8_t* supplement,
+                                           float* distances) const {
+    const float* rows[4];
+    for (int i = 0; i < 4; ++i) {
+        rows[i] = reinterpret_cast<const float*>(computers[i]->buf_);
+    }
+    float high[4];
+    float low[4];
+    GetSplitQueryBlock()(rows, filter, supplement, this->dim_, high, low);
+    norm_type norm_code;
+    memcpy(&norm_code, supplement + split_layout_.supplement_norm_code_offset, sizeof(norm_code));
+    for (int i = 0; i < 4; ++i) {
+        const auto* query = computers[i]->buf_;
+        sum_type sum;
+        memcpy(&sum, query + query_offset_sum_, sizeof(sum));
+        // SupportsSplitQuery4 restricts this to 3+5: center = (2^3 - 1)/2, scale = 2^5.
+        const float ip = (high[i] + 3.5F * sum) * 32.0F + low[i];
+        if (!finish_split_distance(query,
+                                   supplement,
+                                   ip_obar_q(ip, sum, norm_code, num_bits_per_dim_base_),
+                                   distances + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::finish_split_distance(const uint8_t* query,
+                                              const uint8_t* supplement_code,
+                                              float ip_bq_estimate,
+                                              float* dists) const {
     norm_type query_norm = *((norm_type*)(query + query_offset_norm_));
     norm_type base_norm = 0;
     memcpy(&base_norm, supplement_code + split_layout_.supplement_norm_offset, sizeof(base_norm));

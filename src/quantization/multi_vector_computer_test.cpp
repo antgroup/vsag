@@ -235,3 +235,34 @@ TEST_CASE("MultiVectorComputer randomized vs naive oracle (dim=8, q=4, d=6)",
         REQUIRE(std::abs(actual - expected) < 1e-4F);
     }
 }
+
+TEST_CASE("MultiVectorComputer IP query and document block tails", "[ut][MultiVectorComputer]") {
+    constexpr uint32_t dim = 128;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    MultiVectorComputer computer(dim, MetricType::METRIC_TYPE_IP, allocator.get());
+    std::mt19937 rng(123);
+    std::uniform_real_distribution<float> gen(-0.1F, 0.1F);
+    std::vector<float> query(9 * dim), docs(11 * dim);
+    for (auto& x : query) {
+        x = gen(rng);
+    }
+    for (auto& x : docs) {
+        x = gen(rng);
+    }
+    for (uint32_t n : {3U, 4U, 9U}) {
+        for (uint32_t m : {3U, 4U, 11U}) {
+            CAPTURE(n, m);
+            float expected = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                computer.SetQuery(query.data() + i * dim, 1);
+                float one;
+                computer.ComputeDist(reinterpret_cast<const uint8_t*>(docs.data()), m, &one);
+                expected += one;
+            }
+            computer.SetQuery(query.data(), n);
+            float actual;
+            computer.ComputeDist(reinterpret_cast<const uint8_t*>(docs.data()), m, &actual);
+            REQUIRE(std::abs(actual - expected) < kEpsilon);
+        }
+    }
+}

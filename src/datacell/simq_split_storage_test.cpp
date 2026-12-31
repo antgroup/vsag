@@ -52,7 +52,7 @@ TEST_CASE("SIMQ split storage multi-token batch and roundtrip", "[ut][SIMQSplitS
     }
     auto storage = MakeSIMQSplitStorage(param, common, config);
     std::vector<float> base(12 * dim);
-    std::vector<float> queries(3 * dim);
+    std::vector<float> queries(9 * dim);
     std::mt19937 rng(42);
     std::normal_distribution<float> normal(0, 0.0625F);
     for (auto& v : base) {
@@ -72,7 +72,7 @@ TEST_CASE("SIMQ split storage multi-token batch and roundtrip", "[ut][SIMQSplitS
     storage->BatchInsertVector(docs.data(), 3, nullptr);
     REQUIRE(storage->TotalCount() == 3);
     MultiVector query;
-    query.len_ = 3;
+    query.len_ = 9;
     query.vectors_ = queries.data();
     std::vector<InnerIdType> ids{2, 0, 1, 2};
     std::vector<float> distances(ids.size());
@@ -81,6 +81,23 @@ TEST_CASE("SIMQ split storage multi-token batch and roundtrip", "[ut][SIMQSplitS
     auto computer = storage->FactoryComputer(&query);
     storage->Query(distances.data(), computer, ids.data(), ids.size());
     storage->QueryLowerBounds(bounds.data(), computer, ids.data(), ids.size());
+    // Single-token queries never take the shared decode path.
+    std::vector<float> expected(ids.size(), 0.0F);
+    for (uint32_t i = 0; i < query.len_; ++i) {
+        MultiVector row;
+        row.len_ = 1;
+        row.vectors_ = queries.data() + i * dim;
+        std::vector<float> partial(ids.size());
+        storage->Query(partial.data(), storage->FactoryComputer(&row), ids.data(), ids.size());
+        for (uint64_t j = 0; j < ids.size(); ++j) {
+            expected[j] += partial[j];
+        }
+    }
+    // Fast-math may reassociate the batched and single-row reductions differently.
+    for (uint64_t j = 0; j < ids.size(); ++j) {
+        CAPTURE(j);
+        REQUIRE(std::abs(expected[j] - distances[j]) < 1e-5F);
+    }
     REQUIRE(distances[0] == distances[3]);
     REQUIRE(bounds[0] == bounds[3]);
 
@@ -145,7 +162,7 @@ TEST_CASE("SIMQ split storage multi-token batch and roundtrip", "[ut][SIMQSplitS
     restored->Query(
         restored_distances.data(), restored->FactoryComputer(&query), ids.data(), ids.size());
     for (float d : restored_distances) {
-        REQUIRE(d == 3.0F);
+        REQUIRE(d == static_cast<float>(query.len_));
     }
     queries[0] = std::numeric_limits<float>::quiet_NaN();
     REQUIRE_THROWS(restored->FactoryComputer(&query));
