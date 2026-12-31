@@ -19,6 +19,7 @@ Published at `https://vsag.io/docs/schemas/`.
 | `pyramid.schema.json` | `https://vsag.io/docs/schemas/pyramid.schema.json` | Tier 2 `"pyramid"` path-partitioned build and search. |
 | `brute_force.schema.json` | `https://vsag.io/docs/schemas/brute_force.schema.json` | Tier 2 `"brute_force"` flat build and root/`brute_force` search. |
 | `warp.schema.json` | `https://vsag.io/docs/schemas/warp.schema.json` | Tier 2 `"warp"` exact multi-vector MaxSim build and root search. |
+| `sindi_tiered.schema.json` | `https://vsag.io/docs/schemas/sindi_tiered.schema.json` | Tier 3 experimental `"sindi_tiered"` sparse build and search. |
 | `sindi.schema.json` | `https://vsag.io/docs/schemas/sindi.schema.json` | Tier 3 `[Legacy]` `"sindi"` sparse build and search (`"deprecated": true`). |
 
 ## Feature Tier Annotations (`x-vsag-tier`)
@@ -32,7 +33,7 @@ Every property and schema definition carries `"x-vsag-tier"` so editors, validat
 ## Envelope Quick Reference
 
 - **Build JSON** (`index-build.schema.json`): places dataset descriptors (`dtype`, `metric_type`, `dim`, optional `repr` and `extra_info_size`) at the root and index-specific construction/quantization/IO knobs inside `"index_param": {...}` (or top-level `"lazy_hgraph": {"transition_threshold": ..., "hgraph": {...}}` for `"lazy_hgraph"`).
-- **Search JSON** (`index-search.schema.json`): nests runtime search knobs under the index family key (`"hgraph"`, `"ivf"`, `"sindi_v2"`, `"simq"`, `"pyramid"`, or `"sindi"`), while `"brute_force"` and `"warp"` accept root-level keys such as `{"parallelism": 4}` (or `"brute_force": {...}`). An optional root-level `"threshold"` number filters `KnnSearch` results by maximum distance.
+- **Search JSON** (`index-search.schema.json`) nests runtime parameters under the index family key (`"hgraph"`, `"ivf"`, `"sindi_v2"`, `"sindi_tiered"`, `"simq"`, `"pyramid"`, or `"sindi"`), while `"brute_force"` and `"warp"` accept root-level keys such as `{"parallelism": 4}` (or `"brute_force": {...}`). On supported indexes, a root-level `"threshold"` filters `KnnSearch` results by maximum distance.
 
 ## Validation
 
