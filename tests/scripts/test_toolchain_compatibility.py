@@ -143,11 +143,10 @@ add_subdirectory("${VSAG_SOURCE_DIR}/src/simd" simd)
             runner.chmod(0o755)
             trace = checkout / 'arguments.json'
             invocations = [('lint', ['make', 'lint']), ('fix-lint', ['make', 'fix-lint'])]
-            for workflow in ['pr-ci-community.yml', 'pr-ci-team.yml']:
-                body = (ROOT / '.github/workflows' / workflow).read_text()
-                name = 'Run Lint' if workflow == 'pr-ci-community.yml' else 'Lint changed sources'
-                script = textwrap.dedent(step(body, name).split('run: |\n', 1)[1])
-                invocations.append((workflow, ['bash', '-e', '-c', script]))
+            body = (ROOT / '.github/workflows/pr-ci-community.yml').read_text()
+            script = textwrap.dedent(step(body, 'Run Lint').split('run: |\n', 1)[1])
+            invocations.append(('pr-ci-community.yml', ['bash', '-e', '-c', script]))
+            invocations.append(('pr-ci-team.yml', ['bash', str(ROOT / 'scripts/ci/team_lint.sh')]))
             changed_pattern = "src/it's $(touch injected).cpp$"
             for target, command in invocations:
                 result = subprocess.run(

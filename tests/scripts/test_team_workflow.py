@@ -82,6 +82,54 @@ class TeamWorkflowTest(unittest.TestCase):
                   for name in ('context.json', 'inventory.json', 'plan.json', 'source.json')}
         (meta / 'complete.json').write_text(json.dumps(values))
 
+    @unittest.skipUnless(shutil.which('cmake') and shutil.which('ninja'), 'CMake and Ninja required')
+    def test_team_lint_runs_after_archive_and_gates_build(self):
+        body = step(TEAM, 'Build ASan with 24 compile jobs')
+        self.assertIn('LINT_PATTERN: ${{ steps.changed-srcs.outputs.pattern }}', body)
+        script = textwrap.dedent(body.split('run: |\n', 1)[1])
+        script = script.replace('/usr/bin/time -p ', '').replace('ccache --zero-stats', ':')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'ci-logs').mkdir()
+            (root / 'scripts/ci').mkdir(parents=True)
+            for name in ('team_lint.sh', 'team_lint.cmake'):
+                shutil.copy(ROOT / 'scripts/ci' / name, root / 'scripts/ci')
+            (root / 'scripts/linters').mkdir()
+            runner = root / 'scripts/linters/run-clang-tidy-20.sh'
+            runner.write_text('#!/bin/bash\nset -eu\ntest -f build/archive.a\n'
+                              'printf "%s" "${!#}" > trace\nexit "$LINT_EXIT"\n')
+            runner.chmod(0o755)
+            (root / 'CMakeLists.txt').write_text(textwrap.dedent("""\
+                cmake_minimum_required(VERSION 3.18)
+                project(VSAG NONE)
+                add_library(vsag_static STATIC IMPORTED)
+                set_target_properties(vsag_static PROPERTIES IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/archive.a")
+                add_custom_command(OUTPUT archive.a COMMAND "${CMAKE_COMMAND}" -E touch archive.a)
+            """))
+            (root / 'Makefile').write_text(
+                'asan:\n\tcmake -G Ninja -B build $(EXTRA_DEFINED)\n'
+                '\tif [ -n "$$LINT_PATTERN" ]; then cmake --build build --target team_lint; fi\n')
+            missing = subprocess.run(['bash', '-c', script.replace('make asan ', 'true ')],
+                                     cwd=root, env=dict(os.environ, TEAM_ARTIFACTS=tmp, COMPILE_JOBS='2',
+                                                        EXTRA_DEFINED='', LINT_PATTERN='probe'),
+                                     text=True, capture_output=True, timeout=10)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('Missing Team lint result', missing.stdout)
+            pattern = "src/it's $(touch injected).cpp$"
+            for changed, code in [('', 0), (pattern, 1), (pattern, 0)]:
+                with self.subTest(changed=changed, code=code):
+                    env = dict(os.environ, TEAM_ARTIFACTS=tmp, COMPILE_JOBS='2', EXTRA_DEFINED='',
+                               LINT_PATTERN=changed, LINT_EXIT=str(code))
+                    result = subprocess.run(['bash', '-c', script], cwd=root, env=env,
+                                            text=True, capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode == 0, code == 0, result.stdout + result.stderr)
+                    self.assertEqual((root / 'build/team-lint.ok').exists(), bool(changed and not code))
+                    if changed:
+                        self.assertEqual((root / 'trace').read_text(), pattern)
+                    else:
+                        self.assertFalse((root / 'trace').exists())
+                    self.assertFalse((root / 'injected').exists())
+
     def test_lint_base_precedes_build_and_uses_event_sha(self):
         build = job(TEAM, 'build')
         body = step(TEAM, 'Find changed source files')
@@ -455,8 +503,8 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertNotIn("matrix.shard == 1 && steps.catch2.outcome", TEAM)
         self.assertIn("module.validate_plan(plan)", step(TEAM, "Verify complete test results"))
         self.assertNotIn("example_shard", TEAM)
-        self.assertIn('Lint changed sources', TEAM)
-        self.assertIn('clang-tidy-20', step(TEAM, 'Lint changed sources'))
+        self.assertIn('team_lint.cmake', step(TEAM, 'Build ASan with 24 compile jobs'))
+        self.assertIn('clang-tidy-20', (ROOT / 'scripts/ci/team_lint.sh').read_text())
 
     def test_pr_test_routes_exclude_only_daily_and_nightly_matrices(self):
         selection = "~[daily]~[nightly_matrix]"

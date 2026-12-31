@@ -644,23 +644,23 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Build ASan with 24 compile jobs
         id: build
+        env:
+          LINT_PATTERN: ${{ steps.changed-srcs.outputs.pattern }}
         run: |
           set -euo pipefail
+          if [[ -n "$LINT_PATTERN" ]]; then
+            export EXTRA_DEFINED="$EXTRA_DEFINED -DCMAKE_PROJECT_VSAG_INCLUDE=$PWD/scripts/ci/team_lint.cmake"
+          fi
           ccache --zero-stats
           /usr/bin/time -p make asan DEBUG_BUILD_DIR="$TEAM_ARTIFACTS/build" COMPILE_JOBS="$COMPILE_JOBS" 2>&1 | tee ci-logs/build.log
+          if [[ -n "$LINT_PATTERN" ]]; then
+            test -f "$TEAM_ARTIFACTS/build/team-lint.ok" || { echo "::error::Missing Team lint result"; exit 1; }
+          fi
       - name: Record compiler cache statistics
         if: ${{ always() && steps.build.outcome != 'skipped' }}
         run: |
           ccache --show-stats --verbose > ci-logs/ccache.txt
           ccache --print-stats > ci-logs/ccache-stats.tsv
-      - name: Lint changed sources
-        if: steps.changed-srcs.outputs.pattern != ''
-        env:
-          LINT_PATTERN: ${{ steps.changed-srcs.outputs.pattern }}
-        run: |
-          source_filter=$(python3 -c 'import os, re; print("^" + re.escape(os.getcwd()) + r"/src/.*(?<!_test)\.cpp$")')
-          ./scripts/linters/run-clang-tidy-20.sh -p build/ -use-color \
-            -source-filter "$source_filter" -j 4 "$LINT_PATTERN"
       - name: Prepare inventory runtime
         run: |
           printf 'leak:libomp.so\nleak:libgomp.so\n' > "$RUNNER_TEMP/omp.supp"

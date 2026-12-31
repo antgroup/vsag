@@ -156,7 +156,8 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn('python3 scripts/collect_build_metrics.py', build)
         self.assertNotIn('--clear-ccache', build)
         self.assertIn('ccache --print-stats', build)
-        self.assertIn('clang-tidy-20', step(team, 'Lint changed sources'))
+        self.assertIn('team_lint.cmake', step(team, 'Build ASan with 24 compile jobs'))
+        self.assertIn('clang-tidy-20', (ROOT / 'scripts/ci/team_lint.sh').read_text())
 
     def test_security_and_isolation(self):
         benchmark = job(BENCH, "build-performance-benchmark-x86")
