@@ -1,0 +1,61 @@
+name: Go bindings
+
+on:
+  pull_request:
+    paths:
+      - 'go_bindings/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'extern/**'
+      - 'tools/eval/**'
+      - 'tests/c_client/**'
+      - 'scripts/deps/**'
+      - '.github/workflows/go-bindings.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: go-bindings-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gfortran cmake ninja-build libaio-dev libopenblas-dev liblapacke-dev libcurl4-openssl-dev
+      - name: Build C ABI and verify Go bindings
+        env:
+          CMAKE_GENERATOR: Ninja
+          JOBS: '2'
+        run: bash go_bindings/check.sh
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.22.12'
+          cache: false
+      - name: Verify minimum Go version against the same library
+        working-directory: go_bindings
+        env:
+          CGO_ENABLED: '1'
+          GOTOOLCHAIN: local
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          export CGO_LDFLAGS="-L$GITHUB_WORKSPACE/build-go/src"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build-go/src"
+          go version
+          go test -count=1 ./...
