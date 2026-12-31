@@ -396,6 +396,7 @@ HGraph::brute_force_search(const void* query,
                                ? this->storage_state_->code_slot_map_.get()
                                : nullptr;
     InnerIdType cursor = 0;
+    uint32_t dist_cmp = 0;
     while (cursor < total) {
         InnerIdType batch_count = 0;
         while (cursor < total && batch_count < brute_force_batch_size) {
@@ -411,6 +412,8 @@ HGraph::brute_force_search(const void* query,
             continue;
         }
         flatten->Query(batch_dists.data(), computer, batch_ids.data(), batch_count, ctx);
+        // Every scored ID counts, including candidates later dropped by radius or top-k.
+        dist_cmp += batch_count;
         for (InnerIdType i = 0; i < batch_count; ++i) {
             float dist = batch_dists[i];
             InnerIdType inner_id = batch_ids[i];
@@ -422,6 +425,9 @@ HGraph::brute_force_search(const void* query,
                 result->Push(dist, inner_id);
             }
         }
+    }
+    if (ctx != nullptr and ctx->stats != nullptr) {
+        ctx->stats->dist_cmp.fetch_add(dist_cmp, std::memory_order_relaxed);
     }
     return result;
 }
@@ -656,11 +662,11 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
     // Per-query entry point search through hierarchical graphs. Routing keeps its own greedy
     // parameters (single nearest neighbor, no filter) so the final search configuration never
-    // changes the upper-layer walk; only the resulting entry point is propagated. A successful
-    // routed MCI query needs no navigation and takes no visited list.
+    // changes the upper-layer walk; only the resulting entry point is propagated.
+    // Neither a scan nor a routed MCI query consumes that entry point.
     const bool use_split_filter =
         use_resident_split_filter(this->basic_flatten_codes_, params.rabitq_one_bit_search);
-    if (mci_result.route != "mci") {
+    if (not brute_force_route and mci_result.route != "mci") {
         // Route navigation keeps the pre-MCI greedy policy: a single nearest neighbor per
         // layer, KNN mode, no filter, one routing thread. The remaining fields keep the
         // InnerSearchParam defaults, exactly as before the MCI early route.

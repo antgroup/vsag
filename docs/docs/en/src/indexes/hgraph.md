@@ -369,10 +369,9 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 
 How it works (`src/algorithm/hgraph/hgraph_search.cpp`):
 
-- The fallback only fires when **all** of the following hold:
-    - `brute_force_threshold > 0.0`, **and**
-    - a filter is supplied, **and**
-    - `filter->ValidRatio() <= brute_force_threshold`.
+- HGraph scans when `brute_force_threshold > 0.0` and the valid ratio is at most
+  that threshold. Without a filter the default ratio is 1, so a threshold of 1
+  also selects a full scan.
 - The accuracy of `Filter::ValidRatio()` matters — it is the user-supplied hint
   the dispatcher checks against the threshold. See
   [Filtered Search](../advanced/filtered_search.md) for the API contract.
@@ -380,6 +379,10 @@ How it works (`src/algorithm/hgraph/hgraph_search.cpp`):
   64 using the most precise flatten storage available (raw vectors if
   `store_raw_vector` was set, otherwise the high-precision reorder codes when
   `use_reorder=true`, otherwise the base quantized codes).
+- The result statistic `dist_cmp` counts each candidate scored after filtering
+  once, before applying top-k, radius or result limits. A range search with no
+  hits can therefore have a positive count. Scans skip upper-layer navigation
+  and report zero `hops`.
 - Because the scan already uses precise codes when present, the post-search
   reorder pass is **skipped** for queries that took the brute-force branch.
 - Applies to `KnnSearch` (the non-iterator overload, which is what

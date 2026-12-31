@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <atomic>
 #include <catch2/catch_approx.hpp>
 #include <chrono>
@@ -688,8 +689,85 @@ TEST_CASE("HGraph request filters respect flags and intersect external labels",
     }
 }
 
+TEST_CASE("HGraph brute force counts scored IDs before result trimming",
+          "[ut][hgraph][filter][mci][scan_stats_regression]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 130;
+    const bool mci = GENERATE(false, true);
+    const bool reorder = GENERATE(false, true);
+    CAPTURE(mci, reorder);
+
+    auto config = vsag::JsonType::Parse(R"({
+        "dtype":"float32","metric_type":"l2","dim":4,
+        "index_param":{"graph_type":"nsw","build_thread_count":1,
+                       "max_degree":16,"ef_construction":64}
+    })");
+    auto build = config["index_param"];
+    build["use_mci"].SetBool(mci);
+    build["base_quantization_type"].SetString(reorder ? "sq8" : "fp32");
+    build["use_reorder"].SetBool(reorder);
+    build["precise_quantization_type"].SetString("fp32");
+    auto made = vsag::Factory::CreateIndex("hgraph", config.Dump());
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<float> vectors(count * dim, 0.0F);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    REQUIRE(index->Build(make_dataset(ids, vectors, 0, count, dim)).value().empty());
+
+    vsag::SearchRequest req;
+    req.query_ = make_dataset(ids, vectors, 0, 1, dim);
+    req.topk_ = 2;
+    req.limited_size_ = 2;
+    req.radius_ = 20000.0F;
+    req.enable_bitset_filter_ = true;
+    auto check = [&](int64_t scored, int64_t returned) {
+        auto result = index->SearchWithRequest(req);
+        REQUIRE(result.has_value());
+        const auto& data = result.value();
+        REQUIRE(data->GetDim() == returned);
+        const auto stats = vsag::JsonType::Parse(data->GetStatistics());
+        CHECK(stats["mci_hybrid_route"].GetString() == "brute_force");
+        CHECK(stats["dist_cmp"].GetInt() == scored);
+        CHECK(stats["hops"].GetInt() == 0);
+        CHECK(stats["reorder_distance_count"].GetInt() == 0);
+    };
+
+    for (const auto* params : {R"({"hgraph":{"ef_search":32,"brute_force_threshold":1}})",
+                               R"({"hgraph":{"ef_search":32,"brute_force_threshold":1,
+                                             "parallelism":2}})"}) {
+        req.params_str_ = params;
+        for (const auto mode : {vsag::SearchMode::KNN_SEARCH, vsag::SearchMode::RANGE_SEARCH}) {
+            req.mode_ = mode;
+            for (const int64_t valid : {0, 1, 2, 63, 64, 65, 130}) {
+                CAPTURE(params, mode, valid);
+                req.bitset_filter_ = vsag::Bitset::Make();
+                for (int64_t i = valid; i < count; ++i) {
+                    req.bitset_filter_->Set(i);
+                }
+                check(valid, std::min(valid, req.topk_));
+            }
+        }
+    }
+
+    // Deletion, mask and callback leave IDs 3 and 4. Neither passes the radius.
+    REQUIRE(index->Remove(ids[2]).value() == 1);
+    req.enable_filter_ = true;
+    req.filter_ = std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{1, 2, 3, 4});
+    req.bitset_filter_ = vsag::Bitset::Make();
+    req.bitset_filter_->Set(1);
+    req.mode_ = vsag::SearchMode::RANGE_SEARCH;
+    req.radius_ = 0.5F;
+    check(2, 0);
+    req.mode_ = vsag::SearchMode::KNN_SEARCH;
+    check(2, 2);
+}
+
 TEST_CASE("HGraph brute force applies attributes before selecting neighbors",
-          "[ut][hgraph][filter]") {
+          "[ut][hgraph][filter][scan_stats_regression]") {
     constexpr int64_t dim = 4;
     constexpr int64_t count = 32;
     std::vector<int64_t> ids(count);
@@ -732,6 +810,7 @@ TEST_CASE("HGraph brute force applies attributes before selecting neighbors",
         auto data = result.value();
         auto stats = vsag::JsonType::Parse(data->GetStatistics());
         CHECK(stats["mci_hybrid_route"].GetString() == "brute_force");
+        CHECK(stats["dist_cmp"].GetInt() == (req.enable_filter_ ? 3 : count / 2));
         REQUIRE(data->GetDim() == expected.size());
         CHECK(std::vector<int64_t>(data->GetIds(), data->GetIds() + data->GetDim()) == expected);
     };

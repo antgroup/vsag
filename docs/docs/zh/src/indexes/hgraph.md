@@ -336,15 +336,16 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 
 工作原理（实现位于 `src/algorithm/hgraph/hgraph_search.cpp`）：
 
-- 暴搜回退仅在**同时**满足以下条件时触发：
-    - `brute_force_threshold > 0.0`，**并且**
-    - 提供了 filter，**并且**
-    - `filter->ValidRatio() <= brute_force_threshold`。
+- 当 `brute_force_threshold > 0.0` 且有效比例小于或等于该阈值时使用暴搜。
+  无过滤条件时默认比例为 1，阈值为 1 时也可触发全量扫描。
 - `Filter::ValidRatio()` 的准确性会直接影响是否切换 —— 这是用户提供的提示值。
   详见 [带过滤的搜索](../advanced/filtered_search.md) 中关于该方法的约定。
 - 暴搜会遍历所有通过过滤的内部 id，并按 64 一批用当前最精确的 flatten 存储
   计算距离（顺序：若启用了 `store_raw_vector` 则用原始向量；否则若
   `use_reorder=true` 则用精排副本；否则用基础量化编码）。
+- 结果统计中的 `dist_cmp` 记录通过过滤并实际计算距离的候选数。每个候选只计一次。
+  Top-k、半径与返回条数限制在计算距离后生效，所以即使范围搜索没有命中，
+  `dist_cmp` 也可能大于零。暴搜跳过上层图导航，`hops` 为 0。
 - 由于暴搜在有精排副本时本身就用了精确编码，**走暴搜分支的查询不会再做精排**。
 - 该机制对 `KnnSearch`（非迭代器重载，也即 `SearchWithRequest` 与标准的
   `KnnSearch(query, k, params, filter)` 走的入口）和 `RangeSearch` 生效；对
