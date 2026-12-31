@@ -1875,7 +1875,9 @@ TEST_CASE("SINDIV2 immutable memory load keeps pruned remap dictionary consisten
     REQUIRE(SINDIV2TestAccess::TryMap(built, 100).has_value());
     REQUIRE_FALSE(SINDIV2TestAccess::TryMap(built, 200).has_value());
     const auto quantization = SINDIV2TestAccess::QuantizationParamsValue(built);
-    REQUIRE(std::abs(quantization.min_val - 1.0F) < 1e-6F);
+    // The dictionary contains retained terms only, but calibration includes
+    // the original low weight so the retained 1.0 posting has a nonzero code.
+    REQUIRE(std::abs(quantization.min_val - 0.1F) < 1e-6F);
     REQUIRE(std::abs(quantization.max_val - 1.0F) < 1e-6F);
 
     std::stringstream stream;
@@ -2089,7 +2091,8 @@ TEST_CASE("SINDIV2 request threshold and radius validation", "[ut][SINDIV2][revi
                     }
                     request.threshold_.reset();
                     request.mode_ = SearchMode::RANGE_SEARCH;
-                    for (float radius : {-1.0F, std::numeric_limits<float>::quiet_NaN()}) {
+                    for (float radius : {-std::numeric_limits<float>::infinity(),
+                                         std::numeric_limits<float>::quiet_NaN()}) {
                         request.radius_ = radius;
                         CHECK_THROWS_AS(inner->SearchWithRequest(request), VsagException);
                         CHECK_THROWS_AS(
@@ -2688,7 +2691,7 @@ TEST_CASE("SINDIV2 SearchWithRequest covers unmapped terms, reasoning, threshold
         REQUIRE_THROWS_AS(index.SearchWithRequest(bad_req), VsagException);
 
         bad_req.mode_ = SearchMode::RANGE_SEARCH;
-        bad_req.radius_ = -1.0F;
+        bad_req.radius_ = std::numeric_limits<float>::quiet_NaN();
         REQUIRE_THROWS_AS(index.SearchWithRequest(bad_req), VsagException);
     }
 }
@@ -2941,4 +2944,63 @@ TEST_CASE("SINDIV2 accounts for extra info in features and memory", "[ut][SINDIV
         return index.value()->EstimateMemory(1000);
     };
     REQUIRE(estimate(1024) >= estimate(0) + 1000 * 1024);
+}
+
+TEST_CASE("SINDIV2 migrates 32-bit SINDI windows without truncating local IDs", "[ut][SINDIV2]") {
+    // 919a2690 stored 100,000 documents per window, before term_id_limit was persisted.
+    constexpr uint64_t count = 100002;
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    StreamWriter::WriteObj(writer, count);
+    StreamWriter::WriteObj(writer, uint32_t{2});
+    for (uint32_t local : {70000U, 1U}) {
+        StreamWriter::WriteObj(writer, uint32_t{1});
+        StreamWriter::WriteVector(writer, std::vector<uint32_t>{local});
+        StreamWriter::WriteVector(writer, std::vector<float>{local == 1 ? 0.5F : 1.F});
+        StreamWriter::WriteVector(writer, std::vector<uint32_t>{1});
+    }
+    std::vector<int64_t> labels(count);
+    std::iota(labels.begin(), labels.end(), int64_t{10});
+    StreamWriter::WriteVector(writer, labels);
+    const auto raw = stream.str();
+    auto meta = std::make_shared<Metadata>();
+    JsonType info;
+    info[INDEX_PARAM].SetString(
+        R"({"doc_prune_ratio":0,"use_reorder":false,"window_size":100000})");
+    meta->Set(BASIC_INFO, info);
+    Footer(meta).Write(writer);
+    uint32_t term = 0;
+    float weight = 1.F;
+    SparseVector vector{1, &term, &weight};
+    auto query = Dataset::Make()->NumElements(1)->SparseVectors(&vector)->Owner(false);
+    const auto verify = [&](const IndexPtr& index) {
+        REQUIRE(index->GetNumElements() == count);
+        auto result = index->KnnSearch(query, 2, R"({"sindi":{"n_candidate":2}})").value();
+        REQUIRE(result->GetDim() == 2);
+        REQUIRE(result->GetIds()[0] == 70010);
+        REQUIRE(result->GetIds()[1] == 100011);
+        REQUIRE(result->GetDistances()[0] == 0.F);
+        REQUIRE(result->GetDistances()[1] == 0.5F);
+    };
+    for (const auto* name : {"sindi", "sindi_v2"}) {
+        for (bool footer : {true, false}) {
+            CAPTURE(name, footer);
+            std::string config =
+                R"({"dtype":"sparse","metric_type":"ip","dim":8,"index_param":{"term_id_limit":8,"window_size":50000)";
+            if (std::string(name) == "sindi_v2") {
+                config += R"(,"term_io":{"type":"memory_io"})";
+            }
+            if (!footer) {
+                config += R"(,"legacy_window_size":100000)";
+            }
+            config += "}}";
+            auto index = Factory::CreateIndex(name, config).value();
+            std::istringstream input(footer ? stream.str() : raw);
+            REQUIRE(index->Deserialize(input).has_value());
+            verify(index);
+            auto restored = Factory::CreateIndex(name, config).value();
+            REQUIRE(restored->Deserialize(index->Serialize().value()).has_value());
+            verify(restored);
+        }
+    }
 }

@@ -20,6 +20,18 @@
 namespace fixtures {
 
 struct SINDIParam {
+    bool v2 = false;
+
+    const char*
+    Name() const {
+        return v2 ? "sindi_v2" : "sindi";
+    }
+
+    vsag::IndexType
+    Type() const {
+        return v2 ? vsag::IndexType::SINDI_V2 : vsag::IndexType::SINDI;
+    }
+
     bool use_reorder = true;
     float doc_prune_ratio = 0.0;
     int window_size = 10000;
@@ -59,7 +71,7 @@ public:
                 "deserialize_without_footer": {},
                 "deserialize_without_buffer": {},
                 "use_quantization": {},
-                "remap_term_ids": {}
+                "remap_term_ids": {}{}
             }}
         }})";
         return fmt::format(build_param_template,
@@ -72,7 +84,8 @@ public:
                            param.sparse_value_quant_type == "fp16"
                                ? R"("fp16")"
                                : (param.sparse_value_quant_type == "sq8" ? "true" : "false"),
-                           param.remap_term_ids);
+                           param.remap_term_ids,
+                           param.v2 ? R"(,"term_io":{"type":"memory_io"})" : "");
     }
 
     static std::string

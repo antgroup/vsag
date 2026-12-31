@@ -126,7 +126,7 @@ TEST_CASE("Analysis capability flags and analyzers per index type", "[ut][analyz
             R"({"term_id_limit":64,"window_size":10000,"doc_prune_ratio":0.0,)"
             R"("use_quantization":false,"use_reorder":false})",
             common);
-        check_capability<vsag::SINDIV2, vsag::BasicIndexAnalyzer>(
+        check_capability<vsag::SINDIV2, vsag::SINDIAnalyzer>(
             R"({"term_id_limit":64,"window_size":10000,"doc_prune_ratio":0.0,)"
             R"("use_quantization":false,"use_reorder":false,)"
             R"("term_io":{"type":"memory_io"},"rerank_io":{"type":"block_memory_io"}})",

@@ -101,11 +101,18 @@
           "description": "Compact each window immediately during Build (disables incremental Add).",
           "x-vsag-tier": 3
         },
+        "legacy_window_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "description": "Original window width of a footerless FP32 snapshot with 32-bit local IDs. Omit for snapshots with a footer.",
+          "x-vsag-tier": 3
+        },
         "deserialize_without_footer": {
           "type": "boolean",
           "default": false,
           "deprecated": true,
-          "description": "Skip trailing footer detection when loading pre-footer legacy snapshots.",
+          "description": "Accepted for compatibility. Mutable legacy snapshots without footers are detected automatically.",
           "x-vsag-tier": 3
         },
         "deserialize_without_buffer": {

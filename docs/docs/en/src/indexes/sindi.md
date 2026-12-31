@@ -10,7 +10,7 @@ languages: cpp, python
 SINDI (**S**parse **IN**verted **D**ense **I**ndex) is VSAG's legacy in-memory window-first inverted index for sparse term-weight vectors (`dtype: "sparse"`, `metric_type: "ip"`). Use **[SINDI_V2](sindi_v2.md)** (`"sindi_v2"`) for all new sparse workloads; `"sindi"` is retained for compatibility with existing persisted snapshots.
 
 > [!IMPORTANT]
-> **`[Legacy]`** Use SINDI to load existing `"sindi"` snapshots. For new indexes, see [SINDI_V2 features](sindi_v2.md#main-features).
+> **`[Legacy]`** Use SINDI to load existing `"sindi"` snapshots. For new indexes, see [SINDI_V2 features](sindi_v2.md#main-features). The legacy API uses the V2 search engine. See [migration notes](sindi_v2.md#migrating-from-sindi).
 
 | Capability | Value |
 | --- | --- |
@@ -20,7 +20,7 @@ SINDI (**S**parse **IN**verted **D**ense **I**ndex) is VSAG's legacy in-memory w
 | Supported `metric_type` | `ip` (`distance = 1 - inner_product`) |
 | Posting value formats | `false` (FP32), `"fp16"` (FP16), `true` (SQ8) |
 | Operations | `Build`, `Add` (mutable non-DMQ8 mode), `Remove` (`MARK_REMOVE`), `UpdateId`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `SetImmutable` |
-| Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (incompatible with `"sindi_v2"` files) |
+| Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (legacy snapshots supported) |
 
 ## When to choose
 
@@ -149,7 +149,8 @@ Build keys sit under `index_param`. Top-level `dtype` must be `"sparse"` and `me
 | `remap_term_ids` | bool | `false` | Remap sparse or hashed 32-bit term IDs into dense internal IDs bounded by `term_id_limit`. |
 | `avg_doc_term_length` | int | `100` | Positive average non-zero terms per document hint used only for `EstimateMemory`. |
 | `immutable` | bool | `false` | Compact each completed window during `Build` to lower peak RAM; rejects incremental `Add`. |
-| `deserialize_without_footer` | bool | `false` | Skip trailing footer detection when loading pre-footer legacy snapshots. |
+| `legacy_window_size` | int | unset | Original window width for pre-footer FP32 snapshots. See [migration instructions](sindi_v2.md). |
+| `deserialize_without_footer` | bool | `false` | Accepted for compatibility. Mutable snapshots without footers are detected automatically with the original build parameters. |
 | `deserialize_without_buffer` | bool | `false` | Stream mutable snapshot loads directly from `Reader` instead of staging an in-memory buffer. |
 
 - **Immutable snapshots**: a snapshot saved with `immutable: true` must be loaded into an index created with `immutable: true`. Mutable and immutable runtimes both support `SerializeStreaming` / `Index::Load`, `Serialize` / `Deserialize`, and `CalcDistanceById` (`DatasetPtr` overload; see [Query Modes](../scenarios/query_modes.md#calculate-distance-by-id)).
@@ -251,6 +252,7 @@ Terms whose combined upper bound falls below the heap cutoff only contribute to 
 Candidates and bounds are query-local. Existing indexes need no new fields or rebuild. Because lists are
 ordered by value, refining candidates can still require scanning a whole list of document IDs.
 
+- MaxScore does not count individual partial scores as distance evaluations. A finished scan can therefore report `complete: false` in `GetStatistics()`. Check `is_timeout` for a timeout.
 - Both mutable and immutable SINDI support serial KNN. Keep `window_parallelism = 1` and set search-time `query_prune_ratio`, `term_prune_ratio` and `term_retain_threshold` to zero. Range search and `expected_labels` diagnostics are unsupported.
 - To retain the original BM25 scores, use FP32 with build-time pruning and reranking disabled. Build-time pruning permanently drops postings. FP16 uses rounded values and SQ8 scores stored codes as in the default path. Existing reranking applies to the candidate set when enabled. Timeouts and filter callback limits can cause partial results.
 
@@ -262,8 +264,8 @@ SINDI partitions documents into fixed-size windows (`window_size`) and maintains
 
 ## Constraints and pitfalls
 
-- **Sparse inner-product only**: `"dtype"` must be `"sparse"` and `"metric_type"` must be `"ip"`. Unnormalized weights with `inner_product > 1` produce negative distances (`1 - inner_product < 0`), while `RangeSearch` requires `radius >= 0.0`.
+- **Sparse inner-product only**: `"dtype"` must be `"sparse"` and `"metric_type"` must be `"ip"`. Unnormalized weights with `inner_product > 1` produce negative distances (`1 - inner_product < 0`). `RangeSearch` accepts finite negative radii for these scores.
 - **`dim` vs `term_id_limit`**: for `{0: 0.1, 2: 0.5, 177: 0.8}`, the non-zero length is `3` while `term_id_limit` must be at least `177` without remapping. Enable `remap_term_ids: true` when external term IDs have large gaps.
 - **No `extra_info` support**: creating `"sindi"` with `extra_info_size > 0` fails with `INVALID_ARGUMENT`; use [SINDI_V2](sindi_v2.md) when attaching fixed-width per-vector metadata.
-- **Mutation limits**: `Remove` supports `RemoveMode::MARK_REMOVE` only (`FORCE_REMOVE` returns an error, and tombstoned slots remain allocated until rebuild). Incremental `Add` and `UpdateVector` are rejected when `immutable: true` or `rerank_type: "dmq8"`.
-- **Snapshot format boundaries**: `"sindi"` snapshots cannot be loaded by `"sindi_v2"` (and vice versa), `"immutable"` must match between writer and reader, and snapshots using `"fp16"` values or v2 publish-time metadata cannot be opened by older VSAG binaries that predate those formats.
+- **Mutation limits**: `Remove` supports `RemoveMode::MARK_REMOVE` only (`FORCE_REMOVE` returns an error, and tombstoned slots remain allocated until rebuild). Incremental `Add` requires a mutable non-DMQ8 index. `UpdateVector` checks compatibility without modifying postings and does not support DMQ8.
+- **Snapshot format boundaries**: The `"sindi"` entry point still writes window-first snapshots when there are no deletions. It switches to `"sindi_v2"` layout version 3 to preserve tombstones. Upgrade readers before enabling deletion. Match `"immutable"` between writer and reader. Snapshots using `"fp16"` values or v2 publish-time metadata cannot be opened by older VSAG binaries that predate those formats.

@@ -44,20 +44,18 @@ static constexpr uint32_t DEFAULT_SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD = 1024;
 std::string
 SparseValueQuantizationTypeToString(SparseValueQuantizationType type);
 
-class SINDIParameter : public InnerIndexParameter {
-public:
-    void
-    FromJson(const JsonType& json) override;
+inline constexpr const char* SINDI_RERANK_FLAT_FORMAT_KEY = "sindi_rerank_flat_format";
+inline constexpr int64_t SINDI_RERANK_FLAT_FORMAT_DATACELL = 2;
+inline constexpr int64_t SINDI_RERANK_FLAT_FORMAT_DMQ = 3;
+inline constexpr const char* SINDI_POSTING_LIST_FORMAT_VERSION_KEY =
+    "sindi_posting_list_format_version";
+inline constexpr int64_t SINDI_SORTED_POSTING_LIST_FORMAT_VERSION = 1;
 
-    JsonType
-    ToJson() const override;
+inline constexpr const char* SINDI_LEGACY_WINDOW_SIZE = "legacy_window_size";
 
-    bool
-    CheckCompatibility(const vsag::ParamPtr& other) const override;
-
-    SINDIParameter() = default;
-
-public:
+struct SindiStorageOptions {
+    // Only used for pre-footer FP32 windows with 32-bit local IDs.
+    uint32_t legacy_window_size{0};
     // index
     uint32_t term_id_limit{0};
 
@@ -85,6 +83,21 @@ public:
     bool deserialize_without_footer{false};
     bool deserialize_without_buffer{false};
     uint32_t avg_doc_term_length{100};
+};
+
+class SINDIParameter : public InnerIndexParameter, public SindiStorageOptions {
+public:
+    using SindiStorageOptions::use_reorder;
+    void
+    FromJson(const JsonType& json) override;
+
+    JsonType
+    ToJson() const override;
+
+    bool
+    CheckCompatibility(const vsag::ParamPtr& other) const override;
+
+    SINDIParameter() = default;
 };
 
 class SINDISearchParameter : public Parameter, public IndexSearchParameter {

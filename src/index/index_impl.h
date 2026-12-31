@@ -933,6 +933,7 @@ private:
             case IndexType::PYRAMID:
             case IndexType::BRUTEFORCE:
             case IndexType::SINDI:
+            case IndexType::SINDI_V2:
             case IndexType::SIMQ: {
                 SearchStatistics statistics;
                 result->Statistics(statistics.Dump());

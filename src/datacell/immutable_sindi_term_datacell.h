@@ -70,8 +70,7 @@ public:
     LoadQueryTermBuffers(const Vector<uint32_t>& query_term_ids,
                          Allocator* query_allocator = nullptr) const override {
         (void)query_term_ids;
-        (void)query_allocator;
-        return QueryTermBuffers(allocator_);
+        return QueryTermBuffers(query_allocator != nullptr ? query_allocator : allocator_);
     }
 
     static void

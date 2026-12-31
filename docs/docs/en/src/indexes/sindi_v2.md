@@ -198,7 +198,7 @@ The same two term limits apply at build and query time. Each window keeps the sm
 
 ### Range search and filters (C++)
 
-Use `KnnSearch` with `k > 0` for a ranked list. Use `RangeSearch(query, radius, parameters, limited_size)` for distances up to a nonnegative radius. The default `limited_size = -1` removes the result cap. Both support [ID filters](../advanced/filtered_search.md).
+Use `KnnSearch` with `k > 0` for a ranked list. Use `RangeSearch(query, radius, parameters, limited_size)` for distances up to a finite radius, including a negative one. The default `limited_size = -1` removes the result cap. Both support [ID filters](../advanced/filtered_search.md).
 
 **Host and publication time apply only to KNN.** Supply one value per document before `Build` and keep the same fields on every `Add`. Both persistence formats preserve these fields. Insert these lines before `Build` in the C++ example.
 
@@ -245,7 +245,7 @@ SINDI_V2 splits documents into fixed-size windows and stores each term's nonempt
 
 | Task | C++ API and behavior |
 | --- | --- |
-| Maintain the index | Use `Build` once. Incremental `Add` requires mutable in-memory postings and, for reranking, a writable FP32 or FP16 store. `UpdateId` changes a label. Use an ID filter to hide documents. `Remove` and `UpdateVector` are unsupported. |
+| Maintain the index | Use `Build` once. Incremental `Add` requires mutable in-memory postings and, for reranking, a writable FP32 or FP16 store. `UpdateId` changes a label. `Remove` supports `MARK_REMOVE`. `UpdateVector` checks compatibility without rewriting vectors. |
 | Freeze writes | `SetImmutable()` blocks subsequent writes. It leaves the posting layout unchanged. Choose `immutable: true` when building for parallel KNN. |
 | Score known IDs | `CalcDistanceById` scores one ID. `CalcDistancesById` takes one row of IDs per query. With `calculate_precise_distance: true`, both use the rerank store when available. |
 | Read stored data | `GetRawVectorByIds` reads rerank vectors when available or reconstructs them from postings. Pruning and quantization can affect the values. |
@@ -253,9 +253,30 @@ SINDI_V2 splits documents into fixed-size windows and stores each term's nonempt
 
 ### Migrating from SINDI
 
-- **Rebuild from the original vectors.** Snapshots from [SINDI](sindi.md) are incompatible with SINDI_V2. Change the factory name and search key from `"sindi"` to `"sindi_v2"`. Omit the legacy load options `deserialize_without_footer` and `deserialize_without_buffer`.
-- **Set the KNN candidate budget explicitly.** Omitting `n_candidate` or setting it to zero selects `k` in SINDI and `500 * k` in SINDI_V2. For example, set `n_candidate: 10` when `k = 10` to keep the old default capacity.
-- **Review document updates.** SINDI supports `Remove` with `MARK_REMOVE`. In SINDI_V2, exclude deleted IDs with a filter or rebuild. SINDI's `UpdateVector` only checks containment. SINDI_V2 rejects this call.
+`Factory::CreateIndex("sindi", ...)` and automatically loaded SINDI snapshots run on V2 while preserving the `SINDI` type and legacy statistics. This entry point keeps writing window-first snapshots until there are tombstones. A save with tombstones uses layout version 3 and changes the BinarySet key and streaming index name to `"sindi_v2"`. Older readers cannot open the upgraded snapshot.
+
+Mutable snapshots without footers lack self-describing parameters. Create the index with matching build settings before loading them. Detection is automatic, including when `deserialize_without_footer` is unset. Immutable layouts require their original format metadata. Set `deserialize_without_buffer` to `true` to stream a mutable legacy snapshot without staging it in memory.
+
+Early FP32 snapshots used 32-bit local IDs and a default of 100,000 documents per window. The reader takes the original width from the footer. For a footerless image whose width differs from the current setting, add `"legacy_window_size": 100000` (or its actual width) to `index_param`. Keep `window_size` within the current range, for example 50,000. The importer redistributes postings by global document ID, preserving labels and weights. Recheck recall when using per-window pruning or candidate limits.
+
+1. Keep the original snapshot. Create a `"sindi_v2"` index with the original build settings and add `"term_io": {"type":"memory_io"}` under `index_param`. Keep the default `block_memory_io` rerank storage. Match window size, quantization, remapping and `immutable`.
+2. Call `Deserialize` on that instance for a BinarySet, ReaderSet or input stream. Use `DeserializeStreaming` for streaming snapshots. Calling `Index::Load` directly preserves the original index type.
+3. Legacy snapshots omit logical deletions. Restore deletions from application records and verify live IDs, results and recall before saving the V2 snapshot to a new location. Rebuild from live data if the deleted set is unknown.
+
+Sparse inner-product distances can be negative because the distance is `1 - inner_product`. `RangeSearch` accepts finite negative radii.
+
+The `"sindi"` search key preserves legacy behavior for `n_candidate: 0` (use k) and returns no matches if remapping drops all query terms. The `"sindi_v2"` key takes precedence when both are present. Parallel strategy statistics use `sindi_v2_strategy`.
+
+### Diagnostics
+
+`GetStats()` reports physical, live and deleted rows, windows and posting distributions. Structural counts include retained tombstones. Quality samples cover live rows only. `AnalyzeIndexBySearch` accepts a sparse query batch and reports latency, result count, estimated postings scanned, recall, pruning and quantization errors, and recall before and after reranking. Filtered, threshold and range requests report actual latency and result counts and skip comparisons with unfiltered ground truth.
+
+Add `"analyze": {"base_path":"base.csr","save_groundtruth_path":"gt.bin"}` at the search root to generate ground truth. Supply CSR rows in physical insertion order including deleted rows. Reuse matching queries and live labels with `groundtruth_path`. Without a base file, FP32 reranking provides an exact reference and FP16 or DMQ8 provides an approximate one. See `_analysis.skipped` for unavailable metrics.
+
+When generating ground truth, `doc_prune_recall` compares top-k before and after document pruning. `quantization_recall` measures SQ8 candidate coverage without query pruning. With a supplied ground truth file, the former uses the legacy candidate coverage estimate identified by `doc_prune_recall_reference`. Use an offline sample because generating ground truth scans live documents for each query.
+
+- New snapshots require a V2 reader. Upgrade all readers before enabling removal, as snapshots with deleted rows use layout version 3.
+- `Remove` supports `MARK_REMOVE` only. As in SINDI, `UpdateVector` checks compatibility without changing postings or rerank vectors. DMQ8 reranking does not support this check. Incremental writes require a mutable memory index without DMQ8 reranking.
 
 ## Experimental and advanced parameters (Tier 3)
 

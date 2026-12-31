@@ -58,7 +58,7 @@ main(int argc, char** argv) {
         ->Ids(ids.data())
         ->Owner(false);
 
-    /******************* Create SINDI Index *****************/
+    /******************* Create SINDI_V2 Index *****************/
     /*
      * build_params is the configuration for building a sparse index.
      *
@@ -79,6 +79,7 @@ main(int argc, char** argv) {
         "dim": 128,
         "metric_type": "ip",
         "index_param": {
+            "term_io": {"type": "memory_io"},
             "use_reorder": true,
             "rerank_type": "fp32",
             "term_id_limit": 1000000,
@@ -87,11 +88,11 @@ main(int argc, char** argv) {
         }
     })";
 
-    auto index = vsag::Factory::CreateIndex("sindi", sindi_build_parameters).value();
+    auto index = vsag::Factory::CreateIndex("sindi_v2", sindi_build_parameters).value();
 
-    /******************* Build SINDI Index *****************/
+    /******************* Build SINDI_V2 Index *****************/
     if (auto build_result = index->Build(base); build_result.has_value()) {
-        std::cout << "After Build(), Index SINDI contains: " << index->GetNumElements()
+        std::cout << "After Build(), Index SINDI_V2 contains: " << index->GetNumElements()
                   << std::endl;
     } else if (build_result.error().type == vsag::ErrorType::INTERNAL_ERROR) {
         std::cerr << "Failed to build index: internalError" << std::endl;
@@ -118,7 +119,7 @@ main(int argc, char** argv) {
     auto query = vsag::Dataset::Make();
     query->NumElements(1)->SparseVectors(&query_vector)->Owner(false);
 
-    /******************* KnnSearch For SINDI Index *****************/
+    /******************* KnnSearch For SINDI_V2 Index *****************/
     /*
      * search_params is the configuration for sparse index search.
      *
@@ -130,7 +131,7 @@ main(int argc, char** argv) {
      *     This parameter is ignored if use_reorder is false in the build parameters.
      */
     auto sindi_search_parameters = R"({
-        "sindi": {
+        "sindi_v2": {
             "query_prune_ratio": 0,
             "term_prune_ratio": 0.1,
             "term_retain_threshold": 100000,

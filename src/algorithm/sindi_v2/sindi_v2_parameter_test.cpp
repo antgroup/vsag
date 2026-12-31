@@ -32,6 +32,23 @@ TEST_CASE("SINDIV2 rejects unknown external parameters", "[ut][SINDIV2Parameter]
                         Catch::Matchers::ContainsSubstring("invalid config param: unknown_param"));
 }
 
+TEST_CASE("SINDIV2 preserves MaxScore on the legacy search key only",
+          "[ut][SINDIV2Parameter][MaxScore]") {
+    SINDIV2SearchParameter param;
+    param.FromJson(JsonType::Parse(R"({"sindi":{"algorithm":"maxscore"}})"));
+    REQUIRE(param.use_maxscore);
+    SINDIV2SearchParameter restored;
+    restored.FromJson(param.ToJson());
+    REQUIRE(restored.use_maxscore);
+    param.FromJson(JsonType::Parse(R"({"sindi":{"algorithm":"maxscore"},"sindi_v2":{}})"));
+    REQUIRE_FALSE(param.legacy_search);
+    REQUIRE_FALSE(param.use_maxscore);
+    REQUIRE_FALSE(param.ToJson()["sindi_v2"].Contains("algorithm"));
+    REQUIRE_THROWS(param.FromJson(
+        JsonType::Parse(R"({"sindi":{"algorithm":"maxscore","term_prune_ratio":0.5}})")));
+    REQUIRE_THROWS(param.FromJson(JsonType::Parse(R"({"sindi":{"algorithm":"unknown"}})")));
+}
+
 TEST_CASE("SINDIV2 term prune parameter validation", "[ut][SINDIV2Parameter]") {
     auto parse = [](const std::string& parameters) {
         SINDIV2SearchParameter search_parameter;
