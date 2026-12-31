@@ -2361,14 +2361,16 @@ TEST_CASE("HGraph rejects physical deletion before changing attribute slots",
     check_group(R"(multi_in(group_id, "2", "|"))", ids[2]);
 }
 
-TEST_CASE("HGraph rejects physical removal before moving a duplicate tail",
+TEST_CASE("HGraph rejects physical removal with a duplicate at the tail or inside the graph",
           "[ut][hgraph][duplicate][duplicate_force_remove_regression]") {
     const bool rabitq = GENERATE(false, true);
-    CAPTURE(rabitq);
+    // Row 3 is either the tail or an unwritten gap followed by a unique row.
+    const int64_t count = GENERATE(4, 5);
+    CAPTURE(rabitq, count);
     constexpr int64_t dim = 64;
-    std::vector<int64_t> ids{0, 1, 2, 3, 4};
+    std::vector<int64_t> ids{0, 1, 2, 3, 4, 5};
     std::vector<float> vectors(ids.size() * dim, 0.0F);
-    for (int64_t i = 0; i < 5; ++i) {
+    for (int64_t i = 0; i < 6; ++i) {
         vectors[i * dim + (i == 3 ? 0 : i)] = 1.0F;
     }
     auto config = vsag::JsonType::Parse(R"({
@@ -2377,6 +2379,10 @@ TEST_CASE("HGraph rejects physical removal before moving a duplicate tail",
             "support_force_remove":true, "support_duplicate":true, "deduplicate_storage":false,
             "base_quantization_type":"fp32"}
     })");
+    if (count == 5) {
+        config["index_param"]["graph_io_type"].SetString("memory_io");
+        config["index_param"]["support_remove"].SetBool(true);
+    }
     if (rabitq) {
         auto build = config["index_param"];
         build["base_quantization_type"].SetString("rabitq");
@@ -2385,7 +2391,7 @@ TEST_CASE("HGraph rejects physical removal before moving a duplicate tail",
         build["precise_quantization_type"].SetString("fp32");
     }
     auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
-    REQUIRE(index->Build(make_dataset(ids, vectors, 0, 4, dim)).value().empty());
+    REQUIRE(index->Build(make_dataset(ids, vectors, 0, count, dim)).value().empty());
     auto check_group = [&]() {
         REQUIRE(vsag::HGraphMCITestAccess::GetDuplicateIds(index, 0) ==
                 std::vector<vsag::InnerIdType>{3});
@@ -2395,11 +2401,10 @@ TEST_CASE("HGraph rejects physical removal before moving a duplicate tail",
     check_group();
     constexpr auto force = vsag::RemoveMode::FORCE_REMOVE;
     REQUIRE(index->Remove(-1, force).value() == 0);
-    // Removing a singleton would move the last member of group 0 into slot 1.
     auto removed = index->Remove(ids[1], force);
     REQUIRE_FALSE(removed.has_value());
     REQUIRE(removed.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
-    REQUIRE(index->GetNumElements() == 4);
+    REQUIRE(index->GetNumElements() == count);
     REQUIRE(index->CheckIdExist(ids[1]));
     check_group();
 
@@ -2411,11 +2416,11 @@ TEST_CASE("HGraph rejects physical removal before moving a duplicate tail",
     REQUIRE_FALSE(batch.has_value());
     REQUIRE(batch.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
     REQUIRE(index->Remove(ids[1], vsag::RemoveMode::MARK_REMOVE).value() == 1);
-    REQUIRE(index->Add(make_dataset(ids, vectors, 4, 1, dim)).value().empty());
-    REQUIRE(index->GetNumElements() == 4);
+    REQUIRE(index->Add(make_dataset(ids, vectors, count, 1, dim)).value().empty());
+    REQUIRE(index->GetNumElements() == count);
     REQUIRE(index->GetNumberRemoved() == 1);
     check_group();
-    REQUIRE(vsag::HGraphMCITestAccess::GetDuplicateIds(index, 4).empty());
+    REQUIRE(vsag::HGraphMCITestAccess::GetDuplicateIds(index, count).empty());
 }
 
 TEST_CASE("HGraph FP32 MCI deletion repairs use the complete Add candidate pipeline",

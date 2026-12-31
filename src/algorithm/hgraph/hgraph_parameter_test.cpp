@@ -19,6 +19,7 @@
 
 #include <cmath>
 
+#include "datacell/sparse_graph_datacell_parameter.h"
 #include "hgraph.h"
 #include "index_common_param.h"
 #include "inner_string_params.h"
@@ -888,6 +889,31 @@ TEST_CASE("HGraphSearchParameters parses skip_ratio and skip_strategy",
         REQUIRE_THROWS(vsag::HGraphSearchParameters::FromJson(
             R"({"hgraph": {"ef_search": 32, "skip_strategy": 123}})"));
     }
+}
+
+TEST_CASE("HGraph preserves reverse edge settings for unsupported physical removal",
+          "[ut][HGraphParameter][legacy_reverse_edges]") {
+    const bool duplicates = GENERATE(false, true);
+    const bool attributes = GENERATE(false, true);
+    const bool reverse = GENERATE(false, true);
+    CAPTURE(duplicates, attributes, reverse);
+    auto param = vsag::JsonType::Parse(R"({
+        "graph_type":"nsw", "graph_storage_type":"flat", "graph_io_type":"memory_io",
+        "support_remove":true, "support_force_remove":true, "deduplicate_storage":false,
+        "use_mci":false, "base_quantization_type":"fp32"
+    })");
+    param["support_duplicate"].SetBool(duplicates);
+    param["use_attribute_filter"].SetBool(attributes);
+    param["use_reverse_edges"].SetBool(reverse);
+    vsag::IndexCommonParam common;
+    common.dim_ = 64;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    auto mapped = std::dynamic_pointer_cast<vsag::HGraphParameter>(
+        vsag::HGraph::CheckAndMappingExternalParam(param, common));
+    REQUIRE(mapped != nullptr);
+    const bool expected = reverse or (not duplicates and not attributes);
+    CHECK(mapped->bottom_graph_param->use_reverse_edges_ == expected);
+    CHECK(mapped->hierarchical_graph_param->use_reverse_edges_ == expected);
 }
 
 TEST_CASE("HGraph maps support_force_remove to inner parameter", "[ut][HGraphParameter]") {

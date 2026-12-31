@@ -327,9 +327,10 @@ HGraphParameter::FromJson(const JsonType& json) {
         CHECK_ARGUMENT(graph_storage_type == GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT,
                        "MCI force remove requires a flat graph");
     }
-    // Legacy non-MCI snapshots can request force removal on a compressed graph.
-    // Preserve their parameters on reload. Only flat graphs can maintain reverse edges.
-    if (this->support_force_remove and
+    // Preserve the configured reverse edges when physical removal is unsupported.
+    // Legacy duplicate groups can have unwritten rows below the graph count.
+    if (this->support_force_remove and not this->support_duplicate and
+        not this->use_attribute_filter and
         graph_storage_type == GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT) {
         if (not bottom_graph_param->use_reverse_edges_ or
             not hierarchical_graph_param->use_reverse_edges_) {
