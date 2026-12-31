@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -108,6 +109,19 @@ func metricAndExtra(fields map[string]json.RawMessage) (string, int, error) {
 	return metric, extra, nil
 }
 
+func validateDimension(dim int, metric string) error {
+	// FlattenInterface stores row bytes in uint32. This bound also fits
+	// FP32Quantizer's signed int dimension, without multiplying user input.
+	limit := math.MaxUint32 / 4
+	if metric == "cosine" {
+		limit-- // Reserve one float32 for the optional stored norm.
+	}
+	if dim <= 0 || dim > limit {
+		return fmt.Errorf("%w: dim must be between 1 and %d for %s", ErrInvalid, limit, metric)
+	}
+	return nil
+}
+
 // New creates an in-memory dense float32 hgraph, ivf or brute_force index.
 func New(name, config string) (*Index, error) {
 	if name == "" || strings.ContainsRune(name, 0) {
@@ -125,7 +139,7 @@ func New(name, config string) (*Index, error) {
 	var dim int
 	var dtype string
 	if json.Unmarshal([]byte(config), &fields) != nil ||
-		json.Unmarshal(fields["dim"], &dim) != nil || dim <= 0 ||
+		json.Unmarshal(fields["dim"], &dim) != nil ||
 		json.Unmarshal(fields["dtype"], &dtype) != nil || dtype != "float32" {
 		return nil, fmt.Errorf("%w: expected positive dim and float32 dtype", ErrInvalid)
 	}
@@ -133,8 +147,11 @@ func New(name, config string) (*Index, error) {
 	if raw, ok := fields["repr"]; ok && (json.Unmarshal(raw, &repr) != nil || repr != "dense") {
 		return nil, fmt.Errorf("%w: expected dense repr", ErrUnsupported)
 	}
-	_, extra, err := metricAndExtra(fields)
+	metric, extra, err := metricAndExtra(fields)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateDimension(dim, metric); err != nil {
 		return nil, err
 	}
 	// Construction may resize backing files, and Save cannot safely detect

@@ -606,6 +606,29 @@ func TestResultLimit(t *testing.T) {
 	}
 }
 
+func TestDimensionLimits(t *testing.T) {
+	// Check accepted boundaries without allocating a multi-gigabyte row.
+	for metric, limit := range map[string]int{"l2": 1073741823, "ip": 1073741823, "cosine": 1073741822} {
+		for _, d := range []int{1, limit} {
+			if err := validateDimension(d, metric); err != nil {
+				t.Fatalf("%s dim %d: %v", metric, d, err)
+			}
+		}
+		for _, d := range []int{-1, 0, limit + 1, 1073741825, math.MaxInt} {
+			if err := validateDimension(d, metric); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("%s dim %d: expected ErrInvalid, got %v", metric, d, err)
+			}
+			config := fmt.Sprintf(`{"dtype":"float32","metric_type":%q,"dim":%d}`, metric, d)
+			if idx, err := New("brute_force", config); idx != nil || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("New(%s): expected ErrInvalid, got %v", config, err)
+			}
+			if idx, err := Load("brute_force", config, "unused"); idx != nil || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Load(%s): expected ErrInvalid, got %v", config, err)
+			}
+		}
+	}
+}
+
 func TestInvalidInputs(t *testing.T) {
 	for _, cfg := range []string{"!", `{"dim":0,"dtype":"float32"}`, `{"dim":1,"dtype":"int8"}`, `{"dim":1,"dtype":"float32","metric_type":"invalid"}`} {
 		if i, err := New("brute_force", cfg); err == nil {

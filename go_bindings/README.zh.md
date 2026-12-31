@@ -29,6 +29,7 @@ Linux amd64 工作流使用 Go 1.26.x 完成全套检查，并用 Go 1.22.12 复
 
 KNN 和 BatchKNN 每次调用默认最多为 Go 结果缓冲区分配 64 MiB。amd64 下按行数 ×（64 + 12 × k）字节估算，包含结果行、计数、编号和距离。超限会在分配结果前返回错误，用 `errors.Is(err, vsag.ErrResultTooLarge)` 判断。可减小 k、拆分批次，或调用 `index.SetResultLimit(16 << 20)` 将上限设为 16 MiB。上限必须为正，同一索引的副本共享设置。Load 创建的索引恢复默认上限。该限制不涵盖输入、过滤器、分配器开销、并发请求和原生库内存。
 
+- 原生 FP32 单行字节数必须能用 32 位无符号整数表示。Go 接口将 L2/IP 的 `dim` 上限设为 1,073,741,823，余弦距离为可选的向量范数预留一个浮点数，上限为 1,073,741,822。实际容量取决于后端和可用内存。
 - New 和 Load 只支持 `hgraph`、`ivf` 和 `brute_force`。可省略 `repr` 或设为 `dense`。dim 必须为正，dtype 为 float32。向量按行连续排列，每行对应一个 int64 ID。Build 和 Add 需要同时检查错误及后端拒绝的 ID。
 - New 和 Load 的配置都必须包含小写的 `metric_type`，即使快照尾部未记录距离算法也一样。`extra_info_size` 默认为 0。若大于 0，每行都需要附加数据，当前 Build 和 Add 无法提供，因此会在调用底层库前返回 `ErrUnsupported`。仍可加载和查询兼容的快照。
 - KNN 接收一行向量。BatchKNN 一次跨语言调用处理多行，原生端依次查询。nil 表示不过滤，可指定非空 ID 允许名单、拒绝名单或闭区间。IVF 路由的 Count 可能大于 k，切片仅包含前 k 个结果。
