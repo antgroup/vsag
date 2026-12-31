@@ -435,6 +435,18 @@ public:
         this->Prefetch(id);
     }
 
+    /// Synchronous durability boundary for disk-backed code stores whose
+    /// writes defer their flush (async_io). Flushes the pending buffered
+    /// writes now and latches hard failures, so callers can observe the
+    /// writeback error BEFORE publishing a rebuilt store (Tune), before
+    /// destructive removal steps (force removal), or before merging source
+    /// state into a destination (IVF merge). Defaulted to a no-op: in-memory
+    /// stores have no deferred state. Implementations that own multiple IO
+    /// objects must forward to all of them.
+    virtual void
+    Flush() {
+    }
+
     virtual void
     DiscardFilterCodes() {
     }
@@ -536,6 +548,13 @@ public:
     [[nodiscard]] virtual InnerIdType
     TotalCount() const {
         return this->total_count_.load(std::memory_order_acquire);
+    }
+
+    // Restore the logical high-water mark after a failed append. The caller must
+    // exclude readers and other writers; stale physical bytes stay unreachable.
+    void
+    RestoreTotalCount(InnerIdType total_count) noexcept {
+        this->total_count_.store(total_count, std::memory_order_release);
     }
 
     virtual void

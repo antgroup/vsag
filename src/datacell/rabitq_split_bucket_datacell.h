@@ -65,6 +65,21 @@ public:
     }
 
     void
+    Flush() override {
+        // Split buckets keep every disk-backed state inside the inner split
+        // datacell (x-bit layout + supplement layout; there is no separate
+        // precise_bucket_/reorder_codes_ to cover). RaBitQSplitDataCell::Flush
+        // commits both layouts, so forwarding through the codes_ member is
+        // the complete commit boundary for merge_one_unit-style preflights.
+        // No-op when both layouts are in memory. codes_insert_mutex_ is NOT
+        // taken: flush only drains already-acknowledged deferred writes; it
+        // must not serialize with concurrent Add publication paths.
+        if (this->codes_ != nullptr) {
+            this->codes_->Flush();
+        }
+    }
+
+    void
     QueryWithCandidateFilterInnerProductBySource(float* result_dists,
                                                  const float* hint_dists,
                                                  const float* filter_inner_products,
@@ -146,6 +161,9 @@ public:
 
     void
     ExportModel(const BucketInterfacePtr& other) const override;
+
+    std::function<void()>
+    PrepareMergeRollback() override;
 
     void
     MergeOther(const BucketInterfacePtr& other, InnerIdType bias) override;

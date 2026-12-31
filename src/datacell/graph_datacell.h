@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -79,6 +80,15 @@ public:
     virtual void
     InitIO(const IOParamPtr& io_param) override {
         this->layout_.InitIO(io_param);
+    }
+
+    void
+    Flush() override {
+        // Drains the layout's deferred writes (no-op for in-memory IOs,
+        // see ByteIO::Flush / FixedLayout::Flush). Used by the HGraph merge
+        // preflight to commit source graph edges before any destination
+        // mutation.
+        this->layout_.Flush();
     }
 
     /****
@@ -158,6 +168,108 @@ public:
     void
     MergeOther(GraphInterfacePtr other, uint64_t bias) override;
 
+    std::function<void()>
+    PrepareMergeRollback(const GraphInterfacePtr& source, InnerIdType bias) override {
+        return prepare_range_rollback(bias, source->TotalCount());
+    }
+
+    std::function<void()>
+    PrepareRewriteRollback(InnerIdType end) override {
+        CHECK_ARGUMENT(TotalCount() <= end, "graph rewrite cannot shrink the old range");
+        // Include the entire new range so even an interrupted write that updated
+        // reverse edges before its row count leaves no incoming edges on new IDs.
+        // Budget RAM through commit even for disk-backed graphs: old_count *
+        // code_line_size_ bytes, plus end version bytes if deletion is enabled.
+        // Reverse tracking adds one vector per old row and one ID per incoming
+        // edge (plus capacity/allocator overhead). No outgoing copy at bias zero.
+        return prepare_range_rollback(0, end);
+    }
+
+private:
+    std::function<void()>
+    prepare_range_rollback(InnerIdType bias, InnerIdType count) {
+        const auto old_count = this->TotalCount();
+        CHECK_ARGUMENT(static_cast<uint64_t>(bias) + count <= max_capacity_,
+                       "merged graph exceeds destination capacity");
+        // Force removal can leave physical rows above the logical append point.
+        // Save only that overlap, not the entire destination graph.
+        const auto overlap = old_count > bias ? std::min(old_count - bias, count) : 0;
+        std::vector<uint8_t> rows(static_cast<uint64_t>(overlap) * code_line_size_);
+        // The last row need not have allocated padding up to the maximum degree.
+        for (InnerIdType i = 0; i < overlap; ++i) {
+            auto* row = rows.data() + static_cast<uint64_t>(i) * code_line_size_;
+            uint32_t degree = 0;
+            if (!layout_.ReadAt(bias + i, COUNT_OFFSET, sizeof(degree), row)) {
+                throw VsagException(ErrorType::READ_ERROR, "cannot snapshot graph degree");
+            }
+            std::memcpy(&degree, row, sizeof(degree));
+            if (is_support_delete_) {
+                degree &= remove_flag_mask_;
+            }
+            if (degree > maximum_degree_ ||
+                (degree != 0 && !layout_.ReadAt(bias + i,
+                                                NEIGHBORS_OFFSET,
+                                                static_cast<uint64_t>(degree) * sizeof(InnerIdType),
+                                                row + NEIGHBORS_OFFSET))) {
+                throw VsagException(ErrorType::READ_ERROR, "cannot snapshot graph neighbors");
+            }
+        }
+        std::vector<uint8_t> versions;
+        if (is_support_delete_) {
+            versions.assign(node_versions_.begin() + bias, node_versions_.begin() + bias + count);
+        }
+        // A copied edge always stays within the appended range. Only rows
+        // overlapping the previous high-water mark can have old incoming edges.
+        std::vector<Vector<InnerIdType>> incoming;
+        std::vector<Vector<InnerIdType>> outgoing;
+        if (reverse_edges_) {
+            for (InnerIdType i = 0; i < overlap; ++i) {
+                if (bias != 0) {
+                    outgoing.emplace_back(allocator_);
+                    GetNeighbors(bias + i, outgoing.back());
+                }
+                incoming.emplace_back(allocator_);
+                reverse_edges_->GetIncomingNeighbors(bias + i, incoming.back());
+            }
+        }
+        return [this,
+                old_count,
+                bias,
+                count,
+                overlap,
+                rows = std::move(rows),
+                outgoing = std::move(outgoing),
+                incoming = std::move(incoming),
+                versions = std::move(versions)] {
+            this->SetTotalCount(old_count);
+            if (is_support_delete_) {
+                std::copy(versions.begin(), versions.end(), node_versions_.begin() + bias);
+            }
+            if (reverse_edges_) {
+                for (InnerIdType i = 0; i < count; ++i) {
+                    reverse_edges_->ClearIncomingNeighbors(bias + i);
+                    if (i < overlap) {
+                        if (bias != 0) {
+                            for (auto to : outgoing[i]) {
+                                if (to < bias) {
+                                    reverse_edges_->AddReverseEdge(bias + i, to);
+                                }
+                            }
+                        }
+                        for (auto from : incoming[i]) {
+                            reverse_edges_->AddReverseEdge(from, bias + i);
+                        }
+                    }
+                }
+            }
+            if (overlap != 0) {
+                layout_.WriteRange(bias, rows.data(), overlap);
+                layout_.Flush();
+            }
+        };
+    }
+
+public:
     uint64_t
     GetMemoryUsage() const override {
         uint64_t memory = sizeof(GraphDataCell) + node_versions_.size() * sizeof(uint8_t);
@@ -546,6 +658,17 @@ GraphDataCell<IOTmpl>::Move(InnerIdType from, InnerIdType to) {
     Vector<InnerIdType> from_neighbors(allocator_);
     this->GetNeighbors(from, from_neighbors);
     this->InsertNeighborsById(to, from_neighbors);
+
+    // Commit the replacement adjacency before destroying its source: with
+    // graph_io_type=async_io the InsertNeighborsById(to, ...) above is a
+    // deferred write, and clearing the tail row below would truncate the
+    // only committed copy if a later flush reported an unobserved EIO -
+    // shrink_to_fit (invoked by move_id right after this) can even
+    // truncate the physical row, making the replacement unrecoverable.
+    // Draining here preserves the eager write-everything-then-clear
+    // ordering: a hard writeback failure leaves 'from' intact instead of
+    // a half-moved node. No-op for in-memory graph IOs.
+    this->Flush();
 
     from_neighbors.clear();
     this->InsertNeighborsById(from, from_neighbors);

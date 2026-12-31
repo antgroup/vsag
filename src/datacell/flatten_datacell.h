@@ -172,6 +172,16 @@ public:
         this->max_capacity_ = capacity;
     }
 
+    void
+    Flush() override {
+        // Synchronous commit boundary for callers that must not publish or
+        // destroy data on top of deferred disk writes (Tune swap-in, force
+        // removal, merge): flush the buffered writes of the backing store
+        // now and latch hard failures. No-op for in-memory layouts; see
+        // FixedLayout::Flush / ByteIO::Flush.
+        this->layout_->Flush();
+    }
+
     [[nodiscard]] std::string
     GetQuantizerName() override;
 
@@ -653,6 +663,10 @@ FlattenDataCell<QuantTmpl, LayoutTmpl>::MergeOther(const FlattenInterfacePtr& ot
     }
     constexpr uint64_t BUFFER_SIZE = 1024 * 1024 * 10;
     uint64_t total_count = ptr->total_count_.load(std::memory_order_acquire);
+    // Do not publish the appended range until its physical bytes are
+    // committed: Layout::WriteRange can defer an async pwrite and its
+    // ENOSPC/EIO until the read-triggered Flush. Preserve the existing
+    // append/reserve semantics used by IVF bucket biases.
     uint64_t read_count = 0;
     while (read_count < total_count) {
         uint64_t count = std::min(BUFFER_SIZE / this->code_size_, total_count - read_count);
@@ -664,6 +678,7 @@ FlattenDataCell<QuantTmpl, LayoutTmpl>::MergeOther(const FlattenInterfacePtr& ot
         this->layout_->WriteRange(bias + read_count, lease.Data(), count);
         read_count += count;
     }
+    layout_->Flush();
     this->total_count_.fetch_add(total_count, std::memory_order_release);
 }
 

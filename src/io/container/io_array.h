@@ -147,6 +147,22 @@ public:
         }
     }
 
+    /**
+     * @brief Flushes the pending buffered writes of every IO object.
+     *
+     * Synchronous durability boundary for array-backed stores (IVF buckets):
+     * deferred writeback failures latch here instead of surfacing during a
+     * later read. In-memory IOs no-op inside ByteIO::Flush.
+     */
+    void
+    Flush() {
+        for (auto& io : datas_) {
+            if (io != nullptr) {
+                io->Flush();
+            }
+        }
+    }
+
 private:
     /// Allocator for memory management.
     Allocator* const allocator_{nullptr};

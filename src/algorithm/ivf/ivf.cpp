@@ -47,6 +47,7 @@
 #include "rabitq_split_bucket_searcher.h"
 #include "storage/stream_writer.h"
 #include "utils/float_utils.h"
+#include "utils/merge_rollback.h"
 #include "utils/util_functions.h"
 #include "vsag_exception.h"
 
@@ -526,19 +527,102 @@ IVF::GetNumElements() const {
     return this->total_elements_ - this->delete_count_;
 }
 
+namespace {
+// Package is not idempotent. Restore each successfully unpacked store exactly
+// once, even if the other store fails, preserving the original I/O error.
+template <typename Operation>
+void
+with_unpacked_buckets(const BucketInterfacePtr& basic,
+                      const BucketInterfacePtr& precise,
+                      Operation operation) {
+    bool basic_unpacked = false;
+    bool precise_unpacked = false;
+    std::exception_ptr error;
+    try {
+        // PQFastScan rolls a throwing Unpack back from packed bytes internally.
+        // Never Package a mixed or already restored layout a second time.
+        basic->Unpack();
+        basic_unpacked = true;
+        if (precise != nullptr) {
+            precise->Unpack();
+            precise_unpacked = true;
+        }
+        operation();
+    } catch (...) {
+        error = std::current_exception();
+    }
+    const auto restore = [&](const BucketInterfacePtr& bucket) {
+        try {
+            bucket->Package();
+            // Repacking rewrites the source too. Surface deferred errors before
+            // returning to the label publication callback.
+            bucket->Flush();
+        } catch (...) {
+            if (not error) {
+                error = std::current_exception();
+            }
+        }
+    };
+    if (basic_unpacked) {
+        restore(basic);
+    }
+    if (precise_unpacked) {
+        restore(precise);
+    }
+    if (error) {
+        std::rethrow_exception(error);
+    }
+}
+}  // namespace
+
 void
 IVF::Merge(const std::vector<MergeUnit>& merge_units) {
-    this->bucket_->Unpack();
+    // Reject outstanding deferred errors on every shard before mutating any store.
+    this->bucket_->Flush();
     if (precise_bucket_ != nullptr) {
-        this->precise_bucket_->Unpack();
+        this->precise_bucket_->Flush();
+    }
+    if (reorder_codes_ != nullptr) {
+        this->reorder_codes_->Flush();
     }
     for (const auto& unit : merge_units) {
-        this->merge_one_unit(unit);
+        this->preflight_merge_source(unit);
     }
-    this->fill_location_map();
-    this->bucket_->Package();
-    if (precise_bucket_ != nullptr) {
-        this->precise_bucket_->Package();
+    if (merge_units.empty()) {
+        return;
+    }
+    with_unpacked_buckets(bucket_, precise_bucket_, [&] {
+        const auto original_count = total_elements_;
+        try {
+            for (const auto& unit : merge_units) {
+                this->merge_one_unit(unit);
+            }
+        } catch (...) {
+            // Earlier units are already visible. Finish their lookup table even
+            // if a later source failed after the whole-operation preflight.
+            if (total_elements_ != original_count) {
+                TryMergeRollback("IVF locations", [&] { this->fill_location_map(); });
+            }
+            throw;
+        }
+        this->fill_location_map();
+    });
+    if (this->reorder_codes_ != nullptr) {
+        this->reorder_codes_->Flush();
+    }
+}
+
+void
+IVF::preflight_merge_source(const MergeUnit& unit) {
+    check_merge_illegal(unit);
+    const auto other_index = std::dynamic_pointer_cast<IVF>(
+        std::dynamic_pointer_cast<IndexImpl<IVF>>(unit.index)->GetInnerIndex());
+    other_index->bucket_->Flush();
+    if (other_index->precise_bucket_ != nullptr) {
+        other_index->precise_bucket_->Flush();
+    }
+    if (other_index->reorder_codes_ != nullptr) {
+        other_index->reorder_codes_->Flush();
     }
 }
 
@@ -567,23 +651,47 @@ IVF::ExportModel(const IndexCommonParam& param) const {
 
 void
 IVF::merge_one_unit(const MergeUnit& unit) {
-    check_merge_illegal(unit);
     const auto other_index = std::dynamic_pointer_cast<IVF>(
         std::dynamic_pointer_cast<IndexImpl<IVF>>(unit.index)->GetInnerIndex());
     auto bucket_bias = static_cast<InnerIdType>(this->total_elements_ * this->buckets_per_data_);
-    this->label_table_->MergeOther(other_index->label_table_, unit.id_map_func);
-    other_index->bucket_->Unpack();
-    this->bucket_->MergeOther(other_index->bucket_, bucket_bias);
-    other_index->bucket_->Package();
-
-    if (precise_bucket_ != nullptr) {
-        other_index->precise_bucket_->Unpack();
-        this->precise_bucket_->MergeOther(other_index->precise_bucket_, bucket_bias);
-        other_index->precise_bucket_->Package();
-    } else if (reorder_codes_ != nullptr) {
-        this->reorder_codes_->MergeOther(other_index->reorder_codes_, this->total_elements_);
+    const auto copy_rows = [&] {
+        with_unpacked_buckets(other_index->bucket_, other_index->precise_bucket_, [&] {
+            // PQFastScan Unpack rewrites the source after preflight. Drain both
+            // layouts before MergeOther starts appending buckets one at a time.
+            other_index->bucket_->Flush();
+            if (precise_bucket_ != nullptr) {
+                other_index->precise_bucket_->Flush();
+            }
+            bucket_->MergeOther(other_index->bucket_, bucket_bias);
+            if (precise_bucket_ != nullptr) {
+                precise_bucket_->MergeOther(other_index->precise_bucket_, bucket_bias);
+            } else if (reorder_codes_ != nullptr) {
+                reorder_codes_->MergeOther(other_index->reorder_codes_, total_elements_);
+                // Commit before source repacking can throw and before publishing labels.
+                reorder_codes_->Flush();
+            }
+        });
+        bucket_->Flush();
+        if (precise_bucket_) {
+            precise_bucket_->Flush();
+        }
+    };
+    auto undo_basic = bucket_->PrepareMergeRollback();
+    auto undo_precise = precise_bucket_ ? precise_bucket_->PrepareMergeRollback() : nullptr;
+    const auto old_reorder_count = reorder_codes_ ? reorder_codes_->TotalCount() : 0;
+    try {
+        label_table_->MergeOther(other_index->label_table_, unit.id_map_func, copy_rows);
+    } catch (...) {
+        TryMergeRollback("IVF basic buckets", undo_basic);
+        if (undo_precise) {
+            TryMergeRollback("IVF precise buckets", undo_precise);
+        }
+        if (reorder_codes_) {
+            reorder_codes_->RestoreTotalCount(old_reorder_count);
+        }
+        throw;
     }
-    this->total_elements_ += other_index->total_elements_;
+    total_elements_ += other_index->total_elements_;
 }
 
 void

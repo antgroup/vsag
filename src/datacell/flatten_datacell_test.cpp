@@ -295,6 +295,50 @@ TestFlattenDataCell(FlattenDataCellParamPtr& param,
     test.TestSerializeAndDeserialize(common_param.dim_, other, error);
 }
 
+namespace {
+class MergeCommitLayout : public FixedLayout<MemoryIO> {
+public:
+    using FixedLayout<MemoryIO>::FixedLayout;
+    bool fail_flush{false};
+    uint64_t flushes{0};
+    void
+    Flush() {
+        ++flushes;
+        if (fail_flush) {
+            throw std::runtime_error("injected MergeOther commit failure");
+        }
+        FixedLayout<MemoryIO>::Flush();
+    }
+};
+}  // namespace
+
+TEST_CASE("Flatten merge commits physical rows before publishing their count",
+          "[ut][FlattenDataCell][merge]") {
+    // The concrete LayoutTmpl is the existing Flush seam. Fail only its
+    // commit and drive the unmodified production FlattenDataCell::MergeOther.
+    using Quantizer = FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>;
+    using Cell = FlattenDataCell<Quantizer, MergeCommitLayout>;
+    auto quantizer_param = std::make_shared<FP32QuantizerParameter>();
+    auto io = std::make_shared<MemoryIOParameter>();
+    auto common = IndexCommonParam();
+    common.dim_ = 4;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto source = std::make_shared<Cell>(quantizer_param, io, common);
+    auto target = std::make_shared<Cell>(quantizer_param, io, common);
+    const std::vector<float> vector{1, 2, 3, 4};
+    source->Train(vector.data(), 1);
+    source->InsertVector(vector.data(), 0);
+    target->Train(vector.data(), 1);
+    target->layout_->fail_flush = true;
+    REQUIRE_THROWS_AS(target->MergeOther(source, 0), std::runtime_error);
+    REQUIRE(target->TotalCount() == 0);
+    target->layout_->fail_flush = false;
+    target->MergeOther(source, 0);
+    REQUIRE(target->TotalCount() == 1);
+    REQUIRE(target->layout_->flushes == 2);
+}
+
 TEST_CASE("FlattenDataCell Basic Test", "[ut][FlattenDataCell] ") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     auto dim = GENERATE(32, 64, 512);

@@ -20,6 +20,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 
 #include "impl/allocator/safe_allocator.h"
 #include "io/memory_io/memory_io_parameter.h"
@@ -35,6 +36,10 @@ class FaultingSupplement final : public FusedSupplementStorage {
 public:
     static constexpr uint64_t STRIDE = 620;
     bool fail_write{false};
+    bool fail_flush{false};
+    uint64_t flushes{0};
+    uint64_t writes{0};
+    std::unordered_map<InnerIdType, uint64_t> writes_per_id{};
     mutable uint64_t reads{0};
     std::vector<uint8_t> bytes;
 
@@ -44,6 +49,8 @@ public:
     }
     void
     WriteSupplement(InnerIdType id, const uint8_t* code) override {
+        ++writes;
+        ++writes_per_id[id];
         auto* row = bytes.data() + id * STRIDE;
         if (fail_write) {
             std::memcpy(row, code, STRIDE / 2);
@@ -75,8 +82,49 @@ public:
     SupplementInMemory() const override {
         return false;
     }
+    void
+    FlushSupplement() override {
+        ++flushes;
+        if (fail_flush) {
+            // Simulates the deferred fdatasync failing at the commit
+            // boundary (EIO/ENOSPC after a successful buffered pwrite).
+            throw std::runtime_error("injected commit failure");
+        }
+    }
 };
 }  // namespace
+
+TEST_CASE("Fused publish preserves canonical filter bits in the packed physical layout",
+          "[ut][external_supplement][HGraphRaBitQFusedDataCell][lane_packing]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 960;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->max_degree_ = 4;
+    param->init_max_capacity_ = 2;
+    auto cold = std::make_shared<FaultingSupplement>();
+    const bool packed = GENERATE(false, true);
+    HGraphRaBitQFusedDataCell graph(param, 376, cold->STRIDE, common, cold, packed);
+    std::vector<uint8_t> canonical(376);
+    for (size_t i = 0; i < canonical.size(); ++i) {
+        canonical[i] = static_cast<uint8_t>((i * 73U + 19U) & 255U);
+    }
+    auto expected = canonical;
+    if (graph.UsesLanePacking()) {
+        PackRaBitQLane(canonical.data(), expected.data(), common.dim_);
+        const auto bytes = common.dim_ / 8 * 3;
+        std::memcpy(expected.data() + bytes, canonical.data() + bytes, canonical.size() - bytes);
+    }
+    graph.SetNodeCodes(0, 42, 1, canonical.data(), canonical.data());
+    graph.PublishCodes(0, 2, canonical.data());
+    RaBitQFusedCodeView view;
+    REQUIRE(graph.GetFusedCodeView(0, view));
+    REQUIRE(view.cluster_id == 2);
+    REQUIRE(std::memcmp(view.one_bit_code, canonical.data(), canonical.size()) == 0);
+    REQUIRE(std::memcmp(graph.GetOneBitCode(graph.GetNodeRecord(0)),
+                        expected.data(),
+                        expected.size()) == 0);
+}
 
 TEST_CASE("External fused records keep published bytes across a partial supplement write",
           "[ut][external_supplement][HGraphRaBitQFusedDataCell]") {
@@ -115,6 +163,61 @@ TEST_CASE("External fused records keep published bytes across a partial suppleme
     auto updated = graph.GetFullCodeView(1);
     REQUIRE(updated.cluster_id == 4);
     REQUIRE(std::memcmp(updated.supplement_code, next.data(), next.size()) == 0);
+}
+
+TEST_CASE("External fused records stay fully old when the commit boundary fails",
+          "[ut][external_supplement][HGraphRaBitQFusedDataCell]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 960;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->max_degree_ = 64;
+    param->init_max_capacity_ = 4;
+    auto cold = std::make_shared<FaultingSupplement>();
+    HGraphRaBitQFusedDataCell graph(param, 376, cold->STRIDE, common, cold);
+    std::vector<uint8_t> filter(376, 5), old(cold->STRIDE, 1), next(cold->STRIDE, 2);
+
+    graph.SetNodeCodes(1, 42, 3, filter.data(), old.data());
+
+    // The flush at the commit boundary fails AFTER the buffered supplement
+    // pwrite succeeded (deferred EIO/ENOSPC). The node must still present
+    // the fully OLD record: label, cluster and one-bit must not have been
+    // rewritten before the commit, and the backup must keep serving the
+    // old supplement bytes - no mixed-vector combination may leak into
+    // search results or a serialized snapshot.
+    cold->fail_flush = true;
+    REQUIRE_THROWS(graph.SetNodeCodes(1, 43, 4, filter.data(), next.data(), true));
+    REQUIRE(graph.GetLabel(graph.GetNodeRecord(1)) == 42);
+    auto view = graph.GetFullCodeView(1);
+    REQUIRE(view.cluster_id == 3);
+    REQUIRE(std::memcmp(view.supplement_code, old.data(), old.size()) == 0);
+
+    // A snapshot taken after the failed commit must also serialize the
+    // fully old record.
+    auto other = std::make_shared<FaultingSupplement>();
+    HGraphRaBitQFusedDataCell restored(param, 376, other->STRIDE, common, other);
+    test_serializion(graph, restored);
+    auto recovered = restored.GetFullCodeView(1);
+    REQUIRE(recovered.cluster_id == 3);
+    REQUIRE(std::memcmp(recovered.supplement_code, old.data(), old.size()) == 0);
+
+    // Recovery path: after the backend is healthy again the same update
+    // succeeds and publishes the new record atomically-ish (fields update
+    // only after a successful commit).
+    cold->fail_flush = false;
+    graph.SetNodeCodes(1, 43, 4, filter.data(), next.data(), true);
+    auto updated = graph.GetFullCodeView(1);
+    REQUIRE(updated.cluster_id == 4);
+    REQUIRE(std::memcmp(updated.supplement_code, next.data(), next.size()) == 0);
+    REQUIRE(cold->flushes >= 2);
+    // Exactly one supplement write per guarded update: the committed record
+    // must not be rewritten by the publish step (a second buffered pwrite
+    // would re-arm the lazy flush after the recovery copy is gone).
+    // Id 1 saw exactly three supplement writes: the initial insert, the
+    // failed commit attempt, and the recovered update. The publish step
+    // added none - a second buffered pwrite after the commit would re-arm
+    // the lazy flush after the recovery copy is gone.
+    REQUIRE(cold->writes_per_id[1] == 3);
 }
 
 TEST_CASE("External fused adjacency uses every configured neighbor slot",

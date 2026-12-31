@@ -275,6 +275,18 @@ public:
         reject_physical_operation("ShrinkToFit");
     }
 
+    void
+    Flush() override {
+        // Whole-store durability boundary: slot remapping is irrelevant to a
+        // commit, so forward to the physical store behind the adapter. A
+        // reconstructed disk-backed store (e.g. async_io codes under
+        // deduplicate_storage) can carry deferred buffered writes at this
+        // point; the caller (Tune) must observe a delayed ENOSPC/EIO while
+        // the old codes are still intact, not after the swap discards them.
+        // No-op for in-memory stores via ByteIO::Flush.
+        base_->Flush();
+    }
+
     [[nodiscard]] FlattenInterfacePtr
     PhysicalFlatten() const {
         return this->base_;

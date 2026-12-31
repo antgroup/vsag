@@ -139,6 +139,16 @@ public:
     }
 
     void
+    Flush() override {
+        // Synchronous commit boundary for deferred-write backends
+        // (SplitStorage<AsyncIO>): drain pending buffered writes now and
+        // latch hard failures before the caller mutates split state or
+        // publishes cluster membership. No-op for in-memory IOs; see
+        // ByteIO::Flush / HasFlushPendingWrites.
+        io_.Flush();
+    }
+
+    void
     Resize(InnerIdType capacity) override {
         std::lock_guard lock(mutex_);
         docs_.reserve(capacity);

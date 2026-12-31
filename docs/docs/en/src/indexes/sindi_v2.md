@@ -243,6 +243,8 @@ SINDI_V2 splits documents into fixed-size windows and stores each term's nonempt
 
 ## Index operations and constraints
 
+For `async_io` storage, see [Async write durability](../scenarios/disk_search.md#async-write-durability) for synchronization points and delayed write errors.
+
 | Task | C++ API and behavior |
 | --- | --- |
 | Maintain the index | Use `Build` once. Incremental `Add` requires mutable in-memory postings and, for reranking, a writable FP32 or FP16 store. `UpdateId` changes a label. Use an ID filter to hide documents. `Remove` and `UpdateVector` are unsupported. |

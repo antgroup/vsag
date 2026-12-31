@@ -35,7 +35,7 @@ namespace vsag {
 
 #if HAVE_LIBAIO
 using AsyncFileBackend =
-    PosixFileBackend<DirectSingleRead, PlatformLibAioBatchRead, FsyncAfterWrite>;
+    PosixFileBackend<DirectSingleRead, PlatformLibAioBatchRead, LazyFdatasyncOnRead>;
 #else
 using AsyncFileBackend = PosixFileBackend<BufferedSingleRead, PlatformLibAioBatchRead, NoFlush>;
 #endif

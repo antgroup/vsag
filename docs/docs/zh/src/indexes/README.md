@@ -66,3 +66,5 @@ Tier 3 收录历史快照兼容索引以及需显式开启的实验性算法与�
 检索时，运行期参数统一放在以索引族命名的 JSON 子对象中传入（如 `{"hgraph": {"ef_search": 100}}`、`{"ivf": {"scan_buckets_count": 32}}`、`{"sindi_v2": {"n_candidate": 100}}` 或 `{"simq": {"coarse_k": 50, "rerank_k": 500}}`）。注意 `lazy_hgraph` 在平扫与图检索两个阶段均使用 `"hgraph"` 搜索键，而 `brute_force` 与 `warp` 支持顶层搜索键（如 `{"parallelism": 4}`）或 `"brute_force"` 子对象。`KnnSearch` 还支持与索引搜索键平级的顶层浮点键 `"threshold"`，用于过滤最终距离超过该上限的结果。
 
 跨索引公共概念与完整字段速查可进一步参考[核心概念](../guide/core_concepts.md)、[量化总览](../quantization/)与[索引参数](../resources/index_parameters.md)。
+
+使用 `async_io` 存储时，请参阅[异步写入持久化](../scenarios/disk_search.md#异步写入持久化)，了解同步时机与延迟写回错误。

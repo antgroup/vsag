@@ -340,3 +340,57 @@ TEST_CASE("GraphDataCell Move same id keeps neighbors", "[ut][GraphDataCell]") {
     REQUIRE(incoming.size() == 1);
     REQUIRE(incoming[0] == 0);
 }
+
+TEST_CASE("Graph merge rollback preserves the high-water mark and tombstones",
+          "[ut][GraphDataCell][merge_flush]") {
+    const bool sparse = GENERATE(false, true);
+    const bool versioned = GENERATE(false, true);
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = 4;
+    GraphInterfaceParamPtr param;
+    if (sparse) {
+        auto sparse_param = std::make_shared<SparseGraphDatacellParameter>();
+        sparse_param->support_delete_ = versioned;
+        param = sparse_param;
+    } else {
+        auto flat_param = std::make_shared<GraphDataCellParameter>();
+        flat_param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+        flat_param->support_remove_ = versioned;
+        param = flat_param;
+    }
+    param->use_reverse_edges_ = true;
+    param->max_degree_ = 4;
+    auto graph = GraphInterface::MakeInstance(param, common);
+    auto source = GraphInterface::MakeInstance(param, common);
+    graph->Resize(8);
+    source->Resize(2);
+    Vector<InnerIdType> empty(allocator.get());
+    Vector<InnerIdType> to_one({1}, allocator.get());
+    Vector<InnerIdType> to_zero(1, 0, allocator.get());
+    for (auto g : {graph, source}) {
+        g->InsertNeighborsById(1, empty);
+        g->InsertNeighborsById(0, to_one);
+    }
+    if (versioned) {
+        graph->DeleteNeighborsById(1);
+    }
+    graph->InsertNeighborsById(1, to_zero);
+    const InnerIdType bias = sparse ? 4 : 1;
+    auto restore = graph->PrepareMergeRollback(source, bias);
+    graph->MergeOther(source, bias);
+    REQUIRE(graph->TotalCount() > 2);
+    restore();
+    REQUIRE(graph->TotalCount() == 2);
+    REQUIRE_FALSE(graph->CheckIdExists(bias + 1));
+    Vector<InnerIdType> neighbors(allocator.get());
+    graph->GetNeighbors(0, neighbors);
+    REQUIRE(neighbors == (versioned ? empty : to_one));
+    graph->GetNeighbors(1, neighbors);
+    REQUIRE(neighbors == to_zero);
+    graph->GetIncomingNeighbors(1, neighbors);
+    REQUIRE(neighbors == to_zero);
+    graph->GetIncomingNeighbors(0, neighbors);
+    REQUIRE(neighbors == to_one);
+}
